@@ -11,7 +11,8 @@ from typing import Any
 from .hashing import stable_hash
 
 MAX_SELECTOR_CONTEXT_ITEMS = 100
-MAX_VERIFIED_FILE_RELATIONS = 8
+MAX_VERIFIED_FILE_RELATIONS = 256
+_NATIVE_V2_RELATION_SOFT_CAP = 8
 # The Rust selector uses fixed-point relevance scores in millionths. One
 # verified current file relation adds one bounded unit, regardless of link count.
 FILE_RELATION_UTILITY_MICROS = 1_000_000
@@ -284,12 +285,24 @@ class ContextCompiler:
                     for item in hydrated
                 ]
                 if relation_graph is not None and callable(selector_v2):
-                    selection = selector_v2(
-                        selector_items,
-                        relation_graph,
-                        selection_budget,
-                        mandatory_session_ids=tuple(sorted(mandatory)),
-                    )
+                    try:
+                        selection = selector_v2(
+                            selector_items,
+                            relation_graph,
+                            selection_budget,
+                            mandatory_session_ids=tuple(sorted(mandatory)),
+                        )
+                    except ValueError:
+                        if (
+                            len(relation_graph["relations"]) <= _NATIVE_V2_RELATION_SOFT_CAP
+                            and len(relation_graph["active_file_node_ids"]) <= _NATIVE_V2_RELATION_SOFT_CAP
+                        ):
+                            raise
+                        selection = selector(
+                            selector_items,
+                            selection_budget,
+                            mandatory_session_ids=tuple(sorted(mandatory)),
+                        )
                 else:
                     selection = selector(
                         selector_items,
@@ -372,6 +385,13 @@ class ContextCompiler:
 
         if selected:
             token_count += render_overhead
+        if relation_graph is not None and selected_relation_ids is None and selected:
+            chosen_ids = {item.node_id or item.session_id for item in selected}
+            selected_relation_ids = [
+                edge["relation_id"]
+                for edge in relation_graph["relations"]
+                if self._parse_session_id(edge["memory_node_id"]) in chosen_ids
+            ]
         if token_count > self.token_budget:
             raise ContextCompilationError(
                 "CONTEXT_SELECTOR_INVALID",

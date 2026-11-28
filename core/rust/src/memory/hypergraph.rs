@@ -118,6 +118,10 @@ pub struct HyperEdge {
     pub valid_from_ms: u64,
     pub invalidated_at_ms: Option<u64>,
     pub code_fingerprint: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
 }
 
 impl HyperEdge {
@@ -142,6 +146,8 @@ impl HyperEdge {
             valid_from_ms: valid_from_ms.max(1),
             invalidated_at_ms: None,
             code_fingerprint: None,
+            source_location: None,
+            source_revision: None,
         }
     }
 
@@ -748,6 +754,22 @@ impl MemoryHypergraph {
 
     pub fn hyperedges(&self) -> &BTreeMap<u128, HyperEdge> {
         &self.hyperedges
+    }
+
+    pub fn reflect_records(&self) -> &BTreeMap<u128, NodeReflectRecord> {
+        &self.reflect_records
+    }
+
+    pub fn set_reflect_record(
+        &mut self,
+        node_id: u128,
+        record: NodeReflectRecord,
+    ) -> Result<(), &'static str> {
+        if !self.nodes.contains_key(&node_id) {
+            return Err("cannot reflect on missing hypernode");
+        }
+        self.reflect_records.insert(node_id, record);
+        Ok(())
     }
 
     pub fn upsert_node(&mut self, mut node: HyperNode) -> Result<(), &'static str> {

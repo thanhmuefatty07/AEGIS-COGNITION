@@ -702,6 +702,9 @@ class SymbolRecord:
     kind: str
     line: int
     signature_hash: str
+    end_line: int | None = None
+    signature: str = ""
+    parent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -958,12 +961,15 @@ class SourceMapper:
             else {}
         )
         stale_paths: list[str] = []
+        watched_paths: set[str] = set()
         overflowed = watcher.consume_overflow() if watcher is not None else False
         if watcher is not None:
             for event in watcher.drain():
                 relative = _relative_event_path(self.root, event.path)
                 if relative is None:
                     overflowed = True
+                else:
+                    watched_paths.add(_normalized_source_path(relative))
         try:
             for path in self._walk_files(use_git_ignore=identity.vcs == "git"):
                 relative = path.relative_to(self.root).as_posix()
@@ -971,7 +977,23 @@ class SourceMapper:
                     overflowed = True
                     break
                 scanned_files += 1
-                prior = previous_by_path.get(_normalized_source_path(relative))
+                normalized_relative = _normalized_source_path(relative)
+                prior = previous_by_path.get(normalized_relative)
+                if (
+                    watcher is not None
+                    and not overflowed
+                    and prior is not None
+                    and prior.content_hash is not None
+                    and prior.extraction_status not in {"SYNTAX_ERROR", "SYNTAX_ERROR_STALE_FALLBACK", "SIZE_LIMIT"}
+                    and normalized_relative not in watched_paths
+                    and self._reuse_prior_if_unchanged(path, prior, total_bytes)
+                ):
+                    total_bytes += prior.size_bytes
+                    files.append(prior)
+                    if total_bytes > self.max_total_bytes:
+                        overflowed = True
+                        break
+                    continue
                 accounting = _SourceReadAccounting()
                 record = self._extract(path, relative, total_bytes, previous=prior, accounting=accounting)
                 total_bytes += accounting.bytes_read
@@ -1018,6 +1040,133 @@ class SourceMapper:
             stale_paths=tuple(sorted(stale_paths)),
             deleted_paths=deleted,
             overflowed=overflowed,
+        )
+
+    def _reuse_prior_if_unchanged(self, path: Path, prior: SourceFileRecord, total_bytes: int) -> bool:
+        try:
+            file_stat = os.lstat(path)
+        except OSError:
+            return False
+        reparse_attribute = getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        if stat_module.S_ISLNK(file_stat.st_mode) or bool(
+            getattr(file_stat, "st_file_attributes", 0) & reparse_attribute
+        ):
+            return False
+        if not stat_module.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
+            return False
+        if file_stat.st_size != prior.size_bytes or file_stat.st_mtime_ns != prior.modified_ns:
+            return False
+        if file_stat.st_size > self.max_file_bytes:
+            return False
+        return total_bytes + file_stat.st_size <= self.max_total_bytes
+
+    def apply_delta(
+        self,
+        previous: SourceSnapshot,
+        *,
+        watcher: BoundedSnapshotWatcher | None = None,
+        changed_paths: Iterable[str] = (),
+        deleted_paths: Iterable[str] = (),
+    ) -> SourceSnapshot:
+        """Apply O(|delta|) incremental updates without walking untouched directories."""
+
+        if type(previous) is not SourceSnapshot:
+            raise CodeIntelligenceError("apply_delta requires a SourceSnapshot")
+        if previous.overflowed:
+            return self.snapshot(previous, watcher=watcher)
+        identity = self.identity()
+        if identity.project_id != previous.identity.project_id or identity.checkout_id != previous.identity.checkout_id:
+            return self.snapshot(previous, watcher=watcher)
+
+        dirty_relatives: dict[str, str] = {}
+        explicit_deletes: dict[str, str] = {}
+        overflowed = watcher.consume_overflow() if watcher is not None else False
+        if watcher is not None:
+            for event in watcher.drain():
+                relative = _relative_event_path(self.root, event.path)
+                if relative is None:
+                    overflowed = True
+                    continue
+                norm = _normalized_source_path(relative)
+                if event.kind.lower() in {"deleted", "remove", "removed"}:
+                    explicit_deletes[norm] = relative
+                elif _is_source_path(relative):
+                    dirty_relatives[norm] = relative
+        for raw_path in changed_paths:
+            relative = _relative_event_path(self.root, raw_path)
+            if relative is not None and _is_source_path(relative):
+                dirty_relatives[_normalized_source_path(relative)] = relative
+        for raw_path in deleted_paths:
+            relative = _relative_event_path(self.root, raw_path)
+            if relative is not None:
+                explicit_deletes[_normalized_source_path(relative)] = relative
+        if overflowed:
+            return self.snapshot(previous, watcher=None)
+
+        updated_map = {_normalized_source_path(item.relative_path): item for item in previous.files}
+        total_bytes = sum(
+            record.size_bytes
+            for norm, record in updated_map.items()
+            if norm not in dirty_relatives and norm not in explicit_deletes
+        )
+        stale_paths: set[str] = set()
+        removed_paths: set[str] = set()
+        for norm in explicit_deletes:
+            removed_record = updated_map.pop(norm, None)
+            if removed_record is not None:
+                removed_paths.add(removed_record.relative_path)
+
+        candidate_dirty = [(norm, rel) for norm, rel in dirty_relatives.items() if norm not in explicit_deletes]
+        if identity.vcs == "git" and candidate_dirty:
+            new_only = tuple(rel for norm, rel in candidate_dirty if norm not in updated_map)
+            ignored = self._git_ignored_paths(new_only) if new_only else frozenset()
+            candidate_dirty = [(norm, rel) for norm, rel in candidate_dirty if rel not in ignored]
+
+        for norm, relative in candidate_dirty:
+            prior = updated_map.get(norm)
+            target = self.root.joinpath(*relative.split("/"))
+            if not target.exists():
+                if prior is not None:
+                    updated_map.pop(norm, None)
+                    removed_paths.add(prior.relative_path)
+                continue
+            accounting = _SourceReadAccounting()
+            record = self._extract(target, relative, total_bytes, previous=prior, accounting=accounting)
+            total_bytes += accounting.bytes_read
+            if record is None or record.extraction_status in {"BINARY_OR_INVALID_UTF8", "UNSUPPORTED_FILE_TYPE"}:
+                if total_bytes > self.max_total_bytes:
+                    return self.snapshot(previous, watcher=None)
+                if prior is not None:
+                    updated_map.pop(norm, None)
+                    removed_paths.add(prior.relative_path)
+                continue
+            if record.extraction_status == "SIZE_LIMIT" or total_bytes > self.max_total_bytes:
+                return self.snapshot(previous, watcher=None)
+            if record.extraction_status == "SYNTAX_ERROR" and prior is not None:
+                record = replace(
+                    record,
+                    extraction_status="SYNTAX_ERROR_STALE_FALLBACK",
+                    symbols=prior.symbols,
+                    imports=prior.imports,
+                )
+            if prior is not None and prior.content_hash != record.content_hash:
+                stale_paths.add(relative)
+            updated_map[norm] = record
+
+        if len(updated_map) > self.max_files:
+            return self.snapshot(previous, watcher=None)
+        files = sorted(updated_map.values(), key=lambda item: item.relative_path)
+        lineage = _build_lineage(files)
+        revision = _snapshot_revision(identity, files, lineage)
+        return SourceSnapshot(
+            identity=identity,
+            revision=revision,
+            created_at_ms=int(time.time() * 1000),
+            files=tuple(files),
+            lineage=tuple(lineage),
+            stale_paths=tuple(sorted(stale_paths)),
+            deleted_paths=tuple(sorted(removed_paths)),
+            overflowed=False,
         )
 
     def _walk_files(self, *, use_git_ignore: bool) -> Iterator[Path]:
@@ -1430,13 +1579,64 @@ def _normalized_source_path(relative_path: str) -> str:
 def _extract_text(language: str, text: str) -> tuple[list[SymbolRecord], list[str], str, str | None]:
     if language == "python":
         return _extract_python(text)
-    if language == "rust":
-        return _extract_pattern_language("rust", text)
-    if language == "typescript":
-        return _extract_pattern_language("typescript", text)
-    if language == "javascript":
-        return _extract_pattern_language("javascript", text)
+    if language in {"rust", "typescript", "javascript"}:
+        return _extract_pattern_language(language, text)
     return [], [], "FALLBACK_HASH_ONLY", None
+
+
+def _format_python_signature(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> str:
+    if isinstance(node, ast.ClassDef):
+        bases = ", ".join(ast.unparse(base) for base in node.bases[:4]) if hasattr(ast, "unparse") else ""
+        sig = f"class {node.name}({bases})" if bases else f"class {node.name}"
+    else:
+        prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+        if hasattr(ast, "unparse"):
+            args_str = ast.unparse(node.args)
+            ret = f" -> {ast.unparse(node.returns)}" if node.returns is not None else ""
+            sig = f"{prefix}{node.name}({args_str}){ret}"
+        else:
+            sig = f"{prefix}{node.name}(...)"
+    return " ".join(sig.split())[:160]
+
+
+def _collect_python_symbols(
+    node: ast.AST,
+    parent: str | None,
+    symbols: list[SymbolRecord],
+    imports: list[str],
+) -> None:
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            kind = "class" if isinstance(child, ast.ClassDef) else "function"
+            signature = ast.dump(child.args, annotate_fields=True) if hasattr(child, "args") else child.name
+            end_line = getattr(child, "end_lineno", None)
+            symbols.append(
+                SymbolRecord(
+                    child.name,
+                    kind,
+                    int(child.lineno),
+                    _digest("aegis-symbol-v1", signature),
+                    end_line=int(end_line) if end_line is not None else None,
+                    signature=_format_python_signature(child),
+                    parent=parent,
+                )
+            )
+            next_parent = (
+                child.name if isinstance(child, ast.ClassDef) else f"{parent}.{child.name}" if parent else child.name
+            )
+            _collect_python_symbols(child, next_parent, symbols, imports)
+        else:
+            if isinstance(child, ast.Import):
+                imports.extend(alias.name for alias in child.names)
+            elif isinstance(child, ast.ImportFrom):
+                if child.module:
+                    imports.append(child.module)
+                    imports.extend(
+                        f"{child.module}.{alias.name}" for alias in child.names if alias.name and alias.name != "*"
+                    )
+                elif child.level > 0:
+                    imports.extend(alias.name for alias in child.names if alias.name and alias.name != "*")
+            _collect_python_symbols(child, parent, symbols, imports)
 
 
 def _extract_python(text: str) -> tuple[list[SymbolRecord], list[str], str, str | None]:
@@ -1446,21 +1646,7 @@ def _extract_python(text: str) -> tuple[list[SymbolRecord], list[str], str, str 
         return [], [], "SYNTAX_ERROR", f"line {error.lineno or 0}: {error.msg}"
     symbols: list[SymbolRecord] = []
     imports: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            kind = "class" if isinstance(node, ast.ClassDef) else "function"
-            signature = ast.dump(node.args, annotate_fields=True) if hasattr(node, "args") else node.name
-            symbols.append(SymbolRecord(node.name, kind, int(node.lineno), _digest("aegis-symbol-v1", signature)))
-        elif isinstance(node, ast.Import):
-            imports.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                imports.append(node.module)
-                imports.extend(
-                    f"{node.module}.{alias.name}" for alias in node.names if alias.name and alias.name != "*"
-                )
-            elif node.level > 0:
-                imports.extend(alias.name for alias in node.names if alias.name and alias.name != "*")
+    _collect_python_symbols(tree, None, symbols, imports)
     return symbols, sorted(set(imports)), "EXTRACTED", None
 
 
@@ -1471,84 +1657,539 @@ _PATTERNS: Mapping[str, tuple[tuple[str, str], ...]] = {
         ("enum", r"\benum\s+([A-Za-z_][A-Za-z0-9_]*)"),
         ("trait", r"\btrait\s+([A-Za-z_][A-Za-z0-9_]*)"),
         ("module", r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)"),
+        ("type", r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)"),
     ),
     "typescript": (
-        ("function", r"\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
+        ("function", r"\bfunction\s*\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
         ("class", r"\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
         ("interface", r"\binterface\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
+        ("enum", r"\benum\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
         ("type", r"\btype\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
         ("variable", r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
     ),
     "javascript": (
-        ("function", r"\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
+        ("function", r"\bfunction\s*\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
         ("class", r"\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
         ("variable", r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
     ),
 }
 
+_JS_METHOD_IGNORED_NAMES = frozenset(
+    {
+        "await",
+        "catch",
+        "delete",
+        "else",
+        "for",
+        "function",
+        "if",
+        "new",
+        "return",
+        "super",
+        "switch",
+        "throw",
+        "try",
+        "typeof",
+        "void",
+        "while",
+        "with",
+    }
+)
+
+
+def _build_brace_index(code: str) -> tuple[list[int], list[int], dict[int, int]]:
+    positions: list[int] = []
+    depths: list[int] = []
+    close_for_open: dict[int, int] = {}
+    stack: list[int] = []
+    depth = 0
+    for match in re.finditer(r"[{}]", code):
+        pos = match.start()
+        if match.group() == "{":
+            depth += 1
+            stack.append(pos)
+        else:
+            if stack:
+                close_for_open[stack.pop()] = pos
+            depth = max(0, depth - 1)
+        positions.append(pos)
+        depths.append(depth)
+    return positions, depths, close_for_open
+
+
+def _depth_before(positions: Sequence[int], depths: Sequence[int], pos: int) -> int:
+    lo, hi = 0, len(positions)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if positions[mid] < pos:
+            lo = mid + 1
+        else:
+            hi = mid
+    return depths[lo - 1] if lo > 0 else 0
+
+
+def _declaration_span_and_signature(
+    text: str,
+    code: str,
+    start_pos: int,
+    scan_from: int,
+    close_for_open: Mapping[int, int],
+    *,
+    is_block_decl: bool,
+) -> tuple[int, str]:
+    paren_depth = 0
+    bracket_depth = 0
+    body_open: int | None = None
+    semi_pos: int | None = None
+    index = scan_from
+    length = len(code)
+    while index < length:
+        ch = code[index]
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif paren_depth == 0 and bracket_depth == 0:
+            if ch == "{" and is_block_decl:
+                body_open = index
+                break
+            if ch == ";":
+                semi_pos = index
+                break
+        index += 1
+    header_end = body_open if body_open is not None else semi_pos
+    if header_end is None:
+        line_end = text.find("\n", start_pos)
+        header_end = line_end if line_end >= 0 else length
+    elif not is_block_decl:
+        line_end = text.find("\n", start_pos)
+        if 0 <= line_end < header_end:
+            header_end = line_end
+    signature = " ".join(text[start_pos:header_end].split())[:160]
+    if body_open is not None and body_open in close_for_open:
+        end_pos = close_for_open[body_open]
+    elif semi_pos is not None:
+        end_pos = semi_pos
+    else:
+        line_end = text.find("\n", start_pos)
+        end_pos = line_end if line_end >= 0 else max(start_pos, length - 1)
+    end_line = code.count("\n", 0, end_pos) + 1
+    return end_line, signature
+
+
+def _find_container_spans(
+    code: str,
+    positions: Sequence[int],
+    depths: Sequence[int],
+    close_for_open: Mapping[int, int],
+    pattern: str,
+) -> list[tuple[int, int, int, str]]:
+    spans: list[tuple[int, int, int, str]] = []
+    for match in re.finditer(pattern, code):
+        name = match.group(1)
+        open_pos = code.find("{", match.end())
+        if open_pos < 0 or open_pos not in close_for_open:
+            continue
+        close_pos = close_for_open[open_pos]
+        body_depth = _depth_before(positions, depths, open_pos) + 1
+        spans.append((open_pos, close_pos, body_depth, name))
+    return spans
+
+
+def _enclosing_owner(
+    spans: Sequence[tuple[int, int, int, str]],
+    pos: int,
+    pos_depth: int,
+) -> str | None:
+    best_span: tuple[int, int, int, str] | None = None
+    for span in spans:
+        open_pos, close_pos, body_depth, _ = span
+        if (
+            open_pos < pos < close_pos
+            and pos_depth == body_depth
+            and (best_span is None or (close_pos - open_pos) < (best_span[1] - best_span[0]))
+        ):
+            best_span = span
+    return best_span[3] if best_span is not None else None
+
+
+def _expand_rust_use(expr: str) -> list[str]:
+    cleaned = " ".join(expr.split()).strip().rstrip(",")
+    if not cleaned:
+        return []
+    brace_open = cleaned.find("{")
+    if brace_open < 0:
+        path = cleaned.split(" as ", 1)[0].strip()
+        return [path] if path else []
+    prefix = cleaned[:brace_open].strip().rstrip(":")
+    depth = 0
+    brace_close = -1
+    for idx in range(brace_open, len(cleaned)):
+        if cleaned[idx] == "{":
+            depth += 1
+        elif cleaned[idx] == "}":
+            depth -= 1
+            if depth == 0:
+                brace_close = idx
+                break
+    inner = cleaned[brace_open + 1 : brace_close if brace_close > brace_open else len(cleaned)]
+    items: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in inner:
+        if ch == "{":
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        items.append("".join(cur))
+    out: list[str] = []
+    for item in items:
+        part = item.strip()
+        if not part:
+            continue
+        if part == "self" or part.startswith("self as "):
+            if prefix:
+                out.append(prefix)
+            continue
+        joined = f"{prefix}::{part}" if prefix else part
+        out.extend(_expand_rust_use(joined))
+    return out
+
+
+def _extract_imports_for_language(language: str, code_no_strings: str, code_with_strings: str) -> list[str]:
+    imports: list[str] = []
+    if language == "rust":
+        for match in re.finditer(r"(?:^|[;\n{}])\s*(?:pub(?:\([^)]*\))?\s+)?use\s+", code_no_strings):
+            pos = match.end()
+            brace_depth = 0
+            end = pos
+            while end < len(code_no_strings):
+                ch = code_no_strings[end]
+                if ch == "{":
+                    brace_depth += 1
+                elif ch == "}" and brace_depth > 0:
+                    brace_depth -= 1
+                elif ch == ";" and brace_depth == 0:
+                    break
+                end += 1
+            if end < len(code_no_strings) and code_no_strings[end] == ";":
+                imports.extend(_expand_rust_use(code_no_strings[pos:end]))
+        imports.extend(
+            match.group(1)
+            for match in re.finditer(
+                r"(?:^|[;\n{}])\s*(?:pub(?:\([^)]*\))?\s+)?extern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+                code_no_strings,
+            )
+        )
+        imports.extend(
+            f"mod::{match.group(1)}"
+            for match in re.finditer(
+                r"(?:^|[;\n{}])\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+                code_no_strings,
+            )
+        )
+        return sorted(set(imports))
+
+    imports.extend(
+        match.group(1)
+        for match in re.finditer(
+            r"\b(?:import|export)\s+(?:type\s+)?[\s\S]{0,2048}?\bfrom\s*[\"']([^\"'\n]+)[\"']",
+            code_with_strings,
+        )
+    )
+    imports.extend(
+        match.group(1) for match in re.finditer(r"(?:^|[;\n])\s*import\s+[\"']([^\"'\n]+)[\"']", code_with_strings)
+    )
+    imports.extend(
+        match.group(1) for match in re.finditer(r"\brequire\s*\(\s*[\"']([^\"'\n]+)[\"']\s*\)", code_with_strings)
+    )
+    imports.extend(
+        match.group(1) for match in re.finditer(r"\bimport\s*\(\s*[\"']([^\"'\n]+)[\"']\s*\)", code_with_strings)
+    )
+    return sorted(set(imports))
+
 
 def _extract_pattern_language(language: str, text: str) -> tuple[list[SymbolRecord], list[str], str, str | None]:
     symbols: list[SymbolRecord] = []
-    code = _mask_comments_and_strings(text)
+    code = _mask_comments_and_strings(text, language=language)
+    comment_free = _mask_comments_only(text, language=language)
+    positions, depths, close_for_open = _build_brace_index(code)
+
+    owner_spans: list[tuple[int, int, int, str]] = []
+    if language == "rust":
+        owner_spans = _find_container_spans(
+            code,
+            positions,
+            depths,
+            close_for_open,
+            r"\b(?:impl(?:<[^>\n{}]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:]*\s+for\s+)?|trait\s+)([A-Za-z_][A-Za-z0-9_]*)",
+        )
+    elif language in {"typescript", "javascript"}:
+        owner_spans = _find_container_spans(
+            code,
+            positions,
+            depths,
+            close_for_open,
+            r"\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+        )
+
+    seen_keys: set[tuple[int, str, str]] = set()
     for kind, pattern in _PATTERNS[language]:
         for match in re.finditer(pattern, code):
+            depth = _depth_before(positions, depths, match.start())
+            if kind == "variable" and depth > 0:
+                continue
+            name = match.group(1)
+            eff_kind = kind
+            if kind == "variable" and language in {"typescript", "javascript"}:
+                rhs = code[match.end() : min(len(code), match.end() + 240)]
+                if re.match(
+                    r"^(?:\s*:\s*[^=\n]+)?\s*=\s*(?:async\s+)?(?:\([^)]*\)\s*=>|[A-Za-z_$][A-Za-z0-9_$]*\s*=>|function\b)",
+                    rhs,
+                ):
+                    eff_kind = "function"
+            parent = _enclosing_owner(owner_spans, match.start(), depth)
             line = code.count("\n", 0, match.start()) + 1
             line_end = text.find("\n", match.start())
-            signature = text[match.start() : line_end if line_end >= 0 else len(text)]
-            symbols.append(SymbolRecord(match.group(1), kind, line, _digest("aegis-symbol-v1", signature)))
-    imports = re.findall(r"\b(?:use|import|from)\s+[^\s;\"']*([A-Za-z_][A-Za-z0-9_./:-]*)", code)
-    return symbols, sorted(set(imports)), "LEXICAL_CANDIDATE", None
+            raw_sig_line = text[match.start() : line_end if line_end >= 0 else len(text)]
+            end_line, concise_sig = _declaration_span_and_signature(
+                text,
+                code,
+                match.start(),
+                match.end(),
+                close_for_open,
+                is_block_decl=eff_kind in {"function", "struct", "enum", "trait", "module", "class", "interface"},
+            )
+            key = (line, eff_kind, name)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            symbols.append(
+                SymbolRecord(
+                    name,
+                    eff_kind,
+                    line,
+                    _digest("aegis-symbol-v1", raw_sig_line),
+                    end_line=end_line,
+                    signature=concise_sig,
+                    parent=parent,
+                )
+            )
+
+    if language in {"typescript", "javascript"} and owner_spans:
+        method_pattern = re.compile(
+            r"(?m)^[ \t]*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*"
+            r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>\n]*>)?\s*\([^;\n]*\)\s*(?::\s*[^={\n]+)?\s*\{"
+        )
+        for open_pos, close_pos, body_depth, class_name in owner_spans:
+            for match in method_pattern.finditer(code, open_pos + 1, close_pos):
+                name = match.group(1)
+                if name in _JS_METHOD_IGNORED_NAMES:
+                    continue
+                if _depth_before(positions, depths, match.start()) != body_depth:
+                    continue
+                line = code.count("\n", 0, match.start()) + 1
+                key = (line, "method", name)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                line_end = text.find("\n", match.start())
+                raw_sig_line = text[match.start() : line_end if line_end >= 0 else len(text)]
+                end_line, concise_sig = _declaration_span_and_signature(
+                    text,
+                    code,
+                    match.start(),
+                    match.end() - 1,
+                    close_for_open,
+                    is_block_decl=True,
+                )
+                symbols.append(
+                    SymbolRecord(
+                        name,
+                        "method",
+                        line,
+                        _digest("aegis-symbol-v1", raw_sig_line),
+                        end_line=end_line,
+                        signature=concise_sig,
+                        parent=class_name,
+                    )
+                )
+
+    symbols.sort(key=lambda item: (item.line, item.kind, item.name))
+    imports = _extract_imports_for_language(language, code, comment_free)
+    return symbols, imports, "EXTRACTED", None
 
 
-def _mask_comments_and_strings(text: str) -> str:
-    """Keep line positions while removing lexical false positives."""
+def _scan_code(text: str, *, language: str = "generic", mask_strings: bool) -> str:
+    """Blank comments (and optionally strings/chars) while preserving character offsets and newlines."""
 
     chars = list(text)
+    length = len(chars)
+    is_rust = language == "rust"
     index = 0
-    quote: str | None = None
-    while index < len(chars):
+
+    def blank(pos: int) -> None:
+        if mask_strings and chars[pos] != "\n":
+            chars[pos] = " "
+
+    while index < length:
         current = chars[index]
-        following = chars[index + 1] if index + 1 < len(chars) else ""
-        if quote is not None:
-            if current == "\\":
-                if current != "\n":
-                    chars[index] = " "
-                if index + 1 < len(chars) and chars[index + 1] != "\n":
-                    chars[index + 1] = " "
-                    index += 1
-            elif current == quote:
-                chars[index] = " "
-                quote = None
-            elif current != "\n":
-                chars[index] = " "
-            index += 1
-            continue
-        if current in {"'", '"', "`"}:
-            chars[index] = " "
-            quote = current
-            index += 1
-            continue
+        following = chars[index + 1] if index + 1 < length else ""
+
+        if (
+            is_rust
+            and current in {"r", "b", "c"}
+            and (index == 0 or not (chars[index - 1].isalnum() or chars[index - 1] == "_"))
+        ):
+            raw_start = index
+            if current in {"b", "c"} and following == "r":
+                raw_start = index + 1
+            elif current != "r":
+                raw_start = -1
+            if raw_start >= 0:
+                hash_pos = raw_start + 1
+                hashes = 0
+                while hash_pos < length and chars[hash_pos] == "#":
+                    hashes += 1
+                    hash_pos += 1
+                if hash_pos < length and chars[hash_pos] == '"':
+                    for p in range(index, hash_pos + 1):
+                        blank(p)
+                    index = hash_pos + 1
+                    while index < length:
+                        if chars[index] == '"':
+                            ok = True
+                            if index + hashes >= length:
+                                ok = False
+                            else:
+                                for offset in range(1, hashes + 1):
+                                    if chars[index + offset] != "#":
+                                        ok = False
+                                        break
+                            if ok:
+                                for p in range(index, index + 1 + hashes):
+                                    blank(p)
+                                index += 1 + hashes
+                                break
+                        blank(index)
+                        index += 1
+                    continue
+
         if current == "/" and following == "/":
             chars[index] = chars[index + 1] = " "
             index += 2
-            while index < len(chars) and chars[index] != "\n":
+            while index < length and chars[index] != "\n":
                 chars[index] = " "
                 index += 1
             continue
+
         if current == "/" and following == "*":
             chars[index] = chars[index + 1] = " "
             index += 2
-            while index < len(chars):
-                if chars[index] == "*" and index + 1 < len(chars) and chars[index + 1] == "/":
+            block_depth = 1
+            while index < length:
+                nxt = chars[index + 1] if index + 1 < length else ""
+                if is_rust and chars[index] == "/" and nxt == "*":
                     chars[index] = chars[index + 1] = " "
                     index += 2
-                    break
+                    block_depth += 1
+                    continue
+                if chars[index] == "*" and nxt == "/":
+                    chars[index] = chars[index + 1] = " "
+                    index += 2
+                    block_depth -= 1
+                    if block_depth <= 0:
+                        break
+                    continue
                 if chars[index] != "\n":
                     chars[index] = " "
                 index += 1
             continue
+
+        if current == "'":
+            if is_rust:
+                if following == "\\":
+                    scan = index + 2
+                    limit = min(length, index + 16)
+                    if scan < limit and chars[scan] != "\n":
+                        scan += 1
+                        while scan < limit and chars[scan] != "\n":
+                            if chars[scan] == "'":
+                                for p in range(index, scan + 1):
+                                    blank(p)
+                                index = scan + 1
+                                break
+                            scan += 1
+                        else:
+                            index += 1
+                        continue
+                if index + 2 < length and chars[index + 1] not in {"\n", "'"} and chars[index + 2] == "'":
+                    for p in range(index, index + 3):
+                        blank(p)
+                    index += 3
+                    continue
+                index += 1
+                continue
+            blank(index)
+            index += 1
+            while index < length:
+                ch = chars[index]
+                if ch == "\\":
+                    blank(index)
+                    if index + 1 < length:
+                        blank(index + 1)
+                        index += 1
+                elif ch == "'":
+                    blank(index)
+                    index += 1
+                    break
+                else:
+                    blank(index)
+                index += 1
+            continue
+
+        if current in {'"', "`"}:
+            quote = current
+            blank(index)
+            index += 1
+            while index < length:
+                ch = chars[index]
+                if ch == "\\":
+                    blank(index)
+                    if index + 1 < length:
+                        blank(index + 1)
+                        index += 1
+                elif ch == quote:
+                    blank(index)
+                    index += 1
+                    break
+                else:
+                    blank(index)
+                index += 1
+            continue
+
         index += 1
     return "".join(chars)
+
+
+def _mask_comments_only(text: str, *, language: str = "generic") -> str:
+    return _scan_code(text, language=language, mask_strings=False)
+
+
+def _mask_comments_and_strings(text: str, language: str = "generic") -> str:
+    """Keep line positions while removing lexical false positives."""
+
+    return _scan_code(text, language=language, mask_strings=True)
 
 
 def _build_lineage(files: Iterable[SourceFileRecord]) -> list[LineageCandidate]:
@@ -1642,12 +2283,31 @@ def invalidate_dependencies(snapshot: SourceSnapshot, changed_paths: Iterable[st
     return tuple(sorted(affected.values()))
 
 
+def build_compact_skeleton(
+    snapshot: SourceSnapshot,
+    *,
+    query: str = "",
+    token_budget: int = 2_048,
+    max_files: int = MAX_REPO_MAP_FILES,
+) -> RepositoryMap:
+    """Build a token-lean Silent Agent-Only `@sym:` skeleton map."""
+
+    return build_repository_map(
+        snapshot,
+        query=query,
+        token_budget=token_budget,
+        max_files=max_files,
+        render_mode="skeleton",
+    )
+
+
 def build_repository_map(
     snapshot: SourceSnapshot,
     *,
     query: str = "",
     token_budget: int = 2_048,
     max_files: int = MAX_REPO_MAP_FILES,
+    render_mode: str = "standard",
 ) -> RepositoryMap:
     """Project one source revision into a bounded symbol/import map.
 
@@ -1665,6 +2325,8 @@ def build_repository_map(
         raise ValueError("repository map token_budget must be a positive integer")
     if isinstance(max_files, bool) or not isinstance(max_files, int) or not 1 <= max_files <= MAX_REPO_MAP_FILES:
         raise ValueError(f"repository map max_files must be between 1 and {MAX_REPO_MAP_FILES}")
+    if render_mode not in {"standard", "skeleton"}:
+        raise ValueError("repository map render_mode must be 'standard' or 'skeleton'")
 
     normalized_query = query.strip()
     records = tuple(sorted(snapshot.files, key=lambda item: item.relative_path))
@@ -1676,28 +2338,31 @@ def build_repository_map(
         )
     )
     total_files = len(records)
-    base_envelope_utf8_len = len(
-        "\n".join(
-            (
-                "[AEGIS REPOSITORY MAP — SOURCE BOUND]",
-                f"source_revision: {snapshot.revision}",
-                f"query: {normalized_query or '(none)'}",
-                f"source_files_total: {total_files}",
-                "source_files_selected: ",
-                "source_files_omitted: ",
-                f"token_budget: {token_budget}",
-                "selection: deterministic lexical path/symbol/import heuristic; not dependency proof",
-                "[/AEGIS REPOSITORY MAP]",
-            )
-        ).encode("utf-8")
-    )
+    if render_mode == "skeleton":
+        base_envelope_lines = (
+            f"[AEGIS SKELETON MAP rev={snapshot.revision[:12]} q={normalized_query or '-'} tot={total_files} sel= om= b={token_budget}]",
+            "[/AEGIS SKELETON MAP]",
+        )
+    else:
+        base_envelope_lines = (
+            "[AEGIS REPOSITORY MAP — SOURCE BOUND]",
+            f"source_revision: {snapshot.revision}",
+            f"query: {normalized_query or '(none)'}",
+            f"source_files_total: {total_files}",
+            "source_files_selected: ",
+            "source_files_omitted: ",
+            f"token_budget: {token_budget}",
+            "selection: deterministic lexical path/symbol/import heuristic; not dependency proof",
+            "[/AEGIS REPOSITORY MAP]",
+        )
+    base_envelope_utf8_len = len("\n".join(base_envelope_lines).encode("utf-8"))
     selected: list[RepositoryMapEntry] = []
     selected_blocks: list[str] = []
     selected_blocks_utf8_len = 0
     for score, record in scored_records:
         if len(selected) >= max_files:
             break
-        entry, entry_block = _repository_map_entry_with_block(record, score)
+        entry, entry_block = _repository_map_entry_with_block(record, score, render_mode=render_mode)
         entry_utf8_len = len(entry_block.encode("utf-8")) + 1
         trial_count = len(selected) + 1
         trial_omitted = max(0, total_files - trial_count)
@@ -1720,6 +2385,7 @@ def build_repository_map(
         selected=selected,
         total_files=total_files,
         rendered_entries=selected_blocks,
+        render_mode=render_mode,
     )
     token_count = _estimate_repository_map_tokens(rendered)
     if token_count > token_budget:
@@ -1769,31 +2435,37 @@ _REPOSITORY_MAP_STOP_WORDS = frozenset(
 
 
 def _repository_map_terms(query: str) -> tuple[str, ...]:
-    return tuple(
-        sorted(
-            {term for term in re.findall(r"[a-z0-9_]{3,}", query.casefold()) if term not in _REPOSITORY_MAP_STOP_WORDS}
-        )
-    )
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", query)
+    raw_terms = set(re.findall(r"[a-z0-9_]{3,}", query.casefold()))
+    split_terms = set(re.findall(r"[a-z0-9]{3,}", camel_split.replace("_", " ").casefold()))
+    return tuple(sorted(term for term in (raw_terms | split_terms) if term not in _REPOSITORY_MAP_STOP_WORDS))
 
 
 def _repository_map_score(record: SourceFileRecord, terms: tuple[str, ...]) -> int:
     path = record.relative_path.casefold()
     symbols = " ".join(symbol.name for symbol in record.symbols).casefold()
+    symbol_names = {symbol.name.casefold() for symbol in record.symbols}
     imports = " ".join(record.imports).casefold()
     return (
         sum(term in path for term in terms) * 8
         + sum(term in symbols for term in terms) * 5
+        + sum(term in symbol_names for term in terms) * 3
         + sum(term in imports for term in terms) * 2
         + min(len(record.symbols), 8)
     )
 
 
-def _repository_map_entry_with_block(record: SourceFileRecord, score: int) -> tuple[RepositoryMapEntry, str]:
+def _repository_map_entry_with_block(
+    record: SourceFileRecord,
+    score: int,
+    *,
+    render_mode: str = "standard",
+) -> tuple[RepositoryMapEntry, str]:
     symbols = tuple(sorted(record.symbols, key=lambda item: (item.line, item.kind, item.name)))[
         :MAX_REPO_MAP_SYMBOLS_PER_FILE
     ]
     imports = tuple(sorted(record.imports))[:MAX_REPO_MAP_IMPORTS_PER_FILE]
-    content = _render_repository_map_entry(record, score, symbols, imports)
+    content = _render_repository_map_entry(record, score, symbols, imports, render_mode=render_mode)
     entry = RepositoryMapEntry(
         relative_path=record.relative_path,
         language=record.language,
@@ -1818,7 +2490,19 @@ def _render_repository_map_entry(
     score: int,
     symbols: tuple[SymbolRecord, ...],
     imports: tuple[str, ...],
+    *,
+    render_mode: str = "standard",
 ) -> str:
+    if render_mode == "skeleton":
+        lines = [f"@file {record.relative_path} [{record.language}|{record.extraction_status}|{score}]"]
+        for item in symbols[:MAX_REPO_MAP_SYMBOLS_PER_FILE]:
+            qual = f"{item.parent}.{item.name}" if item.parent else item.name
+            span = f"L{item.line}-L{item.end_line}" if item.end_line and item.end_line >= item.line else f"L{item.line}"
+            sig = f" | {item.signature}" if item.signature else ""
+            lines.append(f"  @sym:{item.kind}:{qual}@{span}{sig}")
+        if imports:
+            lines.append(f"  @imp: {', '.join(imports[:MAX_REPO_MAP_IMPORTS_PER_FILE])}")
+        return "\n".join(lines)
     symbol_text = ", ".join(
         f"{item.kind} {item.name}@{item.line}#{item.signature_hash[:12]}"
         for item in symbols[:MAX_REPO_MAP_SYMBOLS_PER_FILE]
@@ -1844,17 +2528,25 @@ def _render_repository_map(
     selected: list[RepositoryMapEntry],
     total_files: int,
     rendered_entries: Sequence[str] | None = None,
+    render_mode: str = "standard",
 ) -> str:
-    blocks = [
-        "[AEGIS REPOSITORY MAP — SOURCE BOUND]",
-        f"source_revision: {snapshot.revision}",
-        f"query: {query or '(none)'}",
-        f"source_files_total: {total_files}",
-        f"source_files_selected: {len(selected)}",
-        f"source_files_omitted: {max(0, total_files - len(selected))}",
-        f"token_budget: {token_budget}",
-        "selection: deterministic lexical path/symbol/import heuristic; not dependency proof",
-    ]
+    if render_mode == "skeleton":
+        blocks = [
+            f"[AEGIS SKELETON MAP rev={snapshot.revision[:12]} q={query or '-'} tot={total_files} sel={len(selected)} om={max(0, total_files - len(selected))} b={token_budget}]"
+        ]
+        footer = "[/AEGIS SKELETON MAP]"
+    else:
+        blocks = [
+            "[AEGIS REPOSITORY MAP — SOURCE BOUND]",
+            f"source_revision: {snapshot.revision}",
+            f"query: {query or '(none)'}",
+            f"source_files_total: {total_files}",
+            f"source_files_selected: {len(selected)}",
+            f"source_files_omitted: {max(0, total_files - len(selected))}",
+            f"token_budget: {token_budget}",
+            "selection: deterministic lexical path/symbol/import heuristic; not dependency proof",
+        ]
+        footer = "[/AEGIS REPOSITORY MAP]"
     if rendered_entries is not None and len(rendered_entries) == len(selected):
         blocks.extend(rendered_entries)
     else:
@@ -1873,10 +2565,11 @@ def _render_repository_map(
                 entry.score,
                 entry.symbols,
                 entry.imports,
+                render_mode=render_mode,
             )
             for entry in selected
         )
-    blocks.append("[/AEGIS REPOSITORY MAP]")
+    blocks.append(footer)
     return "\n".join(blocks)
 
 
@@ -1930,6 +2623,7 @@ __all__ = [
     "SourceSnapshot",
     "SymbolRecord",
     "WatchEvent",
+    "build_compact_skeleton",
     "build_repository_map",
     "compare_snapshots",
     "invalidate_dependencies",

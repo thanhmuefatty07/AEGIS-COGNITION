@@ -172,10 +172,10 @@ class RAGManager:
         sources_str = ", ".join(self.data_sources)
         retrieval_strategy = (
             f"[RETRIEVAL STRATEGY]\n"
-            f"- Nguồn dữ liệu: {sources_str}\n"
-            f"- Kỹ thuật truy xuất: {effective_method}\n"
-            f"- Cấp độ truy xuất: {self.retrieval_level}\n"
-            f"- Kích thước kết quả: {self.top_k}"
+            f"- Data sources: {sources_str}\n"
+            f"- Retrieval method: {effective_method}\n"
+            f"- Retrieval level: {self.retrieval_level}\n"
+            f"- Result limit: {self.top_k}"
         )
 
         # Candidate references intentionally contain no source text.
