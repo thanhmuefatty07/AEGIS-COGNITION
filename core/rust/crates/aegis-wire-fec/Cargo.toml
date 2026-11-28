@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "aegis-wire-fec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "AEGIS-COGNITION #![no_std] binary wire protocol (AIP-v2-BIN), Noise IK/XX, Ed25519 audit auth, GF(256) RS & RaptorQ FEC"
+
+[lib]
+name = "aegis_wire_fec"
+crate-type = ["rlib"]
+
+[features]
+default = ["std", "alloc", "raptorq-fec"]
+alloc = ["zeroize/alloc", "ed25519-dalek/alloc"]
+std = ["alloc", "snow/std", "snow/use-getrandom", "ed25519-dalek/std", "ed25519-dalek/rand_core", "blake3/std"]
+raptorq-fec = ["std", "dep:raptorq"]
+
+[dependencies]
+blake3 = { version = "1.8", default-features = false }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["zeroize"] }
+heapless = { version = "0.9", default-features = false }
+raptorq = { version = "1.7", optional = true }
+snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519"] }
+zeroize = { version = "1.8", default-features = false }
+
+[dev-dependencies]
+proptest = "1.11"
