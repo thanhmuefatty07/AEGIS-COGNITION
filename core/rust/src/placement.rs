@@ -2310,6 +2310,238 @@ impl Ewma {
     }
 }
 
+/// Active integer SIMD backend selected for quantized dot-product / Top-K kernels.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum SimdInt8Dispatch {
+    NeonDotProd,
+    Avx512Vnni,
+    Avx2,
+    Scalar,
+}
+
+/// Target hardware domain chosen by [`HardwareRooflineProfile`] dispatch thresholds.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum KernelExecutionTarget {
+    CpuScalar,
+    CpuSimd(SimdInt8Dispatch),
+    MetalGpu,
+}
+
+/// Measured bandwidth, dispatch overhead, and kernel crossover roofline parameters
+/// for Apple Silicon (M1 Pro calibrated baseline) and `x86_64` CPU targets.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HardwareRooflineProfile {
+    pub profile_id: String,
+    pub cache_line_bytes: usize,
+    pub usable_parallelism: usize,
+    pub simd_int8: SimdInt8Dispatch,
+    pub cpu_1t_stream_bytes_per_s: u64,
+    pub cpu_multi_stream_bytes_per_s: u64,
+    pub metal_gpu_stream_bytes_per_s: Option<u64>,
+    pub uma_recommended_max_bytes: Option<u64>,
+    pub metal_dispatch_overhead_us: u64,
+    pub metal_shader_compile_ms: u64,
+    pub int8_gpu_min_rows_d64: Option<usize>,
+    pub int8_gpu_min_rows_d256: Option<usize>,
+    pub csr_ppr_metal_min_nodes: Option<usize>,
+    pub csr_ppr_metal_min_nnz: Option<usize>,
+}
+
+impl HardwareRooflineProfile {
+    /// Calibrated Apple Silicon M1 Pro roofline baseline derived from on-device
+    /// STREAM, Metal dispatch, int8 Top-K, and CSR PageRank measurements.
+    pub fn apple_m1_pro(
+        usable_parallelism: usize,
+        features: &crate::resource::CpuFeatureSet,
+    ) -> Self {
+        let simd_int8 = if features.dotprod {
+            SimdInt8Dispatch::NeonDotProd
+        } else {
+            SimdInt8Dispatch::Scalar
+        };
+        Self {
+            profile_id: "apple-m1-pro-uma".to_string(),
+            cache_line_bytes: features.cache_line_bytes.max(128),
+            usable_parallelism: usable_parallelism.max(1),
+            simd_int8,
+            cpu_1t_stream_bytes_per_s: 59_500_000_000,
+            cpu_multi_stream_bytes_per_s: 110_770_000_000,
+            metal_gpu_stream_bytes_per_s: Some(149_620_000_000),
+            uma_recommended_max_bytes: Some(26_800_603_136),
+            metal_dispatch_overhead_us: 188,
+            metal_shader_compile_ms: 90,
+            int8_gpu_min_rows_d64: Some(12_000),
+            int8_gpu_min_rows_d256: Some(6_000),
+            csr_ppr_metal_min_nodes: Some(5_000),
+            csr_ppr_metal_min_nnz: Some(80_000),
+        }
+    }
+
+    /// Roofline baseline for `x86_64` hosts scaled cleanly by detected SIMD width.
+    pub fn x86_64_for_features(
+        usable_parallelism: usize,
+        features: &crate::resource::CpuFeatureSet,
+    ) -> Self {
+        let simd_int8 = if features.avx512vnni {
+            SimdInt8Dispatch::Avx512Vnni
+        } else if features.avx2 {
+            SimdInt8Dispatch::Avx2
+        } else {
+            SimdInt8Dispatch::Scalar
+        };
+        let (cpu_1t, cpu_multi) = match simd_int8 {
+            SimdInt8Dispatch::Avx512Vnni => (35_000_000_000, 64_000_000_000),
+            SimdInt8Dispatch::Avx2 => (25_000_000_000, 45_000_000_000),
+            SimdInt8Dispatch::Scalar | SimdInt8Dispatch::NeonDotProd => {
+                (18_000_000_000, 25_000_000_000)
+            }
+        };
+        Self {
+            profile_id: "x86_64-host-cpu".to_string(),
+            cache_line_bytes: features.cache_line_bytes.max(64),
+            usable_parallelism: usable_parallelism.max(1),
+            simd_int8,
+            cpu_1t_stream_bytes_per_s: cpu_1t,
+            cpu_multi_stream_bytes_per_s: cpu_multi,
+            metal_gpu_stream_bytes_per_s: None,
+            uma_recommended_max_bytes: None,
+            metal_dispatch_overhead_us: 0,
+            metal_shader_compile_ms: 0,
+            int8_gpu_min_rows_d64: None,
+            int8_gpu_min_rows_d256: None,
+            csr_ppr_metal_min_nodes: None,
+            csr_ppr_metal_min_nnz: None,
+        }
+    }
+
+    /// Select the architecture roofline profile matching a probed [`crate::resource::HardwareProfile`].
+    pub fn for_profile(profile: &crate::resource::HardwareProfile) -> Self {
+        match profile.cpu.architecture {
+            crate::resource::CpuArchitecture::Aarch64
+                if cfg!(target_os = "macos")
+                    || profile.cpu.features.cache_line_bytes >= 128 =>
+            {
+                Self::apple_m1_pro(profile.cpu.usable_parallelism, &profile.cpu.features)
+            }
+            _ => Self::x86_64_for_features(profile.cpu.usable_parallelism, &profile.cpu.features),
+        }
+    }
+
+    /// Choose CPU SIMD vs Metal GPU dispatch for contiguous SoA `int8` embedding search.
+    pub fn select_int8_dispatch(&self, rows: usize, dim: usize) -> KernelExecutionTarget {
+        let min_rows_for_dim = if dim >= 256 {
+            self.int8_gpu_min_rows_d256
+        } else {
+            self.int8_gpu_min_rows_d64
+        };
+        if let Some(min_rows) = min_rows_for_dim
+            && rows >= min_rows
+            && self.metal_gpu_stream_bytes_per_s.is_some()
+        {
+            return KernelExecutionTarget::MetalGpu;
+        }
+        if matches!(self.simd_int8, SimdInt8Dispatch::Scalar) {
+            KernelExecutionTarget::CpuScalar
+        } else {
+            KernelExecutionTarget::CpuSimd(self.simd_int8)
+        }
+    }
+
+    /// Choose CPU SIMD vs coalesced warp-per-row GPU dispatch for CSR Personalized PageRank.
+    pub fn select_csr_ppr_dispatch(&self, nodes: usize, nnz: usize) -> KernelExecutionTarget {
+        if let (Some(min_n), Some(min_nnz)) =
+            (self.csr_ppr_metal_min_nodes, self.csr_ppr_metal_min_nnz)
+            && (nodes >= min_n || nnz >= min_nnz)
+            && self.metal_gpu_stream_bytes_per_s.is_some()
+        {
+            return KernelExecutionTarget::MetalGpu;
+        }
+        if matches!(self.simd_int8, SimdInt8Dispatch::Scalar) {
+            KernelExecutionTarget::CpuScalar
+        } else {
+            KernelExecutionTarget::CpuSimd(self.simd_int8)
+        }
+    }
+
+    /// Construct calibrated [`PlacementCapability`] entries representing Apple M1 Pro
+    /// UMA host memory, CPU NEON, and Metal GPU with zero-copy shared memory path.
+    pub fn to_m1_pro_placement_inventory(&self) -> Vec<PlacementCapability> {
+        let uma_bytes = self.uma_recommended_max_bytes.unwrap_or(26_800_603_136);
+        let metal_bw = self.metal_gpu_stream_bytes_per_s.unwrap_or(149_620_000_000);
+        let metal_to_ram = PlacementTransferPath {
+            schema: PLACEMENT_TRANSFER_PATH_SCHEMA_V1.to_string(),
+            id: "metal-uma-shared".to_string(),
+            from_executor: "gpu-metal".to_string(),
+            to_data_tier: "host-uma".to_string(),
+            bandwidth_bytes_per_s: Some(metal_bw),
+            latency_us: Some(self.metal_dispatch_overhead_us),
+            queue_depth: 0,
+            queue_capacity: Some(64),
+            transfer_token_capacity: Some(64),
+            transfer_tokens_in_use: 0,
+            shared_memory_bytes: Some(uma_bytes),
+            local_only: true,
+            confidence: PlacementConfidence::Measured,
+        };
+        vec![
+            PlacementCapability {
+                id: "cpu-apple-silicon".to_string(),
+                domain: PlacementDomain::Cpu,
+                usable_bytes: Some(uma_bytes),
+                compute_units_per_us: Some(59_500),
+                bandwidth_bytes_per_s: Some(self.cpu_multi_stream_bytes_per_s),
+                latency_us: Some(1),
+                queue_depth: 0,
+                queue_capacity: u32::try_from(self.usable_parallelism).ok(),
+                pressure: false,
+                local_only: true,
+                confidence: PlacementConfidence::Measured,
+                accelerator_kind: Some(crate::resource::AcceleratorKind::Cpu),
+                backend: Some(crate::resource::BackendKind::Cpu),
+                vendor: Some("Apple".to_string()),
+                capabilities: vec!["neon".to_string(), "dotprod".to_string()],
+                transfer_paths: Vec::new(),
+            },
+            PlacementCapability {
+                id: "host-uma".to_string(),
+                domain: PlacementDomain::HostMemory,
+                usable_bytes: Some(uma_bytes),
+                compute_units_per_us: None,
+                bandwidth_bytes_per_s: Some(self.cpu_multi_stream_bytes_per_s),
+                latency_us: Some(0),
+                queue_depth: 0,
+                queue_capacity: None,
+                pressure: false,
+                local_only: true,
+                confidence: PlacementConfidence::Measured,
+                accelerator_kind: None,
+                backend: None,
+                vendor: Some("Apple".to_string()),
+                capabilities: vec!["uma-128b-line".to_string()],
+                transfer_paths: Vec::new(),
+            },
+            PlacementCapability {
+                id: "gpu-metal".to_string(),
+                domain: PlacementDomain::Accelerator,
+                usable_bytes: Some(uma_bytes),
+                compute_units_per_us: Some(149_620),
+                bandwidth_bytes_per_s: Some(metal_bw),
+                latency_us: Some(self.metal_dispatch_overhead_us),
+                queue_depth: 0,
+                queue_capacity: Some(64),
+                pressure: false,
+                local_only: true,
+                confidence: PlacementConfidence::Measured,
+                accelerator_kind: Some(crate::resource::AcceleratorKind::Gpu),
+                backend: Some(crate::resource::BackendKind::Metal),
+                vendor: Some("Apple".to_string()),
+                capabilities: vec!["metal4".to_string(), "csr-ppr-warp16".to_string()],
+                transfer_paths: vec![metal_to_ram],
+            },
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3195,5 +3427,70 @@ mod tests {
         assert_eq!(ewma.observe(200), 125);
         assert!(Ewma::new(0).is_err());
         assert!(Ewma::new(1_001).is_err());
+    }
+
+    #[test]
+    fn hardware_roofline_profile_captures_m1_pro_and_x86_64_thresholds() {
+        let m1_features = crate::resource::CpuFeatureSet {
+            neon: true,
+            dotprod: true,
+            fp16: true,
+            lse: true,
+            cache_line_bytes: 128,
+            ..Default::default()
+        };
+        let m1 = HardwareRooflineProfile::apple_m1_pro(10, &m1_features);
+        assert_eq!(m1.cache_line_bytes, 128);
+        assert_eq!(m1.cpu_1t_stream_bytes_per_s, 59_500_000_000);
+        assert_eq!(m1.cpu_multi_stream_bytes_per_s, 110_770_000_000);
+        assert_eq!(m1.metal_gpu_stream_bytes_per_s, Some(149_620_000_000));
+        assert_eq!(m1.uma_recommended_max_bytes, Some(26_800_603_136));
+        assert_eq!(m1.metal_dispatch_overhead_us, 188);
+        assert_eq!(m1.metal_shader_compile_ms, 90);
+        assert_eq!(
+            m1.select_int8_dispatch(4_000, 64),
+            KernelExecutionTarget::CpuSimd(SimdInt8Dispatch::NeonDotProd)
+        );
+        assert_eq!(
+            m1.select_int8_dispatch(12_000, 64),
+            KernelExecutionTarget::MetalGpu
+        );
+        assert_eq!(
+            m1.select_int8_dispatch(6_000, 256),
+            KernelExecutionTarget::MetalGpu
+        );
+        assert_eq!(
+            m1.select_csr_ppr_dispatch(1_000, 10_000),
+            KernelExecutionTarget::CpuSimd(SimdInt8Dispatch::NeonDotProd)
+        );
+        assert_eq!(
+            m1.select_csr_ppr_dispatch(5_000, 20_000),
+            KernelExecutionTarget::MetalGpu
+        );
+        assert_eq!(
+            m1.select_csr_ppr_dispatch(2_000, 80_000),
+            KernelExecutionTarget::MetalGpu
+        );
+        assert_eq!(m1.to_m1_pro_placement_inventory().len(), 3);
+
+        let x86_features = crate::resource::CpuFeatureSet {
+            avx: true,
+            avx2: true,
+            avx512f: true,
+            avx512vnni: true,
+            cache_line_bytes: 64,
+            ..Default::default()
+        };
+        let x86 = HardwareRooflineProfile::x86_64_for_features(16, &x86_features);
+        assert_eq!(x86.cache_line_bytes, 64);
+        assert_eq!(x86.simd_int8, SimdInt8Dispatch::Avx512Vnni);
+        assert_eq!(
+            x86.select_int8_dispatch(100_000, 256),
+            KernelExecutionTarget::CpuSimd(SimdInt8Dispatch::Avx512Vnni)
+        );
+        assert_eq!(
+            x86.select_csr_ppr_dispatch(50_000, 500_000),
+            KernelExecutionTarget::CpuSimd(SimdInt8Dispatch::Avx512Vnni)
+        );
     }
 }

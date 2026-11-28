@@ -6,7 +6,7 @@
 
 use crate::resource::{
     AcceleratorProfile, AcceleratorRequest, DeviceHealth, ExecutionLane, ExecutionLaneRegistry,
-    HardwareProfile, ResourceController, ResourceError, ResourceLease,
+    HardwareProfile, LaneLimit, ResourceController, ResourceError, ResourceLease,
 };
 use rayon::ThreadPool;
 use std::collections::BTreeMap;
@@ -15,7 +15,7 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// Capability-driven seam for optional accelerator adapters. The core runtime
@@ -50,13 +50,39 @@ pub struct UntrustedProcessOutput {
 
 const MAX_UNTRUSTED_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const PROCESS_CLEANUP_GRACE: Duration = Duration::from_secs(5);
+const PIPE_SCRATCH_BYTES: usize = 16 * 1024;
+const LANE_COUNT: usize = 5;
+
+const ALL_LANES: [ExecutionLane; LANE_COUNT] = [
+    ExecutionLane::Io,
+    ExecutionLane::Cpu,
+    ExecutionLane::PythonCognition,
+    ExecutionLane::Accelerator,
+    ExecutionLane::Untrusted,
+];
+
+#[derive(Debug)]
+struct AtomicLaneSlot {
+    max_in_flight: u32,
+    active: AtomicU32,
+}
 
 #[derive(Debug)]
 pub struct ExecutionLanes {
-    registry: Arc<Mutex<ExecutionLaneRegistry>>,
+    lanes: [AtomicLaneSlot; LANE_COUNT],
     cpu_pool: ThreadPool,
     io_runtime: tokio::runtime::Runtime,
     healthy_accelerators: BTreeMap<String, AcceleratorProfile>,
+}
+
+fn lane_index(lane: ExecutionLane) -> usize {
+    match lane {
+        ExecutionLane::Io => 0,
+        ExecutionLane::Cpu => 1,
+        ExecutionLane::PythonCognition => 2,
+        ExecutionLane::Accelerator => 3,
+        ExecutionLane::Untrusted => 4,
+    }
 }
 
 impl ExecutionLanes {
@@ -97,8 +123,26 @@ impl ExecutionLanes {
             })
             .map(|accelerator| (accelerator.id.clone(), accelerator.clone()))
             .collect();
+        let slot_for = |lane: ExecutionLane| {
+            let max_in_flight = registry
+                .lanes
+                .get(&lane)
+                .map(|limit| limit.max_in_flight)
+                .unwrap_or(0);
+            AtomicLaneSlot {
+                max_in_flight,
+                active: AtomicU32::new(0),
+            }
+        };
+        let lanes = [
+            slot_for(ExecutionLane::Io),
+            slot_for(ExecutionLane::Cpu),
+            slot_for(ExecutionLane::PythonCognition),
+            slot_for(ExecutionLane::Accelerator),
+            slot_for(ExecutionLane::Untrusted),
+        ];
         Ok(Self {
-            registry: Arc::new(Mutex::new(registry)),
+            lanes,
             cpu_pool,
             io_runtime,
             healthy_accelerators,
@@ -106,10 +150,18 @@ impl ExecutionLanes {
     }
 
     pub fn snapshot(&self) -> ExecutionLaneRegistry {
-        self.registry
-            .lock()
-            .expect("execution lane mutex poisoned")
-            .clone()
+        let mut lanes = BTreeMap::new();
+        for lane in ALL_LANES {
+            let slot = &self.lanes[lane_index(lane)];
+            lanes.insert(
+                lane,
+                LaneLimit {
+                    max_in_flight: slot.max_in_flight,
+                    active: slot.active.load(Ordering::Acquire),
+                },
+            );
+        }
+        ExecutionLaneRegistry { lanes }
     }
 
     pub fn run_cpu<F, R>(&self, work: F) -> Result<R, ResourceError>
@@ -310,27 +362,53 @@ impl ExecutionLanes {
         })?)
     }
 
+    fn try_acquire_lane(&self, lane: ExecutionLane) -> bool {
+        let slot = &self.lanes[lane_index(lane)];
+        let mut current = slot.active.load(Ordering::Relaxed);
+        loop {
+            if current >= slot.max_in_flight {
+                return false;
+            }
+            match slot.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn release_lane(&self, lane: ExecutionLane) -> bool {
+        let slot = &self.lanes[lane_index(lane)];
+        let mut current = slot.active.load(Ordering::Relaxed);
+        loop {
+            if current == 0 {
+                return false;
+            }
+            match slot.active.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     fn with_lane<F, R>(&self, lane: ExecutionLane, work: F) -> Result<R, ResourceError>
     where
         F: FnOnce() -> Result<R, ResourceError>,
     {
-        {
-            let mut registry = self.registry.lock().map_err(|_| {
-                ResourceError::InvalidRequest("execution lane mutex poisoned".to_string())
-            })?;
-            if !registry.try_acquire(lane) {
-                return Err(ResourceError::ResourceExhausted);
-            }
+        if !self.try_acquire_lane(lane) {
+            return Err(ResourceError::ResourceExhausted);
         }
         let result = work();
-        let released = self
-            .registry
-            .lock()
-            .map_err(|_| {
-                ResourceError::InvalidRequest("execution lane mutex poisoned".to_string())
-            })?
-            .release(lane);
-        if !released {
+        if !self.release_lane(lane) {
             return Err(ResourceError::InvalidRequest(
                 "execution lane release mismatch".to_string(),
             ));
@@ -458,38 +536,328 @@ fn drain_process_pipe<T: ProcessPipe>(
     pipe: &mut Option<T>,
     output: &mut Vec<u8>,
     total: &mut usize,
+    scratch: &mut [u8; PIPE_SCRATCH_BYTES],
 ) -> Result<bool, ResourceError> {
-    let Some(reader) = pipe else {
-        return Ok(false);
-    };
-    let mut buffer = [0_u8; 16 * 1024];
-    match reader.read_available(&mut buffer) {
-        Ok(0) => {
-            *pipe = None;
-            Ok(true)
-        }
-        Ok(count) => {
-            if count > MAX_UNTRUSTED_OUTPUT_BYTES - *total {
-                return Err(ResourceError::ResourceExhausted);
+    let mut progressed = false;
+    loop {
+        let Some(reader) = pipe else {
+            return Ok(progressed);
+        };
+        match reader.read_available(scratch) {
+            Ok(0) => {
+                *pipe = None;
+                return Ok(true);
             }
-            output
-                .try_reserve(count)
-                .map_err(|_| ResourceError::ResourceExhausted)?;
-            output.extend_from_slice(&buffer[..count]);
-            *total += count;
-            Ok(true)
+            Ok(count) => {
+                if count > MAX_UNTRUSTED_OUTPUT_BYTES - *total {
+                    return Err(ResourceError::ResourceExhausted);
+                }
+                output
+                    .try_reserve(count)
+                    .map_err(|_| ResourceError::ResourceExhausted)?;
+                output.extend_from_slice(&scratch[..count]);
+                *total += count;
+                progressed = true;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Ok(progressed);
+            }
+            Err(error) => {
+                return Err(ResourceError::ResourceUnavailable(format!(
+                    "untrusted process pipe read failed: {error}"
+                )));
+            }
         }
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(false)
+    }
+}
+
+#[cfg(all(target_os = "macos", not(miri)))]
+struct NativeProcessReactor {
+    kq: libc::c_int,
+    stdout_fd: Option<std::os::fd::RawFd>,
+    stderr_fd: Option<std::os::fd::RawFd>,
+}
+
+#[cfg(all(target_os = "macos", not(miri)))]
+impl NativeProcessReactor {
+    fn new(
+        child: &Child,
+        stdout: Option<&std::process::ChildStdout>,
+        stderr: Option<&std::process::ChildStderr>,
+    ) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `kqueue()` allocates a fresh kernel event queue descriptor owned by `Self`.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return None;
         }
-        Err(error) => Err(ResourceError::ResourceUnavailable(format!(
-            "untrusted process pipe read failed: {error}"
-        ))),
+        let stdout_fd = stdout.map(|s| s.as_raw_fd());
+        let stderr_fd = stderr.map(|s| s.as_raw_fd());
+        let mut changes = Vec::with_capacity(3);
+        if let Some(fd) = stdout_fd {
+            changes.push(libc::kevent {
+                ident: fd as libc::uintptr_t,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            });
+        }
+        if let Some(fd) = stderr_fd {
+            changes.push(libc::kevent {
+                ident: fd as libc::uintptr_t,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            });
+        }
+        changes.push(libc::kevent {
+            ident: child.id() as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        });
+        if !changes.is_empty() {
+            // SAFETY: `changes` holds valid `kevent` descriptors registered against live `kq`.
+            unsafe {
+                let _ = libc::kevent(
+                    kq,
+                    changes.as_ptr(),
+                    changes.len() as libc::c_int,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                );
+            }
+        }
+        Some(Self {
+            kq,
+            stdout_fd,
+            stderr_fd,
+        })
+    }
+
+    fn sync_closed_pipes(&mut self, stdout_open: bool, stderr_open: bool) {
+        let mut del = [libc::kevent {
+            ident: 0,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_DELETE,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }; 2];
+        let mut count = 0usize;
+        if !stdout_open && let Some(fd) = self.stdout_fd.take() {
+            del[count].ident = fd as libc::uintptr_t;
+            count += 1;
+        }
+        if !stderr_open && let Some(fd) = self.stderr_fd.take() {
+            del[count].ident = fd as libc::uintptr_t;
+            count += 1;
+        }
+        if count > 0 {
+            // SAFETY: `kq` is open and `del[..count]` removes closed pipe fds.
+            unsafe {
+                let _ = libc::kevent(
+                    self.kq,
+                    del.as_ptr(),
+                    count as libc::c_int,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                );
+            }
+        }
+    }
+
+    fn wait(&mut self, timeout: Duration, stdout_open: bool, stderr_open: bool) {
+        self.sync_closed_pipes(stdout_open, stderr_open);
+        let ts = libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos() as libc::c_long,
+        };
+        let mut events = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }; 4];
+        // SAFETY: `self.kq` is valid and `events` / `ts` point to valid initialized stack storage.
+        let _ = unsafe {
+            libc::kevent(
+                self.kq,
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                &ts,
+            )
+        };
+    }
+}
+
+#[cfg(all(target_os = "macos", not(miri)))]
+impl Drop for NativeProcessReactor {
+    fn drop(&mut self) {
+        // SAFETY: `self.kq` was opened by `kqueue()` and owned exclusively by `Self`.
+        unsafe {
+            let _ = libc::close(self.kq);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+struct NativeProcessReactor {
+    ep: libc::c_int,
+    pidfd: libc::c_int,
+    stdout_fd: Option<std::os::fd::RawFd>,
+    stderr_fd: Option<std::os::fd::RawFd>,
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+impl NativeProcessReactor {
+    fn new(
+        child: &Child,
+        stdout: Option<&std::process::ChildStdout>,
+        stderr: Option<&std::process::ChildStderr>,
+    ) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` creates an owned epoll fd.
+        let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if ep < 0 {
+            return None;
+        }
+        let add_fd = |fd: std::os::fd::RawFd| {
+            let mut ev = libc::epoll_event {
+                events: (libc::EPOLLIN | libc::EPOLLRDHUP) as u32,
+                u64: fd as u64,
+            };
+            // SAFETY: `ep` and `fd` are open fds and `ev` is initialized.
+            unsafe {
+                let _ = libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev);
+            }
+        };
+        let stdout_fd = stdout.map(|s| s.as_raw_fd());
+        let stderr_fd = stderr.map(|s| s.as_raw_fd());
+        if let Some(fd) = stdout_fd {
+            add_fd(fd);
+        }
+        if let Some(fd) = stderr_fd {
+            add_fd(fd);
+        }
+        // SAFETY: `SYS_pidfd_open` is safe for any child PID; negative result is handled cleanly.
+        let pidfd =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) }
+                as libc::c_int;
+        if pidfd >= 0 {
+            add_fd(pidfd);
+        }
+        Some(Self {
+            ep,
+            pidfd,
+            stdout_fd,
+            stderr_fd,
+        })
+    }
+
+    fn wait(&mut self, timeout: Duration, stdout_open: bool, stderr_open: bool) {
+        if !stdout_open && let Some(fd) = self.stdout_fd.take() {
+            // SAFETY: deleting closed/closing fd from valid `ep`.
+            unsafe {
+                let _ = libc::epoll_ctl(self.ep, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+            }
+        }
+        if !stderr_open && let Some(fd) = self.stderr_fd.take() {
+            // SAFETY: deleting closed/closing fd from valid `ep`.
+            unsafe {
+                let _ = libc::epoll_ctl(self.ep, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+            }
+        }
+        let capped = if self.pidfd < 0 {
+            timeout.min(Duration::from_millis(5))
+        } else {
+            timeout
+        };
+        let timeout_ms = capped.as_millis().min(i32::MAX as u128) as libc::c_int;
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
+        // SAFETY: `self.ep` is open and `events` is writable stack storage.
+        let _ = unsafe { libc::epoll_wait(self.ep, events.as_mut_ptr(), 4, timeout_ms) };
+    }
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+impl Drop for NativeProcessReactor {
+    fn drop(&mut self) {
+        if self.pidfd >= 0 {
+            // SAFETY: owned `pidfd`.
+            unsafe {
+                let _ = libc::close(self.pidfd);
+            }
+        }
+        // SAFETY: owned `ep`.
+        unsafe {
+            let _ = libc::close(self.ep);
+        }
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+struct NativeProcessReactor {
+    child_handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(all(windows, not(miri)))]
+impl NativeProcessReactor {
+    fn new(
+        child: &Child,
+        _stdout: Option<&std::process::ChildStdout>,
+        _stderr: Option<&std::process::ChildStderr>,
+    ) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        Some(Self {
+            child_handle: child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+        })
+    }
+
+    fn wait(
+        &mut self,
+        timeout: Duration,
+        stdout_open: bool,
+        stderr_open: bool,
+        process_active: bool,
+    ) {
+        if process_active {
+            let effective = if stdout_open || stderr_open {
+                // Anonymous pipes do not support non-blocking Overlapped readiness without
+                // changing spawn flags; wait on the process handle capped at 1 ms so exit
+                // wakes instantaneously while pipes drain promptly.
+                timeout.min(Duration::from_millis(1))
+            } else {
+                timeout
+            };
+            let wait_ms = effective.as_millis().min(u32::MAX as u128 - 1) as u32;
+            // SAFETY: `self.child_handle` borrows the live `Child` handle across the wait.
+            let _ = unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                    self.child_handle,
+                    wait_ms,
+                )
+            };
+        } else {
+            std::thread::sleep(timeout.min(Duration::from_millis(1)));
+        }
     }
 }
 
@@ -516,6 +884,9 @@ fn capture_contained_process(
     .map(|error| {
         ResourceError::ResourceUnavailable(format!("untrusted process pipe setup failed: {error}"))
     });
+    #[cfg(all(any(target_os = "macos", target_os = "linux", windows), not(miri)))]
+    let mut reactor = NativeProcessReactor::new(child, stdout_pipe.as_ref(), stderr_pipe.as_ref());
+    let mut scratch = [0_u8; PIPE_SCRATCH_BYTES];
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut total = 0;
@@ -539,9 +910,9 @@ fn capture_contained_process(
         }
         let mut progressed = false;
         if failure.is_none() {
-            let drained =
-                drain_process_pipe(&mut stdout_pipe, &mut stdout, &mut total).and_then(|first| {
-                    drain_process_pipe(&mut stderr_pipe, &mut stderr, &mut total)
+            let drained = drain_process_pipe(&mut stdout_pipe, &mut stdout, &mut total, &mut scratch)
+                .and_then(|first| {
+                    drain_process_pipe(&mut stderr_pipe, &mut stderr, &mut total, &mut scratch)
                         .map(|second| first || second)
                 });
             match drained {
@@ -605,7 +976,48 @@ fn capture_contained_process(
         if progressed {
             std::thread::yield_now();
         } else {
-            std::thread::sleep(Duration::from_millis(2));
+            let wait_budget = if let Some(cs) = cleanup_started {
+                PROCESS_CLEANUP_GRACE
+                    .saturating_sub(cs.elapsed())
+                    .min(Duration::from_millis(25))
+            } else {
+                timeout
+                    .saturating_sub(started.elapsed())
+                    .clamp(Duration::from_millis(1), Duration::from_millis(50))
+            };
+            #[cfg(miri)]
+            {
+                let _ = wait_budget;
+                std::thread::yield_now();
+            }
+            #[cfg(all(any(target_os = "macos", target_os = "linux"), not(miri)))]
+            {
+                if let Some(rx) = reactor.as_mut() {
+                    rx.wait(wait_budget, stdout_pipe.is_some(), stderr_pipe.is_some());
+                } else {
+                    std::thread::sleep(wait_budget.min(Duration::from_millis(2)));
+                }
+            }
+            #[cfg(all(windows, not(miri)))]
+            {
+                if let Some(rx) = reactor.as_mut() {
+                    rx.wait(
+                        wait_budget,
+                        stdout_pipe.is_some(),
+                        stderr_pipe.is_some(),
+                        status.is_none(),
+                    );
+                } else {
+                    std::thread::sleep(wait_budget.min(Duration::from_millis(1)));
+                }
+            }
+            #[cfg(all(
+                not(miri),
+                not(any(target_os = "macos", target_os = "linux", windows))
+            ))]
+            {
+                std::thread::sleep(wait_budget.min(Duration::from_millis(2)));
+            }
         }
     }
     if let Some(error) = failure {
@@ -650,6 +1062,7 @@ mod tests {
         AcceleratorKind, BackendKind, EnforcementLevel, MemoryRequest, RESOURCE_CONTRACT_SCHEMA_V1,
         ResourceControlCapabilities, ResourceUsageSample,
     };
+    use std::sync::Arc;
 
     struct KernelLimitController;
 

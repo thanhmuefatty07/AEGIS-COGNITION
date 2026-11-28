@@ -1,6 +1,43 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Query the host operating system's virtual memory page size once and cache it.
+/// Returns `4096` under Miri or if the platform query returns a non-positive value.
+pub fn os_page_size() -> usize {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        #[cfg(miri)]
+        {
+            4096
+        }
+        #[cfg(all(unix, not(miri)))]
+        {
+            // SAFETY: `_SC_PAGESIZE` is a valid, side-effect-free `sysconf` constant on POSIX platforms.
+            let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if sz > 0 { sz as usize } else { 4096 }
+        }
+        #[cfg(all(windows, not(miri)))]
+        {
+            let mut info: windows_sys::Win32::System::SystemInformation::SYSTEM_INFO =
+                // SAFETY: `SYSTEM_INFO` is a plain C struct with no invalid all-zero bit pattern.
+                unsafe { std::mem::zeroed() };
+            // SAFETY: `info` points to initialized writable stack memory of `SYSTEM_INFO`.
+            unsafe {
+                windows_sys::Win32::System::SystemInformation::GetSystemInfo(&mut info);
+            }
+            if info.dwPageSize > 0 {
+                info.dwPageSize as usize
+            } else {
+                4096
+            }
+        }
+        #[cfg(all(not(unix), not(windows), not(miri)))]
+        {
+            4096
+        }
+    })
+}
+
 pub trait MemoryPool: std::fmt::Debug + Send + Sync {
     fn reserve(&self, size: usize) -> Box<dyn MemoryReservation>;
     fn available(&self) -> isize;
@@ -264,13 +301,13 @@ impl PreAllocatedBuffer {
     }
 
     pub fn populate_pages(&self) {
-        let page_size = 4096;
+        let page_size = os_page_size().max(4096);
         let mut offset = 0;
         while offset < self.size {
             // SAFETY: `self.ptr` was allocated by `VirtualAlloc`/`mmap` in
             // `new()` (lines 161-201) for exactly `self.size` bytes and is the
             // sole owner of that allocation. `offset` is strictly `< self.size`
-            // (loop guard) and incremented by `page_size (4096)`, so
+            // (loop guard) and incremented by `page_size` (OS page size), so
             // `self.ptr.add(offset)` stays within `[self.ptr, self.ptr+self.size)`.
             // The mapped page region is `PROT_READ | PROT_WRITE`, so a volatile
             // `u8` write is well-defined. The volatile write forces page
@@ -329,5 +366,23 @@ fn try_account_bytes(used: &AtomicUsize, capacity: usize, size: usize) -> bool {
             Ok(_) => return true,
             Err(observed) => current = observed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_page_size_is_valid_power_of_two_and_populate_pages_runs() {
+        let page = os_page_size();
+        assert!(page >= 4096);
+        assert!(page.is_power_of_two());
+
+        let buf = PreAllocatedBuffer::new(page * 2 + 128).expect("alloc");
+        buf.populate_pages();
+        // Verify volatile zero writes touched the boundary page cleanly
+        assert_eq!(unsafe { std::ptr::read_volatile(buf.as_ptr()) }, 0);
+        assert_eq!(unsafe { std::ptr::read_volatile(buf.as_ptr().add(page)) }, 0);
     }
 }

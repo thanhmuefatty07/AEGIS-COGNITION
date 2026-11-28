@@ -1,15 +1,16 @@
 //! EaC Sandbox Batch Executor — production-grade tool call batching.
 //!
-//! Graduated from `pocs/tool_batching_poc`. Provides synchronous thread-based
-//! concurrency (no tokio dependency) for batching independent tool calls with
+//! Graduated from `pocs/tool_batching_poc`. Provides bounded thread-pool
+//! concurrency via `rayon` for batching independent tool calls with
 //! transactional recovery policies (`HaltOnFailure`, `ContinueOnFailure`).
 //!
 //! Integrates with [`EventBus`] to emit `BatchExecuted` events for replay
 //! determinism.
 
 use crate::eac::events::{self, EventBus};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 /// A single tool invocation request within a batch.
@@ -56,9 +57,23 @@ impl std::fmt::Display for TransactionPolicy {
 
 /// Batch executor that runs tool calls with transactional semantics.
 ///
-/// Uses `std::thread` for concurrency instead of async to avoid pulling
-/// in a tokio runtime dependency for the core crate.
+/// Uses a bounded `rayon` worker pool for `ContinueOnFailure` execution so
+/// large batches cannot spawn unbounded OS threads.
 pub struct BatchExecutor;
+
+fn batch_worker_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 16))
+            .unwrap_or(4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("aegis-sandbox-batch-{idx}"))
+            .build()
+            .expect("failed to initialize bounded sandbox batch pool")
+    })
+}
 
 impl BatchExecutor {
     /// Execute a batch of tool calls using the provided executor function.
@@ -103,20 +118,22 @@ impl BatchExecutor {
         results
     }
 
-    /// Run all calls concurrently using OS threads.
+    /// Run all calls concurrently using a bounded `rayon` thread pool.
     fn execute_parallel<F>(calls: Vec<ToolCall>, executor: Arc<F>) -> Vec<ToolResult>
     where
         F: Fn(ToolCall) -> ToolResult + Send + Sync + 'static,
     {
-        let handles: Vec<_> = calls
-            .into_iter()
-            .map(|call| {
-                let exec = Arc::clone(&executor);
-                std::thread::spawn(move || exec(call))
-            })
-            .collect();
-
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        if calls.is_empty() {
+            return Vec::new();
+        }
+        batch_worker_pool().install(|| {
+            calls
+                .into_par_iter()
+                .filter_map(|call| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| executor(call))).ok()
+                })
+                .collect()
+        })
     }
 
     /// Run calls sequentially, halting on first failure.
@@ -340,5 +357,36 @@ mod tests {
         let summary = BatchExecutor::aggregate_results(&results);
         assert!(summary.contains("[call_id=1] OK: done"));
         assert!(summary.contains("[call_id=2] FAIL: timeout"));
+    }
+
+    #[test]
+    fn test_continue_on_failure_bounded_pool_handles_many_calls_and_panics() {
+        let calls: Vec<ToolCall> = (1..=64)
+            .map(|id| ToolCall {
+                call_id: id,
+                tool_name: "echo".to_string(),
+                arguments: serde_json::json!({ "id": id }),
+            })
+            .collect();
+        let results = BatchExecutor::execute_batch(
+            calls,
+            TransactionPolicy::ContinueOnFailure,
+            |call| {
+                if call.call_id == 17 {
+                    panic!("simulated task panic");
+                }
+                ToolResult {
+                    call_id: call.call_id,
+                    success: true,
+                    output: format!("ok-{}", call.call_id),
+                    error: None,
+                }
+            },
+            None,
+        );
+        // Panicking task 17 is dropped via catch_unwind while all 63 others complete
+        assert_eq!(results.len(), 63);
+        assert!(!results.iter().any(|r| r.call_id == 17));
+        assert!(results.iter().all(|r| r.success));
     }
 }

@@ -147,18 +147,21 @@ pub fn zero_copy_is_default_schema(frame: &ZeroCopyFrame) -> bool {
     frame.schema_id == NERVE_SCHEMA.schema_id
 }
 
-#[repr(C, align(64))]
+#[cfg_attr(target_arch = "aarch64", repr(C, align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
 struct CachePaddedAtomicUsize(AtomicUsize);
 
-#[repr(C, align(64))]
+#[cfg_attr(target_arch = "aarch64", repr(C, align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
 struct MpmcSlot {
     sequence: AtomicUsize,
     frame: UnsafeCell<Option<MessageFrame>>,
 }
 
 /// Lock-free bounded multi-producer/multi-consumer (MPMC) frame ring buffer
-/// implementing Dmitry Vyukov's sequence-tagged circular queue with 64-byte
-/// cache-line isolation between head, tail, and per-slot sequence counters.
+/// implementing Dmitry Vyukov's sequence-tagged circular queue with architecture
+/// cache-line isolation (128B on `aarch64` / Apple Silicon, 64B elsewhere)
+/// between head, tail, and per-slot sequence counters.
 pub struct MpmcFrameRing {
     mask: usize,
     slots: Box<[MpmcSlot]>,
@@ -288,5 +291,109 @@ impl MpmcFrameRing {
             }
             std::hint::spin_loop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::NERVE_FIELDS;
+
+    #[test]
+    fn validate_frame_enforces_registry_payload_and_identity_guards() {
+        let payload = [0xABu8; 8];
+        let valid_frame = ZeroCopyFrame {
+            schema_id: NERVE_SCHEMA.schema_id,
+            message_id: 11,
+            session_id: 22,
+            payload_ptr: payload.as_ptr(),
+            payload_len: payload.len(),
+        };
+
+        assert_eq!(
+            validate_frame(&valid_frame, &NERVE_SCHEMA, NERVE_SCHEMA.version),
+            Ok(())
+        );
+        assert_eq!(validate_default_zero_copy(&valid_frame), Ok(()));
+
+        // Kills `!registry.is_valid()` mutant (`!` deletion)
+        let bad_registry = SchemaRegistry {
+            schema_id: NERVE_SCHEMA.schema_id,
+            version: NERVE_SCHEMA.version,
+            alignment: 32,
+            fields: NERVE_FIELDS,
+        };
+        assert_eq!(
+            validate_frame(&valid_frame, &bad_registry, NERVE_SCHEMA.version),
+            Err("invalid schema registry")
+        );
+
+        // Wrong schema id & version
+        let wrong_schema = ZeroCopyFrame {
+            schema_id: BinarySchemaId(0xDEAD),
+            ..valid_frame
+        };
+        assert!(validate_frame(&wrong_schema, &NERVE_SCHEMA, NERVE_SCHEMA.version).is_err());
+        assert!(validate_frame(&valid_frame, &NERVE_SCHEMA, NERVE_SCHEMA.version + 1).is_err());
+
+        // Null pointer guard
+        let null_ptr_frame = ZeroCopyFrame {
+            payload_ptr: core::ptr::null(),
+            ..valid_frame
+        };
+        assert_eq!(
+            validate_frame(&null_ptr_frame, &NERVE_SCHEMA, NERVE_SCHEMA.version),
+            Err("null payload pointer")
+        );
+
+        // Kills `frame.payload_len == 0` -> `!= 0` mutant
+        let empty_payload_frame = ZeroCopyFrame {
+            payload_len: 0,
+            ..valid_frame
+        };
+        assert_eq!(
+            validate_frame(&empty_payload_frame, &NERVE_SCHEMA, NERVE_SCHEMA.version),
+            Err("empty payload")
+        );
+
+        // Kills `||` -> `&&` and single-field deletion mutants on message_id / session_id
+        let zero_message_id = ZeroCopyFrame {
+            message_id: 0,
+            session_id: 22,
+            ..valid_frame
+        };
+        assert_eq!(
+            validate_frame(&zero_message_id, &NERVE_SCHEMA, NERVE_SCHEMA.version),
+            Err("invalid message identity")
+        );
+
+        let zero_session_id = ZeroCopyFrame {
+            message_id: 11,
+            session_id: 0,
+            ..valid_frame
+        };
+        assert_eq!(
+            validate_frame(&zero_session_id, &NERVE_SCHEMA, NERVE_SCHEMA.version),
+            Err("invalid message identity")
+        );
+    }
+
+    #[test]
+    fn mpmc_ring_cache_line_alignment_and_roundtrip() {
+        let expected_align = if cfg!(target_arch = "aarch64") {
+            128
+        } else {
+            64
+        };
+        assert_eq!(core::mem::align_of::<CachePaddedAtomicUsize>(), expected_align);
+        assert_eq!(core::mem::align_of::<MpmcSlot>(), expected_align);
+
+        let ring = MpmcFrameRing::with_capacity(8).expect("ring");
+        let frame = MessageFrame::with_identity(1, 2, b"ring-payload".to_vec());
+        assert!(ring.try_send(frame).is_ok());
+        assert_eq!(ring.len_approx(), 1);
+        let got = ring.try_recv().expect("frame");
+        assert_eq!(got.header.message_id, 1);
+        assert!(ring.is_empty());
     }
 }

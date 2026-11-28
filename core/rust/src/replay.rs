@@ -15,7 +15,10 @@ use crate::policy::HarnessBenchScorecard;
 use crate::skill_registry::{AdmittedSkillRecord, SkillAdmissionRecord};
 use crate::task_ledger::TaskSelectionProof;
 use crate::tool_gateway::ToolMemoryCommitProof;
-use arrow::array::{Array, ArrayRef, BinaryArray, UInt8Array, UInt64Array};
+use arrow::array::{
+    Array, ArrayRef, BinaryArray, BinaryBuilder, UInt8Array, UInt8Builder, UInt64Array,
+    UInt64Builder,
+};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::reader::{StreamDecoder, StreamReader};
 use arrow::ipc::writer::StreamWriter;
@@ -28,7 +31,7 @@ use parking_lot::RwLock;
 use serde::{Serialize, Serializer};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -151,10 +154,52 @@ pub struct RunEventLedger {
     last_browser_observation_packet_hash: [u8; 32],
 }
 
+struct HashingBufWriter {
+    inner: BufWriter<File>,
+    hasher: Hasher,
+    bytes_written: u64,
+}
+
+impl HashingBufWriter {
+    fn new(file: File) -> Self {
+        Self {
+            inner: BufWriter::with_capacity(64 * 1024, file),
+            hasher: Hasher::new(),
+            bytes_written: 0,
+        }
+    }
+
+    fn finalize_and_sync(self) -> Result<(u64, [u8; 32]), &'static str> {
+        let file = self
+            .inner
+            .into_inner()
+            .map_err(|_| "failed to flush buffered run event arrow stream")?;
+        file.sync_all()
+            .map_err(|_| "failed to sync run event arrow stream")?;
+        let hash = *self.hasher.finalize().as_bytes();
+        Ok((self.bytes_written, hash))
+    }
+}
+
+impl Write for HashingBufWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        if written > 0 {
+            self.hasher.update(&buf[..written]);
+            self.bytes_written = self.bytes_written.saturating_add(written as u64);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub struct ArrowRunEventStream {
     path: PathBuf,
     schema: SchemaRef,
-    writer: Option<StreamWriter<File>>,
+    writer: Option<StreamWriter<HashingBufWriter>>,
 }
 
 pub struct SegmentedArrowAuditStream {
@@ -278,10 +323,11 @@ impl RunEventSegmentCommitProof {
         Self::decode(&bytes)
     }
 
-    fn write_sidecar(
+    fn write_sidecar_with_parent_sync(
         path: &Path,
         run_id: RunId,
         entry: &RunEventSegmentEntry,
+        sync_parent: bool,
     ) -> Result<(), &'static str> {
         if path.exists() {
             return Err("run event segment commit sidecar already exists");
@@ -291,7 +337,7 @@ impl RunEventSegmentCommitProof {
             return Err("invalid run event segment commit proof");
         }
         let payload = proof.encode();
-        write_synced_artifact(path, &payload)?;
+        write_synced_artifact_with_parent_sync(path, &payload, sync_parent)?;
         let recovered = Self::read_sidecar(path)?;
         if recovered == proof && recovered.binds_entry(entry) {
             Ok(())
@@ -2477,7 +2523,7 @@ impl ArrowRunEventStream {
             .open(&path)
             .map_err(|_| "failed to open run event arrow stream")?;
         let schema = Arc::new(Self::schema());
-        let writer = StreamWriter::try_new(file, schema.as_ref())
+        let writer = StreamWriter::try_new(HashingBufWriter::new(file), schema.as_ref())
             .map_err(|_| "failed to initialize run event arrow stream")?;
         Ok(Self {
             path,
@@ -2503,9 +2549,6 @@ impl ArrowRunEventStream {
         writer
             .write(&batch)
             .map_err(|_| "failed to write run event arrow batch")?;
-        writer
-            .flush()
-            .map_err(|_| "failed to flush run event arrow stream")?;
         Ok(())
     }
 
@@ -2513,64 +2556,66 @@ impl ArrowRunEventStream {
         schema: SchemaRef,
         events: &[RunEvent],
     ) -> Result<RecordBatch, &'static str> {
-        let primary_hashes: Vec<&[u8]> = events
-            .iter()
-            .map(|event| event.primary_hash.as_slice())
-            .collect();
-        let secondary_hashes: Vec<Option<&[u8]>> = events
-            .iter()
-            .map(|event| event.secondary_hash.as_ref().map(|hash| hash.as_slice()))
-            .collect();
-        let previous_hashes: Vec<&[u8]> = events
-            .iter()
-            .map(|event| event.previous_event_hash.as_slice())
-            .collect();
-        let event_hashes: Vec<&[u8]> = events
-            .iter()
-            .map(|event| event.event_hash.as_slice())
-            .collect();
+        let len = events.len();
+        let mut event_ids = UInt64Builder::with_capacity(len);
+        let mut run_id_his = UInt64Builder::with_capacity(len);
+        let mut run_id_los = UInt64Builder::with_capacity(len);
+        let mut kinds = UInt8Builder::with_capacity(len);
+        let mut subject_id_his = UInt64Builder::with_capacity(len);
+        let mut subject_id_los = UInt64Builder::with_capacity(len);
+        let mut primary_hashes = BinaryBuilder::with_capacity(len, len * 32);
+        let mut secondary_hashes = BinaryBuilder::with_capacity(len, len * 32);
+        let mut previous_hashes = BinaryBuilder::with_capacity(len, len * 32);
+        let mut event_hashes = BinaryBuilder::with_capacity(len, len * 32);
+
+        for event in events {
+            let (run_hi, run_lo) = split_u128(event.run_id);
+            let (subj_hi, subj_lo) = split_u128(event.subject_id);
+            event_ids.append_value(event.event_id);
+            run_id_his.append_value(run_hi);
+            run_id_los.append_value(run_lo);
+            kinds.append_value(event.kind as u8);
+            subject_id_his.append_value(subj_hi);
+            subject_id_los.append_value(subj_lo);
+            primary_hashes.append_value(event.primary_hash);
+            match &event.secondary_hash {
+                Some(hash) => secondary_hashes.append_value(hash),
+                None => secondary_hashes.append_null(),
+            }
+            previous_hashes.append_value(event.previous_event_hash);
+            event_hashes.append_value(event.event_hash);
+        }
 
         RecordBatch::try_new(
             schema,
             vec![
-                Arc::new(UInt64Array::from_iter_values(
-                    events.iter().map(|event| event.event_id),
-                )) as ArrayRef,
-                Arc::new(UInt64Array::from_iter_values(
-                    events.iter().map(|event| split_u128(event.run_id).0),
-                )) as ArrayRef,
-                Arc::new(UInt64Array::from_iter_values(
-                    events.iter().map(|event| split_u128(event.run_id).1),
-                )) as ArrayRef,
-                Arc::new(UInt8Array::from_iter_values(
-                    events.iter().map(|event| event.kind as u8),
-                )) as ArrayRef,
-                Arc::new(UInt64Array::from_iter_values(
-                    events.iter().map(|event| split_u128(event.subject_id).0),
-                )) as ArrayRef,
-                Arc::new(UInt64Array::from_iter_values(
-                    events.iter().map(|event| split_u128(event.subject_id).1),
-                )) as ArrayRef,
-                Arc::new(BinaryArray::from_vec(primary_hashes)) as ArrayRef,
-                Arc::new(BinaryArray::from_opt_vec(secondary_hashes)) as ArrayRef,
-                Arc::new(BinaryArray::from_vec(previous_hashes)) as ArrayRef,
-                Arc::new(BinaryArray::from_vec(event_hashes)) as ArrayRef,
+                Arc::new(event_ids.finish()) as ArrayRef,
+                Arc::new(run_id_his.finish()) as ArrayRef,
+                Arc::new(run_id_los.finish()) as ArrayRef,
+                Arc::new(kinds.finish()) as ArrayRef,
+                Arc::new(subject_id_his.finish()) as ArrayRef,
+                Arc::new(subject_id_los.finish()) as ArrayRef,
+                Arc::new(primary_hashes.finish()) as ArrayRef,
+                Arc::new(secondary_hashes.finish()) as ArrayRef,
+                Arc::new(previous_hashes.finish()) as ArrayRef,
+                Arc::new(event_hashes.finish()) as ArrayRef,
             ],
         )
         .map_err(|_| "failed to encode run event arrow batch")
     }
 
     pub fn finish(&mut self) -> Result<(), &'static str> {
-        if let Some(mut writer) = self.writer.take() {
-            writer
-                .finish()
+        self.finish_with_evidence().map(|_| ())
+    }
+
+    fn finish_with_evidence(&mut self) -> Result<(u64, [u8; 32]), &'static str> {
+        if let Some(writer) = self.writer.take() {
+            let hashing_writer = writer
+                .into_inner()
                 .map_err(|_| "failed to finish run event arrow stream")?;
-            writer
-                .get_mut()
-                .sync_all()
-                .map_err(|_| "failed to sync run event arrow stream")?;
+            return hashing_writer.finalize_and_sync();
         }
-        Ok(())
+        Err("run event arrow stream already finished")
     }
 
     pub fn path(&self) -> &Path {
@@ -2855,8 +2900,8 @@ impl SegmentedArrowAuditStream {
             .map_err(|_| "failed to write segmented arrow writer lock")?;
         lock.write_all(&run_id.to_le_bytes())
             .map_err(|_| "failed to bind segmented arrow writer lock")?;
-        lock.sync_all()
-            .map_err(|_| "failed to sync segmented arrow writer lock")?;
+        lock.flush()
+            .map_err(|_| "failed to flush segmented arrow writer lock")?;
         Ok((lock_path, lock))
     }
 
@@ -3109,12 +3154,15 @@ impl SegmentedArrowAuditStream {
         let write_result = (|| {
             let mut stream = ArrowRunEventStream::create_exclusive(&temp_path)?;
             stream.append_events(&self.pending_events)?;
-            stream.finish()
+            stream.finish_with_evidence()
         })();
-        if let Err(error) = write_result {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(error);
-        }
+        let (arrow_file_bytes, arrow_file_hash) = match write_result {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(error);
+            }
+        };
         if path.exists() {
             let _ = std::fs::remove_file(&temp_path);
             return Err("segmented arrow audit segment already exists");
@@ -3123,16 +3171,7 @@ impl SegmentedArrowAuditStream {
             let _ = std::fs::remove_file(&temp_path);
             return Err(error);
         }
-        let parent_directory_sync_attempted = if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            let _ = File::open(parent).and_then(|directory| directory.sync_all());
-            true
-        } else {
-            true
-        };
-        let (arrow_file_bytes, arrow_file_hash) = arrow_stream_file_evidence(&path)?;
+        let parent_directory_sync_attempted = true;
         let entry = RunEventSegmentEntry::from_events(
             segment_id,
             &self.pending_events,
@@ -3141,7 +3180,19 @@ impl SegmentedArrowAuditStream {
             arrow_file_hash,
             RunEventSegmentPublishEvidence::synced_temp_publish(parent_directory_sync_attempted),
         )?;
-        RunEventSegmentCommitProof::write_sidecar(&commit_path, self.run_id, &entry)?;
+        RunEventSegmentCommitProof::write_sidecar_with_parent_sync(
+            &commit_path,
+            self.run_id,
+            &entry,
+            false,
+        )?;
+        // Coalesce directory fsync after both `.arrow` and `.commit` renames finish.
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let _ = File::open(parent).and_then(|directory| directory.sync_all());
+        }
         self.previous_segment_hash = entry.segment_hash;
         self.entries.push(entry);
         self.pending_events.clear();
@@ -8636,6 +8687,14 @@ fn replay_artifact_write_evidence_hash(
 }
 
 fn write_synced_artifact(path: &Path, payload: &[u8]) -> Result<(), &'static str> {
+    write_synced_artifact_with_parent_sync(path, payload, true)
+}
+
+fn write_synced_artifact_with_parent_sync(
+    path: &Path,
+    payload: &[u8],
+    sync_parent: bool,
+) -> Result<(), &'static str> {
     if path.as_os_str().is_empty() {
         return Err("invalid synced artifact path");
     }
@@ -8671,9 +8730,10 @@ fn write_synced_artifact(path: &Path, payload: &[u8]) -> Result<(), &'static str
         let _ = std::fs::remove_file(&temp_path);
         return Err(error);
     }
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+    if sync_parent
+        && let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
     {
         let _ = File::open(parent).and_then(|directory| directory.sync_all());
     }
@@ -8870,5 +8930,240 @@ fn update_optional_hash(hasher: &mut Hasher, value: Option<[u8; 32]>) {
             hasher.update(&hash);
         }
         None => update_u8(hasher, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_digest(label: &str) -> [u8; 32] {
+        *blake3::hash(label.as_bytes()).as_bytes()
+    }
+
+    fn base_prefix(run_id: RunId) -> Vec<RunEvent> {
+        let e1 = RunEvent::new(
+            1,
+            run_id,
+            RunEventKind::GoalIntakeRecorded,
+            10,
+            test_digest("goal"),
+            Some(test_digest("goal-bind")),
+            [0; 32],
+        );
+        let e2 = RunEvent::context_pack_built(2, run_id, 20, 128, test_digest("pack"), e1.event_hash);
+        let e3 = RunEvent::llm_response_received(
+            3,
+            run_id,
+            test_digest("llm-resp"),
+            test_digest("llm-raw"),
+            e2.event_hash,
+        );
+        vec![e1, e2, e3]
+    }
+
+    #[test]
+    fn from_events_kills_policy_decision_and_tool_completion_mutants() {
+        let run_id = 777;
+        let tool_ir = test_digest("tool-ir");
+        let policy_trace = test_digest("policy-trace");
+        let evidence = test_digest("exec-evidence");
+
+        // 1. ApprovalTokenRecorded and OperatorReviewArtifactRecorded without prior PolicyDecisionRecorded
+        let mut no_policy_approval = base_prefix(run_id);
+        let prev = no_policy_approval.last().unwrap().event_hash;
+        no_policy_approval.push(RunEvent::approval_token_recorded(
+            4,
+            run_id,
+            30,
+            test_digest("tok"),
+            test_digest("pkt"),
+            9999,
+            prev,
+        ));
+        assert_eq!(
+            RunEventLedger::from_events(run_id, no_policy_approval),
+            Err(ReplayLedgerError::MissingPriorPolicyDecision)
+        );
+
+        let mut no_policy_review = base_prefix(run_id);
+        let prev = no_policy_review.last().unwrap().event_hash;
+        no_policy_review.push(RunEvent::operator_review_artifact_recorded(
+            4,
+            run_id,
+            31,
+            test_digest("target"),
+            test_digest("art"),
+            prev,
+        ));
+        assert_eq!(
+            RunEventLedger::from_events(run_id, no_policy_review),
+            Err(ReplayLedgerError::MissingPriorPolicyDecision)
+        );
+
+        // 2. Non-policy-gated events without prior policy succeed (kills `&&` -> `||` on L1654)
+        assert!(RunEventLedger::from_events(run_id, base_prefix(run_id)).is_ok());
+
+        // 3. Stale policy (last_policy_event_id < last_tool_call_event_id) rejected even when
+        // tool_ir matches, subject_id matches, and completion binding hash matches (L1663)
+        let mut stale_policy = base_prefix(run_id);
+        let prev = stale_policy.last().unwrap().event_hash;
+        let e_policy_early =
+            RunEvent::policy_decision_recorded(4, run_id, 40, policy_trace, tool_ir, prev);
+        let e_req = RunEvent::tool_call_requested(5, run_id, 55, tool_ir, e_policy_early.event_hash);
+        let binding = tool_call_completion_binding_hash(55, tool_ir, policy_trace, evidence);
+        let e_done_stale = RunEvent::new(
+            6,
+            run_id,
+            RunEventKind::ToolCallCompleted,
+            55,
+            binding,
+            Some(evidence),
+            e_req.event_hash,
+        );
+        stale_policy.extend([e_policy_early, e_req, e_done_stale]);
+        assert_eq!(
+            RunEventLedger::from_events(run_id, stale_policy),
+            Err(ReplayLedgerError::InvalidEvent)
+        );
+
+        // 4. Subject id mismatch while freshness, ir match, and binding hash match caller's subject_id (L1662)
+        let mut bad_subject = base_prefix(run_id);
+        let prev = bad_subject.last().unwrap().event_hash;
+        let e_req = RunEvent::tool_call_requested(4, run_id, 55, tool_ir, prev);
+        let e_pol =
+            RunEvent::policy_decision_recorded(5, run_id, 40, policy_trace, tool_ir, e_req.event_hash);
+        let mismatched_binding =
+            tool_call_completion_binding_hash(99, tool_ir, policy_trace, evidence);
+        let e_done_bad_subj = RunEvent::new(
+            6,
+            run_id,
+            RunEventKind::ToolCallCompleted,
+            99,
+            mismatched_binding,
+            Some(evidence),
+            e_pol.event_hash,
+        );
+        bad_subject.extend([e_req, e_pol, e_done_bad_subj]);
+        assert_eq!(
+            RunEventLedger::from_events(run_id, bad_subject),
+            Err(ReplayLedgerError::InvalidEvent)
+        );
+
+        // 5. Policy tool IR mismatch while subject_id, freshness, and binding hash hold (L1664)
+        let mut bad_ir = base_prefix(run_id);
+        let prev = bad_ir.last().unwrap().event_hash;
+        let other_ir = test_digest("other-tool-ir");
+        let e_req = RunEvent::tool_call_requested(4, run_id, 55, tool_ir, prev);
+        let e_pol =
+            RunEvent::policy_decision_recorded(5, run_id, 40, policy_trace, other_ir, e_req.event_hash);
+        let ir_binding = tool_call_completion_binding_hash(55, tool_ir, policy_trace, evidence);
+        let e_done_bad_ir = RunEvent::new(
+            6,
+            run_id,
+            RunEventKind::ToolCallCompleted,
+            55,
+            ir_binding,
+            Some(evidence),
+            e_pol.event_hash,
+        );
+        bad_ir.extend([e_req, e_pol, e_done_bad_ir]);
+        assert_eq!(
+            RunEventLedger::from_events(run_id, bad_ir),
+            Err(ReplayLedgerError::InvalidEvent)
+        );
+
+        // 6. Corrupted completion binding hash while subject_id, freshness, ir match hold (L1665)
+        let mut bad_binding = base_prefix(run_id);
+        let prev = bad_binding.last().unwrap().event_hash;
+        let e_req = RunEvent::tool_call_requested(4, run_id, 55, tool_ir, prev);
+        let e_pol =
+            RunEvent::policy_decision_recorded(5, run_id, 40, policy_trace, tool_ir, e_req.event_hash);
+        let e_done_bad_hash = RunEvent::new(
+            6,
+            run_id,
+            RunEventKind::ToolCallCompleted,
+            55,
+            test_digest("corrupted-binding"),
+            Some(evidence),
+            e_pol.event_hash,
+        );
+        bad_binding.extend([e_req, e_pol, e_done_bad_hash]);
+        assert_eq!(
+            RunEventLedger::from_events(run_id, bad_binding),
+            Err(ReplayLedgerError::InvalidEvent)
+        );
+
+        // 7. Full valid chain with PolicyDecisionRecorded, ApprovalTokenRecorded,
+        // OperatorReviewArtifactRecorded, and bound ToolCallCompleted succeeds
+        let mut happy = base_prefix(run_id);
+        let prev = happy.last().unwrap().event_hash;
+        let e_req = RunEvent::tool_call_requested(4, run_id, 55, tool_ir, prev);
+        let e_pol =
+            RunEvent::policy_decision_recorded(5, run_id, 40, policy_trace, tool_ir, e_req.event_hash);
+        let e_app = RunEvent::approval_token_recorded(
+            6,
+            run_id,
+            30,
+            test_digest("tok"),
+            test_digest("pkt"),
+            9999,
+            e_pol.event_hash,
+        );
+        let e_rev = RunEvent::operator_review_artifact_recorded(
+            7,
+            run_id,
+            31,
+            test_digest("target"),
+            test_digest("art"),
+            e_app.event_hash,
+        );
+        let e_done = RunEvent::new(
+            8,
+            run_id,
+            RunEventKind::ToolCallCompleted,
+            55,
+            binding,
+            Some(evidence),
+            e_rev.event_hash,
+        );
+        happy.extend([e_req, e_pol, e_app, e_rev, e_done]);
+        let ledger = RunEventLedger::from_events(run_id, happy).expect("valid policy/tool chain");
+        assert_eq!(ledger.len(), 8);
+    }
+
+    #[test]
+    fn hashing_arrow_stream_evidence_matches_on_disk_segment_hash() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "aegis-replay-hash-oracle-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut stream = SegmentedArrowAuditStream::create(&dir, 909, 8).expect("create");
+        let e1 = RunEvent::new(
+            1,
+            909,
+            RunEventKind::GoalIntakeRecorded,
+            10,
+            test_digest("goal"),
+            Some(test_digest("goal-b")),
+            [0; 32],
+        );
+        let e2 = RunEvent::context_pack_built(2, 909, 20, 64, test_digest("pack"), e1.event_hash);
+        stream.append_events(&[e1, e2]).expect("append");
+        let manifest = stream.finish().expect("finish");
+        let seg_entry = &manifest.entries[0];
+        let seg_path = RunEventSegmentArchive::segment_path(&dir, 909, seg_entry.segment_id);
+        let (disk_bytes, disk_hash) = arrow_stream_file_evidence(&seg_path).expect("disk evidence");
+        assert_eq!(seg_entry.arrow_file_bytes, disk_bytes);
+        assert_eq!(seg_entry.arrow_file_hash, disk_hash);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

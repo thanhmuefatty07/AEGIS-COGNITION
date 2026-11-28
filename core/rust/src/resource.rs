@@ -57,17 +57,68 @@ impl CpuArchitecture {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+fn default_cache_line_bytes() -> usize {
+    if cfg!(target_arch = "aarch64") {
+        128
+    } else {
+        64
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CpuFeatureSet {
     pub avx: bool,
     pub avx2: bool,
     pub avx512f: bool,
+    #[serde(default)]
+    pub avx512vnni: bool,
     pub neon: bool,
     pub sve: bool,
+    #[serde(default)]
+    pub dotprod: bool,
+    #[serde(default)]
+    pub fp16: bool,
+    #[serde(default)]
+    pub lse: bool,
+    #[serde(default)]
+    pub i8mm: bool,
+    #[serde(default = "default_cache_line_bytes")]
+    pub cache_line_bytes: usize,
+}
+
+impl Default for CpuFeatureSet {
+    fn default() -> Self {
+        Self {
+            avx: false,
+            avx2: false,
+            avx512f: false,
+            avx512vnni: false,
+            neon: false,
+            sve: false,
+            dotprod: false,
+            fp16: false,
+            lse: false,
+            i8mm: false,
+            cache_line_bytes: default_cache_line_bytes(),
+        }
+    }
 }
 
 impl CpuFeatureSet {
     pub fn detect() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        let (neon, dotprod, fp16, lse, i8mm) = (
+            true,
+            std::arch::is_aarch64_feature_detected!("dotprod"),
+            std::arch::is_aarch64_feature_detected!("fp16"),
+            std::arch::is_aarch64_feature_detected!("lse"),
+            std::arch::is_aarch64_feature_detected!("i8mm"),
+        );
+        #[cfg(target_arch = "arm")]
+        let (neon, dotprod, fp16, lse, i8mm) = (true, false, false, false, false);
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        let (neon, dotprod, fp16, lse, i8mm) = (false, false, false, false, false);
+
         Self {
             #[cfg(target_arch = "x86_64")]
             avx: std::is_x86_feature_detected!("avx"),
@@ -81,14 +132,101 @@ impl CpuFeatureSet {
             avx512f: std::is_x86_feature_detected!("avx512f"),
             #[cfg(not(target_arch = "x86_64"))]
             avx512f: false,
-            #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-            neon: true,
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-            neon: false,
+            #[cfg(target_arch = "x86_64")]
+            avx512vnni: std::is_x86_feature_detected!("avx512vnni"),
+            #[cfg(not(target_arch = "x86_64"))]
+            avx512vnni: false,
+            neon,
             // Rust does not expose a portable runtime SVE probe. Keep this
             // conservative until a platform adapter supplies one.
             sve: false,
+            dotprod,
+            fp16,
+            lse,
+            i8mm,
+            cache_line_bytes: detect_cache_line_bytes(),
         }
+    }
+}
+
+fn detect_cache_line_bytes() -> usize {
+    #[cfg(miri)]
+    {
+        default_cache_line_bytes()
+    }
+    #[cfg(all(target_os = "macos", not(miri)))]
+    {
+        let mut line_size: usize = 0;
+        let mut len = std::mem::size_of::<usize>();
+        // SAFETY: `"hw.cachelinesize\0"` is a static NUL-terminated C string and
+        // `line_size` / `len` are valid initialized stack destinations.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.cachelinesize".as_ptr(),
+                (&mut line_size as *mut usize).cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && line_size >= 32 && line_size.is_power_of_two() {
+            line_size
+        } else {
+            default_cache_line_bytes()
+        }
+    }
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        if let Ok(raw) = std::fs::read_to_string(
+            "/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size",
+        ) && let Ok(parsed) = raw.trim().parse::<usize>()
+            && parsed >= 32
+            && parsed.is_power_of_two()
+        {
+            return parsed;
+        }
+        default_cache_line_bytes()
+    }
+    #[cfg(all(windows, not(miri)))]
+    {
+        use windows_sys::Win32::System::SystemInformation::{
+            GetLogicalProcessorInformation, RelationCache, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+        };
+        let mut returned_bytes: u32 = 0;
+        // SAFETY: probing required buffer size with null pointer and 0 length is standard Win32 protocol.
+        unsafe {
+            let _ = GetLogicalProcessorInformation(std::ptr::null_mut(), &mut returned_bytes);
+        }
+        let elem_size = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+        if returned_bytes as usize >= elem_size {
+            let count = (returned_bytes as usize).div_ceil(elem_size);
+            let mut entries: Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> =
+                vec![unsafe { std::mem::zeroed() }; count];
+            // SAFETY: `entries` has `count * elem_size >= returned_bytes` writable bytes.
+            let ok = unsafe {
+                GetLogicalProcessorInformation(entries.as_mut_ptr(), &mut returned_bytes)
+            };
+            if ok != 0 {
+                let valid_count = (returned_bytes as usize) / elem_size;
+                for info in &entries[..valid_count] {
+                    if info.Relationship == RelationCache {
+                        // SAFETY: `info.Relationship == RelationCache` selects the `Cache` union variant.
+                        let line = unsafe { info.Anonymous.Cache.LineSize as usize };
+                        if line >= 32 && line.is_power_of_two() {
+                            return line;
+                        }
+                    }
+                }
+            }
+        }
+        default_cache_line_bytes()
+    }
+    #[cfg(all(
+        not(miri),
+        not(any(target_os = "macos", target_os = "linux", windows))
+    ))]
+    {
+        default_cache_line_bytes()
     }
 }
 
@@ -3836,5 +3974,15 @@ mod tests {
         ));
         controller.release_placement(lease.lease_id).unwrap();
         assert_eq!(controller.placement_used(), PlacementReservation::default());
+    }
+
+    #[test]
+    fn cpu_feature_set_detects_architecture_features_and_valid_cache_line_bytes() {
+        let features = CpuFeatureSet::detect();
+        assert!(features.cache_line_bytes >= 32);
+        assert!(features.cache_line_bytes.is_power_of_two());
+        if cfg!(target_arch = "aarch64") {
+            assert!(features.neon);
+        }
     }
 }
