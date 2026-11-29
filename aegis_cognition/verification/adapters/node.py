@@ -7,10 +7,21 @@ import re
 from pathlib import Path
 from typing import cast
 
-from ._common import ManifestDrivenAdapter, extract_json_object, finalize_parsed_result, parse_junit_xml
-from .generic import GenericBoundedAdapter, ParsedTestResult
+from ._common import (
+    ManifestDrivenAdapter,
+    extract_json_object,
+    finalize_parsed_result,
+    parse_junit_xml,
+    safe_walk_files,
+)
+from .generic import AdapterFailure, BoundedCommand, GenericBoundedAdapter, ParsedTestResult
 
 _TAP_COUNT_RE = re.compile(r"^#\s+(tests|pass|fail|skipped|todo)\s+(\d+)\s*$", re.MULTILINE)
+_COLLECTION_OR_RUNNER_FAILURE_RE = re.compile(
+    r"npx canceled due to missing packages|Cannot find module|ERR_MODULE_NOT_FOUND|"
+    r"command not found|SyntaxError:|ReferenceError:|TypeError:|Failed to load url",
+    re.IGNORECASE,
+)
 
 
 class NodeAdapter(ManifestDrivenAdapter):
@@ -36,7 +47,10 @@ class NodeAdapter(ManifestDrivenAdapter):
         "*.test.tsx",
         "*.test.js",
         "*.spec.js",
+        "*.test.mjs",
+        "*.test.cjs",
         "__tests__/**/*",
+        "test/**/*.mjs",
         "test/**/*.js",
         "tests/**/*.ts",
     )
@@ -67,6 +81,76 @@ class NodeAdapter(ManifestDrivenAdapter):
                     return "jest"
         return "node"
 
+    def _split_discovered_targets(
+        self,
+        root: Path,
+        *,
+        changed_paths: tuple[str, ...],
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        discovered = self.discover_from_root(root, changed_paths=changed_paths)
+        if not changed_paths:
+            discovered = tuple(item for item in discovered if "/e2e/" not in item and not item.startswith("e2e/"))
+        mjs_targets = tuple(item for item in discovered if item.endswith((".test.mjs", ".test.cjs")))
+        runner_targets = tuple(item for item in discovered if item not in mjs_targets)
+        return mjs_targets[:64], runner_targets[:64]
+
+    def _command_specs(
+        self,
+        root: Path,
+        *,
+        files: tuple[str, ...],
+        changed_paths: tuple[str, ...],
+        executable: str | None = None,
+    ) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        framework = self._detect_framework(root, files)
+        mjs_targets, runner_targets = self._split_discovered_targets(root, changed_paths=changed_paths)
+        specs: list[tuple[str, tuple[str, ...]]] = []
+        if mjs_targets:
+            specs.append(((executable or "node").strip(), ("--test", *mjs_targets)))
+        if framework == "vitest" and (runner_targets or not mjs_targets):
+            vitest_cli = root / "node_modules" / "vitest" / "vitest.mjs"
+            vitest_targets = runner_targets if runner_targets else ()
+            if vitest_cli.is_file():
+                specs.append(
+                    (
+                        (executable or "node").strip(),
+                        ("node_modules/vitest/vitest.mjs", "run", "--reporter=json", *vitest_targets),
+                    )
+                )
+            else:
+                specs.append(
+                    (
+                        (executable or "npx").strip(),
+                        ("--no-install", "vitest", "run", "--reporter=json", *vitest_targets),
+                    )
+                )
+        elif framework == "jest" and (runner_targets or not mjs_targets):
+            jest_cli = root / "node_modules" / "jest" / "bin" / "jest.js"
+            jest_targets = runner_targets if runner_targets else ()
+            if jest_cli.is_file():
+                specs.append(
+                    (
+                        (executable or "node").strip(),
+                        ("node_modules/jest/bin/jest.js", "--json", *jest_targets),
+                    )
+                )
+            else:
+                specs.append(
+                    (
+                        (executable or "npx").strip(),
+                        ("--no-install", "jest", "--json", *jest_targets),
+                    )
+                )
+        elif not specs:
+            fallback_targets = runner_targets if changed_paths else ()
+            specs.append(
+                (
+                    (executable or "node").strip(),
+                    ("--test", *fallback_targets) if fallback_targets else ("--test",),
+                )
+            )
+        return tuple(specs)
+
     def _build_argv(
         self,
         root: Path,
@@ -74,15 +158,34 @@ class NodeAdapter(ManifestDrivenAdapter):
         files: tuple[str, ...],
         changed_paths: tuple[str, ...],
     ) -> tuple[tuple[str, ...], ...]:
-        framework = self._detect_framework(root, files)
-        targets = self.discover_from_root(root, changed_paths=changed_paths)[:64] if changed_paths else ()
-        if framework == "vitest":
-            return (("npx", "vitest", "run", "--reporter=json", *targets),)
-        if framework == "jest":
-            return (("npx", "jest", "--json", *targets),)
-        if targets:
-            return (("--test", *targets),)
-        return (("--test",),)
+        return tuple(argv for _, argv in self._command_specs(root, files=files, changed_paths=changed_paths))
+
+    def plan_commands(
+        self,
+        root: Path,
+        *,
+        changed_paths: tuple[str, ...] = (),
+        executable: str | None = None,
+        timeout_seconds: float = 60.0,
+    ) -> tuple[BoundedCommand, ...]:
+        resolved = root.expanduser().resolve()
+        if not resolved.is_dir():
+            raise AdapterFailure(f"project root does not exist: {root}")
+        files = safe_walk_files(resolved)
+        if not self.detect(files):
+            return ()
+        specs = self._command_specs(resolved, files=files, changed_paths=changed_paths, executable=executable)
+        if any(not selected_exec for selected_exec, _ in specs):
+            raise AdapterFailure(f"missing executable for adapter {self.name}")
+        return tuple(
+            self.build_command(
+                executable=selected_exec,
+                argv=args,
+                working_directory=str(resolved),
+                timeout_seconds=timeout_seconds,
+            )
+            for selected_exec, args in specs
+        )
 
     def parse_command_output(
         self,
@@ -144,12 +247,22 @@ class NodeAdapter(ManifestDrivenAdapter):
                 detail=f"node --test TAP parsed ({passed}/{total} passed)",
                 raw_output=output,
             )
+        if exit_code not in (None, 0) and _COLLECTION_OR_RUNNER_FAILURE_RE.search(output):
+            return finalize_parsed_result(
+                discovered=0,
+                passed=0,
+                failed=0,
+                exit_code=exit_code,
+                detail="node/vitest runner failed before running tests",
+                raw_output=output,
+            )
         return GenericBoundedAdapter._malformed("missing Vitest/Jest JSON or node TAP summary")
 
 
 class JavaScriptNodeAdapter(NodeAdapter):
-    name = "javascript-node"
-    languages = ("javascript",)
+    """Compatibility alias referencing `NodeAdapter` without duplicate registration."""
+
+    name = "typescript-node"
 
 
 __all__ = ["JavaScriptNodeAdapter", "NodeAdapter"]

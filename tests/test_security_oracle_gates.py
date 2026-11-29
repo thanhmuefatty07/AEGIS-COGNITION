@@ -103,7 +103,7 @@ def _build_external_ecosystem_fixtures(root: Path) -> dict[str, tuple[Path, str]
     (ts_dir / "package.json").write_text('{"name":"ext-ts","devDependencies":{"vitest":"^2.0.0"}}\n', encoding="utf-8")
     (ts_dir / "vitest.config.ts").write_text("export default {};\n", encoding="utf-8")
     (ts_dir / "src" / "app.test.ts").write_text("test('ok', () => expect(1+1).toBe(2));\n", encoding="utf-8")
-    fixtures["typescript-node"] = (ts_dir, "node")
+    fixtures["typescript-node"] = (ts_dir, "npx")
 
     go_dir = root / "ext_go"
     go_dir.mkdir(parents=True)
@@ -184,6 +184,7 @@ def test_all_nine_ecosystem_adapters_discover_and_plan_external_repos(tmp_path: 
             joined_argv = " ".join(cmd.argv)
             assert "core/python/tests.py" not in joined_argv
             assert "aegis-nerve" not in joined_argv
+            assert not (Path(cmd.executable).stem.lower() == "node" and cmd.argv and cmd.argv[0] == "npx")
 
 
 def test_ecosystem_parsers_fail_closed_on_xxe_zero_tests_and_exit_mismatch() -> None:
@@ -326,6 +327,18 @@ def test_aese_affected_closure_works_on_external_non_aegis_repo(tmp_path: Path) 
     )
     closure = closure_script.build_closure(["pkg/core.py"], root=tmp_path, mapping_path=None)
     assert "tests/test_core.py" in closure["affected_test_paths"]
+
+    # Default mapping_path must NOT leak AEGIS's 15 S2 records onto external repos
+    ext_rust = tmp_path / "ext_rust_closure"
+    (ext_rust / "src").mkdir(parents=True)
+    (ext_rust / "Cargo.toml").write_text(
+        '[package]\nname = "ext_closure"\nversion = "0.1.0"\n[features]\ndefault = []\n', encoding="utf-8"
+    )
+    (ext_rust / "src" / "lib.rs").write_text("pub fn ok() -> i32 { 1 }\n", encoding="utf-8")
+    ext_plan = closure_script.build_closure(["src/lib.rs"], root=ext_rust)
+    assert ext_plan["critical_audit"]["checked_mapping_record_count"] == 0
+    assert "CLAIM" not in ext_plan["edge_types"]
+    assert "CARGO_FEATURE" in ext_plan["edge_types"]
 
 
 # ---------------------------------------------------------------------------
@@ -716,6 +729,26 @@ def test_sarif_router_subsection_paging_budget_same_fix_and_metrics(tmp_path: Pa
     assert actual == 50_000 + 5_000 + 100_000
     assert budget.remaining_nd == 1_000_000 - actual
 
+    # Overrun settlement must persist spent_nd, zero remaining_nd, and block future reservations
+    overrun_budget = CostBudgetController(cap_nd=100)
+    overrun_res = overrun_budget.reserve_before_hunt("hunt-overrun", 50)
+    with pytest.raises(BudgetExceededError, match="exceeded budget cap"):
+        overrun_budget.settle(
+            overrun_res,
+            usage=UsageTelemetry(input_tokens=200),
+            schedule=CostSchedule(
+                input_per_1m_tokens_nd=1_000_000,
+                cached_input_per_1m_tokens_nd=0,
+                output_per_1m_tokens_nd=0,
+            ),
+        )
+    assert overrun_budget.spent_nd == 200
+    assert overrun_budget.reserved_nd == 0
+    assert overrun_budget.remaining_nd == 0
+    assert overrun_budget.active_reservations == {}
+    with pytest.raises(BudgetExceededError):
+        overrun_budget.reserve_before_hunt("hunt-after-overrun", 1)
+
     # Bidirectional same-fix & bisection
     clusters = deduplicate_same_fix(
         (
@@ -866,3 +899,25 @@ def test_non_shadow_oracle_gated_facade_unlock_and_invalidation(tmp_path: Path) 
     assert facade.apply_test_change(session.session_id, evaluated.proposal_id)["status"] == "BLOCKED_SHADOW_ONLY"
     stale_report = facade.read_report(session.session_id)
     assert stale_report["final_assurance"] is False
+
+
+def test_pytest_collection_error_classifies_as_collection_or_build_error(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "bad_collect"\n', encoding="utf-8")
+    (tmp_path / "test_syntax_bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+
+    cmds = build_local_verification_commands(inspect_project(tmp_path))
+    py_cmd = next(cmd for cmd in cmds if cmd.adapter == "python-pytest")
+    result = run_local_verification_command(py_cmd.as_dict())
+    assert result["status"] == "ERROR"
+    assert result["failure_class"] == "COLLECTION_OR_BUILD_ERROR"
+    assert int(result["collection_errors"]) >= 1
+    assert int(result["failed"]) >= 1
+
+    xml = (
+        '<testsuites><testsuite name="pytest" tests="1" errors="1" failures="0" skipped="0">'
+        '<testcase classname="" name="test_syntax_bad"><error message="collection failure">SyntaxError</error>'
+        "</testcase></testsuite></testsuites>"
+    )
+    parsed = PythonAdapter().parse_command_output("", exit_code=2, junit_xml=xml)
+    assert parsed.status == "ERROR"
+    assert parsed.failure_class == "COLLECTION_OR_BUILD_ERROR"

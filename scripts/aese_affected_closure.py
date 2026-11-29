@@ -897,7 +897,15 @@ def build_closure(
         syn_inv, syn_graph, syn_map = _synthesize_external_inventory_and_graph(resolved_root, repo_files)
         inventory = syn_inv if inventory is None else inventory
         graph = syn_graph
-        mapping = _load_json(mapping_path) if (mapping_path is not None and mapping_path.is_file()) else syn_map
+        external_mapping_candidate: Path | None
+        if mapping_path is None:
+            external_mapping_candidate = None
+        elif mapping_path.expanduser().resolve() == DEFAULT_MAPPING.expanduser().resolve():
+            candidate = resolved_root / "quality/registry/current_s2_mapping.json"
+            external_mapping_candidate = candidate if candidate.is_file() else None
+        else:
+            external_mapping_candidate = mapping_path if mapping_path.is_file() else None
+        mapping = _load_json(external_mapping_candidate) if external_mapping_candidate is not None else syn_map
     edges = _declared_edges(mapping, root=resolved_root)
     known_paths, retained_paths = _path_set(inventory, graph, edges, root=resolved_root)
     path_to_ids, _mapped_surface_ids, unknown_surface_ids, unknown_surface_paths = _surface_dependency_snapshot(

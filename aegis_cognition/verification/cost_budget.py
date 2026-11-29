@@ -84,12 +84,14 @@ class CostBudgetController:
     def settle(self, reservation: BudgetReservation, *, usage: UsageTelemetry, schedule: CostSchedule) -> int:
         if reservation.operation_id not in self.active_reservations:
             raise ValueError(f"unknown or already settled reservation `{reservation.operation_id}`")
+        actual_nd = usage.compute_cost_nd(schedule)
         held = self.active_reservations.pop(reservation.operation_id)
         self.reserved_nd -= held
-        actual_nd = usage.compute_cost_nd(schedule)
-        if self.spent_nd + self.reserved_nd + actual_nd > self.cap_nd:
-            raise BudgetExceededError(f"settlement exceeded budget cap: actual={actual_nd} cap={self.cap_nd}")
         self.spent_nd += actual_nd
+        if self.spent_nd + self.reserved_nd > self.cap_nd:
+            raise BudgetExceededError(
+                f"settlement exceeded budget cap: spent={self.spent_nd} reserved={self.reserved_nd} actual={actual_nd} cap={self.cap_nd}"
+            )
         return actual_nd
 
 

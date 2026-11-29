@@ -234,6 +234,7 @@ class _PytestJUnitSummary:
     test_ids: tuple[str, ...]
     report_sha256: str
     report_size: int
+    collection_errors: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -423,6 +424,7 @@ def _parse_pytest_junit_report(report_path: Path) -> _PytestJUnitSummary:
 
     test_ids: list[str] = []
     outcomes = {"failure": 0, "error": 0, "skipped": 0}
+    collection_errors = 0
     allowed_case_children = {
         "failure",
         "error",
@@ -438,19 +440,22 @@ def _parse_pytest_junit_report(report_path: Path) -> _PytestJUnitSummary:
     for test_case in (node for node in root.iter() if _xml_local_name(node.tag) == "testcase"):
         classname = test_case.attrib.get("classname", "")
         name = test_case.attrib.get("name", "")
-        if not classname.strip() or not name.strip():
-            raise ValueError("JUnit test case identity is incomplete")
-        test_id = f"{classname}::{name}"
-        if test_id in seen_test_ids:
-            raise ValueError("JUnit test case identities are not unique")
-        seen_test_ids.add(test_id)
-        test_ids.append(test_id)
         child_tags = [_xml_local_name(child.tag) for child in test_case]
         if any(tag not in allowed_case_children for tag in child_tags):
             raise ValueError("JUnit test case contains an unknown result element")
         case_outcomes = [tag for tag in child_tags if tag in outcomes or tag in failure_tags]
         if len(case_outcomes) > 1:
             raise ValueError("JUnit test case has conflicting outcomes")
+        is_collection_error = not classname.strip() and bool(name.strip()) and "error" in case_outcomes
+        if not is_collection_error and (not classname.strip() or not name.strip()):
+            raise ValueError("JUnit test case identity is incomplete")
+        test_id = f"<collection>::{name}" if is_collection_error else f"{classname}::{name}"
+        if test_id in seen_test_ids:
+            raise ValueError("JUnit test case identities are not unique")
+        seen_test_ids.add(test_id)
+        test_ids.append(test_id)
+        if is_collection_error:
+            collection_errors += 1
         if case_outcomes:
             outcome = case_outcomes[0]
             if outcome in failure_tags:
@@ -479,6 +484,7 @@ def _parse_pytest_junit_report(report_path: Path) -> _PytestJUnitSummary:
         test_ids=tuple(sorted(test_ids)),
         report_sha256=hashlib.sha256(payload).hexdigest(),
         report_size=report_size,
+        collection_errors=collection_errors,
     )
 
 
@@ -1092,6 +1098,17 @@ def _resolve_working_directory(path: str) -> Path:
     return Path(path).expanduser().resolve()
 
 
+def _requires_vitest_json_report(command: LocalVerificationCommand) -> bool:
+    return (
+        command.adapter == "typescript-node"
+        and any(
+            Path(arg).name.casefold() in {"vitest", "vitest.mjs", "vitest.js", "vitest.cjs"} for arg in command.argv[:3]
+        )
+        and "--reporter=json" in command.argv
+        and not any(arg == "--outputFile" or arg.startswith("--outputFile=") for arg in command.argv)
+    )
+
+
 def _verification_argv(
     command: LocalVerificationCommand,
     *,
@@ -1099,22 +1116,25 @@ def _verification_argv(
     report_directory: str | None,
 ) -> tuple[tuple[str, ...], Path | None]:
     execution_argv = tuple(command.argv)
-    if not is_pytest:
-        return execution_argv, None
-    if report_directory is None:
-        return (*execution_argv, "-o", "addopts="), None
-    report_path = Path(report_directory) / "junit.xml"
-    return (
-        (
-            *execution_argv,
-            "-o",
-            "addopts=",
-            "-o",
-            "junit_family=xunit2",
-            f"--junitxml={report_path}",
-        ),
-        report_path,
-    )
+    if is_pytest:
+        if report_directory is None:
+            return (*execution_argv, "-o", "addopts="), None
+        report_path = Path(report_directory) / "junit.xml"
+        return (
+            (
+                *execution_argv,
+                "-o",
+                "addopts=",
+                "-o",
+                "junit_family=xunit2",
+                f"--junitxml={report_path}",
+            ),
+            report_path,
+        )
+    if report_directory is not None and _requires_vitest_json_report(command):
+        report_path = Path(report_directory) / "vitest.json"
+        return (*execution_argv, f"--outputFile={report_path}"), report_path
+    return execution_argv, None
 
 
 def _build_local_verification_result(
@@ -1158,8 +1178,12 @@ def _build_local_verification_result(
             adapter = None
         if isinstance(adapter, ManifestDrivenAdapter):
             xml_text: str | None = None
+            report_json_text: str | None = None
             if report_path is not None and report_path.is_file():
-                xml_text = report_path.read_text(encoding="utf-8", errors="replace")
+                if report_path.suffix == ".json":
+                    report_json_text = report_path.read_text(encoding="utf-8", errors="replace")
+                else:
+                    xml_text = report_path.read_text(encoding="utf-8", errors="replace")
             else:
                 for candidate_name in (
                     "ctest-results.xml",
@@ -1171,7 +1195,13 @@ def _build_local_verification_result(
                     if candidate.is_file():
                         xml_text = candidate.read_text(encoding="utf-8", errors="replace")
                         break
-            raw_stream = stdout_text if stdout_text.strip() else f"{stdout_text}\n{stderr_text}"
+            raw_stream = (
+                report_json_text
+                if report_json_text is not None and report_json_text.strip()
+                else stdout_text
+                if stdout_text.strip()
+                else f"{stdout_text}\n{stderr_text}"
+            )
             ecosystem_parsed = adapter.parse_command_output(
                 raw_stream,
                 exit_code=return_code,
@@ -1222,6 +1252,13 @@ def _build_local_verification_result(
         if isinstance(report_summary, _CargoTestSummary)
         else 0
     )
+    collection_errors = (
+        report_summary.collection_errors
+        if isinstance(report_summary, _PytestJUnitSummary)
+        else (
+            1 if ecosystem_parsed is not None and ecosystem_parsed.failure_class == "COLLECTION_OR_BUILD_ERROR" else 0
+        )
+    )
     if timed_out:
         status = "TIMEOUT"
         failure_class = "TIMEOUT"
@@ -1254,6 +1291,16 @@ def _build_local_verification_result(
         failure_class = "MALFORMED_RESULT"
         detail = report_error or (
             "JUnit report was not produced" if is_pytest else "Cargo test output was not produced"
+        )
+    elif isinstance(report_summary, _PytestJUnitSummary) and (
+        report_summary.collection_errors > 0 or (discovered == 0 and return_code in (2, 3, 4, 5))
+    ):
+        status = "ERROR"
+        failure_class = "COLLECTION_OR_BUILD_ERROR"
+        collection_errors = max(report_summary.collection_errors, 1)
+        detail = next(
+            (line.strip() for line in reversed(combined.splitlines()) if line.strip()),
+            f"pytest collection error ({collection_errors})",
         )
     elif discovered == 0 or (passed == 0 and failed == 0):
         status = "ZERO_TESTS"
@@ -1319,6 +1366,7 @@ def _build_local_verification_result(
         "skipped": skipped,
         "filtered": filtered,
         "ignored": ignored,
+        "collection_errors": collection_errors,
         "collector": (
             f"{command.adapter}-structured"
             if ecosystem_parsed is not None
@@ -1726,8 +1774,11 @@ async def run_local_verification_command_async(payload: object) -> dict[str, obj
     is_pytest = command.adapter == "python-pytest" and command.framework == "pytest"
     environment = _verification_environment(command, is_pytest=is_pytest)
     started_at = _utc_now()
+    needs_report = is_pytest or _requires_vitest_json_report(command)
     report_context = (
-        managed_scratch_dir("verification", prefix="aese-pytest-report-") if is_pytest else contextlib.nullcontext(None)
+        managed_scratch_dir("verification", prefix="aese-pytest-report-" if is_pytest else "aese-node-report-")
+        if needs_report
+        else contextlib.nullcontext(None)
     )
     with report_context as report_directory:
         execution_argv, report_path = _verification_argv(
@@ -1877,8 +1928,11 @@ def run_local_verification_command(payload: object) -> dict[str, object]:
     timed_out = False
     process_tree_remains = False
     return_code: int | None = None
+    needs_report = is_pytest or _requires_vitest_json_report(command)
     report_context = (
-        managed_scratch_dir("verification", prefix="aese-pytest-report-") if is_pytest else contextlib.nullcontext(None)
+        managed_scratch_dir("verification", prefix="aese-pytest-report-" if is_pytest else "aese-node-report-")
+        if needs_report
+        else contextlib.nullcontext(None)
     )
     with _verification_lane_slot() as lane_snapshot, report_context as report_directory:
         execution_argv, report_path = _verification_argv(

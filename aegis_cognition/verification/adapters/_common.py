@@ -231,9 +231,15 @@ def parse_junit_xml(
     total_discovered = 0
     total_failed = 0
     total_skipped = 0
+    collection_errors = 0
 
     for suite in suites:
         testcases = [node for node in suite if local_xml_tag(node.tag) == "testcase"]
+        for case in testcases:
+            classname = case.attrib.get("classname", "")
+            child_tags = {local_xml_tag(child.tag) for child in case}
+            if not classname.strip() and "error" in child_tags:
+                collection_errors += 1
         tests_attr = suite.attrib.get("tests")
         if tests_attr is not None:
             tests = parse_non_negative_int(tests_attr)
@@ -256,6 +262,19 @@ def parse_junit_xml(
                     total_failed += 1
                 elif "skipped" in child_tags:
                     total_skipped += 1
+
+    if collection_errors > 0:
+        return ParsedTestResult(
+            status="ERROR",
+            discovered=total_discovered,
+            passed=0,
+            failed=total_failed,
+            skipped=total_skipped,
+            filtered=0,
+            ignored=0,
+            failure_class="COLLECTION_OR_BUILD_ERROR",
+            detail=f"JUnit collection error ({collection_errors} collection error(s))",
+        )
 
     total_passed = max(0, total_discovered - total_failed - total_skipped)
     return finalize_parsed_result(

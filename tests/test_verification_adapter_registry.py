@@ -1,6 +1,9 @@
 from pathlib import Path
+import shutil
 
-from aegis_cognition.verification.adapters import AdapterRegistry
+from aegis_cognition.verification.adapters import AdapterRegistry, NodeAdapter
+from aegis_cognition.verification.discovery import inspect_project
+from aegis_cognition.verification.execution import build_local_verification_commands, run_local_verification_command
 
 
 def test_supported_language_inventory_promotes_to_manifest_driven_l2_l3() -> None:
@@ -33,3 +36,48 @@ def test_unknown_project_falls_back_to_custom_bounded_adapter() -> None:
     assert report["custom"]["level"] == "L1"
     assert report["python-pytest"]["level"] == "L3"
     assert report["cpp-ctest"]["level"] == "L2"
+
+
+def test_node_adapter_is_deduplicated_and_separates_node_test_from_vitest(tmp_path: Path) -> None:
+    registry = AdapterRegistry()
+    assert [d.name for d in registry.descriptors()].count("typescript-node") == 1
+    assert "javascript-node" not in registry.capability_report()
+
+    vitest_repo = tmp_path / "vitest_app"
+    (vitest_repo / "test").mkdir(parents=True)
+    (vitest_repo / "package.json").write_text(
+        '{"name":"vapp","devDependencies":{"vitest":"^2.0.0"}}\n', encoding="utf-8"
+    )
+    (vitest_repo / "test" / "unit.test.ts").write_text("test('ok', () => {});\n", encoding="utf-8")
+
+    detected = registry.detect_for_root(vitest_repo)
+    assert [d.name for d in detected] == ["typescript-node"]
+
+    cmds_no_nm = NodeAdapter().plan_commands(vitest_repo)
+    assert len(cmds_no_nm) == 1
+    assert cmds_no_nm[0].executable == "npx"
+    assert "npx" not in cmds_no_nm[0].argv
+    assert "vitest" in cmds_no_nm[0].argv
+
+    local_vitest = vitest_repo / "node_modules" / "vitest" / "vitest.mjs"
+    local_vitest.parent.mkdir(parents=True)
+    local_vitest.write_text("// stub vitest entrypoint\n", encoding="utf-8")
+    cmds_with_nm = NodeAdapter().plan_commands(vitest_repo)
+    assert len(cmds_with_nm) == 1
+    assert cmds_with_nm[0].executable == "node"
+    assert cmds_with_nm[0].argv[0] == "node_modules/vitest/vitest.mjs"
+
+    desktop_root = Path(__file__).resolve().parents[1] / "desktop"
+    if desktop_root.is_dir() and shutil.which("node") is not None:
+        desktop_detected = registry.detect_for_root(desktop_root)
+        assert [d.name for d in desktop_detected].count("typescript-node") == 1
+        assert "javascript-node" not in {d.name for d in desktop_detected}
+        desktop_cmds = build_local_verification_commands(inspect_project(desktop_root))
+        node_cmds = [cmd for cmd in desktop_cmds if cmd.adapter == "typescript-node"]
+        assert node_cmds
+        assert not any(Path(cmd.executable).stem.lower() == "node" and cmd.argv[:1] == ("npx",) for cmd in node_cmds)
+        mjs_cmd = next(cmd for cmd in node_cmds if cmd.argv[:1] == ("--test",))
+        res = run_local_verification_command(mjs_cmd.as_dict())
+        assert res["status"] == "PASS"
+        assert int(res["discovered"]) > 0
+        assert int(res["passed"]) == int(res["discovered"])

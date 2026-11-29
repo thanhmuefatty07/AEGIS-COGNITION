@@ -16,7 +16,7 @@ from .dotnet import DotnetAdapter
 from .generic import AdapterCapabilities, GenericBoundedAdapter
 from .go import GoAdapter
 from .jvm import JvmAdapter
-from .node import JavaScriptNodeAdapter, NodeAdapter
+from .node import NodeAdapter
 from .python import PythonAdapter
 from .ruby_php import PhpAdapter, RubyAdapter
 from .rust import RustAdapter
@@ -36,7 +36,6 @@ def _make_adapters() -> dict[str, GenericBoundedAdapter]:
     ecosystem_adapters: tuple[ManifestDrivenAdapter, ...] = (
         PythonAdapter(),
         RustAdapter(),
-        JavaScriptNodeAdapter(),
         NodeAdapter(),
         GoAdapter(),
         DotnetAdapter(),
