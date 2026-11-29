@@ -77,8 +77,16 @@ impl PersistedTransportGovernor {
         freq_khz: u32,
         sf: u8,
         bw_khz: u32,
+        tx_power_dbm: i32,
         airtime_ms: u64,
     ) -> Result<(String, u64, Option<u64>), TransportError> {
+        if matches!(policy.transport_class.as_str(), "sms" | "sbd")
+            && policy.tariff_cap_minor_units.is_none()
+        {
+            return Err(TransportError::RegulatoryBlocked(
+                "metered sms/sbd connections require tariff_cap_minor_units".to_string(),
+            ));
+        }
         match policy.regulatory_profile {
             RegulatoryProfile::VnMicAs923_2 => {
                 if freq_khz != 0 && !(920_000..=923_000).contains(&freq_khz) {
@@ -90,9 +98,16 @@ impl PersistedTransportGovernor {
                     .tier2_declaration_id
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty());
-                if !tier2 && policy.max_tx_power_dbm > 14 {
+                let legal_cap = if tier2 { 25 } else { 14 };
+                if policy.max_tx_power_dbm > legal_cap || tx_power_dbm > legal_cap {
+                    return Err(TransportError::RegulatoryBlocked(format!(
+                        "VN_MIC_AS923_2 {} hard-caps TX power at <= {legal_cap} dBm",
+                        if tier2 { "Tier 2" } else { "Tier 1" }
+                    )));
+                }
+                if policy.duty_cycle_ppm == 0 || policy.duty_cycle_ppm > 10_000 {
                     return Err(TransportError::RegulatoryBlocked(
-                        "VN_MIC_AS923_2 Tier 1 hard-caps TX power at <= 14 dBm (25 mW ERP)".to_string(),
+                        "VN_MIC_AS923_2 enforces <= 1% (10000 ppm) duty cycle".to_string(),
                     ));
                 }
                 let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(10_000))) / 1_000_000;
@@ -103,6 +118,11 @@ impl PersistedTransportGovernor {
                     return Err(TransportError::RegulatoryBlocked(format!(
                         "US_FCC_915 requires 902000..=928000 kHz (got {freq_khz})"
                     )));
+                }
+                if policy.max_tx_power_dbm > 30 || tx_power_dbm > 30 {
+                    return Err(TransportError::RegulatoryBlocked(
+                        "US_FCC_915 caps conducted TX power at <= 30 dBm".to_string(),
+                    ));
                 }
                 if bw_khz <= 125 && sf >= 11 {
                     return Err(TransportError::RegulatoryBlocked(
@@ -119,12 +139,27 @@ impl PersistedTransportGovernor {
             }
             RegulatoryProfile::EuEtsi868 => {
                 if (863_000..=865_000).contains(&freq_khz) {
+                    if tx_power_dbm > 14 {
+                        return Err(TransportError::RegulatoryBlocked(format!(
+                            "EU_ETSI_868 Band K (863-865 MHz) caps TX power at <= 14 dBm (got {tx_power_dbm} dBm)"
+                        )));
+                    }
                     let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(1_000))) / 1_000_000;
                     Ok(("ETSI_BAND_K".to_string(), 3_600_000, Some(cap_ms)))
                 } else if (865_001..=868_600).contains(&freq_khz) {
+                    if tx_power_dbm > 14 {
+                        return Err(TransportError::RegulatoryBlocked(format!(
+                            "EU_ETSI_868 Band L/M (865-868.6 MHz) caps TX power at <= 14 dBm (got {tx_power_dbm} dBm)"
+                        )));
+                    }
                     let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(10_000))) / 1_000_000;
                     Ok(("ETSI_BAND_L".to_string(), 3_600_000, Some(cap_ms)))
                 } else if (869_400..=869_650).contains(&freq_khz) {
+                    if tx_power_dbm > 27 {
+                        return Err(TransportError::RegulatoryBlocked(format!(
+                            "EU_ETSI_868 Band Q (869.4-869.65 MHz) caps TX power at <= 27 dBm (got {tx_power_dbm} dBm)"
+                        )));
+                    }
                     let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(100_000))) / 1_000_000;
                     Ok(("ETSI_BAND_Q".to_string(), 3_600_000, Some(cap_ms)))
                 } else {
@@ -176,7 +211,7 @@ impl PersistedTransportGovernor {
         }
 
         let (subband_key, window_ms, cap_opt) =
-            Self::resolve_window(policy, freq_khz, sf, bw_khz, airtime_ms)?;
+            Self::resolve_window(policy, freq_khz, sf, bw_khz, tx_power_dbm, airtime_ms)?;
 
         let mut guard = self.conn.lock().map_err(|_| {
             TransportError::Unavailable("governor mutex poisoned".to_string())
@@ -252,7 +287,8 @@ impl PersistedTransportGovernor {
         freq_khz: u32,
         now_ms: u64,
     ) -> Result<Option<u64>, TransportError> {
-        let (subband_key, window_ms, cap_opt) = Self::resolve_window(policy, freq_khz, 7, 125, 0)?;
+        let (subband_key, window_ms, cap_opt) =
+            Self::resolve_window(policy, freq_khz, 7, 125, policy.max_tx_power_dbm, 0)?;
         let Some(cap_ms) = cap_opt else {
             return Ok(None);
         };

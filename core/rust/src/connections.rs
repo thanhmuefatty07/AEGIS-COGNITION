@@ -1169,6 +1169,13 @@ impl ConnectionRepository {
             return Err(ConnectionRepositoryError::PermissionDenied);
         }
 
+        let Some(scheme) = endpoint_scheme(&conn.endpoint) else {
+            return Err(ConnectionRepositoryError::PermissionDenied);
+        };
+        if !is_scheme_compatible_with_transport_class(scheme, &policy.transport_class) {
+            return Err(ConnectionRepositoryError::PermissionDenied);
+        }
+
         // Enforce FCC Part 97 no-encryption rule on amateur bands.
         if is_part97_amateur(&policy.regulatory_domain, req.freq_khz)
             || is_part97_amateur(&policy.regulatory_domain, policy.band_freq_khz)
@@ -1181,7 +1188,7 @@ impl ConnectionRepository {
         }
 
         // Enforce RX-only default for SDR unless LAB_COAX_ONLY + coax interlock + attenuated-tx endpoint.
-        if policy.transport_class == "sdr" {
+        if policy.transport_class == "sdr" || conn.endpoint.starts_with("sdr://") {
             if policy.regulatory_domain != "LAB_COAX_ONLY"
                 || !policy.coax_interlock_confirmed
                 || !conn.endpoint.contains("/attenuated-tx/")
@@ -1191,6 +1198,15 @@ impl ConnectionRepository {
                     "SDR TX blocked: RX-only default requires LAB_COAX_ONLY interlock and <= 15 dBm attenuated coax",
                 ));
             }
+        }
+
+        if (matches!(policy.transport_class.as_str(), "sms" | "sbd")
+            || matches!(scheme, "sms" | "sbd"))
+            && policy.tariff_cap_minor_units.is_none()
+        {
+            return Err(ConnectionRepositoryError::RegulatoryBlocked(
+                "metered sms/sbd connections require an explicit tariff_cap_minor_units ceiling",
+            ));
         }
 
         if req.tx_power_dbm > policy.max_tx_power_dbm {
@@ -1204,11 +1220,26 @@ impl ConnectionRepository {
         } else {
             policy.band_freq_khz
         };
+        if policy.regulatory_domain != "US_FCC_915" {
+            if policy.band_freq_khz != 0 && effective_freq_khz != policy.band_freq_khz {
+                return Err(ConnectionRepositoryError::RegulatoryBlocked(
+                    "requested freq_khz does not match bound connection policy band_freq_khz",
+                ));
+            }
+            if let Some(uri_freq) = endpoint_freq_khz(&conn.endpoint)
+                && effective_freq_khz != uri_freq
+            {
+                return Err(ConnectionRepositoryError::RegulatoryBlocked(
+                    "requested freq_khz does not match connection endpoint URI frequency",
+                ));
+            }
+        }
         let (subband_key, window_ms, budget_cap_ms) = resolve_regulatory_airtime_window(
             &policy,
             effective_freq_khz,
             req.sf,
             req.bw_khz,
+            req.tx_power_dbm,
             req.airtime_ms,
         )?;
 
@@ -1311,8 +1342,14 @@ impl ConnectionRepository {
         } else {
             policy.band_freq_khz
         };
-        let (subband_key, window_ms, cap_opt) =
-            resolve_regulatory_airtime_window(&policy, effective_freq, 7, 125, 0)?;
+        let (subband_key, window_ms, cap_opt) = resolve_regulatory_airtime_window(
+            &policy,
+            effective_freq,
+            7,
+            125,
+            policy.max_tx_power_dbm,
+            0,
+        )?;
         let Some(cap_ms) = cap_opt else {
             return Ok(None);
         };
@@ -1877,6 +1914,57 @@ fn is_valid_transport_class(transport_class: &str) -> bool {
     )
 }
 
+fn endpoint_scheme(endpoint: &str) -> Option<&str> {
+    endpoint.split_once("://").map(|(scheme, _)| scheme)
+}
+
+fn is_scheme_compatible_with_transport_class(scheme: &str, transport_class: &str) -> bool {
+    matches!(
+        (scheme, transport_class),
+        ("ble", "ble_gatt" | "ble_l2cap")
+            | ("rfcomm", "rfcomm")
+            | ("lora", "lora")
+            | ("rns", "rns")
+            | ("dtn", "dtn")
+            | ("sms", "sms")
+            | ("coap+nbiot", "nbiot")
+            | ("sbd", "sbd")
+            | ("serial", "serial")
+            | ("sdr", "sdr")
+    )
+}
+
+fn endpoint_freq_khz(endpoint: &str) -> Option<u32> {
+    let (scheme, authority) = endpoint.split_once("://")?;
+    if !matches!(scheme, "lora" | "sdr") {
+        return None;
+    }
+    let mut parts: Vec<&str> = authority.split('/').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    parts.pop(); // strip trailing pinned pubkey or "pairing-xx"
+    let seg = parts.pop()?;
+    if seg.len() >= 6 && seg.bytes().all(|b| b.is_ascii_digit()) {
+        seg.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn eu_etsi_subband(freq_khz: u32) -> Option<&'static str> {
+    if (863_000..=865_000).contains(&freq_khz) {
+        Some("ETSI_BAND_K")
+    } else if (865_001..=868_600).contains(&freq_khz) {
+        Some("ETSI_BAND_L")
+    } else if (869_400..=869_650).contains(&freq_khz) {
+        Some("ETSI_BAND_Q")
+    } else {
+        None
+    }
+}
+
 fn is_valid_regulatory_domain(domain: &str) -> bool {
     matches!(
         domain,
@@ -1922,6 +2010,23 @@ fn validate_transport_link_policy_input(
             "invalid transport link policy parameters",
         ));
     }
+    let Some(scheme) = endpoint_scheme(endpoint) else {
+        return Err(ConnectionRepositoryError::InvalidInput(
+            "endpoint missing URI scheme",
+        ));
+    };
+    if !is_scheme_compatible_with_transport_class(scheme, &input.transport_class) {
+        return Err(ConnectionRepositoryError::InvalidInput(
+            "transport_class does not match endpoint URI scheme",
+        ));
+    }
+    if let Some(uri_freq) = endpoint_freq_khz(endpoint)
+        && input.band_freq_khz != uri_freq
+    {
+        return Err(ConnectionRepositoryError::InvalidInput(
+            "band_freq_khz does not match endpoint URI frequency",
+        ));
+    }
     if input
         .allowed_wire_classes
         .iter()
@@ -1958,7 +2063,7 @@ fn validate_transport_link_policy_input(
         }
     }
 
-    if matches!(input.transport_class.as_str(), "sms" | "sbd")
+    if (matches!(input.transport_class.as_str(), "sms" | "sbd") || matches!(scheme, "sms" | "sbd"))
         && input.tariff_cap_minor_units.is_none()
     {
         return Err(ConnectionRepositoryError::RegulatoryBlocked(
@@ -2176,6 +2281,7 @@ fn resolve_regulatory_airtime_window(
     freq_khz: u32,
     sf: u8,
     bw_khz: u32,
+    tx_power_dbm: i32,
     requested_airtime_ms: u64,
 ) -> Result<(String, u64, Option<u64>), ConnectionRepositoryError> {
     match policy.regulatory_domain.as_str() {
@@ -2185,6 +2291,16 @@ fn resolve_regulatory_airtime_window(
                     "VN_MIC_AS923_2 frequency must stay within 920000..=923000 kHz",
                 ));
             }
+            let tier2 = policy
+                .tier2_declaration_id
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty());
+            let power_cap = if tier2 { 25 } else { 14 };
+            if tx_power_dbm > power_cap {
+                return Err(ConnectionRepositoryError::RegulatoryBlocked(
+                    "VN_MIC_AS923_2 per-TX power exceeds Tier 1 (14 dBm) / Tier 2 (25 dBm) cap",
+                ));
+            }
             let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(10_000))) / 1_000_000;
             Ok(("AS923_2".to_string(), 3_600_000, Some(cap_ms)))
         }
@@ -2192,6 +2308,11 @@ fn resolve_regulatory_airtime_window(
             if !(902_000..=928_000).contains(&freq_khz) {
                 return Err(ConnectionRepositoryError::RegulatoryBlocked(
                     "US_FCC_915 frequency must stay within 902000..=928000 kHz",
+                ));
+            }
+            if tx_power_dbm > 30 {
+                return Err(ConnectionRepositoryError::RegulatoryBlocked(
+                    "US_FCC_915 caps per-TX conducted power at <= 30 dBm",
                 ));
             }
             if bw_khz <= 125 && sf >= 11 {
@@ -2208,13 +2329,35 @@ fn resolve_regulatory_airtime_window(
             Ok((format!("FCC_CH_{freq_khz}"), 20_000, Some(dwell_cap)))
         }
         "EU_ETSI_868" => {
+            if policy.band_freq_khz != 0
+                && eu_etsi_subband(freq_khz) != eu_etsi_subband(policy.band_freq_khz)
+            {
+                return Err(ConnectionRepositoryError::RegulatoryBlocked(
+                    "EU_ETSI_868 TX frequency crossed outside provisioned policy subband",
+                ));
+            }
             if (863_000..=865_000).contains(&freq_khz) {
+                if tx_power_dbm > 14 {
+                    return Err(ConnectionRepositoryError::RegulatoryBlocked(
+                        "EU_ETSI_868 Band K (863-865 MHz) caps TX power at <= 14 dBm",
+                    ));
+                }
                 let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(1_000))) / 1_000_000;
                 Ok(("ETSI_BAND_K".to_string(), 3_600_000, Some(cap_ms)))
             } else if (865_001..=868_600).contains(&freq_khz) {
+                if tx_power_dbm > 14 {
+                    return Err(ConnectionRepositoryError::RegulatoryBlocked(
+                        "EU_ETSI_868 Band L/M (865-868.6 MHz) caps TX power at <= 14 dBm",
+                    ));
+                }
                 let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(10_000))) / 1_000_000;
                 Ok(("ETSI_BAND_L".to_string(), 3_600_000, Some(cap_ms)))
             } else if (869_400..=869_650).contains(&freq_khz) {
+                if tx_power_dbm > 27 {
+                    return Err(ConnectionRepositoryError::RegulatoryBlocked(
+                        "EU_ETSI_868 Band Q (869.4-869.65 MHz) caps TX power at <= 27 dBm",
+                    ));
+                }
                 let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(100_000))) / 1_000_000;
                 Ok(("ETSI_BAND_Q".to_string(), 3_600_000, Some(cap_ms)))
             } else {
@@ -3216,6 +3359,212 @@ mod tests {
                 now_ms: now + 602,
             }),
             Err(ConnectionRepositoryError::PermissionDenied)
+        ));
+    }
+
+    #[test]
+    fn transport_class_uri_scheme_binding_and_subband_tx_power_caps_fail_closed() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("blockers.db");
+        let mut repo = ConnectionRepository::open(&db_path).unwrap();
+        let peer_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let now = 1_700_000_000_000u64;
+
+        // Blocker 1a: Cannot bind transport_class = "lora" to sdr:// RX-only endpoint.
+        let sdr_uri = format!("sdr://rtlsdr/rx-only/921400/{peer_hex}");
+        repo.upsert_connection("sdr-mismatch", "sdr", &sdr_uri, "soapy-ipc", None, true, None, now)
+            .unwrap();
+        assert!(matches!(
+            repo.upsert_transport_link_policy(TransportLinkPolicyInput {
+                connection_id: "sdr-mismatch".to_string(),
+                transport_class: "lora".to_string(),
+                peer_static_pubkey_hex: peer_hex.to_string(),
+                pairing_mode: PairingMode::PinnedIk,
+                pairing_expires_at_ms: None,
+                regulatory_domain: "VN_MIC_AS923_2".to_string(),
+                mtu_bytes: 255,
+                max_tx_power_dbm: 14,
+                duty_cycle_ppm: 10_000,
+                dwell_time_ms_cap: 0,
+                tariff_cap_minor_units: None,
+                allowed_wire_classes: vec!["HANDLE_DELTA".to_string()],
+                band_freq_khz: 921_400,
+                tier2_declaration_id: None,
+                allow_unencrypted_amateur: false,
+                coax_interlock_confirmed: false,
+                expected_connection_revision: 1,
+                updated_at_ms: now,
+            }),
+            Err(ConnectionRepositoryError::InvalidInput(_))
+        ));
+
+        // Blocker 1b: Cannot dodge SMS/SBD tariff_cap_minor_units using transport_class = "nbiot".
+        let sms_uri = format!("sms://+84901234567/{peer_hex}");
+        repo.upsert_connection("sms-mismatch", "sms", &sms_uri, "at-pdu", None, true, None, now)
+            .unwrap();
+        assert!(matches!(
+            repo.upsert_transport_link_policy(TransportLinkPolicyInput {
+                connection_id: "sms-mismatch".to_string(),
+                transport_class: "nbiot".to_string(),
+                peer_static_pubkey_hex: peer_hex.to_string(),
+                pairing_mode: PairingMode::PinnedIk,
+                pairing_expires_at_ms: None,
+                regulatory_domain: "CELLULAR_CERTIFIED".to_string(),
+                mtu_bytes: 140,
+                max_tx_power_dbm: 23,
+                duty_cycle_ppm: 1_000_000,
+                dwell_time_ms_cap: 0,
+                tariff_cap_minor_units: None,
+                allowed_wire_classes: vec!["HANDLE_DELTA".to_string()],
+                band_freq_khz: 0,
+                tier2_declaration_id: None,
+                allow_unencrypted_amateur: false,
+                coax_interlock_confirmed: false,
+                expected_connection_revision: 1,
+                updated_at_ms: now,
+            }),
+            Err(ConnectionRepositoryError::InvalidInput(_))
+        ));
+
+        // Blocker 1c: Defense-in-depth if transport_link_policies row is tampered directly in SQLite.
+        repo.upsert_transport_link_policy(TransportLinkPolicyInput {
+            connection_id: "sdr-mismatch".to_string(),
+            transport_class: "sdr".to_string(),
+            peer_static_pubkey_hex: peer_hex.to_string(),
+            pairing_mode: PairingMode::PinnedIk,
+            pairing_expires_at_ms: None,
+            regulatory_domain: "VN_MIC_AS923_2".to_string(),
+            mtu_bytes: 255,
+            max_tx_power_dbm: 10,
+            duty_cycle_ppm: 10_000,
+            dwell_time_ms_cap: 0,
+            tariff_cap_minor_units: None,
+            allowed_wire_classes: vec!["HANDLE_DELTA".to_string()],
+            band_freq_khz: 921_400,
+            tier2_declaration_id: None,
+            allow_unencrypted_amateur: false,
+            coax_interlock_confirmed: false,
+            expected_connection_revision: 1,
+            updated_at_ms: now,
+        })
+        .unwrap();
+        repo.grant_egress("ws", "op", "g-sdr-tamper", "sdr-mismatch", "HANDLE_DELTA", "tx", None, None, now + 1)
+            .unwrap();
+        repo.connection
+            .execute(
+                "UPDATE transport_link_policies SET transport_class = 'lora' WHERE connection_id = 'sdr-mismatch'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            repo.admit_transport_tx(&TransportTxRequest {
+                workspace_id: "ws".to_string(),
+                owner_id: "op".to_string(),
+                connection_id: "sdr-mismatch".to_string(),
+                destination_endpoint: sdr_uri,
+                peer_static_pubkey_hex: peer_hex.to_string(),
+                expected_connection_revision: 1,
+                data_class: "HANDLE_DELTA".to_string(),
+                operation: "tx".to_string(),
+                airtime_ms: 16,
+                freq_khz: 921_400,
+                sf: 7,
+                bw_khz: 125,
+                tx_power_dbm: 0,
+                encrypted: true,
+                cost_minor_units: 0,
+                message_units: 1,
+                now_ms: now + 10,
+            }),
+            Err(ConnectionRepositoryError::PermissionDenied)
+        ));
+
+        // Blocker 2: EU_ETSI_868 Band Q policy (869.5 MHz, 27 dBm) must reject Band K/L/M freq overrides and Band K/L/M > 14 dBm!
+        let etsi_q_uri = format!("lora://eu-868-q/869500/{peer_hex}");
+        repo.upsert_connection("etsi-q", "lora-rnode", &etsi_q_uri, "aegis-aip2-bin", None, true, None, now)
+            .unwrap();
+        repo.upsert_transport_link_policy(TransportLinkPolicyInput {
+            connection_id: "etsi-q".to_string(),
+            transport_class: "lora".to_string(),
+            peer_static_pubkey_hex: peer_hex.to_string(),
+            pairing_mode: PairingMode::PinnedIk,
+            pairing_expires_at_ms: None,
+            regulatory_domain: "EU_ETSI_868".to_string(),
+            mtu_bytes: 115,
+            max_tx_power_dbm: 27,
+            duty_cycle_ppm: 100_000,
+            dwell_time_ms_cap: 0,
+            tariff_cap_minor_units: None,
+            allowed_wire_classes: vec!["HANDLE_DELTA".to_string()],
+            band_freq_khz: 869_500,
+            tier2_declaration_id: None,
+            allow_unencrypted_amateur: false,
+            coax_interlock_confirmed: false,
+            expected_connection_revision: 1,
+            updated_at_ms: now,
+        })
+        .unwrap();
+        repo.grant_egress("ws", "op", "g-etsi-q", "etsi-q", "HANDLE_DELTA", "tx", None, None, now + 1)
+            .unwrap();
+
+        // Legitimate Band Q 869.5 MHz @ 27 dBm succeeds
+        repo.admit_transport_tx(&TransportTxRequest {
+            workspace_id: "ws".to_string(),
+            owner_id: "op".to_string(),
+            connection_id: "etsi-q".to_string(),
+            destination_endpoint: etsi_q_uri.clone(),
+            peer_static_pubkey_hex: peer_hex.to_string(),
+            expected_connection_revision: 1,
+            data_class: "HANDLE_DELTA".to_string(),
+            operation: "tx".to_string(),
+            airtime_ms: 100,
+            freq_khz: 869_500,
+            sf: 7,
+            bw_khz: 125,
+            tx_power_dbm: 27,
+            encrypted: true,
+            cost_minor_units: 0,
+            message_units: 1,
+            now_ms: now + 20,
+        })
+        .unwrap();
+
+        // Cross-subband overrides (Band K 863.5 MHz / Band L 868.1 MHz @ 27 dBm) fail closed!
+        for illegal_freq in [863_500u32, 868_100u32] {
+            assert!(matches!(
+                repo.admit_transport_tx(&TransportTxRequest {
+                    workspace_id: "ws".to_string(),
+                    owner_id: "op".to_string(),
+                    connection_id: "etsi-q".to_string(),
+                    destination_endpoint: etsi_q_uri.clone(),
+                    peer_static_pubkey_hex: peer_hex.to_string(),
+                    expected_connection_revision: 1,
+                    data_class: "HANDLE_DELTA".to_string(),
+                    operation: "tx".to_string(),
+                    airtime_ms: 100,
+                    freq_khz: illegal_freq,
+                    sf: 7,
+                    bw_khz: 125,
+                    tx_power_dbm: 27,
+                    encrypted: true,
+                    cost_minor_units: 0,
+                    message_units: 1,
+                    now_ms: now + 30,
+                }),
+                Err(ConnectionRepositoryError::RegulatoryBlocked(_))
+            ));
+        }
+
+        // Even standalone resolve_regulatory_airtime_window enforces Band K/L/M <= 14 dBm independently
+        let mut synthetic_q = repo.get_transport_link_policy("etsi-q").unwrap().unwrap();
+        synthetic_q.band_freq_khz = 0;
+        assert!(matches!(
+            resolve_regulatory_airtime_window(&synthetic_q, 863_500, 7, 125, 15, 50),
+            Err(ConnectionRepositoryError::RegulatoryBlocked(_))
+        ));
+        assert!(matches!(
+            resolve_regulatory_airtime_window(&synthetic_q, 868_100, 7, 125, 27, 50),
+            Err(ConnectionRepositoryError::RegulatoryBlocked(_))
         ));
     }
 }

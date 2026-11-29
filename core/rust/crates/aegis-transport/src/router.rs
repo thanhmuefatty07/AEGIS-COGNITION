@@ -108,13 +108,13 @@ impl TransportRouter {
             .get(adapter_idx)
             .ok_or_else(|| TransportError::Unavailable("missing adapter index".to_string()))?;
         let mut sent = 0usize;
-        while let Some(bundle) = self.dtn_store.pop_next(now_ms)? {
+        while let Some((bundle, side_effect)) = self.dtn_store.pop_next_with_class(now_ms)? {
             let cbor = bundle.encode_cbor()?;
             if let Err(err) = adapter.send_frame(peer, &cbor, now_ms).await {
-                // Re-enqueue cleanly if TX budget or link failed during flush
+                // Re-enqueue preserving the bundle's original side_effect_class
                 let _ = self.dtn_store.enqueue(
                     &bundle,
-                    SideEffectClass::LocalReversible,
+                    side_effect,
                     ClusterPartitionState::WriterReachable,
                     now_ms,
                 );

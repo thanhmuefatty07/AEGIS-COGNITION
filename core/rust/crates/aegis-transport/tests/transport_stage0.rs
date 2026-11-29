@@ -700,3 +700,126 @@ async fn transport_router_direct_delivery_dtn_failover_and_flush() {
     assert_eq!(rx_ble.payload, b"fast-direct-handle");
     assert!(sms_rx.recv_frame(50).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn governor_enforces_subband_tx_power_caps_and_router_preserves_dtn_side_effect_class() {
+    let gov = PersistedTransportGovernor::open_in_memory().unwrap();
+    let now = 1_700_200_000_000u64;
+
+    // 1. EU_ETSI_868 Band Q policy (869.5 MHz, 27 dBm) must reject Band K/L/M power > 14 dBm!
+    let etsi_q_pol = GovernorPolicy {
+        connection_id: "gov-etsi-q".to_string(),
+        transport_class: "lora".to_string(),
+        regulatory_profile: aegis_transport::RegulatoryProfile::EuEtsi868,
+        max_tx_power_dbm: 27,
+        duty_cycle_ppm: 100_000,
+        dwell_time_ms_cap: 0,
+        tariff_cap_minor_units: None,
+        tier2_declaration_id: None,
+        coax_interlock_confirmed: false,
+    };
+    gov.admit_and_charge(&etsi_q_pol, 869_500, 7, 125, 27, true, 50, 0, now)
+        .unwrap();
+    assert!(matches!(
+        gov.admit_and_charge(&etsi_q_pol, 863_500, 7, 125, 27, true, 50, 0, now + 1),
+        Err(TransportError::RegulatoryBlocked(_))
+    ));
+    assert!(matches!(
+        gov.admit_and_charge(&etsi_q_pol, 868_100, 7, 125, 15, true, 50, 0, now + 2),
+        Err(TransportError::RegulatoryBlocked(_))
+    ));
+    assert!(matches!(
+        gov.admit_and_charge(&etsi_q_pol, 869_500, 7, 125, 28, true, 50, 0, now + 3),
+        Err(TransportError::RegulatoryBlocked(_))
+    ));
+
+    // 2. VN_MIC_AS923_2 Tier 2 <= 25 dBm & US_FCC_915 <= 30 dBm per-TX power enforcement
+    let vn_tier2_pol = GovernorPolicy {
+        connection_id: "gov-vn-t2".to_string(),
+        transport_class: "lora".to_string(),
+        regulatory_profile: aegis_transport::RegulatoryProfile::VnMicAs923_2,
+        max_tx_power_dbm: 25,
+        duty_cycle_ppm: 10_000,
+        dwell_time_ms_cap: 0,
+        tariff_cap_minor_units: None,
+        tier2_declaration_id: Some("vn-mic-t2-001".to_string()),
+        coax_interlock_confirmed: false,
+    };
+    gov.admit_and_charge(&vn_tier2_pol, 921_400, 9, 125, 25, true, 100, 0, now + 4)
+        .unwrap();
+    assert!(matches!(
+        gov.admit_and_charge(&vn_tier2_pol, 921_400, 9, 125, 26, true, 100, 0, now + 5),
+        Err(TransportError::RegulatoryBlocked(_))
+    ));
+
+    let fcc_pol = GovernorPolicy {
+        connection_id: "gov-fcc".to_string(),
+        transport_class: "lora".to_string(),
+        regulatory_profile: aegis_transport::RegulatoryProfile::UsFcc915,
+        max_tx_power_dbm: 30,
+        duty_cycle_ppm: 1_000_000,
+        dwell_time_ms_cap: 400,
+        tariff_cap_minor_units: None,
+        tier2_declaration_id: None,
+        coax_interlock_confirmed: false,
+    };
+    assert!(matches!(
+        gov.admit_and_charge(&fcc_pol, 903_900, 7, 125, 31, true, 100, 0, now + 6),
+        Err(TransportError::RegulatoryBlocked(_))
+    ));
+
+    // 3. Metered sms/sbd policy without tariff_cap_minor_units fails closed
+    let uncapped_sms = GovernorPolicy {
+        connection_id: "gov-sms-uncapped".to_string(),
+        transport_class: "sms".to_string(),
+        regulatory_profile: aegis_transport::RegulatoryProfile::CellularCertified,
+        max_tx_power_dbm: 23,
+        duty_cycle_ppm: 1_000_000,
+        dwell_time_ms_cap: 0,
+        tariff_cap_minor_units: None,
+        tier2_declaration_id: None,
+        coax_interlock_confirmed: false,
+    };
+    assert!(matches!(
+        gov.admit_and_charge(&uncapped_sms, 0, 7, 125, 23, true, 0, 10, now + 7),
+        Err(TransportError::RegulatoryBlocked(_))
+    ));
+
+    // 4. TransportRouter::flush_dtn_queue failure preserves persisted SideEffectClass
+    let store = Arc::new(DtnBundleStore::open_in_memory().unwrap());
+    let mut router = TransportRouter::new(IpnEid { node: 10, service: 1 }, Arc::clone(&store));
+    let (l_a, l_b) = virtual_ble_pair();
+    let failing_l2cap = Arc::new(BleAdapter::new_virtual(
+        "win-l2cap",
+        BlePlatformProfile::windows_bt42(),
+        true,
+        l_a,
+        l_b,
+    ));
+    router.register_adapter(failing_l2cap);
+
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let peer = pinned_peer("ble://ae150001-6a5e-4f3b-9e2c-0001ae150001", key);
+    let queued = router
+        .dispatch(
+            &peer,
+            IpnEid { node: 99, service: 2 },
+            b"preserve-side-effect",
+            SideEffectClass::ExternalWrite,
+            ClusterPartitionState::WriterReachable,
+            60_000,
+            now + 10,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(queued, RouteOutcome::QueuedDtnBundle { .. }));
+    assert!(matches!(
+        router.flush_dtn_queue(&peer, 0, now + 20).await,
+        Err(TransportError::UnsupportedOnPlatform(_))
+    ));
+    let (_bundle, preserved_class) = store
+        .pop_next_with_class(now + 30)
+        .unwrap()
+        .expect("re-enqueued DTN bundle present");
+    assert_eq!(preserved_class, SideEffectClass::ExternalWrite);
+}

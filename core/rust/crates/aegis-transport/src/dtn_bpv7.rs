@@ -49,6 +49,20 @@ impl SideEffectClass {
             Self::FinancialLegal => "FINANCIAL_LEGAL",
         }
     }
+
+    pub fn parse_str(value: &str) -> Result<Self, TransportError> {
+        match value {
+            "NONE" => Ok(Self::None),
+            "LOCAL_REVERSIBLE" => Ok(Self::LocalReversible),
+            "EXTERNAL_READ" => Ok(Self::ExternalRead),
+            "EXTERNAL_WRITE" => Ok(Self::ExternalWrite),
+            "DESTRUCTIVE" => Ok(Self::Destructive),
+            "FINANCIAL_LEGAL" => Ok(Self::FinancialLegal),
+            _ => Err(TransportError::InvalidFrame(format!(
+                "unknown DTN side_effect_class: {value}"
+            ))),
+        }
+    }
 }
 
 /// Compact RFC 9171 `ipn:<node>.<service>` Endpoint ID.
@@ -369,8 +383,11 @@ impl DtnBundleStore {
         Ok(true)
     }
 
-    /// Pops the oldest non-expired bundle (and purges expired entries).
-    pub fn pop_next(&self, now_ms: u64) -> Result<Option<Bpv7Bundle>, TransportError> {
+    /// Pops the oldest non-expired bundle along with its persisted `SideEffectClass`.
+    pub fn pop_next_with_class(
+        &self,
+        now_ms: u64,
+    ) -> Result<Option<(Bpv7Bundle, SideEffectClass)>, TransportError> {
         let mut guard = self.conn.lock().map_err(|_| {
             TransportError::Unavailable("DTN mutex poisoned".to_string())
         })?;
@@ -379,24 +396,30 @@ impl DtnBundleStore {
             "DELETE FROM dtn_bpv7_bundles WHERE expires_at_ms <= ?1",
             params![i64::try_from(now_ms).unwrap_or(i64::MAX)],
         )?;
-        let row: Option<(String, Vec<u8>)> = tx
+        let row: Option<(String, String, Vec<u8>)> = tx
             .query_row(
-                "SELECT bundle_id, cbor_bytes FROM dtn_bpv7_bundles
+                "SELECT bundle_id, side_effect_class, cbor_bytes FROM dtn_bpv7_bundles
                  ORDER BY enqueued_at_ms ASC, bundle_id ASC LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((bundle_id, cbor)) = row else {
+        let Some((bundle_id, side_effect_raw, cbor)) = row else {
             tx.commit()?;
             return Ok(None);
         };
+        let side_effect = SideEffectClass::parse_str(&side_effect_raw)?;
         tx.execute(
             "DELETE FROM dtn_bpv7_bundles WHERE bundle_id = ?1",
             params![bundle_id],
         )?;
         tx.commit()?;
-        Ok(Some(Bpv7Bundle::decode_cbor(&cbor)?))
+        Ok(Some((Bpv7Bundle::decode_cbor(&cbor)?, side_effect)))
+    }
+
+    /// Pops the oldest non-expired bundle (and purges expired entries).
+    pub fn pop_next(&self, now_ms: u64) -> Result<Option<Bpv7Bundle>, TransportError> {
+        Ok(self.pop_next_with_class(now_ms)?.map(|(bundle, _)| bundle))
     }
 
     pub fn pending_count(&self, now_ms: u64) -> Result<usize, TransportError> {
