@@ -16,6 +16,7 @@
 )]
 
 pub mod agent_coordination;
+pub mod artifact_promotion;
 pub mod bridge_mmap;
 pub mod browser_witness;
 pub mod circuit_breaker;

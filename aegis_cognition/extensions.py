@@ -1514,6 +1514,79 @@ class SkillCatalog:
             raise ExtensionError("skill changed after discovery")
         return _skill_text_page("SKILL.md", raw, start_line=start_line, max_lines=max_lines)
 
+    def list_skill_subsections(self, name: str) -> tuple[dict[str, object], ...]:
+        """List markdown heading subsections and bounded 1-based line ranges in SKILL.md."""
+        normalized = _bounded_name(name, "skill name")
+        descriptor = self._descriptors.get(normalized)
+        if descriptor is None:
+            raise ExtensionNotFound(f"skill is not registered: {normalized}")
+        path = _resolve_skill_file(descriptor)
+        raw = _read_bounded_metadata(path, MAX_SKILL_RESOURCE_BYTES)
+        if raw is None:
+            raise ExtensionError("skill body could not be read within its byte budget")
+        if _sha256_bytes(raw) != descriptor.content_hash:
+            raise ExtensionError("skill changed after discovery")
+        text = raw.decode("utf-8")
+        if _SKILL_BINARY_CONTROL_RE.search(text) is not None:
+            raise ExtensionError("skill resource contains binary control characters")
+        lines = list(_iter_skill_text_lines(text))
+        headings: list[tuple[int, int, str]] = []
+        for idx, line in enumerate(lines, start=1):
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                hashes = len(stripped) - len(stripped.lstrip("#"))
+                title = stripped[hashes:].strip()
+                if 1 <= hashes <= 6 and title:
+                    headings.append((idx, hashes, title))
+        sections: list[dict[str, object]] = []
+        for pos, (start_line, level, title) in enumerate(headings):
+            end_line = len(lines)
+            for next_start, next_level, _ in headings[pos + 1 :]:
+                if next_level <= level:
+                    end_line = next_start - 1
+                    break
+            sections.append(
+                {
+                    "title": title,
+                    "level": level,
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "line_count": max(0, end_line - start_line + 1),
+                }
+            )
+        return tuple(sections)
+
+    def read_skill_subsection(
+        self,
+        name: str,
+        heading: str,
+        *,
+        max_lines: int = MAX_SKILL_RESOURCE_LINES,
+    ) -> dict[str, object]:
+        """Page only the matching markdown subsection of a cold SKILL.md without full-file load."""
+        if type(heading) is not str or not heading.strip():
+            raise ExtensionError("subsection heading must be a non-empty string")
+        sections = self.list_skill_subsections(name)
+        target_fold = heading.strip().casefold()
+        match = next(
+            (sec for sec in sections if str(sec["title"]).casefold() == target_fold),
+            None,
+        )
+        if match is None:
+            match = next(
+                (sec for sec in sections if target_fold in str(sec["title"]).casefold()),
+                None,
+            )
+        if match is None:
+            raise ExtensionNotFound(f"skill subsection not found: {heading}")
+        start_line = int(cast(int, match["start_line"]))
+        section_lines = int(cast(int, match["line_count"]))
+        bounded_lines = max(1, min(max_lines, section_lines))
+        page = self.read_skill(name, start_line=start_line, max_lines=bounded_lines)
+        page["subsection_title"] = match["title"]
+        page["subsection_end_line"] = match["end_line"]
+        return page
+
     def read_resource(
         self,
         name: str,

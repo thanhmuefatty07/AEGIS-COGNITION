@@ -120,7 +120,7 @@ def test_closure_provenance_records_only_the_interpreter_name() -> None:
     ("changed", "expected", "edge_type"),
     [
         ("aegis_cognition/__init__.py", "aegis_cognition/aese.py", "IMPORT"),
-        ("aegis_cognition/aese.py", "core/rust/src/ffi/eac.rs", "FFI"),
+        ("aegis_cognition/runtime.py", "core/rust/src/ffi/runtime.rs", "FFI"),
         ("core/rust/src/replay.rs", "core/rust/src/schema.rs", "SERIALIZATION"),
         ("core/rust/Cargo.toml", "core/rust/src/lib.rs", "CARGO_FEATURE"),
         ("pyproject.toml", "tests/test_aese_primitives.py", "CONFIG"),

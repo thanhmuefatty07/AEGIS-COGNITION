@@ -9,11 +9,15 @@ widens to every retained inventory item.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
+import os
 import platform
+import re
 import subprocess
 import sys
+import tomllib
 from collections import deque
 from pathlib import Path
 from typing import Final, cast
@@ -87,7 +91,7 @@ def _git_ref(ref: str) -> str:
             capture_output=True,
             text=True,
         ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+    except OSError, subprocess.CalledProcessError:
         return "NOT_AVAILABLE"
 
 
@@ -114,7 +118,7 @@ def _mapping_edges(mapping: dict[str, object]) -> list[dict[str, str]]:
     if type(records) is not list:
         raise ValueError("S2 mapping records must be a list")
     edges: list[dict[str, str]] = []
-    for raw_record in records:
+    for raw_record in cast(list[object], records):
         if type(raw_record) is not dict:
             raise ValueError("S2 mapping records must be objects")
         record = cast(dict[str, object], raw_record)
@@ -123,8 +127,8 @@ def _mapping_edges(mapping: dict[str, object]) -> list[dict[str, str]]:
         surface_id = str(record.get("surface_id", "UNKNOWN_SURFACE"))
         if type(sources) is not list or type(tests) is not list or not sources or not tests:
             raise ValueError(f"mapping record {surface_id} lacks concrete source/test subjects")
-        source_paths = sorted({_subject_path(str(item)) for item in sources})
-        test_paths = sorted({_subject_path(str(item)) for item in tests})
+        source_paths = sorted({_subject_path(str(item)) for item in cast(list[object], sources)})
+        test_paths = sorted({_subject_path(str(item)) for item in cast(list[object], tests)})
         for source_path in source_paths:
             for test_path in test_paths:
                 edges.append(_edge(source_path, test_path, "TEST", f"S2:{surface_id}"))
@@ -133,91 +137,513 @@ def _mapping_edges(mapping: dict[str, object]) -> list[dict[str, str]]:
     return edges
 
 
-def _declared_edges(mapping: dict[str, object]) -> list[dict[str, str]]:
-    """Return only edges backed by concrete repository paths or S2 subjects."""
+_IGNORED_SCAN_DIRS: Final[frozenset[str]] = frozenset(
+    {".git", ".venv", "venv", "node_modules", "target", "__pycache__", ".local", "dist", "build"}
+)
+_TEST_FILE_SUFFIXES: Final[tuple[str, ...]] = (
+    "_test.py",
+    "_test.go",
+    "_test.rs",
+    "_test.dart",
+    "_spec.rb",
+    "Test.java",
+    "Tests.java",
+    "Test.kt",
+    "Tests.cs",
+    "Test.cs",
+    "Test.php",
+    "Tests.swift",
+    ".test.ts",
+    ".test.tsx",
+    ".test.js",
+    ".spec.ts",
+    ".spec.js",
+)
+
+
+def _iter_repo_files_with_stats(root: Path) -> tuple[set[str], tuple[tuple[str, int, int], ...]]:
+    paths: set[str] = set()
+    stats: list[tuple[str, int, int]] = []
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                sorted_entries = sorted(entries, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in sorted_entries:
+            name = entry.name
+            if entry.is_symlink():
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if name not in _IGNORED_SCAN_DIRS:
+                    stack.append(Path(entry.path))
+            elif entry.is_file(follow_symlinks=False):
+                rel = _normalize(Path(entry.path).relative_to(root).as_posix())
+                paths.add(rel)
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    stats.append((rel, int(st.st_size), int(st.st_mtime_ns)))
+                except OSError:
+                    stats.append((rel, -1, -1))
+    stats.sort()
+    return paths, tuple(stats)
+
+
+def _iter_repo_files(root: Path) -> set[str]:
+    paths, _ = _iter_repo_files_with_stats(root)
+    return paths
+
+
+def _read_bounded_text(path: Path, *, max_bytes: int = 512 * 1024) -> str:
+    try:
+        if path.stat().st_size > max_bytes:
+            return ""
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _resolve_python_module_path(module_name: str, src_rel: str, level: int, repo_files: set[str]) -> str | None:
+    if level > 0:
+        parts = list(Path(src_rel).parts[:-1])
+        up = level - 1
+        if up > len(parts):
+            return None
+        base_parts = parts[: len(parts) - up] if up else parts
+        rel_parts = [p for p in module_name.split(".") if p] if module_name else []
+        full_parts = base_parts + rel_parts
+    else:
+        full_parts = [p for p in module_name.split(".") if p]
+    if not full_parts:
+        return None
+    joined = "/".join(full_parts)
+    for candidate in (f"{joined}.py", f"{joined}/__init__.py"):
+        if candidate in repo_files:
+            return candidate
+    return None
+
+
+def _build_json_lookup(repo_files: set[str]) -> dict[str, list[str]]:
+    by_basename: dict[str, list[str]] = {}
+    for item in sorted(repo_files):
+        if item.endswith(".json"):
+            by_basename.setdefault(Path(item).name, []).append(item)
+    return by_basename
+
+
+def _resolve_json_reference(
+    literal: str,
+    repo_files: set[str],
+    json_by_basename: dict[str, list[str]] | None = None,
+) -> str | None:
+    norm = _normalize(literal)
+    if norm in repo_files:
+        return norm
+    basename = Path(norm).name
+    candidates = (
+        json_by_basename.get(basename, [])
+        if json_by_basename is not None
+        else [item for item in repo_files if item.endswith(".json") and Path(item).name == basename]
+    )
+    matches = [item for item in candidates if item.endswith(f"/{norm}") or Path(item).name == basename]
+    if len(matches) == 1:
+        return matches[0]
+    preferred = [item for item in matches if "registry" in item or "schema" in item]
+    if len(preferred) == 1:
+        return preferred[0]
+    return None
+
+
+def _extract_dynamic_import_target(node: ast.Call, rel: str, repo_files: set[str]) -> str | None:
+    is_import_module = (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module") or (
+        isinstance(node.func, ast.Name) and node.func.id == "import_module"
+    )
+    if not is_import_module or not node.args:
+        return None
+    arg = node.args[0]
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        mod_spec = arg.value
+        if mod_spec.startswith("."):
+            dots = len(mod_spec) - len(mod_spec.lstrip("."))
+            return _resolve_python_module_path(mod_spec.lstrip("."), rel, dots, repo_files)
+        return _resolve_python_module_path(mod_spec, rel, 0, repo_files)
+    if isinstance(arg, ast.JoinedStr):
+        suffix_parts: list[str] = []
+        has_pkg_expr = False
+        for part in arg.values:
+            if (
+                isinstance(part, ast.FormattedValue)
+                and isinstance(part.value, ast.Name)
+                and part.value.id == "__name__"
+            ):
+                has_pkg_expr = True
+            elif isinstance(part, ast.Constant) and isinstance(part.value, str):
+                suffix_parts.append(part.value)
+            else:
+                return None
+        suffix = "".join(suffix_parts).lstrip(".")
+        if has_pkg_expr and suffix:
+            level = 1 if rel.endswith("/__init__.py") else 0
+            return _resolve_python_module_path(suffix, rel, level, repo_files)
+    return None
+
+
+def _discover_python_edges(
+    root: Path,
+    repo_files: set[str],
+    texts: dict[str, str],
+) -> list[dict[str, str]]:
+    edges: list[dict[str, str]] = []
+    script_by_stem = {
+        Path(path).stem: path for path in sorted(repo_files) if path.startswith("scripts/") and path.endswith(".py")
+    }
+    json_by_basename = _build_json_lookup(repo_files)
+    direct_imports_by_file: dict[str, set[str]] = {}
+    facade_delegates: list[tuple[str, str]] = []
+
+    for rel in sorted(repo_files):
+        if not rel.endswith(".py"):
+            continue
+        source = texts.get(rel)
+        if source is None:
+            source = _read_bounded_text(root / rel)
+            texts[rel] = source
+        if not source:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        is_validator_file = (
+            "validate_" in source or "_load_json" in source or "build_graph" in source or "build_inventory" in source
+        )
+        is_generator_file = "write_text(" in source or "json.dump" in source or "DEFAULT_OUTPUT" in source
+        is_lazy_facade = rel.endswith("/__init__.py") and ("__all__" in source or "globals()[" in source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                base_mod = node.module or ""
+                candidates: list[tuple[str | None, str]] = [
+                    (_resolve_python_module_path(base_mod, rel, node.level, repo_files), base_mod or ".")
+                ]
+                for alias in node.names:
+                    combined = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                    candidates.append((_resolve_python_module_path(combined, rel, node.level, repo_files), combined))
+                for target, label in candidates:
+                    if target and target != rel:
+                        stmt = f"from {label} import" if node.level == 0 else f"from .{label} import"
+                        edges.append(_edge(rel, target, "IMPORT", stmt))
+                        direct_imports_by_file.setdefault(rel, set()).add(target)
+                        if rel.startswith("scripts/") and target.startswith("scripts/"):
+                            edges.append(_edge(rel, target, "CALL", f"{Path(target).stem}()"))
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    target = _resolve_python_module_path(alias.name, rel, 0, repo_files)
+                    if target is None and rel.startswith("scripts/"):
+                        target = _resolve_python_module_path(f"scripts.{alias.name}", rel, 0, repo_files)
+                    if target and target != rel:
+                        edges.append(_edge(rel, target, "IMPORT", f"import {alias.name}"))
+                        direct_imports_by_file.setdefault(rel, set()).add(target)
+                        if rel.startswith("scripts/") and target.startswith("scripts/"):
+                            edges.append(_edge(rel, target, "CALL", f"{Path(target).stem}()"))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".json"):
+                target = _resolve_json_reference(node.value, repo_files, json_by_basename)
+                if target:
+                    if is_generator_file and ("DEFAULT_OUTPUT" in source or "write_text" in source):
+                        edges.append(_edge(rel, target, "GENERATOR", Path(target).name))
+                    if is_validator_file:
+                        edges.append(_edge(rel, target, "VALIDATOR", Path(target).name))
+            elif isinstance(node, ast.Call):
+                dyn_target = _extract_dynamic_import_target(node, rel, repo_files)
+                if dyn_target and dyn_target != rel:
+                    edges.append(_edge(rel, dyn_target, "IMPORT", "importlib.import_module"))
+                    direct_imports_by_file.setdefault(rel, set()).add(dyn_target)
+                    if is_lazy_facade:
+                        facade_delegates.append((rel, dyn_target))
+                if script_by_stem and isinstance(node.func, ast.Attribute):
+                    cur: ast.expr = node.func.value
+                    while isinstance(cur, ast.Attribute):
+                        target_script = script_by_stem.get(cur.attr)
+                        if target_script and target_script != rel:
+                            edges.append(_edge(rel, target_script, "CALL", f"{cur.attr}.{node.func.attr}()"[:48]))
+                        cur = cur.value
+                    if isinstance(cur, ast.Name):
+                        target_script = script_by_stem.get(cur.id)
+                        if target_script and target_script != rel:
+                            edges.append(_edge(rel, target_script, "CALL", f"{cur.id}.{node.func.attr}()"[:48]))
+    for facade_rel, delegate_rel in facade_delegates:
+        edges.extend(
+            _edge(facade_rel, reexported, "IMPORT", f"re-export:{Path(delegate_rel).stem}")
+            for reexported in sorted(direct_imports_by_file.get(delegate_rel, set()))
+            if reexported != facade_rel
+        )
+    return edges
+
+
+def _discover_rust_and_ffi_edges(
+    root: Path,
+    repo_files: set[str],
+    texts: dict[str, str],
+) -> list[dict[str, str]]:
+    edges: list[dict[str, str]] = []
+    cargo_manifests = sorted(p for p in repo_files if Path(p).name == "Cargo.toml")
+    crate_dirs: dict[str, str] = {}
+    for manifest in cargo_manifests:
+        raw = texts.setdefault(manifest, _read_bounded_text(root / manifest))
+        if not raw:
+            continue
+        parsed: dict[str, object]
+        try:
+            parsed = cast(dict[str, object], tomllib.loads(raw))
+        except tomllib.TOMLDecodeError:
+            parsed = {}
+        parent_dir = str(Path(manifest).parent).replace("\\", "/")
+        crate_dir = "" if parent_dir == "." else parent_dir
+        pkg_obj = parsed.get("package")
+        if isinstance(pkg_obj, dict):
+            pkg_map = cast(dict[str, object], pkg_obj)
+            pkg_name = pkg_map.get("name")
+            if isinstance(pkg_name, str):
+                crate_dirs[pkg_name.replace("-", "_")] = crate_dir
+        ws_obj = parsed.get("workspace")
+        if isinstance(ws_obj, dict):
+            members_obj = cast(dict[str, object], ws_obj).get("members")
+            if isinstance(members_obj, list):
+                for member in cast(list[object], members_obj):
+                    if isinstance(member, str):
+                        member_toml = _normalize(
+                            f"{crate_dir}/{member}/Cargo.toml" if crate_dir else f"{member}/Cargo.toml"
+                        )
+                        if member_toml in repo_files:
+                            edges.append(_edge(manifest, member_toml, "PACKAGE", member))
+        if "features" in parsed:
+            lib_rs = f"{crate_dir}/src/lib.rs" if crate_dir else "src/lib.rs"
+            if lib_rs in repo_files:
+                edges.append(_edge(manifest, lib_rs, "CARGO_FEATURE", "[features]"))
+
+    mod_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.MULTILINE)
+    pub_use_re = re.compile(r"pub\s+use\s+([A-Za-z_][A-Za-z0-9_]*)::[A-Za-z0-9_]+\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+    ffi_symbol_re = re.compile(r"\b(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+    ffi_sources: dict[str, set[str]] = {}
+    serde_files_by_crate: dict[str, list[str]] = {}
+    schema_files_by_crate: dict[str, list[str]] = {}
+
+    for rel in sorted(repo_files):
+        if not rel.endswith((".rs", ".c", ".h", ".go")):
+            continue
+        text = texts.setdefault(rel, _read_bounded_text(root / rel))
+        if not text:
+            continue
+        if rel.endswith(".rs"):
+            parent = str(Path(rel).parent).replace("\\", "/")
+            stem = Path(rel).stem
+            for mod_name in mod_re.findall(text):
+                for cand in (
+                    f"{parent}/{stem}/{mod_name}.rs",
+                    f"{parent}/{stem}/{mod_name}/mod.rs",
+                    f"{parent}/{mod_name}.rs",
+                    f"{parent}/{mod_name}/mod.rs",
+                ):
+                    norm = _normalize(cand)
+                    if norm in repo_files:
+                        edges.append(_edge(rel, norm, "IMPORT", f"mod {mod_name}"))
+                        break
+
+            crate_prefix = rel.split("/src/", 1)[0] if "/src/" in rel else ""
+            if "serde::Serialize" in text or "serde::{" in text:
+                serde_files_by_crate.setdefault(crate_prefix, []).append(rel)
+            if Path(rel).stem == "schema" or "SchemaRegistry" in text or "BinarySchemaId" in text:
+                schema_files_by_crate.setdefault(crate_prefix, []).append(rel)
+
+            if "fn main(" in text:
+                lib_rs = f"{crate_prefix}/src/lib.rs" if crate_prefix else "src/lib.rs"
+                lib_text = texts.setdefault(lib_rs, _read_bounded_text(root / lib_rs)) if lib_rs in repo_files else ""
+                aliases = {alias: target_mod for target_mod, alias in pub_use_re.findall(lib_text)}
+                for fn_name, target_mod in aliases.items():
+                    if fn_name in text:
+                        for cand in (f"{crate_prefix}/src/{target_mod}/mod.rs", f"{crate_prefix}/src/{target_mod}.rs"):
+                            norm = _normalize(cand)
+                            if norm in repo_files:
+                                edges.append(_edge(rel, norm, "ENTRY_POINT", "fn main"))
+                                break
+                if not aliases:
+                    for mod_name in mod_re.findall(text):
+                        for cand in (f"{crate_prefix}/src/{mod_name}/mod.rs", f"{crate_prefix}/src/{mod_name}.rs"):
+                            norm = _normalize(cand)
+                            if norm in repo_files:
+                                edges.append(_edge(rel, norm, "ENTRY_POINT", "fn main"))
+
+        is_ffi = (
+            "/ffi" in rel
+            or "#[pyfunction]" in text
+            or "#[no_mangle]" in text
+            or 'extern "C"' in text
+            or 'import "C"' in text
+        )
+        if is_ffi:
+            syms = {
+                sym
+                for sym in ffi_symbol_re.findall(text)
+                if sym.startswith(("aegis_", "ffi_")) or "#[pyfunction]" in text or 'extern "C"' in text
+            }
+            for const_match in re.findall(r"\b(ffi_[a-zA-Z0-9_]+|aegis_[a-zA-Z0-9_]+)\b", text):
+                syms.add(const_match)
+            if syms:
+                ffi_sources[rel] = {s for s in syms if len(s) >= 6 and s not in {"new", "default", "run"}}
+
+    for crate_prefix, serde_files in serde_files_by_crate.items():
+        schemas = schema_files_by_crate.get(crate_prefix, [])
+        for sfile in serde_files:
+            for schfile in schemas:
+                if sfile != schfile:
+                    edges.append(_edge(sfile, schfile, "SERIALIZATION", "serde::"))
+                    edges.append(_edge(schfile, sfile, "SCHEMA", "serde::Serialize"))
+
+    if ffi_sources:
+        for caller in sorted(repo_files):
+            if not caller.endswith((".py", ".ts", ".js", ".go")) or caller.startswith("tests/"):
+                continue
+            caller_text = texts.setdefault(caller, _read_bounded_text(root / caller))
+            if not caller_text:
+                continue
+            for ffi_file, syms in ffi_sources.items():
+                for sym in sorted(syms):
+                    if sym in caller_text:
+                        edges.append(_edge(caller, ffi_file, "FFI", sym))
+                        break
+    return edges
+
+
+def _discover_manifest_and_workflow_edges(
+    root: Path,
+    repo_files: set[str],
+    texts: dict[str, str],
+) -> list[dict[str, str]]:
+    edges: list[dict[str, str]] = []
+    if "pyproject.toml" in repo_files:
+        raw = texts.setdefault("pyproject.toml", _read_bounded_text(root / "pyproject.toml"))
+        cfg: dict[str, object]
+        try:
+            cfg = cast(dict[str, object], tomllib.loads(raw)) if raw else {}
+        except tomllib.TOMLDecodeError:
+            cfg = {}
+        proj_obj = cfg.get("project")
+        proj_map = cast(dict[str, object], proj_obj) if isinstance(proj_obj, dict) else {}
+        pkg_raw = str(proj_map.get("name", ""))
+        pkg_dir = pkg_raw.replace("-", "_")
+        if pkg_dir:
+            edges.extend(
+                _edge("pyproject.toml", rel, "PACKAGE", pkg_raw)
+                for rel in sorted(repo_files)
+                if rel.startswith(f"{pkg_dir}/") and rel.endswith(".py") and rel.count("/") == 1
+            )
+        tool_obj = cfg.get("tool")
+        tool_map = cast(dict[str, object], tool_obj) if isinstance(tool_obj, dict) else {}
+        pytest_obj = tool_map.get("pytest")
+        pytest_map = cast(dict[str, object], pytest_obj) if isinstance(pytest_obj, dict) else {}
+        ini_obj = pytest_map.get("ini_options")
+        ini_map = cast(dict[str, object], ini_obj) if isinstance(ini_obj, dict) else {}
+        testpaths_obj = ini_map.get("testpaths")
+        if isinstance(testpaths_obj, list):
+            for tp in cast(list[object], testpaths_obj):
+                if isinstance(tp, str):
+                    tp_norm = _normalize(tp).rstrip("/")
+                    edges.extend(
+                        _edge("pyproject.toml", rel, "CONFIG", "[tool.pytest")
+                        for rel in sorted(repo_files)
+                        if rel.startswith(f"{tp_norm}/") and rel.endswith(".py")
+                    )
+
+    for manifest in sorted(repo_files):
+        name = Path(manifest).name
+        if name == "package.json":
+            raw = texts.setdefault(manifest, _read_bounded_text(root / manifest))
+            pkg_obj: object
+            try:
+                pkg_obj = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                pkg_obj = {}
+            if isinstance(pkg_obj, dict):
+                pkg_map = cast(dict[str, object], pkg_obj)
+                parent = str(Path(manifest).parent).replace("\\", "/")
+                prefix = "" if parent == "." else f"{parent}/"
+                main_entry = pkg_map.get("main")
+                if isinstance(main_entry, str):
+                    candidate = _normalize(f"{prefix}{main_entry}")
+                    if candidate in repo_files:
+                        edges.append(_edge(manifest, candidate, "PACKAGE", str(pkg_map.get("name", "node"))))
+                edges.extend(
+                    _edge(manifest, rel, "CONFIG", "scripts.test")
+                    for rel in sorted(repo_files)
+                    if rel.startswith(prefix) and rel.endswith((".test.ts", ".test.js", ".spec.ts", ".spec.js"))
+                )
+        elif name == "go.mod":
+            parent = str(Path(manifest).parent).replace("\\", "/")
+            prefix = "" if parent == "." else f"{parent}/"
+            edges.extend(
+                _edge(manifest, rel, "TEST", "go test")
+                for rel in sorted(repo_files)
+                if rel.startswith(prefix) and rel.endswith("_test.go")
+            )
+
+    for wf in sorted(repo_files):
+        if not wf.startswith(".github/workflows/") or not wf.endswith((".yml", ".yaml")):
+            continue
+        wf_text = texts.setdefault(wf, _read_bounded_text(root / wf))
+        if "pytest" in wf_text:
+            edges.extend(
+                _edge(wf, rel, "WORKFLOW", "pytest tests")
+                for rel in sorted(repo_files)
+                if rel.startswith("tests/") and rel.endswith(".py")
+            )
+        if "cargo test" in wf_text:
+            edges.extend(
+                _edge(wf, rel, "WORKFLOW", "cargo test")
+                for rel in sorted(repo_files)
+                if rel.endswith(".rs")
+                and ("/tests/" in rel or "#[cfg(test)]" in texts.setdefault(rel, _read_bounded_text(root / rel)))
+            )
+    return edges
+
+
+_DISCOVERY_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], list[dict[str, str]]] = {}
+
+
+def _discover_repository_edges(root: Path) -> list[dict[str, str]]:
+    repo_files, stats_key = _iter_repo_files_with_stats(root)
+    cache_key = (str(root), stats_key)
+    cached = _DISCOVERY_CACHE.get(cache_key)
+    if cached is not None:
+        return [dict(edge) for edge in cached]
+    texts: dict[str, str] = {}
+    edges: list[dict[str, str]] = []
+    edges.extend(_discover_python_edges(root, repo_files, texts))
+    edges.extend(_discover_rust_and_ffi_edges(root, repo_files, texts))
+    edges.extend(_discover_manifest_and_workflow_edges(root, repo_files, texts))
+    if len(_DISCOVERY_CACHE) >= 8:
+        _DISCOVERY_CACHE.clear()
+    _DISCOVERY_CACHE[cache_key] = [dict(edge) for edge in edges]
+    return edges
+
+
+def _declared_edges(mapping: dict[str, object], *, root: Path = ROOT) -> list[dict[str, str]]:
+    """Return edges backed by S2 mapping records plus discovered repository seams."""
 
     edges = _mapping_edges(mapping)
-    # These are intentionally small, path-level seams.  Their evidence anchors
-    # are kept human-auditable so a filename-only coincidence cannot create a
-    # closure edge.
-    edges.extend(
-        [
-            _edge("aegis_cognition/__init__.py", "aegis_cognition/aese.py", "IMPORT", "from .aese import"),
-            _edge("aegis_cognition/aese.py", "core/rust/src/ffi/eac.rs", "FFI", "ffi_latency_ns"),
-            _edge("aegis_cognition/aese.py", "core/rust/src/ffi/runtime.rs", "FFI", "aegis_resource_usage_sample"),
-            _edge("core/rust/src/ffi.rs", "core/rust/src/ffi/eac.rs", "IMPORT", "pub mod eac"),
-            _edge("core/rust/src/ffi.rs", "core/rust/src/ffi/runtime.rs", "IMPORT", "pub mod runtime"),
-            _edge("core/rust/src/replay.rs", "core/rust/src/schema.rs", "SERIALIZATION", "serde::"),
-            _edge("core/rust/src/schema.rs", "core/rust/src/replay.rs", "SCHEMA", "serde::Serialize"),
-            _edge("core/rust/Cargo.toml", "core/rust/src/lib.rs", "CARGO_FEATURE", "[features]"),
-            _edge("Cargo.toml", "core/rust/Cargo.toml", "PACKAGE", "core/rust"),
-            _edge("pyproject.toml", "aegis_cognition/aese.py", "PACKAGE", "aegis-cognition"),
-            _edge("pyproject.toml", "tests/test_aese_primitives.py", "CONFIG", "[tool.pytest"),
-            _edge("core/rust/src/main.rs", "core/rust/src/cli/mod.rs", "ENTRY_POINT", "fn main"),
-            _edge(
-                "scripts/aese_inventory.py",
-                "quality/registry/current_inventory.json",
-                "GENERATOR",
-                "current_inventory.json",
-            ),
-            _edge(
-                "scripts/aese_claim_graph.py",
-                "quality/registry/current_claim_graph.json",
-                "GENERATOR",
-                "current_claim_graph.json",
-            ),
-            _edge(
-                "scripts/aese_s2_mapping.py",
-                "quality/registry/current_s2_mapping.json",
-                "GENERATOR",
-                "current_s2_mapping.json",
-            ),
-            _edge(
-                "scripts/aese_inventory.py",
-                "quality/registry/current_inventory.json",
-                "VALIDATOR",
-                "validate_inventory",
-            ),
-            _edge(
-                "scripts/aese_claim_graph.py",
-                "quality/registry/current_claim_graph.json",
-                "VALIDATOR",
-                "validate_graph",
-            ),
-            _edge(
-                "scripts/aese_preflight.py", "quality/registry/current_inventory.json", "VALIDATOR", "build_inventory"
-            ),
-            _edge("scripts/aese_preflight.py", "quality/registry/current_claim_graph.json", "VALIDATOR", "build_graph"),
-            _edge(
-                "scripts/evidence_consistency_gate.py",
-                "quality/registry/current_inventory.json",
-                "VALIDATOR",
-                "registry",
-            ),
-            _edge(
-                "scripts/aese_statistical_calibration.py",
-                "tests/test_aese_statistical_calibration.py",
-                "TEST",
-                "run_calibration",
-            ),
-            _edge(".github/workflows/ci.yml", "tests/test_aese_primitives.py", "WORKFLOW", "pytest tests"),
-            _edge(".github/workflows/ci.yml", "core/rust/src/gt96.rs", "WORKFLOW", "cargo test"),
-            _edge("scripts/aese_preflight.py", "scripts/aese_claim_graph.py", "CALL", "build_graph()"),
-            _edge("scripts/aese_preflight.py", "scripts/aese_inventory.py", "CALL", "build_inventory()"),
-        ]
-    )
+    edges.extend(_discover_repository_edges(root))
     deduplicated = {(edge["from"], edge["to"], edge["type"], edge["evidence"]): edge for edge in edges}
     return [deduplicated[key] for key in sorted(deduplicated)]
 
 
 def _path_set(
-    inventory: dict[str, object], graph: dict[str, object], edges: list[dict[str, str]]
+    inventory: dict[str, object], graph: dict[str, object], edges: list[dict[str, str]], *, root: Path = ROOT
 ) -> tuple[set[str], set[str]]:
     known: set[str] = set()
     retained: set[str] = set()
-    items = inventory.get("items", [])
-    if type(items) is list:
-        for raw_item in items:
+    items_obj = inventory.get("items", [])
+    if type(items_obj) is list:
+        for raw_item in cast(list[object], items_obj):
             if type(raw_item) is dict:
                 item = cast(dict[str, object], raw_item)
                 path = _normalize(str(item.get("path", "")))
@@ -225,9 +651,9 @@ def _path_set(
                     known.add(path)
                     retained.add(path)
     for section in ("code", "surfaces"):
-        values = graph.get(section, [])
-        if type(values) is list:
-            for raw_value in values:
+        values_obj = graph.get(section, [])
+        if type(values_obj) is list:
+            for raw_value in cast(list[object], values_obj):
                 if type(raw_value) is dict:
                     path = _normalize(str(cast(dict[str, object], raw_value).get("path", "")))
                     if path:
@@ -235,7 +661,7 @@ def _path_set(
     for edge in edges:
         for key in ("from", "to"):
             path = _normalize(edge[key])
-            if (ROOT / path).exists():
+            if (root / path).exists():
                 known.add(path)
     return known, retained
 
@@ -253,21 +679,23 @@ def _surface_dependency_snapshot(
 
     path_to_ids: dict[str, list[str]] = {}
     inventory_ids: set[str] = set()
-    for raw_item in inventory.get("items", []):
-        if type(raw_item) is not dict:
-            continue
-        item = cast(dict[str, object], raw_item)
-        surface_id = str(item.get("stable_id", ""))
-        path = _normalize(str(item.get("path", "")))
-        if not surface_id or not path:
-            continue
-        inventory_ids.add(surface_id)
-        path_to_ids.setdefault(path, []).append(surface_id)
+    inv_items = inventory.get("items", [])
+    if isinstance(inv_items, list):
+        for raw_item in cast(list[object], inv_items):
+            if type(raw_item) is not dict:
+                continue
+            item = cast(dict[str, object], raw_item)
+            surface_id = str(item.get("stable_id", ""))
+            path = _normalize(str(item.get("path", "")))
+            if not surface_id or not path:
+                continue
+            inventory_ids.add(surface_id)
+            path_to_ids.setdefault(path, []).append(surface_id)
 
     mapped_ids: set[str] = set()
-    records = mapping.get("records", [])
-    if type(records) is list:
-        for raw_record in records:
+    records_obj = mapping.get("records", [])
+    if type(records_obj) is list:
+        for raw_record in cast(list[object], records_obj):
             if type(raw_record) is not dict:
                 continue
             record = cast(dict[str, object], raw_record)
@@ -275,7 +703,12 @@ def _surface_dependency_snapshot(
             if surface_id in inventory_ids and record.get("verification_status") == "VERIFIED":
                 mapped_ids.add(surface_id)
 
-    declared_unknown = {str(value) for value in mapping.get("unknown_surface_ids", []) if isinstance(value, str)}
+    unknown_list = mapping.get("unknown_surface_ids", [])
+    declared_unknown: set[str] = (
+        {value for value in cast(list[object], unknown_list) if isinstance(value, str)}
+        if isinstance(unknown_list, list)
+        else set()
+    )
     unknown_ids = (inventory_ids - mapped_ids) | (declared_unknown & inventory_ids)
     unknown_paths = sorted(path for path, ids in path_to_ids.items() if set(ids) & unknown_ids)
     for ids in path_to_ids.values():
@@ -304,15 +737,15 @@ def _path_dependency_states(
     return states
 
 
-def _dynamic_edge_paths(paths: list[str]) -> list[str]:
+def _dynamic_edge_paths(paths: list[str], *, root: Path = ROOT) -> list[str]:
     dynamic: list[str] = []
     for path in paths:
-        absolute = ROOT / path
+        absolute = root / path
         if not absolute.is_file():
             continue
         try:
             text = absolute.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
+        except OSError, UnicodeError:
             dynamic.append(path)
             continue
         if any(marker in text for marker in _DYNAMIC_MARKERS):
@@ -362,7 +795,7 @@ def _critical_audit(mapping: dict[str, object], adjacency: dict[str, list[dict[s
             "unknown_surfaces_fail_closed_by_widen": True,
             "false_negatives": [],
         }
-    for raw_record in records:
+    for raw_record in cast(list[object], records):
         if type(raw_record) is not dict:
             continue
         record = cast(dict[str, object], raw_record)
@@ -375,8 +808,14 @@ def _critical_audit(mapping: dict[str, object], adjacency: dict[str, list[dict[s
         checked.append(surface_id)
         sources = record.get("source_subjects", [])
         tests = record.get("test_subjects", [])
-        source_paths = sorted({_subject_path(str(item)) for item in sources}) if isinstance(sources, list) else []
-        test_paths = sorted({_subject_path(str(item)) for item in tests}) if isinstance(tests, list) else []
+        source_paths = (
+            sorted({_subject_path(str(item)) for item in cast(list[object], sources)})
+            if isinstance(sources, list)
+            else []
+        )
+        test_paths = (
+            sorted({_subject_path(str(item)) for item in cast(list[object], tests)}) if isinstance(tests, list) else []
+        )
         reachable: set[str] = set()
         for source_path in source_paths:
             reached, _ = _reach([source_path], adjacency)
@@ -399,21 +838,73 @@ def _critical_audit(mapping: dict[str, object], adjacency: dict[str, list[dict[s
     }
 
 
+def _is_test_or_bench_path(root: Path, rel_path: str) -> bool:
+    norm = _normalize(rel_path)
+    name = Path(norm).name
+    parts = set(Path(norm).parts)
+    if parts & {"tests", "test", "__tests__", "spec", "benches", "Tests"}:
+        return True
+    if name.startswith("test_") and name.endswith(".py"):
+        return True
+    if name.endswith(_TEST_FILE_SUFFIXES):
+        return True
+    if norm.endswith(".rs"):
+        snippet = _read_bounded_text(root / norm)
+        return "#[cfg(test)]" in snippet
+    return False
+
+
+def _synthesize_external_inventory_and_graph(
+    root: Path,
+    repo_files: set[str],
+) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+    items = [{"stable_id": f"EXT-{idx:04d}", "path": rel, "kind": "FILE"} for idx, rel in enumerate(sorted(repo_files))]
+    inventory: dict[str, object] = {
+        "source_head": "EXTERNAL_WORKSPACE",
+        "source_tree_sha256": _stable_hash(sorted(repo_files)),
+        "items": items,
+    }
+    graph: dict[str, object] = {
+        "source_tree_sha256": inventory["source_tree_sha256"],
+        "code": sorted(repo_files),
+        "surfaces": [],
+    }
+    mapping: dict[str, object] = {
+        "records": [],
+        "unknown_surface_ids": [],
+        "artifact_hash": _stable_hash({"external_root": str(root.name)}),
+    }
+    return inventory, graph, mapping
+
+
 def build_closure(
     changed_paths: list[str] | tuple[str, ...] = (),
-    mapping_path: Path = DEFAULT_MAPPING,
+    mapping_path: Path | None = DEFAULT_MAPPING,
     inventory: dict[str, object] | None = None,
+    *,
+    root: Path = ROOT,
 ) -> dict[str, object]:
-    inventory = _inventory.build_inventory() if inventory is None else inventory
-    graph = _claim_graph.build_graph(inventory=inventory)
-    mapping = _load_json(mapping_path)
-    edges = _declared_edges(mapping)
-    known_paths, retained_paths = _path_set(inventory, graph, edges)
+    resolved_root = root.expanduser().resolve()
+    if resolved_root == ROOT and inventory is None and mapping_path is not None:
+        inventory = _inventory.build_inventory()
+        graph = _claim_graph.build_graph(inventory=inventory)
+        mapping = _load_json(mapping_path)
+    elif resolved_root == ROOT and inventory is not None and mapping_path is not None:
+        graph = _claim_graph.build_graph(inventory=inventory)
+        mapping = _load_json(mapping_path)
+    else:
+        repo_files = _iter_repo_files(resolved_root)
+        syn_inv, syn_graph, syn_map = _synthesize_external_inventory_and_graph(resolved_root, repo_files)
+        inventory = syn_inv if inventory is None else inventory
+        graph = syn_graph
+        mapping = _load_json(mapping_path) if (mapping_path is not None and mapping_path.is_file()) else syn_map
+    edges = _declared_edges(mapping, root=resolved_root)
+    known_paths, retained_paths = _path_set(inventory, graph, edges, root=resolved_root)
     path_to_ids, _mapped_surface_ids, unknown_surface_ids, unknown_surface_paths = _surface_dependency_snapshot(
         inventory, mapping
     )
     paths = sorted({_normalize(path) for path in changed_paths if path.strip()})
-    dynamic_paths = _dynamic_edge_paths(paths)
+    dynamic_paths = _dynamic_edge_paths(paths, root=resolved_root)
     path_dependency_states = _path_dependency_states(paths, path_to_ids, unknown_surface_ids, set(dynamic_paths))
     unknown_repository_paths = sorted(path for path in paths if path not in path_to_ids)
     unknown_paths = unknown_repository_paths
@@ -438,11 +929,7 @@ def build_closure(
         closure_paths = sorted(set(reached_paths) & known_paths)
         closure_status = "EXACT_CONTRACT_CLOSURE_SHADOW"
     critical_audit = _critical_audit(mapping, adjacency)
-    test_paths = sorted(
-        path
-        for path in closure_paths
-        if path.startswith("tests/") or "/tests/" in path or "/benches/" in path or path.startswith("core/rust/src/")
-    )
+    test_paths = sorted(path for path in closure_paths if _is_test_or_bench_path(resolved_root, path))
     payload: dict[str, object] = {
         "schema": SCHEMA,
         "phase": PHASE,
@@ -472,7 +959,7 @@ def build_closure(
         "shadow_selection": {
             "would_run_item_ids": sorted(
                 str(cast(dict[str, object], item)["stable_id"])
-                for item in inventory["items"]
+                for item in cast(list[object], inventory.get("items", []))
                 if isinstance(item, dict) and _normalize(str(cast(dict[str, object], item)["path"])) in closure_paths
             ),
             "would_reuse_item_ids": [],
@@ -540,7 +1027,10 @@ def validate_closure(actual: dict[str, object], expected: dict[str, object]) -> 
     critical_audit = actual.get("critical_audit")
     if not isinstance(critical_audit, dict):
         errors.append("structural critical reachability audit is missing")
-    elif critical_audit.get("structural_critical_reachability_status") != "COMPLETE_ZERO_MAPPED_SCOPE":
+    elif (
+        cast(dict[str, object], critical_audit).get("structural_critical_reachability_status")
+        != "COMPLETE_ZERO_MAPPED_SCOPE"
+    ):
         errors.append("structural critical reachability audit is not complete for mapped scope")
     if actual.get("plan_widened") and actual.get("closure_status") != "WIDENED_ALL_RETAINED":
         errors.append("widened plan is not explicitly widened")

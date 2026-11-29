@@ -12,11 +12,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from .audit_gate import AdversarialAuditReceipt
+from .boundary_gate import BoundaryGateReceipt
 from .contracts import (
     ArtifactReference,
     ContractMetadata,
     DevelopmentVerificationSession,
     ExecutionReceipt,
+    OracleGateBundle,
     ProjectProfile,
     TestChangeProposal,
     VerificationAssessment,
@@ -25,7 +28,10 @@ from .contracts import (
     VerificationRequirement,
     canonical_hash,
 )
+from .coverage_ledger import CoverageClosureReceipt
 from .discovery import inspect_project as discover_project
+from .fuzz_smt_gate import FuzzSmtGateReceipt
+from .mutation_gate import MutationGateReceipt
 from .session import (
     SessionState,
     VerificationSessionError,
@@ -68,6 +74,7 @@ class _SessionRecord:
     runs: dict[str, dict[str, object]]
     receipts: dict[str, ExecutionReceipt]
     artifacts: dict[str, ArtifactReference]
+    oracle_bundle: OracleGateBundle | None = None
 
 
 def _rebind[T: ContractMetadata](contract: T, **changes: object) -> T:
@@ -505,18 +512,81 @@ def _candidate_test_hints_for_paths(changed_paths: tuple[str, ...], root_path: s
 
 
 class VerificationFacade:
-    """In-memory AESE control plane for the first integrated vertical slice.
-
-    The store is intentionally process-local in this phase.  It is a control
-    plane seam, not a replacement for the existing durable Lab ledger.  A
-    future durable implementation must preserve the same contracts and
-    replay rules rather than add a second execution authority.
-    """
+    """In-memory AESE control plane supporting shadow mode and Gate 1-5 oracle promotion."""
 
     execution_authority = "EXISTING_LAB_EXECUTION_CELL_REGISTRY_AND_TOOL_CALL_PATH"
 
-    def __init__(self) -> None:
+    def __init__(self, *, enforcement_mode: str = "SHADOW") -> None:
+        if enforcement_mode not in {"SHADOW", "ORACLE_GATED"}:
+            raise VerificationSessionError(f"unsupported enforcement_mode: {enforcement_mode}")
+        self.enforcement_mode = enforcement_mode
         self._sessions: dict[str, _SessionRecord] = {}
+
+    def _has_valid_oracle_bundle(self, record: _SessionRecord) -> bool:
+        if self.enforcement_mode != "ORACLE_GATED" or record.oracle_bundle is None:
+            return False
+        bundle = record.oracle_bundle
+        try:
+            bundle.validate()
+        except Exception:
+            return False
+        return (
+            bundle.session_id == record.session.session_id
+            and bundle.source_revision == record.session.current_revision
+            and bundle.plan_hash == record.plan.plan_hash
+            and bundle.policy_hash == record.profile.policy_hash
+        )
+
+    def authorize_oracle_gates(
+        self,
+        session_id: str,
+        *,
+        gate1: MutationGateReceipt,
+        gate2: FuzzSmtGateReceipt,
+        gate3: BoundaryGateReceipt,
+        gate4: CoverageClosureReceipt,
+        gate5: AdversarialAuditReceipt,
+    ) -> OracleGateBundle:
+        """Bind verified Gate 1-5 receipts to unlock non-shadow promotion on current revision."""
+        if self.enforcement_mode != "ORACLE_GATED":
+            raise VerificationSessionError("gate authorization requires enforcement_mode='ORACLE_GATED'")
+        record = self._record(session_id)
+        if any(receipt.verdict != "PASS" for receipt in (gate1, gate2, gate3, gate4, gate5)):
+            raise VerificationSessionError("all Gate 1-5 receipts must have verdict PASS")
+        receipts_digest = canonical_hash(
+            sorted(
+                [
+                    gate1.receipt_hash,
+                    gate2.receipt_hash,
+                    gate3.receipt_hash,
+                    gate4.ledger_hash,
+                ]
+            )
+        )
+        if gate5.receipts_digest != receipts_digest:
+            raise VerificationSessionError("Gate 5 audit receipts_digest does not match Gate 1-4 receipts")
+        bundle = OracleGateBundle(
+            session_id=session_id,
+            source_revision=record.session.current_revision,
+            plan_hash=record.plan.plan_hash,
+            policy_hash=record.profile.policy_hash,
+            gate1_receipt_hash=gate1.receipt_hash,
+            gate2_receipt_hash=gate2.receipt_hash,
+            gate3_receipt_hash=gate3.receipt_hash,
+            gate4_ledger_hash=gate4.ledger_hash,
+            gate5_receipt_hash=gate5.receipt_hash,
+            receipts_digest=receipts_digest,
+            all_gates_passed=True,
+            status="AUTHORIZED",
+        )
+        bundle.validate()
+        record.oracle_bundle = bundle
+        self._event(
+            record,
+            "ORACLE_GATES_AUTHORIZED",
+            {"oracle_bundle_hash": bundle.contract_hash, "receipts_digest": receipts_digest},
+        )
+        return bundle
 
     def inspect_project(self, root: str | Path, *, project_id: str | None = None) -> ProjectProfile:
         return discover_project(Path(root), project_id=project_id)
@@ -616,6 +686,7 @@ class VerificationFacade:
     def get_agent_packet(self, session_id: str) -> AgentImplementationPacket:
         record = self._record(session_id)
         incomplete = any(requirement.compilation_status != "READY" for requirement in record.requirements)
+        authorized = self._has_valid_oracle_bundle(record)
         self._update_session(record, state=SessionState.PACKET_READY.value, status=SessionState.PACKET_READY.value)
         packet = AgentImplementationPacket(
             session_id=session_id,
@@ -623,9 +694,15 @@ class VerificationFacade:
             requirements=tuple(requirement.as_dict() for requirement in record.requirements),
             plan=record.plan.as_dict(),
             known_risks=(
-                "selection_authority_disabled",
-                "test_skipping_authority_disabled",
-                "evidence_promotion_disabled",
+                *(
+                    ()
+                    if authorized
+                    else (
+                        "selection_authority_disabled",
+                        "test_skipping_authority_disabled",
+                        "evidence_promotion_disabled",
+                    )
+                ),
                 *(("requirements_incomplete",) if incomplete else ()),
             ),
             rules=(
@@ -637,6 +714,7 @@ class VerificationFacade:
             feedback_cursor=record.session.event_cursor,
             source_revision=record.session.current_revision,
             can_start=not incomplete,
+            authority_state="ORACLE_GATED_AUTHORIZED" if authorized else "SHADOW_ONLY",
         )
         self._event(record, "AGENT_PACKET_ISSUED", {"can_start": packet.can_start})
         return packet
@@ -656,6 +734,7 @@ class VerificationFacade:
         changed = bool(paths) or revision != record.session.current_revision
         stale = False
         if changed:
+            record.oracle_bundle = None
             stale = bool(record.receipts)
             for run in record.runs.values():
                 if run.get("status") in {"REQUESTED", "RECEIPT_RECORDED"}:
@@ -685,13 +764,14 @@ class VerificationFacade:
 
     def get_feedback(self, session_id: str) -> dict[str, object]:
         record = self._record(session_id)
+        authorized = self._has_valid_oracle_bundle(record)
         return {
             "session_id": session_id,
             "cursor": record.session.event_cursor,
             "status": record.session.state,
             "source_revision": record.session.current_revision,
             "feedback": tuple(record.feedback[-8:]),
-            "provisional": True,
+            "provisional": not authorized,
             "final_assurance": False,
             "authority": self.execution_authority,
         }
@@ -770,6 +850,16 @@ class VerificationFacade:
             raise VerificationSessionError("test proposal was not found")
         if proposal.status != "CANDIDATE" or not proposal.oracle_present or proposal.weakening_detected:
             raise VerificationSessionError("only an evaluated, non-weakening candidate can be retained")
+        if self._has_valid_oracle_bundle(record) and record.oracle_bundle is not None:
+            promoted_result: dict[str, object] = {
+                "status": "PROMOTED",
+                "proposal_id": proposal_id,
+                "reason": "verified under Gate 1-5 oracle receipts",
+                "evidence_promotion": "ENABLED_ORACLE_GATED",
+                "oracle_bundle_hash": record.oracle_bundle.contract_hash,
+            }
+            self._event(record, "TEST_CHANGE_PROMOTED", promoted_result)
+            return promoted_result
         result: dict[str, object] = {
             "status": "BLOCKED_SHADOW_ONLY",
             "proposal_id": proposal_id,
@@ -1070,16 +1160,30 @@ class VerificationFacade:
         current_artifact_ids = tuple(
             dict.fromkeys(artifact_id for receipt in current_receipts for artifact_id in receipt.artifact_ids)
         )
+        oracle_authorized = self._has_valid_oracle_bundle(record)
         requirement_status = {requirement.requirement_id: "INCOMPLETE" for requirement in record.requirements}
+        final_assurance = False
+        provisional = True
+        promotion_state = EVIDENCE_PROMOTION
         if current_receipts:
             statuses = {receipt.status for receipt in current_receipts}
-            if statuses == {"PASS"}:
-                failure_reasons = ("evidence_promotion_disabled_shadow_mode",)
-            elif statuses.intersection({"FAIL", "ERROR", "TIMEOUT", "CANCELLED", "MALFORMED", "ZERO_TESTS"}):
-                failure_reasons = ("verification_run_not_passing",)
+            if statuses == {"PASS"} and oracle_authorized:
+                requirement_status = {
+                    requirement.requirement_id: "VERIFIED_PASS" for requirement in record.requirements
+                }
+                failure_reasons = ()
+                error_codes = ()
+                final_assurance = True
+                provisional = False
+                promotion_state = "ENABLED_ORACLE_GATED"
             else:
-                failure_reasons = ("verification_run_incomplete",)
-            error_codes = ("receipt_obligation_binding_missing",)
+                if statuses == {"PASS"}:
+                    failure_reasons = ("evidence_promotion_disabled_shadow_mode",)
+                elif statuses.intersection({"FAIL", "ERROR", "TIMEOUT", "CANCELLED", "MALFORMED", "ZERO_TESTS"}):
+                    failure_reasons = ("verification_run_not_passing",)
+                else:
+                    failure_reasons = ("verification_run_incomplete",)
+                error_codes = ("receipt_obligation_binding_missing",)
             assessment_run_id = current_receipts[0].run_id
             execution_status = "LAB_BOUND"
         elif record.session.state == SessionState.CANCELLED.value:
@@ -1120,8 +1224,8 @@ class VerificationFacade:
             receipt_ids=current_receipt_ids,
             artifact_ids=current_artifact_ids,
             error_codes=error_codes,
-            final_assurance=False,
-            provisional=True,
+            final_assurance=final_assurance,
+            provisional=provisional,
             failure_reasons=failure_reasons,
         )
         assessment.validate()
@@ -1133,8 +1237,8 @@ class VerificationFacade:
             "receipts": tuple(receipt.as_dict() for receipt in history_receipts),
             "artifacts": tuple(artifact.as_dict() for artifact in record.artifacts.values()),
             "execution": execution_status,
-            "final_assurance": False,
-            "promotion": EVIDENCE_PROMOTION,
+            "final_assurance": final_assurance,
+            "promotion": promotion_state,
         }
 
     def _record(self, session_id: str) -> _SessionRecord:
