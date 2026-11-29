@@ -7885,7 +7885,7 @@ def test_provider_discovers_registered_tools_past_schema_budget(tmp_path: Path, 
         assert json.loads(service.dispatch(_request("workspace.open")))["status"] == "ok"
         tool_specs: list[ToolSpec] = []
         registrations: list[tuple[ToolSpec, object]] = []
-        for index in range(12):
+        for index in range(max(12, desktop_service_module.MAX_DESKTOP_PROVIDER_TOOLS)):
             spec = ToolSpec(
                 name=f"fixture.tool_{index:02d}",
                 description="Return a harmless fixture result.",
@@ -8175,6 +8175,7 @@ def test_provider_can_delegate_bounded_workers_once_with_host_selected_model(tmp
         client_factory=make_client,
         subagent_application_factory=DelegationApplication,
     )
+    service.configure_session_budgets(max_delegations_per_turn=1)
     try:
         assert json.loads(service.dispatch(_request("workspace.open")))["status"] == "ok"
         write_calls: list[dict[str, object]] = []

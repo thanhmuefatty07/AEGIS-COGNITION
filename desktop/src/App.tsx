@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ThinkingOrb } from "thinking-orbs";
 import { invoke } from "@tauri-apps/api/core";
@@ -93,9 +93,7 @@ import {
 } from "./protocol";
 import { deriveTaskState, interruptedDesktopRunStatus, isProjectSwitchBlocked, isTaskRunActive, popQueuedPromptForEdit, reorderTaskQueue, shouldDrainTaskQueue, taskStateLabel } from "./task_state.js";
 import { resolveWorkbenchShortcut, workbenchCommands, workbenchInspectorCommands } from "./command_registry.js";
-import VirtualizedTimeline from "./VirtualizedTimeline";
 import type { WorkspaceGraph } from "./workspace_graph";
-import { AegisBrandMark, CapabilityIcon } from "./capability-icons";
 import AmbiguousToolCallReconciliation from "./AmbiguousToolCallReconciliation";
 import ProviderContextDisclosure, { providerDestinationHost } from "./ProviderContextDisclosure";
 import { clipboardImageFiles } from "./clipboard_images.js";
@@ -107,6 +105,38 @@ import {
   getSelectedMcpAutoRunHashes,
   missingRequiredEnvironment,
 } from "./mcp_registry_selection.js";
+import { AegisBrandLogo, Icon, type IconName } from "./components/DesktopIcon";
+import { SwarmBoardView } from "./components/SwarmBoardView";
+import { CommandPaletteModal } from "./components/CommandPaletteModal";
+import { SearchOverlayModal, type SearchSettingTuple } from "./components/SearchOverlayModal";
+import { SidebarView } from "./components/SidebarView";
+import { WorkPanelView } from "./components/WorkPanelView";
+import { ExtensionsView } from "./components/ExtensionsView";
+import {
+  appShellStore,
+  bindDesktopPushEvents,
+  conversationStore,
+  settingsMcpStore,
+  swarmStore,
+  useConversationStore,
+  workspaceStore,
+} from "./stores";
+
+const SEARCH_SETTINGS_ITEMS: SearchSettingTuple[] = [
+  ["General", "Appearance, font size, and workbench", "sliders"],
+  ["AI", "Agent defaults and permissions", "cpu"],
+  ["Shortcuts", "Keyboard shortcuts", "keyboard"],
+  ["Instructions", "Global agent instructions", "files"],
+  ["Models", "Model configuration", "layers"],
+  ["Skills", "Local skills", "skill"],
+  ["MCP", "MCP servers", "server"],
+  ["Plugins", "Installed extensions", "blocks"],
+  ["Subagents", "Parallel workers", "bot"],
+  ["Import", "Config and session import", "download"],
+  ["Projects", "Archived projects", "folder"],
+  ["Remote Hosts", "SSH and remote workspaces", "globe"],
+  ["Info", "Version and runtime details", "info"],
+];
 
 // License: INTERNAL — Clean-room motion and English locale catalog for AEGIS Desktop.
 export const AEGIS_MOTION_TOKENS = {
@@ -160,7 +190,6 @@ type QueuedPrompt = {
 const SUPPORTED_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const isMacOS = typeof navigator !== "undefined" && /mac/i.test(`${navigator.platform} ${navigator.userAgent}`);
 const primaryShortcutPrefix = isMacOS ? "⌘" : "Ctrl+";
-const WorkspaceGraphView = lazy(() => import("./WorkspaceGraphView"));
 const SHORTCUT_DESCRIPTIONS: Record<string, string> = {
   "command-palette": "Search available workbench actions.",
   "quick-open": "Find a task, file, or settings page.",
@@ -347,76 +376,6 @@ function workspaceName(path: string | null | undefined) {
   const clean = path.replace(/[\\/]+$/, "");
   const parts = clean.split(/[\\/]/).filter(Boolean);
   return parts.at(-1) ?? clean;
-}
-
-type IconName =
-  | "plus"
-  | "chevron-left"
-  | "chevron-right"
-  | "chevron-down"
-  | "sidebar"
-  | "search"
-  | "sessions"
-  | "folder"
-  | "new-project"
-  | "branch"
-  | "extensions"
-  | "workflow"
-  | "settings"
-  | "panel"
-  | "more"
-  | "cpu"
-  | "spark"
-  | "layers"
-  | "blocks"
-  | "skill"
-  | "utilities"
-  | "terminal"
-  | "radio"
-  | "attach"
-  | "arrow-up"
-  | "check"
-  | "activity"
-  | "map"
-  | "mic"
-  | "files"
-  | "circle"
-  | "external"
-  | "sun"
-  | "bell"
-  | "plug"
-  | "new-chat"
-  | "shield"
-  | "sliders"
-  | "bot"
-  | "keyboard"
-  | "file"
-  | "server"
-  | "globe"
-  | "download"
-  | "info"
-  | "refresh"
-  | "sort"
-  | "clock"
-  | "minimize"
-  | "maximize"
-  | "restore"
-  | "close";
-
-function Icon({
-  name,
-  size = 16,
-  state,
-}: {
-  name: IconName;
-  size?: number;
-  state?: "idle" | "active" | "loading";
-}) {
-  return <CapabilityIcon name={name} size={size} state={state} />;
-}
-
-function AegisBrandLogo() {
-  return <AegisBrandMark size={20} />;
 }
 
 type SettingsSelectOption = {
@@ -872,6 +831,7 @@ export default function App() {
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([]);
   const [queuedPromptsPaused, setQueuedPromptsPaused] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const liveConversationStore = useConversationStore();
   const hasPendingToolApproval = conversationInspection?.approvals.some(
     (approval) => approval.status === "REQUESTED" || approval.status === "AMBIGUOUS",
   ) ?? false;
@@ -911,8 +871,164 @@ export default function App() {
   activeConversationIdRef.current = activeConversationId;
   const latestConversationRef = useRef(conversation);
   latestConversationRef.current = conversation;
+  const subagentRunIdRef = useRef(subagentRunId);
+  subagentRunIdRef.current = subagentRunId;
   const sidebarResizeRef = useRef<{ pointerId: number; startX: number; startWidth: number; currentWidth: number; handle: HTMLDivElement } | null>(null);
   const workPanelResizeRef = useRef<{ pointerId: number; startX: number; startWidth: number; currentWidth: number; handle: HTMLDivElement } | null>(null);
+
+  useEffect(() => {
+    conversationStore.setState((prev) => ({
+      ...prev,
+      conversations,
+      activeConversationId,
+      conversation,
+      conversationInspection,
+      conversationLoading,
+      conversationError,
+      desktopRunStatuses,
+    }));
+  }, [conversations, activeConversationId, conversation, conversationInspection, conversationLoading, conversationError, desktopRunStatuses]);
+
+  useEffect(() => {
+    swarmStore.setState((prev) => ({
+      ...prev,
+      subagentBusy,
+      subagentRunId,
+      subagentStatus,
+      subagentEvents,
+      subagentGraph,
+      subagentResult,
+    }));
+  }, [subagentBusy, subagentRunId, subagentStatus, subagentEvents, subagentGraph, subagentResult]);
+
+  useEffect(() => {
+    workspaceStore.setState((prev) => ({
+      ...prev,
+      workspace,
+      projects,
+      activeProjectId,
+      workspaceGraph,
+      sourceSnapshot,
+      selectedFile,
+      selectedFileContent,
+      workspaceChanges,
+      selectedChangePath,
+      selectedChangeDiff,
+      graphLoading,
+      graphError,
+    }));
+  }, [
+    workspace,
+    projects,
+    activeProjectId,
+    workspaceGraph,
+    sourceSnapshot,
+    selectedFile,
+    selectedFileContent,
+    workspaceChanges,
+    selectedChangePath,
+    selectedChangeDiff,
+    graphLoading,
+    graphError,
+  ]);
+
+  useEffect(() => {
+    settingsMcpStore.setState((prev) => ({
+      ...prev,
+      settingsSection,
+      availableModels,
+      modelCatalogState,
+      connectedProviders,
+      activeConnectionId,
+      providerChoices,
+      parallelWorkersEnabled,
+      permissionMode,
+      extensionCatalog,
+      mcpCatalog,
+      capabilityState,
+    }));
+  }, [
+    settingsSection,
+    availableModels,
+    modelCatalogState,
+    connectedProviders,
+    activeConnectionId,
+    providerChoices,
+    parallelWorkersEnabled,
+    permissionMode,
+    extensionCatalog,
+    mcpCatalog,
+    capabilityState,
+  ]);
+
+  useEffect(() => {
+    appShellStore.setState((prev) => ({
+      ...prev,
+      destination,
+      workTab,
+      workPanelOpen,
+      sidebarCollapsed,
+      viewportWidth,
+      searchOpen,
+      commandPaletteOpen,
+      error,
+    }));
+  }, [destination, workTab, workPanelOpen, sidebarCollapsed, viewportWidth, searchOpen, commandPaletteOpen, error]);
+
+  useEffect(() => {
+    const unbind = bindDesktopPushEvents({
+      onTerminalRun: (conversationId, runId, status) => {
+        if (!hasNativeWindow()) return;
+        setDesktopRunStatuses((previous) => {
+          const existing = previous[conversationId];
+          if (!existing || (runId && existing.run_id !== runId)) return previous;
+          return {
+            ...previous,
+            [conversationId]: {
+              ...existing,
+              status: status as DesktopRunStatus["status"],
+              thread_alive: false,
+            },
+          };
+        });
+        if (activeConversationIdRef.current === conversationId) {
+          void loadConversation(conversationId, true);
+        }
+        void loadConversations();
+      },
+      onSwarmDelta: () => {
+        if (!hasNativeWindow()) return;
+        const activeSubRun = subagentRunIdRef.current;
+        if (!activeSubRun) return;
+        void Promise.all([
+          desktopRequest("subagents.events", { run_id: activeSubRun, cursor: 0, max_messages: 64 }, parseSubagentEventPage),
+          desktopRequest("subagents.status", { run_id: activeSubRun }, parseSubagentStatusResult),
+          desktopRequest("subagents.graph", { run_id: activeSubRun }, parseSubagentGraph),
+        ]).then(([page, status, graph]) => {
+          setSubagentEvents(page.events.slice(-128));
+          setSubagentStatus(status);
+          setSubagentGraph(graph);
+          if (status.result !== null || status.status !== "RUNNING") {
+            setSubagentResult(status.result);
+            setSubagentBusy(false);
+            setSubagentRunId(null);
+          }
+        }).catch(() => undefined);
+      },
+      onEvent: (ev) => {
+        if (!hasNativeWindow()) return;
+        if (ev.event === "approval/requested" || ev.event === "approval/resolved") {
+          const convId = typeof ev.payload.conversation_id === "string"
+            ? ev.payload.conversation_id
+            : (ev.conversation_id ?? null);
+          if (convId && activeConversationIdRef.current === convId) {
+            void loadConversation(convId, true);
+          }
+        }
+      },
+    });
+    return unbind;
+  }, []);
 
   useEffect(() => {
     if (bootstrapStarted.current) return;
@@ -1064,7 +1180,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!activeDesktopRunIds) return;
+    if (!activeDesktopRunIds || hasNativeWindow()) return;
     let current = true;
     let timer = 0;
     const runs = Object.values(desktopRunStatuses).filter((run) => isTaskRunActive(run.status));
@@ -1332,7 +1448,7 @@ export default function App() {
 
   useEffect(() => {
     const runId = subagentRunId;
-    if (!runId) return;
+    if (!runId || hasNativeWindow()) return;
     let stopped = false;
     let cursor = 0;
     let timer: number | undefined;
@@ -2922,8 +3038,7 @@ export default function App() {
   }
 
   function renderCommandPalette() {
-    if (!workbenchV2Enabled || !commandPaletteOpen) return null;
-    const query = commandSearchQuery.trim().toLocaleLowerCase();
+    if (!workbenchV2Enabled) return null;
     const commands = [
       ...workbenchCommands.filter((command) => command.id !== "command-palette").map((command) => ({
         id: command.id,
@@ -2935,77 +3050,19 @@ export default function App() {
         label: command.label,
         keys: "",
       })),
-    ].filter((command) => !query || command.label.toLocaleLowerCase().includes(query));
-    const highlight = commands.length > 0 ? commandHighlight % commands.length : 0;
-    const activeOptionId = commands[highlight] ? `command-palette-option-${commands[highlight].id}` : undefined;
+    ];
     return (
-      <div className="command-palette-backdrop" onMouseDown={(event) => {
-        if (event.target === event.currentTarget) setCommandPaletteOpen(false);
-      }}>
-        <section
-          className="command-palette"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Command Palette"
-          onKeyDown={(event) => {
-            if (event.key === "Escape") {
-              event.preventDefault();
-              setCommandPaletteOpen(false);
-            } else if (event.key === "ArrowDown" && commands.length > 0) {
-              event.preventDefault();
-              setCommandHighlight((current) => (current + 1) % commands.length);
-            } else if (event.key === "ArrowUp" && commands.length > 0) {
-              event.preventDefault();
-              setCommandHighlight((current) => (current - 1 + commands.length) % commands.length);
-            } else if (event.key === "Enter" && commands.length > 0) {
-              event.preventDefault();
-              executeWorkbenchCommand(commands[highlight].id);
-            } else if (event.key === "Tab") {
-              const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("input:not([disabled]),button:not([disabled])"));
-              const first = controls[0];
-              const last = controls.at(-1);
-              if (event.shiftKey && document.activeElement === first) {
-                event.preventDefault();
-                last?.focus();
-              } else if (!event.shiftKey && document.activeElement === last) {
-                event.preventDefault();
-                first?.focus();
-              }
-            }
-          }}
-        >
-          <label className="command-palette-search">
-            <Icon name="search" size={14} />
-            <input
-              ref={commandPaletteInputRef}
-              role="combobox"
-              aria-expanded="true"
-              aria-controls="workbench-command-results"
-              aria-activedescendant={activeOptionId}
-              aria-label="Search commands"
-              placeholder="Type a command…"
-              value={commandSearchQuery}
-              onChange={(event) => { setCommandSearchQuery(event.target.value); setCommandHighlight(0); }}
-            />
-            <kbd>Esc</kbd>
-          </label>
-          <div id="workbench-command-results" className="command-palette-results" role="listbox" aria-label="Commands">
-            {commands.map((command, index) => <button
-              id={`command-palette-option-${command.id}`}
-              key={command.id}
-              type="button"
-              role="option"
-              aria-selected={index === highlight}
-              className={index === highlight ? "active" : ""}
-              onMouseEnter={() => setCommandHighlight(index)}
-              onClick={() => executeWorkbenchCommand(command.id)}
-            >
-              <span>{command.label}</span>{command.keys && <kbd>{command.keys}</kbd>}
-            </button>)}
-            {commands.length === 0 && <p className="command-palette-empty">No matching commands.</p>}
-          </div>
-        </section>
-      </div>
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        commands={commands}
+        query={commandSearchQuery}
+        highlightIndex={commandHighlight}
+        inputRef={commandPaletteInputRef}
+        onQueryChange={setCommandSearchQuery}
+        onHighlightChange={setCommandHighlight}
+        onExecute={executeWorkbenchCommand}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
     );
   }
 
@@ -3781,94 +3838,36 @@ export default function App() {
   }
 
   function renderSearchOverlay() {
-    if (!searchOpen) return null;
-    const query = searchQuery.trim().toLocaleLowerCase();
-    const matches = (value: string) => !query || value.toLocaleLowerCase().includes(query);
-    const messageResults = query
-      ? (conversation?.turns ?? []).filter((turn) => matches(turn.content)).slice(0, 6)
-      : [];
-    const sessionResults = conversations.filter((item) => !isUnstartedConversation(item) && matches(item.title)).slice(0, 6);
-    const fileResults = (sourceSnapshot?.files ?? []).filter((item) => matches(item.relative_path)).slice(0, 8);
-    const destinations: Array<[string, string, IconName]> = [
-      ["Settings", "settings", "settings"],
-      ["Utilities", "plugins", "utilities"],
-    ];
-    const settings: Array<[string, string, IconName]> = [
-      ["General", "Appearance, font size, and workbench", "sliders"],
-      ["AI", "Agent defaults and permissions", "cpu"],
-      ["Shortcuts", "Keyboard shortcuts", "keyboard"],
-      ["Instructions", "Global agent instructions", "files"],
-      ["Models", "Model configuration", "layers"],
-      ["Skills", "Local skills", "skill"],
-      ["MCP", "MCP servers", "server"],
-      ["Plugins", "Installed extensions", "blocks"],
-      ["Subagents", "Parallel workers", "bot"],
-      ["Import", "Config and session import", "download"],
-      ["Projects", "Archived projects", "folder"],
-      ["Remote Hosts", "SSH and remote workspaces", "globe"],
-      ["Info", "Version and runtime details", "info"],
-    ];
-    const pageResults = destinations.filter(([label]) => matches(label));
-    const settingResults = settings.filter(([label, description]) => matches(`${label} ${description}`));
-    const hasResults = messageResults.length > 0 || sessionResults.length > 0 || fileResults.length > 0 || pageResults.length > 0 || settingResults.length > 0;
-    const totalOptions = 1 + sessionResults.length + messageResults.length + fileResults.length + pageResults.length + settingResults.length;
-    const noMatchQuery = Boolean(query) && !hasResults && !"new chat".includes(query);
-    const activeIdx = noMatchQuery ? -1 : Math.min(searchHighlight, Math.max(0, totalOptions - 1));
-    let optionCounter = 0;
-    const nextOptionProps = () => {
-      const idx = optionCounter++;
-      return {
-        id: `search-result-option-${idx}`,
-        className: `search-item${idx === activeIdx ? " active is-active" : ""}`,
-        "aria-selected": idx === activeIdx,
-        onMouseEnter: () => setSearchHighlight(idx),
-      };
-    };
-    const newChatProps = nextOptionProps();
     return (
-      <div className="search-overlay" onClick={() => setSearchOpen(false)}>
-        <div className="search-dialog search-card" role="dialog" aria-modal="true" aria-label="Search" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            setSearchOpen(false);
-            return;
-          }
-          if (event.key === "Tab") {
-            const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("input:not([disabled]),button:not([disabled])"));
-            const first = controls[0];
-            const last = controls.at(-1);
-            if (event.shiftKey && document.activeElement === first) {
-              event.preventDefault();
-              last?.focus();
-            } else if (!event.shiftKey && document.activeElement === last) {
-              event.preventDefault();
-              first?.focus();
-            }
-            return;
-          }
-          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-          event.preventDefault();
-          if (totalOptions <= 0 || noMatchQuery) return;
-          setSearchHighlight((current) => {
-            const clamped = Math.min(Math.max(0, current), totalOptions - 1);
-            return event.key === "ArrowDown"
-              ? (clamped + 1) % totalOptions
-              : (clamped - 1 + totalOptions) % totalOptions;
+      <SearchOverlayModal
+        open={searchOpen}
+        query={searchQuery}
+        highlightIndex={searchHighlight}
+        workspace={workspace}
+        conversation={conversation}
+        conversations={conversations}
+        sourceSnapshot={sourceSnapshot}
+        conversationActionBusy={conversationActionBusy}
+        projectSwitcherBusy={projectSwitcherBusy}
+        settingsItems={SEARCH_SETTINGS_ITEMS}
+        inputRef={globalSearchRef}
+        isUnstartedConversation={isUnstartedConversation}
+        displaySessionTitle={displaySessionTitle}
+        formatTime={formatTime}
+        shortPath={shortPath}
+        onQueryChange={setSearchQuery}
+        onHighlightChange={setSearchHighlight}
+        onClose={() => setSearchOpen(false)}
+        onStartNewTask={startNewTask}
+        onChooseResult={chooseSearchResult}
+        onJumpToTurn={(turnId) => {
+          setSearchOpen(false);
+          openDestination("chat");
+          window.requestAnimationFrame(() => {
+            document.getElementById(`turn-${turnId}`)?.scrollIntoView?.({ block: "center" });
           });
-          globalSearchRef.current?.focus();
-        }}>
-          <div className="search-input-row"><Icon name="search" size={14} /><input ref={globalSearchRef} className="search-input" role="combobox" aria-expanded="true" aria-controls="aegis-search-results" aria-activedescendant={activeIdx >= 0 ? `search-result-option-${activeIdx}` : undefined} aria-label="Search" placeholder="Search sessions, files, pages, and settings…" value={searchQuery} maxLength={500} autoFocus spellCheck={false} onChange={(event) => { const next = event.target.value; setSearchQuery(next); setSearchHighlight(next.trim() ? 1 : 0); }} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); setSearchOpen(false); } else if (event.key === "Enter") { event.preventDefault(); document.querySelector<HTMLButtonElement>("#aegis-search-results .search-item.active")?.click(); } }} /></div>
-          <div id="aegis-search-results" className="search-results" role="listbox" aria-label="Search results">
-            <button {...newChatProps} type="button" role="option" disabled={!workspace || conversationActionBusy || projectSwitcherBusy} onClick={startNewTask}><Icon name="new-chat" size={14} /><span className="search-item-title">New chat</span></button>
-            {sessionResults.length > 0 && <><div className="search-group-label">Sessions</div>{sessionResults.map((item) => { const optionProps = nextOptionProps(); return <button {...optionProps} type="button" role="option" key={item.conversation_id} onClick={() => chooseSearchResult("conversation", item.conversation_id)}><Icon name="new-chat" size={14} /><span className="search-item-title">{displaySessionTitle(item.title)}</span><span className="search-item-meta">{formatTime(item.updated_at_ms)}</span></button>; })}</>}
-            {messageResults.length > 0 && <><div className="search-group-label">Messages</div>{messageResults.map((turn) => { const optionProps = nextOptionProps(); return <button {...optionProps} type="button" role="option" key={`msg-${turn.turn_id}`} onClick={() => { setSearchOpen(false); openDestination("chat"); window.requestAnimationFrame(() => { document.getElementById(`turn-${turn.turn_id}`)?.scrollIntoView?.({ block: "center" }); }); }}><Icon name="sessions" size={14} /><span className="search-item-title">{shortPath(turn.content.replace(/\s+/g, " ").trim(), 68)}</span><span className="search-item-meta">{turn.role === "user" ? "You" : "AEGIS"}</span></button>; })}</>}
-            {fileResults.length > 0 && <><div className="search-group-label">Files</div>{fileResults.map((item) => { const optionProps = nextOptionProps(); return <button {...optionProps} type="button" role="option" key={item.relative_path} onClick={() => chooseSearchResult("file", item.relative_path)}><Icon name="file" size={14} /><span className="search-item-title">{item.relative_path}</span><span className="search-item-meta">{item.language || "file"}</span></button>; })}</>}
-            {pageResults.length > 0 && <><div className="search-group-label">Pages</div>{pageResults.map(([label, value, icon]) => { const optionProps = nextOptionProps(); return <button {...optionProps} type="button" role="option" key={value} onClick={() => chooseSearchResult("destination", value)}><Icon name={icon} size={14} /><span className="search-item-title">{label}</span></button>; })}</>}
-            {settingResults.length > 0 && <><div className="search-group-label">Settings</div>{settingResults.map(([label, description, icon]) => { const optionProps = nextOptionProps(); return <button {...optionProps} type="button" role="option" key={label} onClick={() => chooseSearchResult("setting", label)}><Icon name={icon} size={14} /><span className="search-item-title">{label}</span><span className="search-item-meta">{description}</span></button>; })}</>}
-            {!hasResults && query && <div className="search-empty">No matching results</div>}
-          </div>
-        </div>
-      </div>
+        }}
+      />
     );
   }
 
@@ -3993,82 +3992,60 @@ export default function App() {
   }
 
   function renderSidebar() {
-    const renderSessionRow = (item: Conversation) => {
-      const run = desktopRunStatuses[item.conversation_id] ?? null;
-      const taskState = deriveTaskState(
-        item.conversation_id === activeConversationId ? conversation : null,
-        run,
-      );
-      const showTaskState = run !== null || item.conversation_id === activeConversationId && conversation !== null;
-      return <div className={`session-row-wrap thread-item ${item.conversation_id === activeConversationId ? "active" : ""}`} data-sidebar-session-row key={item.conversation_id}>
-        <button className="session-row thread-item-main" type="button" disabled={conversationActionBusy || projectSwitcherBusy} onClick={() => void selectConversation(item.conversation_id)}>
-          <span className="session-info"><strong className="thread-item-title">{displaySessionTitle(item.title)}</strong><small>{formatTime(item.updated_at_ms)}</small></span>
-          {showTaskState && <span className={`task-state-badge task-state-${taskState.toLocaleLowerCase()}`}>{taskStateLabel(taskState)}</span>}
-        </button>
-        <button className="session-row-action thread-item-more" type="button" disabled={conversationActionBusy || projectSwitcherBusy} onClick={() => setSessionMenuOpen((current) => current === item.conversation_id ? null : item.conversation_id)} aria-label={`More actions for ${displaySessionTitle(item.title)}`} title="More actions"><Icon name="more" size={16} /></button>
-        {sessionMenuOpen === item.conversation_id && <div className="session-row-menu" role="menu">
-          <button type="button" role="menuitem" onClick={() => void inspectConversation(item.conversation_id, "activity")}>Open activity</button>
-          <button type="button" role="menuitem" onClick={() => void inspectConversation(item.conversation_id, "context")}>Inspect context</button>
-        </div>}
-      </div>;
-    };
     return (
-        <aside data-workbench-pane="navigator" className={`sidebar sidebar-surface ${sidebarCollapsed ? "collapsed" : ""}`} aria-label="Task navigation" inert={workPanelModal}>
-        <div className="sidebar-header sidebar-brand" data-tauri-drag-region="true">
-          <button className="brand no-drag" type="button" onClick={() => openDestination("chat")} aria-label="Home" title="Home">
-            <AegisBrandLogo />
-            {!sidebarCollapsed && <span>AEGIS</span>}
-          </button>
-          <div className="sidebar-header-actions no-drag">
-            {!sidebarCollapsed && <button className="sidebar-toolbar-button sidebar-header-action" type="button" onClick={() => openQuickOpen()} aria-label="Search" title="Search"><Icon name="search" size={16} /></button>}
-            {sidebarCollapsed && <button className="new-task compact-new-task" type="button" onClick={startNewTask} disabled={!workspace || conversationActionBusy || projectSwitcherBusy} aria-label="New chat" title="New chat"><Icon name="plus" size={16} /></button>}
-            <button className="sidebar-toggle" type="button" onClick={() => setSidebarCollapsed((current) => !current)} aria-label="Toggle sidebar"><Icon name="sidebar" size={16} /></button>
-          </div>
-        </div>
-        <div className="sidebar-body sidebar-scroll no-drag">
-          {!sidebarCollapsed && <nav className="reference-primary-nav" aria-label="Primary navigation">
-            <button className="reference-nav-item new-chat-command" type="button" onClick={startNewTask} disabled={!workspace || conversationActionBusy || projectSwitcherBusy}><span className="reference-nav-icon"><Icon name="new-chat" size={14} /></span><span>New chat</span></button>
-            <button className={`reference-nav-item ${destination === "plugins" ? "active" : ""}`} type="button" onClick={() => openDestination("plugins")}><span className="reference-nav-icon"><Icon name="utilities" size={14} /></span><span>Utilities</span></button>
-          </nav>}
-          <div className="sidebar-group project-group">
-            {!sidebarCollapsed && <div className="sidebar-list-toolbar sidebar-label-with-action" data-sidebar-section="projects"><span className="sidebar-list-label sidebar-label">Project</span><span className="project-switcher-anchor"><button ref={projectSwitcherTriggerRef} className="sidebar-toolbar-button project-switcher-trigger" type="button" onClick={(event) => toggleProjectSwitcher(event.currentTarget)} aria-label={activeProjectId ? "Switch project" : "Choose project"} aria-haspopup="menu" aria-expanded={projectSwitcherOpen} title={activeProjectId ? "Switch project" : "Choose project"}><Icon name="new-project" size={16} /></button></span></div>}
-            {activeProjectId ? <div className="project-row-wrap sidebar-session-group-header">
-              <button className="project-row sidebar-session-group-title project-switcher-trigger" type="button" onClick={(event) => toggleProjectSwitcher(event.currentTarget)} title={activeProjectPath ?? "Switch project"} aria-haspopup="menu" aria-expanded={projectSwitcherOpen}>
-                <span className="project-chevron"><Icon name="chevron-down" size={12} /></span><span className="project-icon"><Icon name="folder" size={14} /></span>{!sidebarCollapsed && <span className="project-name">{activeProjectName ?? "Project"}</span>}
-              </button>
-              {!sidebarCollapsed && <span className="project-menu-anchor"><button className="project-row-action project-menu-button" type="button" onClick={() => setProjectMenuOpen((current) => !current)} aria-label="More project actions" aria-haspopup="menu" aria-expanded={projectMenuOpen} title="More project actions"><Icon name="more" size={16} /></button>{projectMenuOpen && <div className="project-row-menu" role="menu"><span className="sidebar-mini-menu-title">Project actions</span><button type="button" role="menuitem" onClick={() => { setProjectMenuOpen(false); openProjectSwitcher(projectSwitcherTriggerRef.current); }}>Switch project</button><button type="button" role="menuitem" onClick={() => { setProjectMenuOpen(false); setSettingsSection("Projects"); openDestination("settings"); }}>Project settings</button></div>}</span>}
-            </div> : !sidebarCollapsed && <button className="project-row project-row-empty" type="button" onClick={(event) => toggleProjectSwitcher(event.currentTarget)} aria-haspopup="menu" aria-expanded={projectSwitcherOpen}><Icon name="folder" size={14} /><span>Choose a project</span></button>}
-          </div>
-          <div className="sidebar-group project-group sidebar-session-group">
-            {!sidebarCollapsed && <div className="sidebar-list-toolbar"><span className="sidebar-list-label sidebar-label">{activeProjectId ? "Project tasks" : "Local tasks"}</span></div>}
-            {!sidebarCollapsed && <div className="sidebar-session-group-body"><div className="sidebar-session-group-list">{sidebarConversations.length === 0 ? <div className="project-subrow">No tasks yet</div> : sidebarConversations.map(renderSessionRow)}</div></div>}
-          </div>
-        </div>
-        <div className="sidebar-footer sidebar-bottom no-drag">
-          <div className="footer-actions">
-            <button className={`footer-action utility-row ${destination === "settings" ? "active" : ""}`} type="button" onClick={() => openDestination("settings")} title="Settings" aria-label="Settings"><span><Icon name="settings" size={14} /></span>{!sidebarCollapsed && <span className="utility-label">Settings</span>}</button>
-            {sidebarCollapsed && <button className={`footer-action utility-row ${destination === "plugins" ? "active" : ""}`} type="button" onClick={() => openDestination("plugins")} title="Utilities" aria-label="Utilities"><span><Icon name="utilities" size={14} /></span></button>}
-          </div>
-          {!sidebarCollapsed && <div className="footer-build sidebar-version" aria-hidden="true" />}
-        </div>
-        <div
-          className={`sidebar-resize-handle no-drag${sidebarResizing ? " is-resizing" : ""}`}
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize sidebar"
-          aria-valuemin={SIDEBAR_WIDTH_MIN}
-          aria-valuemax={sidebarWidthMax}
-          aria-valuenow={clampSidebarWidth(sidebarWidth, sidebarWidthMax)}
-          aria-valuetext={`${clampSidebarWidth(sidebarWidth, sidebarWidthMax)} pixels`}
-          tabIndex={0}
-          onPointerDown={startSidebarResize}
-          onPointerMove={moveSidebarResize}
-          onPointerUp={endSidebarResize}
-          onPointerCancel={(event) => { if (sidebarResizeRef.current?.pointerId === event.pointerId) finishSidebarResize(true); }}
-          onLostPointerCapture={() => { if (sidebarResizeRef.current) finishSidebarResize(true); }}
-          onKeyDown={resizeSidebarWithKeyboard}
-        />
-      </aside>
+      <SidebarView
+        sidebarCollapsed={sidebarCollapsed}
+        workPanelModal={workPanelModal}
+        destination={destination}
+        workspace={workspace}
+        conversationActionBusy={conversationActionBusy}
+        projectSwitcherBusy={projectSwitcherBusy}
+        activeProjectId={activeProjectId}
+        activeProjectName={activeProjectName}
+        activeProjectPath={activeProjectPath}
+        projectSwitcherOpen={projectSwitcherOpen}
+        projectMenuOpen={projectMenuOpen}
+        projectSwitcherTriggerRef={projectSwitcherTriggerRef}
+        sidebarConversations={sidebarConversations}
+        activeConversationId={activeConversationId}
+        conversation={conversation}
+        desktopRunStatuses={desktopRunStatuses}
+        sessionMenuOpen={sessionMenuOpen}
+        sidebarResizing={sidebarResizing}
+        sidebarWidthMin={SIDEBAR_WIDTH_MIN}
+        sidebarWidthMax={sidebarWidthMax}
+        clampedSidebarWidth={clampSidebarWidth(sidebarWidth, sidebarWidthMax)}
+        displaySessionTitle={displaySessionTitle}
+        formatTime={formatTime}
+        onOpenDestination={openDestination}
+        onOpenQuickOpen={() => openQuickOpen()}
+        onStartNewTask={startNewTask}
+        onToggleSidebar={() => setSidebarCollapsed((current) => !current)}
+        onToggleProjectSwitcher={toggleProjectSwitcher}
+        onToggleProjectMenu={() => setProjectMenuOpen((current) => !current)}
+        onSwitchProjectFromMenu={() => {
+          setProjectMenuOpen(false);
+          openProjectSwitcher(projectSwitcherTriggerRef.current);
+        }}
+        onOpenProjectSettings={() => {
+          setProjectMenuOpen(false);
+          setSettingsSection("Projects");
+          openDestination("settings");
+        }}
+        onSelectConversation={(id) => void selectConversation(id)}
+        onToggleSessionMenu={(id) => setSessionMenuOpen((current) => (current === id ? null : id))}
+        onInspectConversation={(id, tab) => void inspectConversation(id, tab)}
+        onPointerDownResize={startSidebarResize}
+        onPointerMoveResize={moveSidebarResize}
+        onPointerUpResize={endSidebarResize}
+        onPointerCancelResize={(pointerId) => {
+          if (sidebarResizeRef.current?.pointerId === pointerId) finishSidebarResize(true);
+        }}
+        onLostPointerCaptureResize={() => {
+          if (sidebarResizeRef.current) finishSidebarResize(true);
+        }}
+        onKeyDownResize={resizeSidebarWithKeyboard}
+      />
     );
   }
 
@@ -4091,29 +4068,14 @@ export default function App() {
     }
 
     function renderSubagentActivity() {
-      if (!subagentRunId && subagentEvents.length === 0) return null;
-      const status = subagentStatus?.status ?? "RUNNING";
       return (
-        <article className="subagent-live" aria-label="Live subagent activity">
-          <div className="subagent-result-header">
-            <div><span className="eyebrow">Live workflow</span><strong>{status}</strong></div>
-            <div className="subagent-live-actions"><span className="status-chip"><i /> {subagentEvents.length} events</span>{status === "RUNNING" && <button className="subagent-cancel" type="button" onClick={() => void cancelSubagents()}>Stop</button>}</div>
-          </div>
-          <div className="subagent-event-list">
-            {subagentEvents.slice(-8).map((event) => {
-              const payload = event.payload;
-              const summary = typeof payload.summary === "string" ? payload.summary : "worker admitted";
-              const detail = event.message_kind === "TASK_REQUEST"
-                ? `Worker ${event.task_id} started · ${String(payload.role ?? "task")}`
-                : `Worker ${event.task_id} · ${String(payload.status ?? "result")}`;
-              return <div className="subagent-event" key={event.cursor}><span className="activity-icon"><Icon name={event.message_kind === "TASK_RESULT" ? "check" : "activity"} size={12} /></span><div><strong>{detail}</strong><small>{summary.slice(0, 180)}</small></div></div>;
-            })}
-          </div>
-          {subagentGraph && subagentGraph.nodes.length > 0 && <div className="subagent-graph" aria-label="Subagent task graph">
-            <div className="eyebrow">Task graph</div>
-            {subagentGraph.nodes.map((node) => <div className="subagent-graph-row" key={node.task_id}><span className={`worker-dot ${node.status.toLowerCase()}`} /><strong>Worker {node.task_id}</strong><span>{node.role || "task"}</span><em>{node.status}</em></div>)}
-          </div>}
-        </article>
+        <SwarmBoardView
+          subagentRunId={subagentRunId}
+          subagentStatus={subagentStatus}
+          subagentEvents={subagentEvents}
+          subagentGraph={subagentGraph}
+          onCancel={() => void cancelSubagents()}
+        />
       );
     }
 
@@ -4406,6 +4368,15 @@ export default function App() {
                     <div className="message-content"><div className="message-meta"><strong>{turn.role === "user" ? "You" : "AEGIS"}</strong><span>r{turn.revision}</span></div>{renderTurnContent(turn)}</div>
                   </article>
                 ))}
+                {activeConversationId && liveConversationStore.streamingTextByConversation[activeConversationId] && (
+                  <article className="message-row assistant streaming" aria-live="polite">
+                    <div className="message-avatar">A</div>
+                    <div className="message-content">
+                      <div className="message-meta"><strong>AEGIS</strong><span>streaming</span></div>
+                      <div className="message-parts"><p>{liveConversationStore.streamingTextByConversation[activeConversationId]}</p></div>
+                    </div>
+                  </article>
+                )}
               </div>
             </div>
             {renderComposer(false)}
@@ -4416,146 +4387,69 @@ export default function App() {
   }
 
   function renderWorkPanel() {
-    const selected = sourceSnapshot?.files.find((file) => file.relative_path === selectedFile);
-    const selectedDiff = selectedChangeDiff;
-    const cacheUsageSummary = lastPromptCacheUsage
-      ? `${lastPromptCacheUsage.cache_status} (${lastPromptCacheUsage.cached_read_tokens.toLocaleString()} read, ${lastPromptCacheUsage.cache_write_tokens.toLocaleString()} written, ${lastPromptCacheUsage.provider_input_tokens.toLocaleString()} provider input)`
-      : null;
-    const workTabLabels: Record<WorkTab, string> = {
-      files: "Files",
-      changes: "Changes",
-      map: "Focus Graph",
-      activity: "Activity",
-      context: "Context",
-    };
-    const projectEmptyState = !activeProjectId ? <div className="panel-empty-state"><Icon name="folder" size={14} /><h3>Bring a project into scope</h3><p>Choose a project to explore its files and source map.</p><button className="settings-secondary" type="button" onClick={(event) => toggleProjectSwitcher(event.currentTarget)}><Icon name="folder" size={14} />Choose project</button></div>
-      : graphLoading ? <div className="panel-empty-state" role="status"><Icon name="refresh" size={14} state="loading" /><h3>Reading project files</h3><p>Opening local index…</p></div>
-      : graphError ? <div className="panel-empty-state" role="alert"><Icon name="info" size={14} /><h3>Unable to read this project</h3><p>{graphError}</p><button className="settings-secondary" type="button" onClick={() => void loadWorkspaceGraph(true)}><Icon name="refresh" size={14} />Try again</button></div> : null;
-    type FileTreeFolder = {
-      folders: Map<string, FileTreeFolder>;
-      files: SourceSnapshot["files"];
-    };
-    const fileTreeRoot: FileTreeFolder = { folders: new Map(), files: [] };
-    for (const file of filteredFiles) {
-      const parts = file.relative_path.split(/[\\/]/).filter(Boolean);
-      let folder = fileTreeRoot;
-      for (const part of parts.slice(0, -1)) {
-        let child = folder.folders.get(part);
-        if (!child) {
-          child = { folders: new Map(), files: [] };
-          folder.folders.set(part, child);
-        }
-        folder = child;
-      }
-      folder.files.push(file);
-    }
-    const renderFileTree = (folder: FileTreeFolder, depth = 0): ReactNode => (
-      <>
-        {[...folder.folders.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([name, child]) => (
-          <div key={`${depth}-${name}`}>
-            <div className="file-tree-row file-tree-folder" style={{ paddingLeft: 12 + depth * 14 }}>
-              <Icon name="chevron-down" size={12} />
-              <Icon name="folder" size={14} />
-              <span className="file-tree-name">{name}</span>
-            </div>
-            {renderFileTree(child, depth + 1)}
-          </div>
-        ))}
-        {folder.files.slice().sort((left, right) => left.relative_path.localeCompare(right.relative_path)).map((file) => (
-          <button className={`file-tree-row ${selectedFile === file.relative_path ? "active" : ""}`} style={{ paddingLeft: 12 + depth * 14 + 16 }} key={file.relative_path} type="button" title={file.relative_path} onClick={() => setSelectedFile(file.relative_path)}>
-            <Icon name="file" size={14} />
-            <span className="file-tree-name">{file.relative_path.split(/[\\/]/).filter(Boolean).at(-1) ?? file.relative_path}</span>
-          </button>
-        ))}
-      </>
-    );
     return (
-      <aside data-workbench-pane="inspector" ref={workPanelRef} className="work-panel" role={workPanelModal ? "dialog" : undefined} aria-modal={workPanelModal ? true : undefined} aria-label="Workspace panel" onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.preventDefault();
-          event.stopPropagation();
-          setWorkPanelOpen(false);
-          return;
-        }
-        if (!workPanelModal || event.key !== "Tab") return;
-        const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:not([disabled]):not([tabindex="-1"]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]')).filter((element) => element.getClientRects().length > 0);
-        const first = controls[0];
-        const last = controls[controls.length - 1];
-        if (event.shiftKey && document.activeElement === first || !event.shiftKey && document.activeElement === last) {
-          event.preventDefault();
-          (event.shiftKey ? last : first)?.focus();
-        }
-      }}>
-        <div
-          className={`work-panel-resize no-drag${workPanelResizing ? " is-resizing" : ""}`}
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize workspace panel"
-          aria-valuemin={WORK_PANEL_WIDTH_MIN}
-          aria-valuemax={workPanelWidthMax}
-          aria-valuenow={Math.max(WORK_PANEL_WIDTH_MIN, Math.min(workPanelWidthMax, workPanelWidth))}
-          aria-valuetext={`${Math.max(WORK_PANEL_WIDTH_MIN, Math.min(workPanelWidthMax, workPanelWidth))} pixels`}
-          tabIndex={0}
-          onPointerDown={startWorkPanelResize}
-          onPointerMove={moveWorkPanelResize}
-          onPointerUp={endWorkPanelResize}
-          onPointerCancel={(event) => { if (workPanelResizeRef.current?.pointerId === event.pointerId) finishWorkPanelResize(true); }}
-          onLostPointerCapture={() => { if (workPanelResizeRef.current) finishWorkPanelResize(true); }}
-          onKeyDown={resizeWorkPanelWithKeyboard}
-        />
-        <div className="work-panel-main">
-          <div className="work-panel-header" data-tauri-drag-region="true">
-            <div className="work-panel-direct-tabs no-drag" role="tablist" aria-label="Workspace panel tabs" onKeyDown={(event) => {
-              const tabs = (Object.keys(workTabLabels) as WorkTab[]).filter((tab) => workbenchV2Enabled || tab !== "changes");
-              const current = tabs.indexOf(workTab);
-              const next = event.key === "ArrowRight" ? (current + 1) % tabs.length : event.key === "ArrowLeft" ? (current - 1 + tabs.length) % tabs.length : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
-              if (next < 0) return;
-              event.preventDefault();
-              setWorkTab(tabs[next]);
-              event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus();
-            }}>
-              {(Object.keys(workTabLabels) as WorkTab[]).filter((tab) => workbenchV2Enabled || tab !== "changes").map((tab) => <button key={tab} id={`inspector-tab-${tab}`} className={`work-panel-tab-button ${tab === workTab ? "active" : ""}`} type="button" role="tab" aria-selected={tab === workTab} aria-controls="inspector-panel" tabIndex={tab === workTab ? 0 : -1} onClick={() => setWorkTab(tab)}><span>{workTabLabels[tab]}</span></button>)}
-            </div>
-            <button className="work-panel-close no-drag" type="button" onClick={() => setWorkPanelOpen(false)} aria-label="Close details" title="Close details"><Icon name="close" size={16} /></button>
-          </div>
-          <div id="inspector-panel" className="work-panel-body" role="tabpanel" aria-labelledby={`inspector-tab-${workTab}`} tabIndex={0}>
-            {workTab === "files" && (projectEmptyState ?? <div className="file-panel"><div className="panel-title"><div><span className="eyebrow">Explorer</span><strong>Project files</strong></div><span className="file-count">{sourceSnapshot?.files.length ?? "—"}</span></div><label className="file-search"><Icon name="search" size={14} /><input ref={searchRef} value={fileFilter} onChange={(event) => setFileFilter(event.target.value)} placeholder="Search files" aria-label="Search files" /></label><div className="file-tree">{filteredFiles.length ? renderFileTree(fileTreeRoot) : <p className="panel-empty">{fileFilter.trim() ? "No files match this search." : "No files have been indexed in this project."}</p>}</div>{selected && <div className="source-viewer"><div className="source-viewer-header"><div><span className="eyebrow">Source</span><strong title={selected.relative_path}>{selected.relative_path}</strong></div><button className="settings-secondary" type="button" onClick={() => void openSelectedFileExternally()} disabled={!hasNativeWindow()} title={hasNativeWindow() ? "Open in the operating system’s default editor" : "Available in the desktop app"}><Icon name="external" size={14} />Open externally</button></div><div className="source-viewer-meta"><span>{selected.language || "Plain text"}</span><span>{selectedFileContent?.size_bytes.toLocaleString() ?? Math.round(selected.size_bytes)} bytes</span></div>{selectedFileContent?.source === "PREVIEW_ONLY" && <p className="preview-data-note" role="note">Preview only · local file contents are not available in the browser.</p>}{fileReadError ? <p className="panel-error" role="alert">{fileReadError}</p> : selectedFileContent ? <pre className="source-viewer-content" tabIndex={0} aria-label={`Source contents of ${selected.relative_path}`}>{selectedFileContent.content}</pre> : <p className="panel-empty" role="status">Opening file…</p>}{fileOpenNotice && <p className="panel-notice" role="status">{fileOpenNotice}</p>}</div>}</div>)}
-            {workTab === "changes" && (projectEmptyState ?? <div className="changes-panel"><div className="panel-title"><div><span className="eyebrow">Review</span><strong>Tracked changes</strong></div><button className="settings-secondary" type="button" onClick={() => { setWorkspaceChanges(null); setChangesRefreshKey((current) => current + 1); }}><Icon name="refresh" size={14} />Refresh</button></div><p className="changes-source-note">Compared with the current Git HEAD. Untracked files are not included.</p>{workspaceChanges?.source === "PREVIEW_ONLY" && <p className="preview-data-note" role="note">Preview only · open the desktop app to inspect local Git changes.</p>}{workspaceChanges?.truncated && <p className="panel-notice" role="status">The list is capped at 200 tracked files.</p>}{changesError ? <p className="panel-error" role="alert">{changesError}</p> : workspaceChanges ? workspaceChanges.entries.length ? <div className="changes-layout"><div className="changes-list" role="list" aria-label="Changed files">{workspaceChanges.entries.map((entry) => <button className={`changes-file ${selectedChangePath === entry.relative_path ? "active" : ""}`} key={entry.relative_path} type="button" role="listitem" onClick={() => setSelectedChangePath(entry.relative_path)}><Icon name="file" size={14} /><span>{entry.relative_path}</span></button>)}</div><section className="changes-diff" aria-label="Selected file diff"><div className="changes-diff-heading"><strong title={selectedDiff?.relative_path ?? selectedChangePath ?? ""}>{selectedDiff?.relative_path ?? selectedChangePath}</strong><span>{selectedDiff?.source}</span></div>{selectedDiff?.truncated && <p className="panel-notice" role="status">This diff is truncated at 256 KiB.</p>}{selectedDiff ? <pre tabIndex={0}>{selectedDiff.diff || "No textual diff is available for this file."}</pre> : <p className="panel-empty" role="status">Loading diff…</p>}</section></div> : <div className="panel-empty-state"><Icon name="check" size={14} /><span>No tracked changes against HEAD.</span></div> : <div className="panel-empty-state" role="status"><Icon name="refresh" size={14} state="loading" /><span>Checking workspace against HEAD…</span></div>}</div>)}
-            {workTab === "map" && (projectEmptyState ?? <div className="map-panel">{workspaceGraph && sourceSnapshot ? <Suspense fallback={<div className="panel-empty-state" role="status"><Icon name="refresh" size={14} state="loading" /><span>Loading Focus Graph…</span></div>}><WorkspaceGraphView graph={workspaceGraph} loadMemories={loadMemoriesForFile} loadFileRelations={loadFileMemoryRelations} linkMemoryToFile={linkMemoryToFile} unlinkFileRelation={unlinkFileMemoryRelation} /></Suspense> : <div className="panel-empty-state"><Icon name="map" size={14} /><span>{graphLoading ? "Preparing local source map…" : "No source map indexed yet."}</span>{!graphLoading && <button className="settings-secondary" type="button" onClick={() => void loadWorkspaceGraph(true, true)}><Icon name="refresh" size={14} state={graphLoading ? "loading" : "idle"} />Reload index</button>}</div>}</div>)}
-            {workTab === "activity" && <div className="activity-panel"><div className="panel-title"><div><span className="eyebrow">Task timeline</span><strong>Activity</strong></div>{conversation && <span className="status-chip"><i />{selectedTaskState === "RUNNING" || selectedTaskState === "CANCELLING" ? taskStateLabel(selectedTaskState) : "Idle"}</span>}</div>{conversationInspection?.timeline.length ? <VirtualizedTimeline items={[...conversationInspection.timeline].reverse()} /> : activityItems.length ? activityItems.map((item) => <div className="activity-item" key={`${item.title}-${item.timestamp}-${item.detail}`}><span className="activity-icon"><Icon name={item.icon} size={14} /></span><div><strong>{item.title}</strong><small>{item.detail}</small></div></div>) : <div className="panel-empty-state"><Icon name="activity" size={14} /><span>{conversationError ?? (conversationLoading ? "Loading activity…" : activeConversationId ? "No activity recorded yet." : "Open a chat to inspect its timeline.")}</span></div>}</div>}
-            {workTab === "context" && (
-              <div className="context-panel">
-                <div className="panel-title">
-                  <div><span className="eyebrow">Context cockpit</span><strong>What AEGIS used</strong></div>
-                  <span className="status-chip">{conversationInspection?.context.status ?? "Unknown"}</span>
-                </div>
-                {conversationInspection ? (
-                  <>
-                    <div className="context-metrics">
-                      <div><span>Selected items</span><strong>{conversationInspection.context.inclusion?.selected_count ?? conversationInspection.context.item_count ?? 0}</strong></div>
-                      <div><span title="Rendered UTF-8 byte heuristic; this is not provider billing usage.">Estimated tokens</span><strong>{conversationInspection.context.token_count ?? "—"}</strong></div>
-                      <div><span>Saved history turns</span><strong>{conversationInspection.context.history_turn_count}</strong></div>
-                    </div>
-                    {conversationInspection.context.inclusion && <section className="context-delivery" aria-label="Final context inclusion">
-                      <div className="context-detail"><span>Prompt length</span><code>{conversationInspection.context.inclusion.prompt_chars.toLocaleString()} / {conversationInspection.context.inclusion.prompt_limit_chars.toLocaleString()} chars</code></div>
-                      <div className="context-detail"><span>Included / omitted</span><code>{conversationInspection.context.inclusion.included_count} / {conversationInspection.context.inclusion.omitted_count}</code></div>
-                      {conversationInspection.context.inclusion.deduplicated_turn_count > 0 && <div className="context-detail"><span>Exact transcript overlap</span><code>{conversationInspection.context.inclusion.deduplicated_turn_count} turns removed</code></div>}
-                      {conversationInspection.context.inclusion.omitted_reasons.length > 0 && <p className="context-redaction" role="status">Omitted because the rendered prompt reached its local character limit.</p>}
-                      <div className="context-detail"><span>Adapter payload</span><code>{conversationInspection.context.request_attempt ? `Dispatch attempted (${conversationInspection.context.request_attempt.payload_bytes.toLocaleString()} B) · ${shortPath(conversationInspection.context.request_attempt.payload_sha256, 22)}` : "Prepared · no dispatch captured"}</code></div>
-                      {conversationInspection.context.request_attempt && <p className="context-redaction" role="status">Dispatch was attempted; provider receipt and model use are unknown.</p>}
-                    </section>}
-                    <div className="context-detail"><span>Source revision</span><code>{shortPath(conversationInspection.context.source_revision, 22)}</code></div>
-                    <div className="context-detail"><span>Selected manifest</span><code>{shortPath(conversationInspection.context.context_manifest_hash, 22)}</code></div>
-                    <div className="context-detail"><span>Selector</span><code>{conversationInspection.context.selection_backend ?? "—"}</code></div>
-                    {cacheUsageSummary && <div className="context-detail"><span>Last response cache</span><code>{cacheUsageSummary}</code></div>}
-                    <p className="context-redaction">Prompts, tool arguments, provider output, and serialized payloads remain hidden. Included context does not confirm provider receipt or model use.</p>
-                  </>
-                ) : <div className="panel-empty-state"><Icon name="layers" size={14} /><span>{conversationError ?? (conversationLoading ? "Loading context…" : activeConversationId ? "Context manifest loads with the active chat." : "Open a chat to inspect its context manifest.")}</span></div>}
-              </div>
-            )}
-          </div>
-        </div>
-      </aside>
+      <WorkPanelView
+        workPanelRef={workPanelRef}
+        searchRef={searchRef}
+        workPanelModal={workPanelModal}
+        workPanelResizing={workPanelResizing}
+        workPanelWidth={workPanelWidth}
+        workPanelWidthMin={WORK_PANEL_WIDTH_MIN}
+        workPanelWidthMax={workPanelWidthMax}
+        workbenchV2Enabled={workbenchV2Enabled}
+        workTab={workTab}
+        activeProjectId={activeProjectId}
+        graphLoading={graphLoading}
+        graphError={graphError}
+        sourceSnapshot={sourceSnapshot}
+        filteredFiles={filteredFiles}
+        fileFilter={fileFilter}
+        selectedFile={selectedFile}
+        selectedFileContent={selectedFileContent}
+        fileReadError={fileReadError}
+        fileOpenNotice={fileOpenNotice}
+        workspaceChanges={workspaceChanges}
+        changesError={changesError}
+        selectedChangePath={selectedChangePath}
+        selectedChangeDiff={selectedChangeDiff}
+        workspaceGraph={workspaceGraph}
+        conversation={conversation}
+        conversationInspection={conversationInspection}
+        conversationLoading={conversationLoading}
+        conversationError={conversationError}
+        activeConversationId={activeConversationId}
+        selectedTaskState={selectedTaskState}
+        activityItems={activityItems}
+        lastPromptCacheUsage={lastPromptCacheUsage}
+        nativeWindowAvailable={hasNativeWindow()}
+        shortPath={shortPath}
+        onSetWorkTab={setWorkTab}
+        onClosePanel={() => setWorkPanelOpen(false)}
+        onToggleProjectSwitcher={toggleProjectSwitcher}
+        onReloadGraph={(force, reset) => void loadWorkspaceGraph(Boolean(force), Boolean(reset))}
+        onFileFilterChange={setFileFilter}
+        onSelectFile={setSelectedFile}
+        onOpenSelectedExternal={() => void openSelectedFileExternally()}
+        onRefreshChanges={() => {
+          setWorkspaceChanges(null);
+          setChangesRefreshKey((current) => current + 1);
+        }}
+        onSelectChangePath={setSelectedChangePath}
+        onLoadMemoriesForFile={loadMemoriesForFile}
+        onLoadFileMemoryRelations={loadFileMemoryRelations}
+        onLinkMemoryToFile={linkMemoryToFile}
+        onUnlinkFileMemoryRelation={unlinkFileMemoryRelation}
+        onPointerDownResize={startWorkPanelResize}
+        onPointerMoveResize={moveWorkPanelResize}
+        onPointerUpResize={endWorkPanelResize}
+        onPointerCancelResize={(pointerId) => {
+          if (workPanelResizeRef.current?.pointerId === pointerId) finishWorkPanelResize(true);
+        }}
+        onLostPointerCaptureResize={() => {
+          if (workPanelResizeRef.current) finishWorkPanelResize(true);
+        }}
+        onKeyDownResize={resizeWorkPanelWithKeyboard}
+      />
     );
   }
 
@@ -5148,104 +5042,57 @@ export default function App() {
   }
 
   function renderExtensions() {
-    const extensionIcon = (title: string): IconName => {
-      if (title === "Source map") return "map";
-      if (title === "Memory") return "shield";
-      if (title === "Conversations") return "sessions";
-      if (title === "Provider adapter") return "layers";
-      if (title === "Browser research" || title === "Reddit adapter") return "search";
-      if (title === "Vision capture") return "files";
-      if (title === "Code reuse") return "file";
-      return "bot";
-    };
-    const selectedModel = findModelForConnectionAndId(availableModels, activeConnectionId, modelId);
-    const providerReady = runtimeReady && connectionSaved && Boolean(selectedModel);
-    const projectReady = Boolean(activeProjectId) && runtimeReady;
-    const mapReady = projectReady && Boolean(workspaceGraph && sourceSnapshot);
-    const providerStatus = !runtimeReady ? "Runtime unavailable" : !connectionSaved ? "Connect provider" : !selectedModel ? "Choose model" : "Ready";
-    const discoveredSkillCards = (extensionCatalog?.skills ?? []).map((skill) => [skill.name, skill.description, capabilityState?.records.some((record) => record.kind === "skill" && record.id === skill.name && record.enabled) ? "Enabled" : "Disabled", "skill"]);
-    const discoveredExtensionCards = (extensionCatalog?.extensions ?? []).map((extension) => {
-      const state = capabilityState?.records.find((record) => record.kind === "extension" && record.id === extension.extension_id);
-      const approved = extension.wasm_plugin === true
-        && state?.descriptor_hash === extension.descriptor_hash
-        && state?.approved === true;
-      const enabled = approved && state?.enabled === true;
-      return [extension.extension_id, extension.description, enabled ? "Enabled" : approved ? "Approved" : "Available", "extension"];
-    });
-    const discoveredMcpCards = (mcpCatalog?.servers ?? []).map((server) => {
-      const state = capabilityState?.records.find((record) => record.kind === "mcp" && record.id === server.server_id);
-      return [server.server_id, `${server.description} · ${server.transport}`, state?.enabled ? "Enabled" : state?.approved ? "Approved" : "Metadata only", "mcp"];
-    });
-    const installedCards = [
-      ["Source map", "Explore your project’s files, symbols, and dependencies.", mapReady ? "Available" : !activeProjectId ? "Choose project" : !runtimeReady ? "Runtime unavailable" : "Index unavailable", "map"],
-      ["Memory", "Select a file in the project map to find related local memories.", mapReady ? "Available" : !activeProjectId ? "Choose project" : !runtimeReady ? "Runtime unavailable" : "Index unavailable", "memory"],
-      ["Conversations", "Continue chats saved in the current workspace.", workspace?.open ? "Available" : "Workspace unavailable", "chat"],
-      ["Provider adapter", "Choose the provider and model used for live replies.", providerStatus, "models"],
-      ["Subagents", "Run parallel workers from a chat and follow their progress.", !parallelWorkersEnabled ? "Disabled" : providerReady ? "Ready" : providerStatus, "subagents"],
-      ...discoveredSkillCards,
-      ...discoveredExtensionCards,
-      ...discoveredMcpCards,
-    ];
-    const cards = installedCards;
-    const isConfigured = (status: string) => status === "Available" || status === "Ready" || status === "Enabled";
-    const readyCount = installedCards.filter(([, , status]) => isConfigured(status)).length;
-    const discoveredSummaryParts = [
-      extensionCatalog?.skills.length ? `${extensionCatalog.skills.length} ${extensionCatalog.skills.length === 1 ? "skill" : "skills"}` : null,
-      extensionCatalog?.extensions.length ? `${extensionCatalog.extensions.length} ${extensionCatalog.extensions.length === 1 ? "plugin" : "plugins"}` : null,
-      mcpCatalog?.servers.length ? `${mcpCatalog.servers.length} MCP` : null,
-    ].filter((part): part is string => Boolean(part));
-    const normalizedExtensionQuery = extensionQuery.trim().toLocaleLowerCase();
-    const visibleCards = cards.filter(([title, description]) => !normalizedExtensionQuery || `${title} ${description}`.toLocaleLowerCase().includes(normalizedExtensionQuery));
-    const selected = cards.find(([title]) => title === selectedSkill);
-    const readyCards = visibleCards.filter(([, , status]) => isConfigured(status));
-    const setupCards = visibleCards.filter(([, , status]) => !isConfigured(status));
-    const openSetup = (section: string) => { setSettingsSection(section); openDestination("settings"); };
-    const showDetails = (title: string, target: string) => {
-      setSelectedSkill(title);
-      setSelectedSkillBody(null);
-      if (target === "skill") void loadSkillBody(title);
-    };
-    const openCapability = (title: string, target: string, status: string) => {
-      if (target === "models") openSetup("Models");
-      else if (target === "subagents") openSetup("Subagents");
-      else if (target === "mcp") openSetup("MCP");
-      else if (target === "skill") { if (status === "Enabled") showDetails(title, target); else openSetup("Skills"); }
-      else if (target === "extension") showDetails(title, target);
-      else if ((target === "map" || target === "memory") && !activeProjectId) openSetup("Projects");
-      else { openDestination("chat"); if (target === "map" || target === "memory") { setWorkTab("map"); setWorkPanelOpen(true); } }
-    };
-    const renderInstalledRow = ([title, description, status, target]: string[]) => <div className={`extension-installed-row ${isConfigured(status) ? "active" : "attention"}`} key={`${target}:${title}`}>
-      <span className="extension-installed-glyph"><Icon name={target === "mcp" ? "server" : target === "skill" ? "skill" : target === "extension" ? "blocks" : extensionIcon(title)} size={16} /></span>
-      <div className="extension-installed-copy"><div className="extension-installed-title"><strong>{title}</strong><span className="extension-local-tag">{status}</span></div><p className="extension-installed-note">{description}</p>{target === "extension" && (() => { const plugin = extensionCatalog?.extensions.find((item) => item.extension_id === title && item.wasm_plugin === true); return plugin ? <div className="extension-installed-details meta-inline-list"><span>Compute-only WASM</span><span>{plugin.tool_names.length} {plugin.tool_names.length === 1 ? "tool" : "tools"}</span><span>no direct network or file access</span><span>SHA-256 {plugin.module_sha256?.slice(0, 12) ?? "unavailable"}</span></div> : <div className="extension-installed-details">Metadata only; no executable tools are attached.</div>; })()}{target === "mcp" && <div className="extension-installed-details">{status === "Enabled" ? "Tools enabled. Check the server connection in MCP settings." : status === "Approved" ? "Approved for setup. Configure and test the connection in MCP settings." : "Review this server in MCP settings before enabling its tools."}</div>}</div>
-      <div className="extension-installed-actions"><span className="extension-scope-chip">Local</span>{target === "extension" && (() => { const plugin = extensionCatalog?.extensions.find((item) => item.extension_id === title && item.wasm_plugin === true); const hash = plugin?.descriptor_hash; if (!plugin || !hash) return null; const record = capabilityState?.records.find((item) => item.kind === "extension" && item.id === title && item.descriptor_hash === hash); const approved = record?.approved === true; const enabled = approved && record?.enabled === true; const changeState = (nextEnabled: boolean, nextApproved: boolean) => void setCapabilityActivation("extension", title, hash, nextEnabled, nextApproved); return <><button type="button" onClick={() => changeState(!enabled, true)}><Icon name={enabled ? "close" : "check"} size={14} state={enabled ? "active" : "idle"} />{enabled ? "Disable" : approved ? "Enable" : "Approve & enable"}</button>{approved && !enabled && <button type="button" onClick={() => changeState(false, false)}>Revoke</button>}</>; })()}<button type="button" disabled={target === "chat" && !workspace?.open} onClick={() => openCapability(title, target, status)}><Icon name={target === "extension" || target === "skill" && status === "Enabled" ? "info" : (target === "map" || target === "memory") && !activeProjectId ? "folder" : target === "models" || target === "subagents" || target === "mcp" || target === "skill" ? "sliders" : "arrow-up"} size={14} />{target === "extension" || target === "skill" && status === "Enabled" ? "Details" : (target === "map" || target === "memory") && !activeProjectId ? "Choose project" : target === "models" || target === "subagents" || target === "mcp" || target === "skill" ? isConfigured(status) ? "Manage" : "Set up" : "Open"}</button><button className="extension-row-more" type="button" onClick={() => showDetails(title, target)} aria-label={`Details for ${title}`} title="Details"><Icon name="more" size={16} /></button></div>
-    </div>;
     return (
-      <main className="destination-page extensions-page">
-        <header className="destination-header extension-header">
-          <div className="extension-heading">
-            {sidebarCollapsed && <button className="icon-btn" type="button" onClick={() => setSidebarCollapsed(false)} aria-label="Open navigation" title="Open navigation"><Icon name="sidebar" size={16} /></button>}
-            <div><h1>Utilities</h1></div>
-          </div>
-          <div className="extension-actions">
-            <button className="settings-secondary" type="button" onClick={() => void importCapabilityPack("folder")} disabled={extensionBusy || !hasNativeWindow()}><Icon name="folder" size={14} />Import folder</button>
-            <button className="settings-secondary" type="button" onClick={() => void importCapabilityPack("archive")} disabled={extensionBusy || !hasNativeWindow()}><Icon name="download" size={14} />Import ZIP</button>
-            <button className="settings-secondary" type="button" onClick={() => void importSkillFolder()} disabled={extensionBusy || !hasNativeWindow()}><Icon name="skill" size={14} />Import skill</button>
-            <button className="primary-extension-action" type="button" onClick={() => void loadExtensionCatalog()} disabled={extensionBusy}><Icon name="refresh" size={14} state={extensionBusy ? "loading" : "idle"} />{extensionBusy ? "Scanning…" : "Scan local catalog"}</button>
-          </div>
-        </header>
-        <p className="capability-settings-help">Import copies and validates files without running code.</p>
-        {extensionNotice && <div className="extension-notice" role="status">{extensionNotice}</div>}
-        <div className="extension-toolbar">
-          <div className="extension-local-summary"><strong>Local capabilities</strong><span className="meta-inline-list"><span>{readyCount} {readyCount === 1 ? "capability" : "capabilities"} ready</span>{discoveredSummaryParts.map((part) => <span key={part}>{part}</span>)}</span></div>
-          <label className="extension-search"><Icon name="search" size={14} /><input value={extensionQuery} onChange={(event) => setExtensionQuery(event.target.value)} placeholder="Search local capabilities" aria-label="Search local capabilities" /></label>
-        </div>
-        {selected && <article className="skill-detail"><div><span className="eyebrow">Capability details</span><h2>{selected[0]}</h2><p>{selected[1]}</p><small>{selected[2]}</small>{selected[3] === "skill" && selectedSkillBody && <pre className="skill-detail-body">{selectedSkillBody}</pre>}</div><button type="button" onClick={() => { setSelectedSkill(null); setSelectedSkillBody(null); }} aria-label="Close capability details"><Icon name="close" size={14} />Close</button></article>}
-        <div className="extension-installed-list">
-          {setupCards.length > 0 && <section className="extension-installed-group"><div className="extension-installed-group-label">Setup and details <span>{setupCards.length}</span></div>{setupCards.map(renderInstalledRow)}</section>}
-          {readyCards.length > 0 && <section className="extension-installed-group"><div className="extension-installed-group-label">Available and enabled <span>{readyCards.length}</span></div>{readyCards.map(renderInstalledRow)}</section>}
-          {visibleCards.length === 0 && <div className="extension-installed-empty">No matching capabilities</div>}
-        </div>
-      </main>
+      <ExtensionsView
+        sidebarCollapsed={sidebarCollapsed}
+        runtimeReady={runtimeReady}
+        connectionSaved={connectionSaved}
+        activeProjectId={activeProjectId}
+        availableModels={availableModels}
+        activeConnectionId={activeConnectionId}
+        modelId={modelId}
+        workspaceGraphPresent={Boolean(workspaceGraph)}
+        sourceSnapshotPresent={Boolean(sourceSnapshot)}
+        workspaceOpen={Boolean(workspace?.open)}
+        parallelWorkersEnabled={parallelWorkersEnabled}
+        extensionCatalog={extensionCatalog}
+        mcpCatalog={mcpCatalog}
+        capabilityState={capabilityState}
+        extensionQuery={extensionQuery}
+        extensionNotice={extensionNotice}
+        extensionBusy={extensionBusy}
+        selectedSkill={selectedSkill}
+        selectedSkillBody={selectedSkillBody}
+        nativeWindowAvailable={hasNativeWindow()}
+        onExpandSidebar={() => setSidebarCollapsed(false)}
+        onImportCapabilityPack={(source) => void importCapabilityPack(source)}
+        onImportSkillFolder={() => void importSkillFolder()}
+        onScanExtensionCatalog={() => void loadExtensionCatalog()}
+        onQueryChange={setExtensionQuery}
+        onOpenSettingsSection={(section) => {
+          setSettingsSection(section);
+          openDestination("settings");
+        }}
+        onOpenChat={(opts) => {
+          openDestination("chat");
+          if (opts?.openMapPanel) {
+            setWorkTab("map");
+            setWorkPanelOpen(true);
+          }
+        }}
+        onShowDetails={(title, target) => {
+          setSelectedSkill(title);
+          setSelectedSkillBody(null);
+          if (target === "skill") void loadSkillBody(title);
+        }}
+        onClearDetails={() => {
+          setSelectedSkill(null);
+          setSelectedSkillBody(null);
+        }}
+        onSetCapabilityActivation={(kind, id, descriptorHash, enabled, approved) =>
+          void setCapabilityActivation(kind, id, descriptorHash, enabled, approved)
+        }
+      />
     );
   }
 

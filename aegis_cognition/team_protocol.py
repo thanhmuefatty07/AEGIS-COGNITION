@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import threading
 import time
@@ -31,6 +32,164 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 from .subagents import AgentCoordinationError, resource_keys_conflict
+
+
+_ED25519_Q = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, -1, _ED25519_Q)) % _ED25519_Q
+_ED25519_I = pow(2, (_ED25519_Q - 1) // 4, _ED25519_Q)
+
+
+def _ed25519_recover_x(y: int, sign: int) -> int:
+    if y >= _ED25519_Q:
+        raise ValueError("non-canonical field coordinate")
+    q = _ED25519_Q
+    u = (y * y - 1) % q
+    v = (_ED25519_D * y * y + 1) % q
+    x = (u * pow(v, 3, q) * pow((u * pow(v, 7, q)) % q, (q - 5) // 8, q)) % q
+    vx2 = (v * x * x) % q
+    if vx2 == u:
+        pass
+    elif vx2 == (-u) % q:
+        x = (x * _ED25519_I) % q
+    else:
+        raise ValueError("point not on Ed25519 curve")
+    if x == 0 and sign == 1:
+        raise ValueError("non-canonical zero x sign")
+    if (x & 1) != sign:
+        x = q - x
+    return x
+
+
+def _ed25519_base_point() -> tuple[int, int, int, int]:
+    by = (4 * pow(5, -1, _ED25519_Q)) % _ED25519_Q
+    bx = _ed25519_recover_x(by, 0)
+    return (bx, by, 1, (bx * by) % _ED25519_Q)
+
+
+_ED25519_B = _ed25519_base_point()
+_ED25519_IDENT = (0, 1, 1, 0)
+
+
+def _ed25519_point_add(p: tuple[int, int, int, int], q_pt: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q_pt
+    q = _ED25519_Q
+    a = ((y1 - x1) * (y2 - x2)) % q
+    b = ((y1 + x1) * (y2 + x2)) % q
+    c = (2 * t1 * t2 * _ED25519_D) % q
+    d = (2 * z1 * z2) % q
+    e = b - a
+    f = d - c
+    g = d + c
+    h = b + a
+    return ((e * f) % q, (g * h) % q, (f * g) % q, (e * h) % q)
+
+
+def _ed25519_scalar_mult(p: tuple[int, int, int, int], scalar: int) -> tuple[int, int, int, int]:
+    res = _ED25519_IDENT
+    addend = p
+    k = scalar
+    while k > 0:
+        if k & 1:
+            res = _ed25519_point_add(res, addend)
+        addend = _ed25519_point_add(addend, addend)
+        k >>= 1
+    return res
+
+
+def _ed25519_encode_point(p: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = p
+    zi = pow(z, -1, _ED25519_Q)
+    xp = (x * zi) % _ED25519_Q
+    yp = (y * zi) % _ED25519_Q
+    return (yp | ((xp & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed25519_decode_point(raw: bytes) -> tuple[int, int, int, int]:
+    if len(raw) != 32:
+        raise ValueError("Ed25519 point must be 32 bytes")
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    sign = raw[31] >> 7
+    x = _ed25519_recover_x(y, sign)
+    return (x, y, 1, (x * y) % _ED25519_Q)
+
+
+def _ed25519_clamp_scalar(seed: bytes) -> tuple[int, bytes]:
+    digest = hashlib.sha512(seed).digest()
+    a_bytes = bytearray(digest[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 127
+    a_bytes[31] |= 64
+    return int.from_bytes(a_bytes, "little"), digest[32:]
+
+
+def generate_ed25519_keypair(seed: bytes | None = None) -> tuple[str, str]:
+    """Generate an Ed25519 (seed_hex, public_key_hex) keypair using pure RFC 8032 arithmetic."""
+
+    raw_seed = os.urandom(32) if seed is None else seed
+    if type(raw_seed) is not bytes or len(raw_seed) != 32:
+        raise AgentCoordinationError("Ed25519 seed must be exactly 32 bytes")
+    scalar, _ = _ed25519_clamp_scalar(raw_seed)
+    pk = _ed25519_encode_point(_ed25519_scalar_mult(_ED25519_B, scalar))
+    return raw_seed.hex(), pk.hex()
+
+
+def ed25519_public_from_seed(seed_hex: str) -> str:
+    """Derive lowercase hex Ed25519 public key from a 32-byte seed hex string."""
+
+    try:
+        seed = bytes.fromhex(seed_hex)
+    except ValueError as error:
+        raise AgentCoordinationError("invalid Ed25519 seed hex") from error
+    _, pk_hex = generate_ed25519_keypair(seed)
+    return pk_hex
+
+
+def ed25519_sign(seed_hex: str, message: bytes) -> str:
+    """Sign `message` using RFC 8032 Ed25519, returning 64-byte lowercase hex signature."""
+
+    try:
+        seed = bytes.fromhex(seed_hex)
+    except ValueError as error:
+        raise AgentCoordinationError("invalid Ed25519 seed hex") from error
+    if len(seed) != 32 or not isinstance(cast(object, message), bytes):
+        raise AgentCoordinationError("Ed25519 signing requires 32-byte seed and bytes message")
+    scalar, prefix = _ed25519_clamp_scalar(seed)
+    pk = _ed25519_encode_point(_ed25519_scalar_mult(_ED25519_B, scalar))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED25519_L
+    r_bytes = _ed25519_encode_point(_ed25519_scalar_mult(_ED25519_B, r))
+    k = int.from_bytes(hashlib.sha512(r_bytes + pk + message).digest(), "little") % _ED25519_L
+    s = (r + k * scalar) % _ED25519_L
+    return (r_bytes + s.to_bytes(32, "little")).hex()
+
+
+def ed25519_verify(public_key_hex: str, message: bytes, signature_hex: str) -> bool:
+    """Verify RFC 8032 Ed25519 signature (`[s]B == R + [k]A`, canonical `0 <= s < L`)."""
+
+    try:
+        pk = bytes.fromhex(public_key_hex)
+        sig = bytes.fromhex(signature_hex)
+    except ValueError:
+        return False
+    if len(pk) != 32 or len(sig) != 64 or not isinstance(cast(object, message), bytes):
+        return False
+    r_bytes, s_bytes = sig[:32], sig[32:]
+    s = int.from_bytes(s_bytes, "little")
+    if s >= _ED25519_L:
+        return False
+    try:
+        a_pt = _ed25519_decode_point(pk)
+        r_pt = _ed25519_decode_point(r_bytes)
+    except ValueError:
+        return False
+    k = int.from_bytes(hashlib.sha512(r_bytes + pk + message).digest(), "little") % _ED25519_L
+    lhs = _ed25519_scalar_mult(_ED25519_B, s)
+    rhs = _ed25519_point_add(r_pt, _ed25519_scalar_mult(a_pt, k))
+    x1, y1, z1, _ = lhs
+    x2, y2, z2, _ = rhs
+    q = _ED25519_Q
+    return ((x1 * z2 - x2 * z1) % q == 0) and ((y1 * z2 - y2 * z1) % q == 0)
 
 
 AIP_SCHEMA_V2 = "aegis-aip-v2"
@@ -1045,10 +1204,22 @@ class BlindedAuditPacket:
     diff_hunks: tuple[str, ...]
     evidence_handles: tuple[str, ...]
     sanitized_claims: tuple[str, ...]
+    author_commitment: str = ""
+
+    def is_author(self, agent_id: str) -> bool:
+        if not self.author_commitment or not agent_id or not agent_id.strip():
+            return False
+        candidate = AdversarialAuditGate.author_commitment_for(agent_id)
+        return hmac.compare_digest(self.author_commitment, candidate)
 
 
 class AdversarialAuditGate:
     """Blinds author submissions before dispatching to independent challenger agents."""
+
+    @staticmethod
+    def author_commitment_for(author_agent_id: str) -> str:
+        clean = _bounded_id(author_agent_id.strip(), "author_agent_id")
+        return f"sha256:{_sha256_hex({'author_agent_id': clean})}"
 
     @staticmethod
     def blind_submission(
@@ -1063,10 +1234,11 @@ class AdversarialAuditGate:
         hunks = tuple(_bounded_text(h, "diff_hunk", max_len=32_768) for h in diff_hunks)
         handles = tuple(validate_compact_handle(h) for h in evidence_handles)
         sanitized: list[str] = []
+        clean_author = author_agent_id.strip() if author_agent_id and author_agent_id.strip() else ""
         for claim in raw_claims:
             scrubbed = strip_persuasive_cot(_bounded_text(claim, "raw_claim", max_len=4_096))
-            if author_agent_id and author_agent_id.strip():
-                scrubbed = scrubbed.replace(author_agent_id.strip(), "[BLINDED_AUTHOR]")
+            if clean_author:
+                scrubbed = scrubbed.replace(clean_author, "[BLINDED_AUTHOR]")
             if scrubbed:
                 sanitized.append(scrubbed)
         spec_digest = _sha256_hex(spec_clean)
@@ -1078,12 +1250,14 @@ class AdversarialAuditGate:
                 "sanitized_claims": sanitized,
             }
         )
+        author_commitment = AdversarialAuditGate.author_commitment_for(clean_author) if clean_author else ""
         return BlindedAuditPacket(
             submission_digest=submission_digest,
             spec_digest=spec_digest,
             diff_hunks=hunks,
             evidence_handles=handles,
             sanitized_claims=tuple(sanitized),
+            author_commitment=author_commitment,
         )
 
 
@@ -1094,6 +1268,46 @@ class ChallengeFinding:
     severity: Literal["FATAL_COUNTEREXAMPLE", "UNPROVEN_CLAIM", "MINOR_RISK"]
     description: str
     reproducible_check: str = ""
+    exit_code: int | None = None
+    output_digest: str = ""
+    stdout_excerpt: str = ""
+
+    def has_structured_command_proof(self) -> bool:
+        return (
+            bool(self.reproducible_check.strip())
+            and type(self.exit_code) is int
+            and not isinstance(self.exit_code, bool)
+            and self.exit_code != 0
+            and len(self.output_digest) == 64
+            and all(c in "0123456789abcdef" for c in self.output_digest)
+        )
+
+    @classmethod
+    def from_command_result(
+        cls,
+        description: str,
+        *,
+        command: str,
+        exit_code: int,
+        output_bytes: bytes,
+        severity: Literal["FATAL_COUNTEREXAMPLE", "UNPROVEN_CLAIM", "MINOR_RISK"] = "FATAL_COUNTEREXAMPLE",
+    ) -> ChallengeFinding:
+        if type(exit_code) is not int or isinstance(exit_code, bool):
+            raise AgentCoordinationError("exit_code must be an integer")
+        if severity == "FATAL_COUNTEREXAMPLE" and exit_code == 0:
+            raise AgentCoordinationError("FATAL_COUNTEREXAMPLE requires non-zero command failure exit_code")
+        digest = hashlib.sha256(output_bytes).hexdigest()
+        excerpt = output_bytes.decode("utf-8", errors="replace")[:512]
+        finding = cls(
+            severity=severity,
+            description=description,
+            reproducible_check=command,
+            exit_code=exit_code,
+            output_digest=digest,
+            stdout_excerpt=excerpt,
+        )
+        finding.validate()
+        return finding
 
     def validate(self) -> None:
         if self.severity not in {"FATAL_COUNTEREXAMPLE", "UNPROVEN_CLAIM", "MINOR_RISK"}:
@@ -1101,6 +1315,16 @@ class ChallengeFinding:
         _bounded_text(self.description, "finding description", max_len=2_048)
         if self.severity == "FATAL_COUNTEREXAMPLE" and not self.reproducible_check.strip():
             raise AgentCoordinationError("FATAL_COUNTEREXAMPLE requires a non-empty reproducible_check")
+        if self.output_digest and (
+            len(self.output_digest) != 64 or any(c not in "0123456789abcdef" for c in self.output_digest)
+        ):
+            raise AgentCoordinationError("finding output_digest must be lowercase 64-char hex")
+        if self.exit_code is not None and (type(self.exit_code) is not int or isinstance(self.exit_code, bool)):
+            raise AgentCoordinationError("finding exit_code must be int or None")
+        if self.exit_code is not None and self.severity == "FATAL_COUNTEREXAMPLE" and self.exit_code == 0:
+            raise AgentCoordinationError("FATAL_COUNTEREXAMPLE proof cannot have exit_code == 0")
+        if len(self.stdout_excerpt) > 1_024 or "\x00" in self.stdout_excerpt:
+            raise AgentCoordinationError("finding stdout_excerpt must be bounded text")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1113,6 +1337,77 @@ class AuditVote:
     verified_receipt_ids: tuple[str, ...] = ()
     findings: tuple[ChallengeFinding, ...] = ()
     verified_receipt_digests: tuple[tuple[str, str], ...] = ()
+    auditor_pubkey_hex: str = ""
+    signature_hex: str = ""
+    voter_role: Literal["auditor", "challenger", "verifier", "unspecified"] = "unspecified"
+
+    def signing_bytes(self) -> bytes:
+        return _canonical_json_bytes(
+            {
+                "schema": "aegis-audit-vote-v2",
+                "auditor_id": self.auditor_id,
+                "submission_digest": self.submission_digest,
+                "approved": self.approved,
+                "verified_receipt_ids": sorted(set(self.verified_receipt_ids)),
+                "verified_receipt_digests": sorted([rid, dig] for rid, dig in self.verified_receipt_digests),
+                "findings": [
+                    {
+                        "severity": f.severity,
+                        "description": f.description,
+                        "reproducible_check": f.reproducible_check,
+                        "exit_code": f.exit_code,
+                        "output_digest": f.output_digest,
+                    }
+                    for f in self.findings
+                ],
+                "voter_role": self.voter_role,
+            }
+        )
+
+    @classmethod
+    def signed(
+        cls,
+        *,
+        auditor_id: str,
+        submission_digest: str,
+        approved: bool,
+        private_key_hex: str,
+        verified_receipt_ids: tuple[str, ...] = (),
+        findings: tuple[ChallengeFinding, ...] = (),
+        verified_receipt_digests: tuple[tuple[str, str], ...] = (),
+        voter_role: Literal["auditor", "challenger", "verifier", "unspecified"] = "auditor",
+    ) -> AuditVote:
+        pubkey_hex = ed25519_public_from_seed(private_key_hex)
+        unsigned = cls(
+            auditor_id=auditor_id,
+            submission_digest=submission_digest,
+            approved=approved,
+            verified_receipt_ids=verified_receipt_ids,
+            findings=findings,
+            verified_receipt_digests=verified_receipt_digests,
+            auditor_pubkey_hex=pubkey_hex,
+            signature_hex="",
+            voter_role=voter_role,
+        )
+        sig_hex = ed25519_sign(private_key_hex, unsigned.signing_bytes())
+        signed_vote = cls(
+            auditor_id=auditor_id,
+            submission_digest=submission_digest,
+            approved=approved,
+            verified_receipt_ids=verified_receipt_ids,
+            findings=findings,
+            verified_receipt_digests=verified_receipt_digests,
+            auditor_pubkey_hex=pubkey_hex,
+            signature_hex=sig_hex,
+            voter_role=voter_role,
+        )
+        signed_vote.validate()
+        return signed_vote
+
+    def verify_signature(self) -> bool:
+        if not self.auditor_pubkey_hex or not self.signature_hex:
+            return False
+        return ed25519_verify(self.auditor_pubkey_hex, self.signing_bytes(), self.signature_hex)
 
     def validate(self) -> None:
         _bounded_id(self.auditor_id, "auditor_id")
@@ -1120,6 +1415,8 @@ class AuditVote:
             raise AgentCoordinationError("submission_digest must be 64-char SHA-256 hex")
         if type(self.approved) is not bool:
             raise AgentCoordinationError("approved must be bool")
+        if self.voter_role not in {"auditor", "challenger", "verifier", "unspecified"}:
+            raise AgentCoordinationError(f"invalid voter_role: {self.voter_role}")
         for rid in self.verified_receipt_ids:
             _bounded_id(rid, "verified_receipt_id")
         for rid, digest in self.verified_receipt_digests:
@@ -1128,6 +1425,16 @@ class AuditVote:
                 raise AgentCoordinationError("verified receipt output_digest must be 64-char hex")
         for finding in self.findings:
             finding.validate()
+        if self.auditor_pubkey_hex or self.signature_hex:
+            if (
+                len(self.auditor_pubkey_hex) != 64
+                or any(c not in "0123456789abcdef" for c in self.auditor_pubkey_hex)
+                or len(self.signature_hex) != 128
+                or any(c not in "0123456789abcdef" for c in self.signature_hex)
+            ):
+                raise AgentCoordinationError("auditor_pubkey_hex (64 hex) and signature_hex (128 hex) must be valid")
+            if not self.verify_signature():
+                raise AgentCoordinationError("audit vote Ed25519 signature verification failed")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1199,10 +1506,18 @@ class ReconstructionObligationLedger:
         packet: BlindedAuditPacket,
         votes: Sequence[AuditVote],
         total_auditors: int,
+        require_receipt_digests: bool = False,
+        require_structured_counterexample: bool = False,
+        require_signed_votes: bool = False,
+        require_distinct_author: bool = True,
     ) -> AuditConsensusVerdict:
         required = byzantine_quorum_threshold(total_auditors)
         if len(votes) > total_auditors:
             raise AgentCoordinationError("vote count exceeds total_auditors")
+        with self._lock:
+            obligations = dict(self._obligations)
+            verified_receipts = dict(self._verified_receipts)
+
         seen_auditors: set[str] = set()
         vetoes: list[ChallengeFinding] = []
         approved_count = 0
@@ -1212,18 +1527,39 @@ class ReconstructionObligationLedger:
             vote.validate()
             if vote.submission_digest != packet.submission_digest:
                 raise AgentCoordinationError("vote submission_digest does not match BlindedAuditPacket")
+            if require_distinct_author and packet.is_author(vote.auditor_id):
+                raise AgentCoordinationError(f"author {vote.auditor_id} cannot audit or vote on own submission")
+            if require_signed_votes and (not vote.auditor_pubkey_hex or not vote.signature_hex):
+                raise AgentCoordinationError(f"audit vote from {vote.auditor_id} requires an Ed25519 signature")
             if vote.auditor_id in seen_auditors:
                 raise AgentCoordinationError(f"duplicate vote from auditor {vote.auditor_id}")
             seen_auditors.add(vote.auditor_id)
-            vetoes.extend(finding for finding in vote.findings if finding.severity == "FATAL_COUNTEREXAMPLE")
+
+            digest_map: dict[str, str] = {}
+            for rid, claimed_digest in vote.verified_receipt_digests:
+                expected_digest = verified_receipts.get(rid)
+                if expected_digest is None or not hmac.compare_digest(claimed_digest, expected_digest):
+                    raise AgentCoordinationError(
+                        f"verified_receipt_digests mismatch or unrecorded receipt {rid} in vote from {vote.auditor_id}"
+                    )
+                digest_map[rid] = claimed_digest
+
+            for finding in vote.findings:
+                if finding.severity == "FATAL_COUNTEREXAMPLE":
+                    if (require_structured_counterexample or finding.exit_code is not None) and (
+                        not finding.has_structured_command_proof()
+                    ):
+                        raise AgentCoordinationError(
+                            "FATAL_COUNTEREXAMPLE requires non-zero command exit_code, reproducible_check, and 64-hex output_digest"
+                        )
+                    vetoes.append(finding)
+
             if vote.approved and not any(f.severity == "FATAL_COUNTEREXAMPLE" for f in vote.findings):
                 approved_count += 1
             for rid in set(vote.verified_receipt_ids):
+                if require_receipt_digests and rid not in digest_map:
+                    continue
                 receipt_attestations[rid] = receipt_attestations.get(rid, 0) + 1
-
-        with self._lock:
-            obligations = dict(self._obligations)
-            verified_receipts = dict(self._verified_receipts)
 
         missing_obligations: list[str] = []
         for oid, obl in sorted(obligations.items()):
@@ -1312,7 +1648,11 @@ __all__ = [
     "ToolResultPruner",
     "byzantine_quorum_threshold",
     "compact_conversation_history",
+    "ed25519_public_from_seed",
+    "ed25519_sign",
+    "ed25519_verify",
     "estimate_wire_tokens",
+    "generate_ed25519_keypair",
     "make_compact_handle",
     "measure_protocol_token_compression",
     "strip_persuasive_cot",

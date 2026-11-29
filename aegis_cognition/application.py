@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 
+from .agent_efficiency import FastWorktreeManager
 from .config import AgentConfig
 from .extensions import ExtensionRegistry
 from .infrastructure import build_gateway, build_learning_manager
@@ -36,12 +38,16 @@ from .subagents import (
     AgentResultPacket,
     AgentSupervisor,
     AgentSupervisorResult,
+    AgentTaskContext,
     AgentTaskSpec,
+    HeartbeatWatchdog,
+    SwarmBoard,
     _call_handler,
     build_model_subagent_handler,
     build_root_synthesizer,
     parse_agent_plan,
 )
+from .team_protocol import make_compact_handle
 from .verification import (
     AgentImplementationPacket,
     LocalVerificationCommand,
@@ -88,7 +94,16 @@ _DEVELOPMENT_TASK_MARKERS = (
 )
 
 _DEFAULT_SUBAGENT_CAPABILITIES = frozenset(
-    {"read_only", "network_read", "compute", "model_inference", "browser", "vision", "code_reuse"}
+    {
+        "read_only",
+        "network_read",
+        "compute",
+        "model_inference",
+        "browser",
+        "vision",
+        "code_reuse",
+        "local_reversible",
+    }
 )
 _DEFAULT_SUBAGENT_SIDE_EFFECT_CLASSES = frozenset(
     {"ReadOnly", "NetworkRead", "Compute", "ModelInference", "LocalReversible"}
@@ -98,13 +113,68 @@ _SUBAGENT_HANDLER_CAPABILITIES = {
     "browser": frozenset({"browser", "network_read"}),
     "vision": frozenset({"vision"}),
     "model": frozenset({"model_inference"}),
+    "coder": frozenset({"local_reversible"}),
 }
 _SUBAGENT_HANDLER_SIDE_EFFECTS = {
     "research": "NetworkRead",
     "browser": "NetworkRead",
     "vision": "ModelInference",
     "model": "ModelInference",
+    "coder": "LocalReversible",
 }
+
+
+def build_worktree_coding_handler(
+    worktree_manager: FastWorktreeManager,
+    runner: Callable[[AgentTaskContext, Path], object | Awaitable[object]],
+    *,
+    base_ref: str = "HEAD",
+    patch_store: dict[str, bytes] | None = None,
+) -> AgentHandler:
+    """Create a parallel worktree-isolated coding worker handler backed by `FastWorktreeManager`."""
+
+    async def coding_handler(context: AgentTaskContext) -> AgentResultPacket:
+        handle = await asyncio.to_thread(
+            worktree_manager.acquire,
+            base_ref=base_ref,
+            lease_id=f"subagent-{context.task_id}",
+            reason=f"task-{context.task_id}",
+        )
+        dirty_or_modified = True
+        try:
+            context.heartbeat(status="worktree_acquired")
+            outcome = await _call_handler(runner, context, handle.path)
+            diff_proc = await asyncio.to_thread(
+                subprocess.run,
+                ("git", "diff", "--binary", "HEAD"),
+                cwd=handle.path,
+                capture_output=True,
+                timeout=20.0,
+                check=False,
+            )
+            diff_bytes = diff_proc.stdout if diff_proc.returncode == 0 else b""
+            patch_handle = make_compact_handle("patch", diff_bytes or b"empty")
+            if patch_store is not None and diff_bytes:
+                patch_store[patch_handle] = diff_bytes
+            dirty_or_modified = bool(diff_bytes) or not worktree_manager._is_clean(handle.path)
+            summary_text = (
+                outcome.summary
+                if isinstance(outcome, AgentResultPacket)
+                else str(outcome if outcome is not None else "worktree coding step complete")
+            )
+            if patch_handle not in summary_text:
+                summary_text = f"{summary_text} [{patch_handle}]".strip()
+            return context.success(summary_text)
+        finally:
+            await asyncio.to_thread(
+                worktree_manager.release,
+                handle,
+                pool_reclaim=not dirty_or_modified,
+            )
+
+    return coding_handler
+
+
 _MAX_SUBAGENT_PLANNER_CHARS = 32_768
 _MEMORY_PROPOSAL_KEY = "_aegis_memory_proposals"
 _MAX_MEMORY_PROPOSALS = 16
@@ -889,6 +959,7 @@ class AgentApplication:
         started = time.perf_counter()
         gateway: Any | None = None
         system_context = ""
+        owned_worktree_manager: FastWorktreeManager | None = None
         try:
             proposed_plan = parse_agent_plan(plan) if plan is not None else None
             allowed_capabilities = _configured_subagent_set(
@@ -960,6 +1031,22 @@ class AgentApplication:
                     trusted_handlers["vision"] = build_browser_vision_handler(
                         cast(VisionInvoker, raw_vision_invoker),
                         cast(BrowserCaptureProvider, raw_browser_capture),
+                    )
+            raw_worktree_root = self.config.options.get("subagent_worktree_root")
+            raw_coding_runner = self.config.options.get("subagent_coding_runner")
+            if raw_worktree_root is not None or raw_coding_runner is not None:
+                if raw_worktree_root is None or not callable(raw_coding_runner):
+                    raise TypeError("subagent_worktree_root and callable subagent_coding_runner are required together")
+                if _subagent_handler_policy_enabled("coder", allowed_capabilities, allowed_side_effects):
+                    owned_worktree_manager = FastWorktreeManager(Path(str(raw_worktree_root)))
+                    raw_patch_store = self.config.options.get("subagent_patch_store")
+                    patch_store: dict[str, bytes] | None = (
+                        cast(dict[str, bytes], raw_patch_store) if isinstance(raw_patch_store, dict) else None
+                    )
+                    trusted_handlers["coder"] = build_worktree_coding_handler(
+                        owned_worktree_manager,
+                        cast(Callable[[AgentTaskContext, Path], object | Awaitable[object]], raw_coding_runner),
+                        patch_store=patch_store,
                     )
             if handlers is not None:
                 for key, registration in handlers.items():
@@ -1083,6 +1170,15 @@ class AgentApplication:
             raw_concurrency = (
                 self.config.options.get("subagent_max_concurrency", 4) if max_concurrency is None else max_concurrency
             )
+            raw_swarm_board = self.config.options.get("subagent_swarm_board")
+            if raw_swarm_board is not None and not isinstance(raw_swarm_board, SwarmBoard):
+                raise TypeError("subagent_swarm_board must be a SwarmBoard")
+            raw_watchdog = self.config.options.get("subagent_heartbeat_watchdog")
+            if raw_watchdog is not None and not isinstance(raw_watchdog, HeartbeatWatchdog):
+                raise TypeError("subagent_heartbeat_watchdog must be a HeartbeatWatchdog")
+            raw_peer_exchanges = self.config.options.get("subagent_max_peer_exchanges", 3)
+            if type(raw_peer_exchanges) is not int or raw_peer_exchanges < 1:
+                raise ValueError("subagent_max_peer_exchanges must be a positive integer")
             supervisor: AgentSupervisor[object] = AgentSupervisor(
                 run_id=str(self.correlation.run_id),
                 max_concurrency=cast(int, raw_concurrency),
@@ -1092,6 +1188,9 @@ class AgentApplication:
                 message_journal=message_journal,
                 message_mailbox=message_mailbox,
                 evidence_board=evidence_board,
+                swarm_board=raw_swarm_board,
+                heartbeat_watchdog=raw_watchdog,
+                max_peer_exchanges_per_task=raw_peer_exchanges,
                 cancel_event=cancel_event,
                 dynamic_plan_binder=bind_dynamic_plan if raw_allow_dynamic else None,
                 max_dynamic_tasks=cast(
@@ -1110,6 +1209,8 @@ class AgentApplication:
             self.telemetry.emit("agent", "subagents_failed", correlation=self.correlation)
             raise
         finally:
+            if owned_worktree_manager is not None:
+                owned_worktree_manager.close()
             self.telemetry.metrics.observe_ms(
                 "runtime.agent.subagents_duration",
                 (time.perf_counter() - started) * 1000,

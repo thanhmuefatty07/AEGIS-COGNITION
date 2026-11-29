@@ -1,27 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod sidecar;
+
 use serde_json::Value;
+use sidecar::{AsyncSidecarClient, PROTOCOL_VERSION};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 use tauri::{Manager, State};
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-// MCP shutdown may use five seconds to drain and five more to join its loop.
-const SERVICE_SHUTDOWN_GRACE: Duration = Duration::from_secs(12);
-const SERVICE_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const READY_SCHEMA: &str = "aegis-desktop-ready-v1";
-const RESPONSE_SCHEMA: &str = "aegis-desktop-response-v1";
-const PROTOCOL_VERSION: u64 = 1;
 static NEXT_SKILL_IMPORT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_EXTENSION_PACK_IMPORT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -113,141 +104,6 @@ const BUNDLED_SERVICE_NAME: &str = "aegis-desktop-service.exe";
 #[cfg(not(target_os = "windows"))]
 const BUNDLED_SERVICE_NAME: &str = "aegis-desktop-service";
 
-struct SidecarClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-fn wait_for_service_exit(child: &mut Child, grace_period: Duration) -> bool {
-    let deadline = Instant::now() + grace_period;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return false;
-                }
-                std::thread::sleep(remaining.min(SERVICE_SHUTDOWN_POLL_INTERVAL));
-            }
-            Err(_) => return false,
-        }
-    }
-}
-
-fn parse_bounded_json_line(bytes: usize, mut line: Vec<u8>) -> Result<Value, String> {
-    if bytes == 0 {
-        return Err("desktop service closed its output".to_string());
-    }
-    if line.len() > MAX_FRAME_BYTES + 1
-        || (line.len() == MAX_FRAME_BYTES + 1 && line.last() != Some(&b'\n'))
-    {
-        return Err("desktop service response exceeded the frame limit".to_string());
-    }
-    if line.last() != Some(&b'\n') {
-        return Err("desktop service closed its output".to_string());
-    }
-    while matches!(line.last(), Some(b'\r' | b'\n')) {
-        line.pop();
-    }
-    serde_json::from_slice(&line)
-        .map_err(|_| "desktop service response was invalid JSON".to_string())
-}
-
-fn read_bounded_json_line<R: BufRead>(reader: &mut R) -> Result<Value, String> {
-    let mut line = Vec::with_capacity(4096);
-    let bytes = reader
-        .take((MAX_FRAME_BYTES + 1) as u64)
-        .read_until(b'\n', &mut line)
-        .map_err(|error| format!("desktop service read failed: {error}"))?;
-    parse_bounded_json_line(bytes, line)
-}
-
-impl SidecarClient {
-    fn start() -> Result<Self, String> {
-        let mut command = if let Some(program) = env::var_os("AEGIS_DESKTOP_SERVICE") {
-            Command::new(PathBuf::from(program))
-        } else if let Some(bundled) = bundled_service_path() {
-            Command::new(bundled)
-        } else {
-            development_service_command()?
-        };
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        #[cfg(target_os = "windows")]
-        command.creation_flags(0x08000000);
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("unable to start the bundled desktop service: {error}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "desktop service stdin unavailable".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "desktop service stdout unavailable".to_string())?;
-        let mut client = Self {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-        };
-        let ready = client.read_json_line()?;
-        if ready.get("schema").and_then(Value::as_str) != Some(READY_SCHEMA)
-            || ready.get("protocol_version").and_then(Value::as_u64) != Some(PROTOCOL_VERSION)
-        {
-            return Err("desktop service handshake is invalid".to_string());
-        }
-        Ok(client)
-    }
-
-    fn read_json_line(&mut self) -> Result<Value, String> {
-        read_bounded_json_line(&mut self.stdout)
-    }
-
-    fn request(&mut self, frame: &str) -> Result<String, String> {
-        if frame.len() > MAX_FRAME_BYTES {
-            return Err("desktop request exceeded the frame limit".to_string());
-        }
-        let request: Value = serde_json::from_str(frame)
-            .map_err(|_| "desktop request was invalid JSON".to_string())?;
-        if request.get("schema").and_then(Value::as_str) != Some("aegis-desktop-command-v1") {
-            return Err("desktop request schema is unsupported".to_string());
-        }
-        if request.get("protocol_version").and_then(Value::as_u64) != Some(PROTOCOL_VERSION) {
-            return Err("desktop request used an unsupported protocol version".to_string());
-        }
-        let request_id = request
-            .get("request_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "desktop request has no request id".to_string())?;
-        if request_id.trim().is_empty() || request_id.len() > 128 {
-            return Err("desktop request id is invalid".to_string());
-        }
-        self.stdin
-            .write_all(frame.as_bytes())
-            .map_err(|error| format!("desktop service write failed: {error}"))?;
-        self.stdin
-            .write_all(b"\n")
-            .map_err(|error| format!("desktop service write failed: {error}"))?;
-        self.stdin
-            .flush()
-            .map_err(|error| format!("desktop service flush failed: {error}"))?;
-        let response = self.read_json_line()?;
-        if response.get("schema").and_then(Value::as_str) != Some(RESPONSE_SCHEMA)
-            || response.get("protocol_version").and_then(Value::as_u64) != Some(PROTOCOL_VERSION)
-            || response.get("request_id").and_then(Value::as_str) != Some(request_id)
-        {
-            return Err("desktop service response did not match the request".to_string());
-        }
-        serde_json::to_string(&response)
-            .map_err(|_| "desktop response could not be serialized".to_string())
-    }
-}
-
 fn bundled_service_path_for_executable(executable: &Path) -> Option<PathBuf> {
     let exe_dir = executable.parent()?;
     let mut candidates = vec![exe_dir.join("resources").join(BUNDLED_SERVICE_NAME)];
@@ -304,23 +160,13 @@ fn development_service_command() -> Result<Command, String> {
     ))
 }
 
-impl Drop for SidecarClient {
-    fn drop(&mut self) {
-        let shutdown = serde_json::json!({
-            "schema": "aegis-desktop-command-v1",
-            "protocol_version": PROTOCOL_VERSION,
-            "request_id": "host-shutdown",
-            "command": "service.shutdown",
-            "payload": {}
-        });
-        let _ = self.stdin.write_all(shutdown.to_string().as_bytes());
-        let _ = self.stdin.write_all(b"\n");
-        let _ = self.stdin.flush();
-        if wait_for_service_exit(&mut self.child, SERVICE_SHUTDOWN_GRACE) {
-            return;
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+fn build_service_command() -> Result<Command, String> {
+    if let Some(program) = env::var_os("AEGIS_DESKTOP_SERVICE") {
+        Ok(Command::new(PathBuf::from(program)))
+    } else if let Some(bundled) = bundled_service_path() {
+        Ok(Command::new(bundled))
+    } else {
+        development_service_command()
     }
 }
 
@@ -337,21 +183,57 @@ fn validate_ipc_caller_window_label(label: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn desktop_request(
+async fn desktop_request(
     window: tauri::Window,
-    state: State<'_, Mutex<SidecarClient>>,
+    state: State<'_, Arc<AsyncSidecarClient>>,
     authority: State<'_, Mutex<WorkspaceAuthority>>,
     frame: String,
 ) -> Result<String, String> {
     validate_ipc_caller_window_label(window.label())?;
-    let authority_guard = authority
+    {
+        let authority_guard = authority
+            .lock()
+            .map_err(|_| "workspace authority is poisoned".to_string())?;
+        authorize_workspace_request(&frame, &authority_guard)?;
+    }
+    state.request(&frame).await
+}
+
+#[tauri::command]
+fn desktop_replay_events(
+    window: tauri::Window,
+    state: State<'_, Arc<AsyncSidecarClient>>,
+    since_seq: u64,
+) -> Result<Value, String> {
+    validate_ipc_caller_window_label(window.label())?;
+    Ok(state.replay.replay_since(since_seq))
+}
+
+#[tauri::command]
+fn desktop_daemon_info(
+    window: tauri::Window,
+    state: State<'_, Arc<AsyncSidecarClient>>,
+) -> Result<Value, String> {
+    validate_ipc_caller_window_label(window.label())?;
+    let ws_url = state
+        .daemon_ws_addr
         .lock()
-        .map_err(|_| "workspace authority is poisoned".to_string())?;
-    authorize_workspace_request(&frame, &authority_guard)?;
-    state
+        .map_err(|_| "daemon state poisoned".to_string())?
+        .map(|addr| format!("ws://{addr}"));
+    #[cfg(unix)]
+    let uds_path = state
+        .daemon_uds_path
         .lock()
-        .map_err(|_| "desktop service state is poisoned".to_string())?
-        .request(&frame)
+        .map_err(|_| "daemon state poisoned".to_string())?
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    #[cfg(not(unix))]
+    let uds_path: Option<String> = None;
+    Ok(serde_json::json!({
+        "ws_url": ws_url,
+        "uds_path": uds_path,
+        "restarts": state.restart_count.load(Ordering::Relaxed),
+    }))
 }
 
 fn authorize_workspace_request(frame: &str, authority: &WorkspaceAuthority) -> Result<(), String> {
@@ -409,9 +291,9 @@ fn pick_workspace(
 }
 
 #[tauri::command]
-fn pick_and_import_skill(
+async fn pick_and_import_skill(
     window: tauri::Window,
-    state: State<'_, Mutex<SidecarClient>>,
+    state: State<'_, Arc<AsyncSidecarClient>>,
 ) -> Result<Option<String>, String> {
     validate_ipc_caller_window_label(window.label())?;
     let Some(path) = rfd::FileDialog::new()
@@ -434,10 +316,7 @@ fn pick_and_import_skill(
         "command": "extensions.import_skill",
         "payload": {"source_path": source_path}
     });
-    let response = state
-        .lock()
-        .map_err(|_| "desktop service state is poisoned".to_string())?
-        .request(&frame.to_string())?;
+    let response = state.request(&frame.to_string()).await?;
     let response: Value = serde_json::from_str(&response)
         .map_err(|_| "desktop service returned an invalid skill import result".to_string())?;
     if response.get("status").and_then(Value::as_str) == Some("ok") {
@@ -460,9 +339,9 @@ fn pick_and_import_skill(
 }
 
 #[tauri::command]
-fn pick_and_import_extension_pack(
+async fn pick_and_import_extension_pack(
     window: tauri::Window,
-    state: State<'_, Mutex<SidecarClient>>,
+    state: State<'_, Arc<AsyncSidecarClient>>,
 ) -> Result<Option<Value>, String> {
     validate_ipc_caller_window_label(window.label())?;
     let Some(path) = rfd::FileDialog::new()
@@ -471,13 +350,13 @@ fn pick_and_import_extension_pack(
     else {
         return Ok(None);
     };
-    import_extension_pack_path(&state, &path).map(Some)
+    import_extension_pack_path(&state, &path).await.map(Some)
 }
 
 #[tauri::command]
-fn pick_and_import_extension_archive(
+async fn pick_and_import_extension_archive(
     window: tauri::Window,
-    state: State<'_, Mutex<SidecarClient>>,
+    state: State<'_, Arc<AsyncSidecarClient>>,
 ) -> Result<Option<Value>, String> {
     validate_ipc_caller_window_label(window.label())?;
     let Some(path) = rfd::FileDialog::new()
@@ -487,11 +366,11 @@ fn pick_and_import_extension_archive(
     else {
         return Ok(None);
     };
-    import_extension_pack_path(&state, &path).map(Some)
+    import_extension_pack_path(&state, &path).await.map(Some)
 }
 
-fn import_extension_pack_path(
-    state: &State<'_, Mutex<SidecarClient>>,
+async fn import_extension_pack_path(
+    state: &AsyncSidecarClient,
     path: &Path,
 ) -> Result<Value, String> {
     let source_path = path
@@ -508,10 +387,7 @@ fn import_extension_pack_path(
         "command": "extensions.import_pack",
         "payload": {"source_path": source_path}
     });
-    let response = state
-        .lock()
-        .map_err(|_| "desktop service state is poisoned".to_string())?
-        .request(&frame.to_string())?;
+    let response = state.request(&frame.to_string()).await?;
     let response: Value = serde_json::from_str(&response).map_err(|_| {
         "desktop service returned an invalid capability pack import result".to_string()
     })?;
@@ -564,13 +440,19 @@ fn approve_workspace_path(
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            let client = SidecarClient::start().map_err(std::io::Error::other)?;
-            app.manage(Mutex::new(client));
+            let client = AsyncSidecarClient::start_with_command(
+                build_service_command,
+                Some(app.handle().clone()),
+            )
+            .map_err(std::io::Error::other)?;
+            app.manage(client);
             app.manage(Mutex::new(WorkspaceAuthority::default()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             desktop_request,
+            desktop_replay_events,
+            desktop_daemon_info,
             pick_workspace,
             approve_workspace_path,
             pick_and_import_skill,
@@ -584,9 +466,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        authorize_workspace_request, bundled_service_path_for_executable, read_bounded_json_line,
-        validate_ipc_caller_window_label, wait_for_service_exit, Value, WorkspaceAuthority,
-        BUNDLED_SERVICE_NAME, MAX_FRAME_BYTES, READY_SCHEMA, SERVICE_SHUTDOWN_GRACE,
+        authorize_workspace_request, bundled_service_path_for_executable,
+        validate_ipc_caller_window_label, Value, WorkspaceAuthority, BUNDLED_SERVICE_NAME,
+    };
+    use crate::sidecar::{
+        read_bounded_json_line, wait_for_service_exit, MAX_FRAME_BYTES, READY_SCHEMA,
+        SERVICE_SHUTDOWN_GRACE,
     };
     use std::collections::HashSet;
     use std::fs;
@@ -927,6 +812,133 @@ mod tests {
                 .expect_err("non-main window label must be rejected");
             assert!(error.contains("unauthorized IPC caller window label"), "{error}");
         }
+    }
+
+    #[test]
+    fn async_sidecar_demux_handles_out_of_order_requests_and_events() {
+        use crate::sidecar::{
+            demux_incoming_frame, validate_outbound_frame, EventReplayState, PendingResponder,
+            EVENT_SCHEMA, PROTOCOL_VERSION, RESPONSE_SCHEMA,
+        };
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        let req_a = serde_json::json!({
+            "schema": "aegis-desktop-command-v1",
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "req-slow-1",
+            "command": "runs.start",
+            "payload": {}
+        })
+        .to_string();
+        let req_b = serde_json::json!({
+            "schema": "aegis-desktop-command-v1",
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "req-fast-2",
+            "command": "workspace.snapshot",
+            "payload": {}
+        })
+        .to_string();
+        assert_eq!(validate_outbound_frame(&req_a).unwrap(), "req-slow-1");
+        assert_eq!(validate_outbound_frame(&req_b).unwrap(), "req-fast-2");
+
+        let pending: Mutex<HashMap<String, PendingResponder>> = Mutex::new(HashMap::new());
+        let replay = EventReplayState::default();
+        let (tx_a, mut rx_a) = tauri::async_runtime::channel::<Result<String, String>>(1);
+        let (tx_b, mut rx_b) = tauri::async_runtime::channel::<Result<String, String>>(1);
+        pending.lock().unwrap().insert("req-slow-1".to_string(), tx_a);
+        pending.lock().unwrap().insert("req-fast-2".to_string(), tx_b);
+
+        // Interleaved push event followed by req-fast-2 arriving BEFORE req-slow-1
+        demux_incoming_frame(
+            serde_json::json!({
+                "schema": EVENT_SCHEMA,
+                "seq": 1,
+                "event": "turn/progress",
+                "payload": {"conversation_id": "c1", "phase": "round_started"}
+            }),
+            &pending,
+            &replay,
+            None,
+        );
+        demux_incoming_frame(
+            serde_json::json!({
+                "schema": EVENT_SCHEMA,
+                "seq": 2,
+                "event": "approval/requested",
+                "payload": {"approval_id": "appr-9", "tool_name": "filesystem.write"}
+            }),
+            &pending,
+            &replay,
+            None,
+        );
+        demux_incoming_frame(
+            serde_json::json!({
+                "schema": RESPONSE_SCHEMA,
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": "req-fast-2",
+                "status": "ok",
+                "result": {"open": true}
+            }),
+            &pending,
+            &replay,
+            None,
+        );
+        let res_b = tauri::async_runtime::block_on(rx_b.recv()).unwrap().unwrap();
+        let val_b: Value = serde_json::from_str(&res_b).unwrap();
+        assert_eq!(val_b.get("request_id").and_then(Value::as_str), Some("req-fast-2"));
+
+        demux_incoming_frame(
+            serde_json::json!({
+                "schema": RESPONSE_SCHEMA,
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": "req-slow-1",
+                "status": "ok",
+                "result": {"run_id": "r1"}
+            }),
+            &pending,
+            &replay,
+            None,
+        );
+        let res_a = tauri::async_runtime::block_on(rx_a.recv()).unwrap().unwrap();
+        let val_a: Value = serde_json::from_str(&res_a).unwrap();
+        assert_eq!(val_a.get("request_id").and_then(Value::as_str), Some("req-slow-1"));
+
+        let replayed = replay.replay_since(1);
+        assert_eq!(replayed.get("latest_seq").and_then(Value::as_u64), Some(2));
+        assert_eq!(replayed.get("events").and_then(Value::as_array).map(|a| a.len()), Some(1));
+        assert_eq!(
+            replayed.get("pending_approvals").and_then(Value::as_array).map(|a| a.len()),
+            Some(1)
+        );
+        assert_eq!(replayed.get("resync_required").and_then(Value::as_bool), Some(false));
+
+        // Resolve approval -> removed from pending_approvals
+        demux_incoming_frame(
+            serde_json::json!({
+                "schema": EVENT_SCHEMA,
+                "seq": 3,
+                "event": "approval/resolved",
+                "payload": {"approval_id": "appr-9", "decision": "approve"}
+            }),
+            &pending,
+            &replay,
+            None,
+        );
+        let after_resolve = replay.replay_since(2);
+        assert_eq!(
+            after_resolve.get("pending_approvals").and_then(Value::as_array).map(|a| a.len()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn websocket_accept_key_matches_rfc6455_vector() {
+        use crate::sidecar::websocket_accept_key;
+        assert_eq!(
+            websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
     }
 }
 
