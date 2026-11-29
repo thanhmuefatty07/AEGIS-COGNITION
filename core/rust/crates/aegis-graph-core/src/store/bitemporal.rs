@@ -32,6 +32,8 @@ pub struct ReflectRecord {
     pub contradicting_outcomes: u32,
     pub last_reflected_at_ms: u64,
     pub recorded_ast_hash: Option<u64>,
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// Bi-temporal store tracking experiential reflect outcomes keyed by `sym_id`.
@@ -57,6 +59,7 @@ impl BiTemporalReflectStore {
             contradicting_outcomes: 0,
             last_reflected_at_ms: observed_at_ms.max(1),
             recorded_ast_hash: current_ast_hash,
+            stale: false,
         });
         if supporting {
             entry.supporting_outcomes = entry.supporting_outcomes.saturating_add(1);
@@ -66,16 +69,37 @@ impl BiTemporalReflectStore {
         entry.last_reflected_at_ms = entry.last_reflected_at_ms.max(observed_at_ms);
         if current_ast_hash.is_some() {
             entry.recorded_ast_hash = current_ast_hash;
+            entry.stale = false;
         }
         self.evaluate(sym_id, observed_at_ms, current_ast_hash)
     }
 
     pub fn invalidate_if_ast_changed(&mut self, sym_id: u32, new_ast_hash: u64) -> bool {
-        if let Some(rec) = self.records.get(&sym_id)
-            && rec.recorded_ast_hash.is_some_and(|h| h != new_ast_hash) {
-                return true;
-            }
+        if let Some(rec) = self.records.get_mut(&sym_id)
+            && rec.recorded_ast_hash.is_some_and(|h| h != new_ast_hash)
+        {
+            rec.stale = true;
+            return true;
+        }
         false
+    }
+
+    /// Migrate a reflect record after symbol re-indexing, flagging staleness if its AST hash changed.
+    pub fn transfer_with_ast_check(
+        &mut self,
+        old_sym_id: u32,
+        new_sym_id: u32,
+        new_ast_hash: u64,
+    ) -> bool {
+        let Some(mut rec) = self.records.remove(&old_sym_id) else {
+            return false;
+        };
+        let changed = rec.recorded_ast_hash.is_some_and(|h| h != new_ast_hash);
+        if changed {
+            rec.stale = true;
+        }
+        self.records.insert(new_sym_id, rec);
+        changed
     }
 
     pub fn evaluate(
@@ -95,17 +119,21 @@ impl BiTemporalReflectStore {
                 contradiction_count: 0,
             };
         };
-        if let (Some(cur), Some(old)) = (current_ast_hash, rec.recorded_ast_hash)
-            && cur != old {
-                return ReflectVerdict {
-                    sym_id,
-                    disposition: ReflectDisposition::StaleCodeFingerprint,
-                    effective_score: (base * 0.25).clamp(0.0, 0.25),
-                    decayed_boost: 0.0,
-                    corroboration_count: rec.supporting_outcomes,
-                    contradiction_count: rec.contradicting_outcomes,
-                };
-            }
+        if rec.stale
+            || matches!(
+                (current_ast_hash, rec.recorded_ast_hash),
+                (Some(cur), Some(old)) if cur != old
+            )
+        {
+            return ReflectVerdict {
+                sym_id,
+                disposition: ReflectDisposition::StaleCodeFingerprint,
+                effective_score: (base * 0.25).clamp(0.0, 0.25),
+                decayed_boost: 0.0,
+                corroboration_count: rec.supporting_outcomes,
+                contradiction_count: rec.contradicting_outcomes,
+            };
+        }
         let elapsed_days = (now_ms.saturating_sub(rec.last_reflected_at_ms) as f64) / 86_400_000.0;
         let decay = (-std::f64::consts::LN_2 * (elapsed_days / HALF_LIFE_DEFAULT_DAYS)).exp();
 

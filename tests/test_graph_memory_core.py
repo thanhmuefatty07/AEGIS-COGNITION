@@ -233,3 +233,107 @@ def test_end_to_end_pillar2_skeleton_context_compiler_and_rag(tmp_path: Path) ->
     report = RAGManager(learning_manager=rag_mgr).retrieve_and_format("architectural note")
     assert "Data sources:" in report
     assert "Retrieval method:" in report
+
+
+def test_tauri_seam_generics_arrows_class_and_object_methods(tmp_path: Path) -> None:
+    (tmp_path / "src-tauri" / "src").mkdir(parents=True)
+    (tmp_path / "src-tauri" / "src" / "main.rs").write_text(
+        "\n".join(
+            (
+                "#[tauri::command]",
+                "pub fn cmd_generic() -> Result<String, String> { Ok(String::new()) }",
+                "#[tauri::command]",
+                "pub fn cmd_concise_arrow() -> Result<String, String> { Ok(String::new()) }",
+                "#[tauri::command]",
+                "pub fn cmd_class_method() -> Result<String, String> { Ok(String::new()) }",
+                "#[tauri::command]",
+                "pub fn cmd_obj_method() -> Result<String, String> { Ok(String::new()) }",
+                "#[tauri::command]",
+                "pub fn cmd_obj_arrow() -> Result<String, String> { Ok(String::new()) }",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "seams.ts").write_text(
+        "\n".join(
+            (
+                "export const runGenericArrow = async <T>(x: T): Promise<Record<string, unknown>> => {",
+                '  return await invoke<Record<string, unknown>>("cmd_generic", { x });',
+                "};",
+                'export const runConciseArrow = (): Promise<string | null> => invoke<string | null>("cmd_concise_arrow");',
+                "export class SeamClient {",
+                "  async sendClassCall(): Promise<string> {",
+                '    return await invoke<string>("cmd_class_method");',
+                "  }",
+                "}",
+                "export const seamApi = {",
+                "  async invokeMethod(): Promise<string> {",
+                '    return await invoke<string>("cmd_obj_method");',
+                "  },",
+                '  invokeArrowProp: async (): Promise<string> => await invoke<string>("cmd_obj_arrow"),',
+                "};",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    eng = build_workspace_hypergraph(tmp_path)
+    tauri_pairs = {
+        (eng.nodes[e.sources[0]].label, eng.nodes[e.targets[0]].label)
+        for e in eng.hyperedges.values()
+        if e.relation == "calls_tauri_seam"
+    }
+    assert {
+        ("runGenericArrow", "cmd_generic"),
+        ("runConciseArrow", "cmd_concise_arrow"),
+        ("sendClassCall", "cmd_class_method"),
+        ("invokeMethod", "cmd_obj_method"),
+        ("invokeArrowProp", "cmd_obj_arrow"),
+    }.issubset(tauri_pairs)
+
+
+def test_real_desktop_and_aegis_repo_extract_tauri_and_pyo3_seams() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    desktop_root = repo_root / "desktop"
+    desktop_eng = build_workspace_hypergraph(desktop_root)
+    desktop_tauri = {
+        (desktop_eng.nodes[e.sources[0]].label, desktop_eng.nodes[e.targets[0]].label, e.source_location)
+        for e in desktop_eng.hyperedges.values()
+        if e.relation == "calls_tauri_seam"
+    }
+    assert len(desktop_tauri) >= 4
+    linked_cmds = {cmd for _, cmd, _ in desktop_tauri}
+    assert {"approve_workspace_path", "pick_workspace", "pick_and_import_skill", "desktop_request"}.issubset(
+        linked_cmds
+    )
+
+    pyo3_eng = build_workspace_hypergraph(
+        repo_root,
+        include_globs=(
+            "core/rust/src/ffi.rs",
+            "core/rust/src/ffi/*.rs",
+            "core/python/aegis/connections.py",
+            "core/python/aegis/learning.py",
+            "core/python/aegis/evidence.py",
+            "aegis_cognition/hypergraph.py",
+            "aegis_cognition/extensions.py",
+        ),
+    )
+    pyo3_pairs = {
+        (pyo3_eng.nodes[e.sources[0]].label, pyo3_eng.nodes[e.targets[0]].label)
+        for e in pyo3_eng.hyperedges.values()
+        if e.relation == "calls_pyo3_seam"
+    }
+    assert len(pyo3_pairs) >= 10
+    linked_exports = {fn for _, fn in pyo3_pairs}
+    # Direct attribute calls (`aegis_nerve.*`), `self._native.*`, `getattr(self._native, ...)`, and >180-char signature attrs
+    assert {
+        "aegis_hypergraph_analyze_json",
+        "aegis_hot_commit",
+        "aegis_capture_memory",
+        "aegis_record_memory_reflection",
+        "aegis_grant_connection_egress",
+    }.issubset(linked_exports)
+    assert not any(fn == "call" for _, fn in pyo3_pairs)

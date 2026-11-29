@@ -274,12 +274,17 @@ impl GraphEngine {
                         continue;
                     };
                     let extracted = treesitter::extract_file(&rel, lang, contained.blake3_hash, &text);
+                    let mut old_sym_refs: Vec<(u32, SymKind, String, String)> = Vec::new();
                     if let Some(old_fid) = old_fid_opt {
-                        if let Some(old_sids) = next_overlay.syms_by_file.get(&old_fid).cloned() {
-                            let mut ref_store = self.reflect.lock();
-                            for (idx, old_sid) in old_sids.iter().enumerate() {
-                                if let Some(new_sym) = extracted.symbols.get(idx) {
-                                    ref_store.invalidate_if_ast_changed(*old_sid, new_sym.ast_hash);
+                        if let Some(old_sids) = next_overlay.syms_by_file.get(&old_fid) {
+                            for &old_sid in old_sids {
+                                if let Some(sym) = cur.sym(old_sid) {
+                                    old_sym_refs.push((
+                                        old_sid,
+                                        sym.kind,
+                                        sym.qualname.clone(),
+                                        sym.short_name.clone(),
+                                    ));
                                 }
                             }
                         }
@@ -328,6 +333,31 @@ impl GraphEngine {
                                 .push(sid);
                         }
                         new_sids.push(sid);
+                    }
+                    if !old_sym_refs.is_empty() {
+                        let mut ref_store = self.reflect.lock();
+                        for (old_sid, old_kind, old_qual, old_short) in &old_sym_refs {
+                            let matched = extracted
+                                .symbols
+                                .iter()
+                                .find(|s| s.kind == *old_kind && s.qualname == *old_qual)
+                                .or_else(|| {
+                                    extracted
+                                        .symbols
+                                        .iter()
+                                        .find(|s| s.kind == *old_kind && s.name == *old_short)
+                                });
+                            if let Some(new_sym) = matched {
+                                let new_sid = base_gid + new_sym.local_idx as u32;
+                                let _ = ref_store.transfer_with_ast_check(
+                                    *old_sid,
+                                    new_sid,
+                                    new_sym.ast_hash,
+                                );
+                            } else {
+                                let _ = ref_store.invalidate_if_ast_changed(*old_sid, 0);
+                            }
+                        }
                     }
                     next_overlay.syms_by_file.insert(new_fid, new_sids);
                     next_overlay.extracted_cache.insert(new_fid, Arc::new(extracted));
@@ -617,6 +647,13 @@ impl GraphEngine {
         self.reflect
             .lock()
             .record_outcome(sym_id, supporting, observed_at_ms, ast_hash)
+    }
+
+    /// Evaluate current experiential reflect verdict for a symbol.
+    pub fn reflect_verdict(&self, sym_id: u32, now_ms: u64) -> ReflectVerdict {
+        let snap = self.snapshot.load_full();
+        let ast_hash = snap.sym(sym_id).map(|s| s.ast_hash);
+        self.reflect.lock().evaluate(sym_id, now_ms, ast_hash)
     }
 
     pub fn communities(&self) -> Vec<CommunitySummary> {

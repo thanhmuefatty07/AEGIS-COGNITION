@@ -1514,6 +1514,75 @@ _COMMON_METHOD_NOISE = frozenset(
 )
 
 
+_PY_GENERIC_ATTR_NAMES = frozenset(
+    {
+        "append",
+        "apply",
+        "build",
+        "call",
+        "check",
+        "clear",
+        "clone",
+        "close",
+        "copy",
+        "create",
+        "decode",
+        "default",
+        "delete",
+        "emit",
+        "encode",
+        "execute",
+        "expect",
+        "extend",
+        "filter",
+        "finish",
+        "fmt",
+        "from",
+        "get",
+        "handle",
+        "insert",
+        "into",
+        "is_empty",
+        "items",
+        "join",
+        "keys",
+        "len",
+        "list",
+        "load",
+        "map",
+        "name",
+        "new",
+        "open",
+        "ping",
+        "pop",
+        "process",
+        "push",
+        "query",
+        "read",
+        "reduce",
+        "reset",
+        "run",
+        "save",
+        "send",
+        "set",
+        "split",
+        "start",
+        "state",
+        "status",
+        "stop",
+        "strip",
+        "to_string",
+        "trim",
+        "unwrap",
+        "update",
+        "validate",
+        "values",
+        "write",
+    }
+)
+_RUST_PREV_ATTR_MODIFIERS = frozenset({"pub", "async", "unsafe", "const", "extern"})
+
+
 def _language_for_path(rel: str) -> str:
     return _SUPPORTED_SOURCE_EXTS.get(Path(rel).suffix.casefold(), "")
 
@@ -1534,27 +1603,406 @@ def _depth_from_brace_list(brace_pos: list[int], brace_depths: list[int], pos: i
     return d
 
 
-def _extract_py_calls_in_func(
-    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+def _py_attr_chain(expr: ast.AST) -> str:
+    parts: list[str] = []
+    cur: ast.AST = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    else:
+        parts.append("*")
+    parts.reverse()
+    return ".".join(parts)
+
+
+def _extract_py_calls_in_scope(
+    root_node: ast.AST,
+    *,
+    default_line: int = 1,
 ) -> list[tuple[str | None, str, int]]:
     out_calls: list[tuple[str | None, str, int]] = []
-    stack: list[ast.AST] = list(ast.iter_child_nodes(fn_node))
+    stack: list[ast.AST] = list(ast.iter_child_nodes(root_node))
     while stack:
         cur = stack.pop()
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if cur is not root_node and isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         if isinstance(cur, ast.Call):
-            call_line = int(getattr(cur, "lineno", fn_node.lineno))
+            call_line = int(getattr(cur, "lineno", default_line))
             if isinstance(cur.func, ast.Name):
                 out_calls.append((None, cur.func.id, call_line))
+                if (
+                    cur.func.id == "getattr"
+                    and len(cur.args) >= 2
+                    and isinstance(cur.args[1], ast.Constant)
+                    and isinstance(cur.args[1].value, str)
+                ):
+                    attr_target = cur.args[1].value
+                    recv_chain = _py_attr_chain(cur.args[0])
+                    out_calls.append((f"getattr:{recv_chain}", attr_target, call_line))
             elif isinstance(cur.func, ast.Attribute):
-                if isinstance(cur.func.value, ast.Name):
-                    owner = "self" if cur.func.value.id in {"self", "cls"} else f"attr:{cur.func.value.id}"
-                else:
-                    owner = "attr:*"
+                chain = _py_attr_chain(cur.func.value)
+                owner = "self" if chain in {"self", "cls"} else f"attr:{chain}"
                 out_calls.append((owner, cur.func.attr, call_line))
         stack.extend(ast.iter_child_nodes(cur))
     return out_calls
+
+
+def _count_brackets_outside_strings(line: str) -> tuple[int, int]:
+    opens = 0
+    closes = 0
+    in_str: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == '"':
+            in_str = '"'
+        elif ch == "[" and not (i > 0 and line[i - 1] == "'"):
+            opens += 1
+        elif ch == "]" and not (i > 0 and line[i - 1] == "'"):
+            closes += 1
+        elif ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        i += 1
+    return opens, closes
+
+
+def _extract_rust_preceding_attrs(raw_text: str, char_pos: int) -> list[str]:
+    """Collect preceding `#[...]` attribute blocks for a Rust item without fixed byte caps."""
+    line_idx = raw_text.count("\n", 0, max(0, char_pos))
+    raw_lines = raw_text.splitlines()
+    if line_idx >= len(raw_lines):
+        return []
+    line_start = raw_text.rfind("\n", 0, max(0, char_pos)) + 1
+    col = max(0, char_pos - line_start)
+    attrs: list[str] = []
+
+    same_line_prefix = raw_lines[line_idx][:col].strip()
+    if same_line_prefix and "#[" in same_line_prefix:
+        attrs.extend(
+            attr_m.group(0) for attr_m in re.finditer(r"#\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]", same_line_prefix)
+        )
+
+    min_line = max(0, line_idx - 80)
+    bracket_balance = 0
+    buf: list[str] = []
+    in_block_comment = False
+    i = line_idx - 1
+    while i >= min_line:
+        ln = raw_lines[i].strip()
+        if in_block_comment:
+            if "/*" in ln:
+                in_block_comment = False
+            i -= 1
+            continue
+        if bracket_balance > 0:
+            buf.append(ln)
+            opens, closes = _count_brackets_outside_strings(ln)
+            bracket_balance += closes - opens
+            if bracket_balance <= 0:
+                joined = "\n".join(reversed(buf))
+                buf.clear()
+                if joined.lstrip().startswith("#[") and bracket_balance == 0:
+                    attrs.append(joined)
+                else:
+                    break
+            i -= 1
+            continue
+        if not ln or ln.startswith("//"):
+            i -= 1
+            continue
+        if ln.endswith("*/"):
+            if "/*" not in ln:
+                in_block_comment = True
+            i -= 1
+            continue
+        if ln.endswith("]"):
+            opens, closes = _count_brackets_outside_strings(ln)
+            if ln.startswith("#[") and opens == closes and opens > 0:
+                attrs.append(ln)
+                i -= 1
+                continue
+            if closes > 0:
+                bracket_balance = closes - opens
+                buf = [ln]
+                i -= 1
+                continue
+        if all(
+            tok in _RUST_PREV_ATTR_MODIFIERS or tok.startswith(("pub(", "("))
+            for tok in ln.replace('extern "C"', "extern").split()
+        ):
+            i -= 1
+            continue
+        break
+    return attrs
+
+
+def _ts_skip_quoted(src: str, pos: int) -> int:
+    quote = src[pos]
+    i = pos + 1
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        i += 1
+    return n
+
+
+def _ts_skip_balanced_parens(src: str, pos: int) -> int:
+    if pos >= len(src) or src[pos] != "(":
+        return -1
+    depth = 0
+    i = pos
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch in {"'", '"', "`"}:
+            i = _ts_skip_quoted(src, i)
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _ts_skip_balanced_generics(src: str, pos: int, max_span: int = 512) -> int:
+    if pos >= len(src) or src[pos] != "<":
+        return -1
+    angle_depth = 0
+    inner_depth = 0
+    i = pos
+    limit = min(len(src), pos + max_span)
+    while i < limit:
+        ch = src[i]
+        if ch in {"'", '"', "`"}:
+            i = _ts_skip_quoted(src, i)
+            continue
+        if ch == "=" and i + 1 < limit and src[i + 1] == ">":
+            i += 2
+            continue
+        if ch in {"(", "[", "{"}:
+            inner_depth += 1
+        elif ch in {")", "]", "}"}:
+            if inner_depth == 0:
+                return -1
+            inner_depth -= 1
+        elif ch == "<" and inner_depth == 0:
+            angle_depth += 1
+        elif ch == ">" and inner_depth == 0:
+            angle_depth -= 1
+            if angle_depth == 0:
+                return i + 1
+        elif ch == ";" and inner_depth == 0:
+            return -1
+        i += 1
+    return -1
+
+
+def _find_ts_concise_end(code: str, start: int) -> int:
+    depth = 0
+    i = start
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch in {"(", "[", "{"}:
+            depth += 1
+        elif ch in {")", "]", "}"}:
+            if depth == 0:
+                return i
+            depth -= 1
+        elif ch in {";", ","} and depth == 0:
+            return i
+        elif ch == "\n" and depth == 0:
+            j = i + 1
+            while j < n and code[j] in " \t":
+                j += 1
+            if j >= n or code[j] not in {".", "?", ":"}:
+                return i
+        i += 1
+    return n
+
+
+def _scan_ts_seams(comment_free: str) -> tuple[list[tuple[int, str, int]], list[tuple[int, str, int]]]:
+    """Scan TypeScript/JavaScript text for Tauri `invoke<...>("cmd")` and `fetch("/path")` seams."""
+    invokes: list[tuple[int, str, int]] = []
+    fetches: list[tuple[int, str, int]] = []
+    n = len(comment_free)
+    arg_re = re.compile(r"\s*([\"'])([A-Za-z_][A-Za-z0-9_]*)\1")
+    fetch_arg_re = re.compile(r"\s*([\"'`])(/[^\"'`\s?#)$]+)")
+
+    for m in re.finditer(r"\binvoke\b", comment_free):
+        p = m.end()
+        while p < n and comment_free[p].isspace():
+            p += 1
+        if p < n and comment_free[p] == "<":
+            p = _ts_skip_balanced_generics(comment_free, p)
+            if p < 0:
+                continue
+            while p < n and comment_free[p].isspace():
+                p += 1
+        if p < n and comment_free[p] == "(":
+            am = arg_re.match(comment_free, p + 1)
+            if am:
+                line_no = comment_free.count("\n", 0, m.start()) + 1
+                invokes.append((m.start(), am.group(2), line_no))
+
+    for m in re.finditer(r"\bfetch\b", comment_free):
+        p = m.end()
+        while p < n and comment_free[p].isspace():
+            p += 1
+        if p < n and comment_free[p] == "<":
+            p = _ts_skip_balanced_generics(comment_free, p)
+            if p < 0:
+                continue
+            while p < n and comment_free[p].isspace():
+                p += 1
+        if p < n and comment_free[p] == "(":
+            fm = fetch_arg_re.match(comment_free, p + 1)
+            if fm:
+                line_no = comment_free.count("\n", 0, m.start()) + 1
+                fetches.append((m.start(), fm.group(2), line_no))
+
+    return invokes, fetches
+
+
+def _parse_ts_arrow_after_eq(code: str, eq_pos: int) -> tuple[int, int, int] | None:
+    """Parse `(async)? (<...>)? (<params> | ident) (: Ret)? => ({...} | expr)` starting after `=`."""
+    n = len(code)
+    p = eq_pos + 1
+    while p < n and code[p].isspace():
+        p += 1
+    if code.startswith("async", p) and p + 5 < n and not (code[p + 5].isalnum() or code[p + 5] in {"_", "$"}):
+        p += 5
+        while p < n and code[p].isspace():
+            p += 1
+    if p < n and code[p] == "<":
+        p = _ts_skip_balanced_generics(code, p)
+        if p < 0:
+            return None
+        while p < n and code[p].isspace():
+            p += 1
+    if p < n and code[p] == "(":
+        p = _ts_skip_balanced_parens(code, p)
+        if p < 0:
+            return None
+    else:
+        im = re.match(r"[A-Za-z_$][A-Za-z0-9_$]*", code[p:])
+        if not im:
+            return None
+        p += im.end()
+    while p < n and code[p].isspace():
+        p += 1
+    if p < n and code[p] == ":":
+        # Skip return type annotation until `=>` at top paren/angle/brace depth
+        p += 1
+        paren_d = 0
+        brace_d = 0
+        bracket_d = 0
+        angle_d = 0
+        found_arrow = False
+        limit = min(n, p + 512)
+        while p < limit:
+            ch = code[p]
+            if (
+                ch == "="
+                and p + 1 < limit
+                and code[p + 1] == ">"
+                and paren_d == 0
+                and brace_d == 0
+                and bracket_d == 0
+                and angle_d == 0
+            ):
+                found_arrow = True
+                break
+            if ch in {";", "\n"} and paren_d == 0 and brace_d == 0 and bracket_d == 0 and angle_d == 0:
+                return None
+            if ch == "(":
+                paren_d += 1
+            elif ch == ")" and paren_d > 0:
+                paren_d -= 1
+            elif ch == "{":
+                brace_d += 1
+            elif ch == "}" and brace_d > 0:
+                brace_d -= 1
+            elif ch == "[":
+                bracket_d += 1
+            elif ch == "]" and bracket_d > 0:
+                bracket_d -= 1
+            elif ch == "<":
+                angle_d += 1
+            elif ch == ">" and angle_d > 0:
+                angle_d -= 1
+            p += 1
+        if not found_arrow:
+            return None
+    if not code.startswith("=>", p):
+        return None
+    arrow_end = p + 2
+    while arrow_end < n and code[arrow_end].isspace():
+        arrow_end += 1
+    if arrow_end < n and code[arrow_end] == "{":
+        return (arrow_end, arrow_end, -1)
+    return (-1, arrow_end, _find_ts_concise_end(code, arrow_end))
+
+
+def _scan_to_top_level_equals(code: str, start: int) -> int:
+    """Find `=` on a `const|let|var name (: Type)? =` declaration at zero nesting depth."""
+    n = min(len(code), start + 512)
+    p = start
+    paren_d = 0
+    brace_d = 0
+    bracket_d = 0
+    angle_d = 0
+    while p < n:
+        ch = code[p]
+        if (
+            ch == "="
+            and p + 1 < n
+            and code[p + 1] != ">"
+            and paren_d == 0
+            and brace_d == 0
+            and bracket_d == 0
+            and angle_d == 0
+        ):
+            return p
+        if ch in {";", "\n"} and paren_d == 0 and brace_d == 0 and bracket_d == 0 and angle_d == 0:
+            return -1
+        if ch == "(":
+            paren_d += 1
+        elif ch == ")" and paren_d > 0:
+            paren_d -= 1
+        elif ch == "{":
+            brace_d += 1
+        elif ch == "}" and brace_d > 0:
+            brace_d -= 1
+        elif ch == "[":
+            bracket_d += 1
+        elif ch == "]" and bracket_d > 0:
+            bracket_d -= 1
+        elif ch == "<":
+            angle_d += 1
+        elif ch == ">" and angle_d > 0:
+            angle_d -= 1
+        p += 1
+    return -1
 
 
 def _glob_matches(rel: str, include_globs: tuple[str, ...]) -> bool:
@@ -1807,6 +2255,10 @@ def build_workspace_hypergraph(
     symbols_by_family_name: dict[tuple[str, str], list[int]] = defaultdict(list)
     symbols_by_file_name: dict[tuple[str, str], list[int]] = defaultdict(list)
     pyo3_rust_fns: dict[str, list[int]] = defaultdict(list)
+    pyo3_rust_methods: dict[str, list[int]] = defaultdict(list)
+    pymodule_names: set[str] = set()
+    py_native_aliases_by_rel: dict[str, set[str]] = defaultdict(set)
+    pending_py_module_aliases: list[tuple[str, str, str]] = []
     tauri_rust_cmds: dict[str, list[int]] = defaultdict(list)
     http_py_routes: dict[str, list[int]] = defaultdict(list)
     sql_tables: dict[str, list[int]] = defaultdict(list)
@@ -1914,15 +2366,19 @@ def build_workspace_hypergraph(
             except SyntaxError:
                 continue
 
+            for recv, cname, cline in _extract_py_calls_in_scope(tree, default_line=1):
+                pending_calls.append((fid, recv, cname, family, rel, None, is_test_file, cline))
+
             py_work: list[tuple[list[ast.stmt], int | None, str | None]] = [(tree.body, None, None)]
             while py_work:
                 stmts, parent_cls_sid, parent_cls_name = py_work.pop()
                 for node in stmts:
                     if isinstance(node, ast.Import):
                         imp_line = int(node.lineno)
-                        pending_imports.extend(
-                            (fid, rel, family, alias.name.replace(".", "/"), imp_line) for alias in node.names
-                        )
+                        for alias in node.names:
+                            pending_imports.append((fid, rel, family, alias.name.replace(".", "/"), imp_line))
+                            local_alias = alias.asname or alias.name.split(".")[0]
+                            pending_py_module_aliases.append((rel, local_alias, alias.name.split(".")[-1]))
                     elif isinstance(node, ast.ImportFrom):
                         imp_line = int(node.lineno)
                         if node.module:
@@ -1932,13 +2388,18 @@ def build_workspace_hypergraph(
                             pending_imports.append(
                                 (fid, rel, family, f"{prefix}{node.module.replace('.', '/')}", imp_line)
                             )
+                            mod_leaf = node.module.split(".")[-1]
+                            for alias in node.names:
+                                local_alias = alias.asname or alias.name
+                                if alias.name != "*":
+                                    pending_py_module_aliases.append((rel, local_alias, alias.name))
+                                    pending_py_module_aliases.append((rel, local_alias, mod_leaf))
                         elif node.level > 0:
                             prefix = "../" * max(0, node.level - 1) if node.level > 1 else "./"
-                            pending_imports.extend(
-                                (fid, rel, family, f"{prefix}{alias.name}", imp_line)
-                                for alias in node.names
-                                if alias.name != "*"
-                            )
+                            for alias in node.names:
+                                if alias.name != "*":
+                                    pending_imports.append((fid, rel, family, f"{prefix}{alias.name}", imp_line))
+                                    pending_py_module_aliases.append((rel, alias.asname or alias.name, alias.name))
                     elif isinstance(node, ast.ClassDef):
                         doc = ast.get_docstring(node) or ""
                         end_l = getattr(node, "end_lineno", node.lineno) or node.lineno
@@ -2003,7 +2464,7 @@ def build_workspace_hypergraph(
                                     http_py_routes[arg0.value].append(fn_sid)
                         pending_calls.extend(
                             (fn_sid, recv, cname, family, rel, parent_cls_name, is_test, cline)
-                            for recv, cname, cline in _extract_py_calls_in_func(node)
+                            for recv, cname, cline in _extract_py_calls_in_scope(node, default_line=int(node.lineno))
                         )
                         fn_text = ast.unparse(node) if hasattr(ast, "unparse") else ""
                         pending_sql_refs.extend(
@@ -2039,22 +2500,43 @@ def build_workspace_hypergraph(
                 type_sids[sym_name] = tsid
 
             impl_spans: list[tuple[int, int, str, int | None]] = []
+            pymethods_spans: list[tuple[int, int]] = []
             for m in re.finditer(
                 r"\bimpl(?:<[^>\n{}]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:]*\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)", code
             ):
                 impl_owner = m.group(1)
                 open_pos = code.find("{", m.end())
                 if open_pos >= 0 and open_pos in close_for_open:
-                    impl_spans.append((open_pos, close_for_open[open_pos], impl_owner, type_sids.get(impl_owner)))
+                    close_pos = close_for_open[open_pos]
+                    impl_spans.append((open_pos, close_pos, impl_owner, type_sids.get(impl_owner)))
+                    impl_attrs = _extract_rust_preceding_attrs(text, m.start())
+                    if any("pymethods" in a for a in impl_attrs):
+                        pymethods_spans.append((open_pos, close_pos))
 
             for m in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)", code):
                 sym_name = m.group(1)
                 start_pos = m.start()
                 line_no = code.count("\n", 0, start_pos) + 1
-                attr_window = text[max(0, start_pos - 180) : start_pos]
-                is_pyo3 = "#[pyfunction]" in attr_window or "#[pymethods]" in attr_window
-                is_tauri = "#[tauri::command]" in attr_window
-                is_test = is_test_file or "#[test]" in attr_window or sym_name.startswith("test_")
+                fn_attrs = _extract_rust_preceding_attrs(text, start_pos)
+                in_pymethods = any(op < start_pos < cl for op, cl in pymethods_spans)
+                is_pymodule = any("pymodule" in a for a in fn_attrs)
+                if is_pymodule:
+                    pymod_name = sym_name
+                    for attr in fn_attrs:
+                        if "pyo3(" in attr:
+                            nm = re.search(r'\bname\s*=\s*"([A-Za-z_][A-Za-z0-9_]*)"', attr)
+                            if nm:
+                                pymod_name = nm.group(1)
+                                break
+                    pymodule_names.add(pymod_name.casefold())
+                is_pyfunction = any("pyfunction" in a for a in fn_attrs)
+                is_pymethod = in_pymethods or any("pymethods" in a for a in fn_attrs)
+                is_tauri = any("tauri::command" in a for a in fn_attrs)
+                is_test = (
+                    is_test_file
+                    or sym_name.startswith("test_")
+                    or any("#[test]" in a or "::test]" in a for a in fn_attrs)
+                )
 
                 owner_name: str | None = None
                 owner_sid: int | None = None
@@ -2110,8 +2592,14 @@ def build_workspace_hypergraph(
                     parent_sid=owner_sid,
                     is_test=is_test,
                 )
-                if is_pyo3:
-                    pyo3_rust_fns[sym_name].append(sid)
+                if is_pyfunction or is_pymethod:
+                    target_map = pyo3_rust_fns if is_pyfunction else pyo3_rust_methods
+                    target_map[sym_name].append(sid)
+                    for attr in fn_attrs:
+                        if "pyo3(" in attr:
+                            nm = re.search(r'\bname\s*=\s*"([A-Za-z_][A-Za-z0-9_]*)"', attr)
+                            if nm and nm.group(1) != sym_name:
+                                target_map[nm.group(1)].append(sid)
                 if is_tauri:
                     tauri_rust_cmds[sym_name].append(sid)
                 if body_open is not None and body_open in close_for_open:
@@ -2179,6 +2667,7 @@ def build_workspace_hypergraph(
                         )
                     )
 
+            ts_body_spans: list[tuple[int, int, int]] = []
             for m in re.finditer(r"\bfunction\s*\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)", code):
                 fname = m.group(1)
                 line_no = code.count("\n", 0, m.start()) + 1
@@ -2201,53 +2690,10 @@ def build_workspace_hypergraph(
                     is_test=is_test,
                 )
                 if open_pos >= 0 and open_pos in close_for_open:
+                    ts_body_spans.append((open_pos, close_pos, fsid))
                     body_line = code.count("\n", 0, open_pos) + 1
                     pending_calls.extend(
                         (fsid, recv, cname, family, rel, None, is_test, cline)
-                        for recv, cname, cline in _collect_body_calls(
-                            code[open_pos + 1 : close_pos], _TS_CALL_IGNORED, body_line
-                        )
-                    )
-                    raw_body = comment_free[open_pos + 1 : close_pos]
-                    pending_tauri_invokes.extend(
-                        (fsid, inv_m.group(1), body_line + raw_body.count("\n", 0, inv_m.start()), rel)
-                        for inv_m in re.finditer(r"\binvoke\s*\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']", raw_body)
-                    )
-                    pending_http_fetches.extend(
-                        (fsid, fetch_m.group(1), body_line + raw_body.count("\n", 0, fetch_m.start()), rel)
-                        for fetch_m in re.finditer(r"\bfetch\s*\(\s*[\"'](/[^\"'\s?#)]+)", raw_body)
-                    )
-
-            for m in re.finditer(
-                r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=\n]+)?\s*=\s*(?:async\s+)?(?:\([^)]*\)\s*=>|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)",
-                code,
-            ):
-                if _depth_from_brace_list(brace_pos, brace_depths, m.start()) > 0:
-                    continue
-                fname = m.group(1)
-                line_no = code.count("\n", 0, m.start()) + 1
-                arrow_pos = code.find("=>", m.end() - 2)
-                open_pos = code.find("{", arrow_pos) if arrow_pos >= 0 else -1
-                close_pos = close_for_open.get(open_pos, m.end()) if open_pos >= 0 else m.end()
-                end_line = code.count("\n", 0, close_pos) + 1
-                sym_fp = int.from_bytes(
-                    hashlib.blake2b(f"{rel}::arrow::{fname}:{line_no}".encode(), digest_size=8).digest(), "little"
-                )
-                fsid = _register_symbol(
-                    fid=fid,
-                    rel=rel,
-                    lang=lang,
-                    name=fname,
-                    summary=f"{lang} arrow {fname} @L{line_no}-L{end_line}",
-                    ast_fp=sym_fp,
-                    file_fp=file_fp,
-                    line_no=line_no,
-                    is_test=is_test_file,
-                )
-                if open_pos >= 0 and open_pos in close_for_open:
-                    body_line = code.count("\n", 0, open_pos) + 1
-                    pending_calls.extend(
-                        (fsid, recv, cname, family, rel, None, is_test_file, cline)
                         for recv, cname, cline in _collect_body_calls(
                             code[open_pos + 1 : close_pos], _TS_CALL_IGNORED, body_line
                         )
@@ -2257,6 +2703,143 @@ def build_workspace_hypergraph(
                 r"(?m)^[ \t]*(?:(?:public|private|protected|static|readonly|override|async|get|set)\s+)*"
                 r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>\n]*>)?\s*\([^;\n]*\)\s*(?::\s*[^={\n]+)?\s*\{"
             )
+            prop_arrow_re = re.compile(r"(?m)^[ \t]*([A-Za-z_$][A-Za-z0-9_$]*)\s*:")
+
+            for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b", code):
+                if _depth_from_brace_list(brace_pos, brace_depths, m.start()) > 0:
+                    continue
+                decl_name = m.group(1)
+                eq_pos = _scan_to_top_level_equals(code, m.end())
+                if eq_pos < 0:
+                    continue
+                arrow_info = _parse_ts_arrow_after_eq(code, eq_pos)
+                if arrow_info is not None:
+                    open_pos, body_start, concise_end = arrow_info
+                    close_pos = (
+                        close_for_open.get(open_pos, open_pos)
+                        if open_pos >= 0 and open_pos in close_for_open
+                        else concise_end
+                    )
+                    line_no = code.count("\n", 0, m.start()) + 1
+                    end_line = code.count("\n", 0, max(m.end(), close_pos)) + 1
+                    sym_fp = int.from_bytes(
+                        hashlib.blake2b(f"{rel}::arrow::{decl_name}:{line_no}".encode(), digest_size=8).digest(),
+                        "little",
+                    )
+                    fsid = _register_symbol(
+                        fid=fid,
+                        rel=rel,
+                        lang=lang,
+                        name=decl_name,
+                        summary=f"{lang} arrow {decl_name} @L{line_no}-L{end_line}",
+                        ast_fp=sym_fp,
+                        file_fp=file_fp,
+                        line_no=line_no,
+                        is_test=is_test_file,
+                    )
+                    if close_pos > body_start:
+                        ts_body_spans.append((body_start, close_pos, fsid))
+                        body_line = code.count("\n", 0, body_start) + 1
+                        pending_calls.extend(
+                            (fsid, recv, cname, family, rel, None, is_test_file, cline)
+                            for recv, cname, cline in _collect_body_calls(
+                                code[body_start:close_pos], _TS_CALL_IGNORED, body_line
+                            )
+                        )
+                    continue
+
+                # Top-level object literal `const api = { async method() { ... }, arrow: () => ... }`
+                after_eq = eq_pos + 1
+                while after_eq < len(code) and code[after_eq].isspace():
+                    after_eq += 1
+                if after_eq < len(code) and code[after_eq] == "{" and after_eq in close_for_open:
+                    obj_open = after_eq
+                    obj_close = close_for_open[obj_open]
+                    obj_depth = _depth_from_brace_list(brace_pos, brace_depths, obj_open) + 1
+                    seen_prop_lines: set[int] = set()
+                    for mm in method_re.finditer(code, obj_open + 1, obj_close):
+                        mname = mm.group(1)
+                        if (
+                            mname in _TS_CALL_IGNORED
+                            or _depth_from_brace_list(brace_pos, brace_depths, mm.start()) != obj_depth
+                        ):
+                            continue
+                        open_pos = mm.end() - 1
+                        close_pos = close_for_open.get(open_pos, mm.end())
+                        line_no = code.count("\n", 0, mm.start()) + 1
+                        end_line = code.count("\n", 0, close_pos) + 1
+                        seen_prop_lines.add(line_no)
+                        sym_fp = int.from_bytes(
+                            hashlib.blake2b(f"{rel}::{decl_name}.{mname}:{line_no}".encode(), digest_size=8).digest(),
+                            "little",
+                        )
+                        msid = _register_symbol(
+                            fid=fid,
+                            rel=rel,
+                            lang=lang,
+                            name=mname,
+                            summary=f"{lang} method {decl_name}.{mname} @L{line_no}-L{end_line}",
+                            ast_fp=sym_fp,
+                            file_fp=file_fp,
+                            line_no=line_no,
+                            container=decl_name,
+                            is_test=is_test_file,
+                        )
+                        if open_pos in close_for_open:
+                            ts_body_spans.append((open_pos, close_pos, msid))
+                            body_line = code.count("\n", 0, open_pos) + 1
+                            pending_calls.extend(
+                                (msid, recv, cname, family, rel, decl_name, is_test_file, cline)
+                                for recv, cname, cline in _collect_body_calls(
+                                    code[open_pos + 1 : close_pos], _TS_CALL_IGNORED, body_line
+                                )
+                            )
+                    for pm in prop_arrow_re.finditer(code, obj_open + 1, obj_close):
+                        pname = pm.group(1)
+                        if (
+                            pname in _TS_CALL_IGNORED
+                            or _depth_from_brace_list(brace_pos, brace_depths, pm.start()) != obj_depth
+                        ):
+                            continue
+                        line_no = code.count("\n", 0, pm.start()) + 1
+                        if line_no in seen_prop_lines:
+                            continue
+                        arrow_info = _parse_ts_arrow_after_eq(code, pm.end() - 1)
+                        if arrow_info is None:
+                            continue
+                        open_pos, body_start, concise_end = arrow_info
+                        close_pos = (
+                            close_for_open.get(open_pos, open_pos)
+                            if open_pos >= 0 and open_pos in close_for_open
+                            else concise_end
+                        )
+                        end_line = code.count("\n", 0, max(pm.end(), close_pos)) + 1
+                        sym_fp = int.from_bytes(
+                            hashlib.blake2b(f"{rel}::{decl_name}.{pname}:{line_no}".encode(), digest_size=8).digest(),
+                            "little",
+                        )
+                        msid = _register_symbol(
+                            fid=fid,
+                            rel=rel,
+                            lang=lang,
+                            name=pname,
+                            summary=f"{lang} method {decl_name}.{pname} @L{line_no}-L{end_line}",
+                            ast_fp=sym_fp,
+                            file_fp=file_fp,
+                            line_no=line_no,
+                            container=decl_name,
+                            is_test=is_test_file,
+                        )
+                        if close_pos > body_start:
+                            ts_body_spans.append((body_start, close_pos, msid))
+                            body_line = code.count("\n", 0, body_start) + 1
+                            pending_calls.extend(
+                                (msid, recv, cname, family, rel, decl_name, is_test_file, cline)
+                                for recv, cname, cline in _collect_body_calls(
+                                    code[body_start:close_pos], _TS_CALL_IGNORED, body_line
+                                )
+                            )
+
             for op, cl, bdepth, cls_name, cls_sid in class_spans:
                 for mm in method_re.finditer(code, op + 1, cl):
                     mname = mm.group(1)
@@ -2287,11 +2870,30 @@ def build_workspace_hypergraph(
                         is_test=is_test_file,
                     )
                     if open_pos in close_for_open:
+                        ts_body_spans.append((open_pos, close_pos, msid))
                         body_line = code.count("\n", 0, open_pos) + 1
                         for recv, cname, cline in _collect_body_calls(
                             code[open_pos + 1 : close_pos], _TS_CALL_IGNORED, body_line
                         ):
                             pending_calls.append((msid, recv, cname, family, rel, cls_name, is_test_file, cline))
+
+            invokes, fetches = _scan_ts_seams(comment_free)
+
+            def _owner_sid_for_pos(
+                pos: int, _spans: list[tuple[int, int, int]] = ts_body_spans, _fid: int = fid
+            ) -> int:
+                best_sid = _fid
+                best_width = 1 << 60
+                for s_pos, e_pos, sym_id in _spans:
+                    if s_pos <= pos <= e_pos and (e_pos - s_pos) < best_width:
+                        best_width = e_pos - s_pos
+                        best_sid = sym_id
+                return best_sid
+
+            for pos, cmd_name, inv_line in invokes:
+                pending_tauri_invokes.append((_owner_sid_for_pos(pos), cmd_name, inv_line, rel))
+            for pos, route_path, fetch_line in fetches:
+                pending_http_fetches.append((_owner_sid_for_pos(pos), route_path, fetch_line, rel))
 
             for im in re.finditer(r"(?:\bfrom|\brequire\s*\(|\bimport)\s*[\"']([^\"'\n]+)[\"']", comment_free):
                 imp_line = comment_free.count("\n", 0, im.start()) + 1
@@ -2434,30 +3036,63 @@ def build_workspace_hypergraph(
                 source_location=f"{src_rel}:{cls_line}",
             )
 
+    for rel, local_alias, mod_leaf in pending_py_module_aliases:
+        if mod_leaf.casefold() in pymodule_names:
+            py_native_aliases_by_rel[rel].add(local_alias.casefold())
+
     # 3. Scoped intra-language call resolution + PyO3 seams + tested_by
     for src_sid, receiver, callee_name, src_family, src_rel, src_container, src_is_test, call_line in pending_calls:
         call_loc = f"{src_rel}:{call_line}"
-        if src_family == "python" and receiver is None and callee_name in pyo3_rust_fns:
-            for rsid in pyo3_rust_fns[callee_name]:
-                _emit_edge(
-                    src_sid,
-                    rsid,
-                    "calls_pyo3_seam",
-                    provenance="EXTRACTED",
-                    confidence=0.96,
-                    weight=0.95,
-                    source_location=call_loc,
+        if src_family == "python" and (callee_name in pyo3_rust_fns or callee_name in pyo3_rust_methods):
+            matched_rust_sids: list[int] | None = None
+            if receiver is None and callee_name in pyo3_rust_fns:
+                matched_rust_sids = pyo3_rust_fns[callee_name]
+            elif receiver is not None and receiver.startswith(("attr:", "getattr:")):
+                recv_kind, recv_chain = receiver.split(":", 1)
+                recv_low = recv_chain.casefold()
+                recv_parts = {p for p in recv_low.split(".") if p and p != "*"}
+                native_aliases = py_native_aliases_by_rel.get(src_rel, set())
+                is_native_recv = (
+                    any(pm in recv_low for pm in pymodule_names)
+                    or bool(recv_parts & native_aliases)
+                    or any(tok in recv_low for tok in ("_native", "native", "rust", "ffi", "pyo3", "nerve"))
                 )
-                if src_is_test:
+                if callee_name in pyo3_rust_fns and (
+                    is_native_recv
+                    or callee_name.startswith("aegis_")
+                    or (recv_kind == "getattr" and callee_name not in _PY_GENERIC_ATTR_NAMES)
+                ):
+                    matched_rust_sids = pyo3_rust_fns[callee_name]
+                elif (
+                    callee_name in pyo3_rust_methods
+                    and is_native_recv
+                    and (callee_name.startswith("aegis_") or callee_name not in _PY_GENERIC_ATTR_NAMES)
+                ):
+                    matched_rust_sids = pyo3_rust_methods[callee_name]
+
+            if matched_rust_sids:
+                for rsid in matched_rust_sids:
                     _emit_edge(
-                        rsid,
                         src_sid,
-                        "tested_by",
+                        rsid,
+                        "calls_pyo3_seam",
                         provenance="EXTRACTED",
-                        confidence=0.90,
-                        weight=0.85,
+                        confidence=0.96,
+                        weight=0.95,
                         source_location=call_loc,
                     )
+                    if src_is_test:
+                        _emit_edge(
+                            rsid,
+                            src_sid,
+                            "tested_by",
+                            provenance="EXTRACTED",
+                            confidence=0.90,
+                            weight=0.85,
+                            source_location=call_loc,
+                        )
+                continue
+        if receiver is not None and receiver.startswith("getattr:"):
             continue
 
         cands = [tid for tid in symbols_by_family_name.get((src_family, callee_name), ()) if tid != src_sid]

@@ -831,12 +831,12 @@ fn collect_preceding_rust_attrs(ctx: &ParseCtx<'_>, node: Node<'_>) -> Vec<Strin
     let mut attrs = Vec::new();
     let mut prev = node.prev_named_sibling();
     while let Some(p) = prev {
-        if p.kind() == "attribute_item" {
-            attrs.push(ctx.text(p).to_owned());
-            prev = p.prev_named_sibling();
-        } else {
-            break;
+        match p.kind() {
+            "attribute_item" => attrs.push(ctx.text(p).to_owned()),
+            "line_comment" | "block_comment" => {}
+            _ => break,
         }
+        prev = p.prev_named_sibling();
     }
     attrs
 }

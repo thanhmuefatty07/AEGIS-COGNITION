@@ -306,6 +306,12 @@ class TokenValidator:
     assert!(!snap2.lookup_ident("new_helper").is_empty());
     assert!(!snap2.is_sym_alive(validate_id));
     assert!(snap2.overlay.tombstone_ratio() > 0.0);
+    let new_validate_id = snap2.lookup_ident("validate")[0];
+    let stale_verdict = engine.reflect_verdict(new_validate_id, 1_700_000_002_000);
+    assert_eq!(
+        stale_verdict.disposition,
+        aegis_graph_core::store::bitemporal::ReflectDisposition::StaleCodeFingerprint
+    );
 
     // Compaction removes tombstones and keeps live symbols intact
     engine.compact(true).unwrap();
