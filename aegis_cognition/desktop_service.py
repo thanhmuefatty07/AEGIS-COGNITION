@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -42,9 +43,9 @@ from types import SimpleNamespace
 from typing import Any, TextIO, TypeGuard, cast
 from urllib.parse import urlsplit, urlunsplit
 
-from .config import trust_policy_hash
-from .application import AgentApplication
-from .rag import RAGManager
+from .agent_efficiency import is_worktree_path_allowed
+from .application import AgentApplication, build_worktree_coding_handler
+from .team_protocol import ToolResultPruner
 from .browser_adapters import build_readonly_browser_handler, playwright_browser_available
 from .code_reuse import (
     CodeReuseError,
@@ -52,7 +53,24 @@ from .code_reuse import (
     build_local_reuse_candidate,
     materialize_exact,
 )
-from .config import AgentConfig
+from .config import AgentConfig, trust_policy_hash
+from .desktop_services import (
+    DEFAULT_DESKTOP_DELEGATIONS_PER_TURN,
+    DEFAULT_DESKTOP_PROVIDER_TOOLS,
+    DEFAULT_DESKTOP_PROVIDER_TOOL_CALLS,
+    DEFAULT_DESKTOP_PROVIDER_TOOL_ROUNDS,
+    DEFAULT_PROVIDER_SUBAGENT_WORKERS,
+    ConversationServiceModule,
+    DesktopEventHub,
+    DesktopSessionBudgets,
+    McpExtensionsServiceModule,
+    MemoryHypergraphServiceModule,
+    SwarmServiceModule,
+    VerificationServiceModule,
+    WorkspaceServiceModule,
+)
+from .desktop_services.workspace_svc import is_readable_indexed_source
+from .rag import RAGManager
 from .extensions import (
     ExtensionError,
     ExtensionManifest,
@@ -309,9 +327,9 @@ MAX_SKILL_IMPORT_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_MCP_SKILL_CACHE_BYTES = MAX_MCP_SKILL_BYTES
 MAX_ACTIVE_SKILL_CHARS = 32 * 1024
 MAX_HISTORY_TURNS = 32
-MAX_DESKTOP_PROVIDER_TOOLS = 8
-MAX_DESKTOP_PROVIDER_TOOL_ROUNDS = 4
-MAX_DESKTOP_PROVIDER_TOOL_CALLS = 16
+MAX_DESKTOP_PROVIDER_TOOLS = DEFAULT_DESKTOP_PROVIDER_TOOLS
+MAX_DESKTOP_PROVIDER_TOOL_ROUNDS = DEFAULT_DESKTOP_PROVIDER_TOOL_ROUNDS
+MAX_DESKTOP_PROVIDER_TOOL_CALLS = DEFAULT_DESKTOP_PROVIDER_TOOL_CALLS
 MAX_DESKTOP_TOOL_DISCOVERY_QUERY_CHARS = 512
 MAX_DESKTOP_TOOL_DISCOVERY_DESCRIPTION_CHARS = 512
 MAX_DESKTOP_TOOL_ARGUMENT_BYTES = 64 * 1024
@@ -335,10 +353,10 @@ MAX_SUBAGENT_CONCURRENCY = 32
 MAX_SUBAGENT_EVENT_RUNS = 32
 MAX_SUBAGENT_EVENT_MESSAGES = 256
 MAX_DESKTOP_RUN_HISTORY = 32
-MAX_PROVIDER_SUBAGENT_WORKERS = 4
+MAX_PROVIDER_SUBAGENT_WORKERS = DEFAULT_PROVIDER_SUBAGENT_WORKERS
 MAX_PROVIDER_SUBAGENT_TASK_CHARS = 8 * 1024
 MAX_PROVIDER_SUBAGENT_PROMPT_CHARS = 4 * 1024
-MAX_PROVIDER_SUBAGENT_EVIDENCE_CHARS = 12 * 1024
+MAX_PROVIDER_SUBAGENT_EVIDENCE_CHARS = 24_576
 PROVIDER_SUBAGENT_TOOL_NAME = "aegis.subagents.delegate"
 PROVIDER_TOOL_DISCOVERY_NAME = "aegis.tools.discover"
 PROVIDER_SKILL_SEARCH_TOOL_NAME = "aegis.skills.search_enabled"
@@ -491,15 +509,21 @@ class _ProviderToolTurnScope:
     execution_id: str = ""
     visible_tool_descriptor_hashes: tuple[tuple[str, str], ...] = ()
     reserved_tool_names: tuple[str, ...] = ()
+    max_delegations: int = DEFAULT_DESKTOP_DELEGATIONS_PER_TURN
     _delegation_lock: Any = field(default_factory=threading.Lock, repr=False)
-    _delegation_claimed: bool = field(default=False, repr=False)
+    _delegation_count: int = field(default=0, repr=False)
 
     def claim_subagent_delegation(self) -> bool:
         with self._delegation_lock:
-            if self._delegation_claimed:
+            if self._delegation_count >= max(1, int(self.max_delegations)):
                 return False
-            self._delegation_claimed = True
+            self._delegation_count += 1
             return True
+
+    @property
+    def _delegation_claimed(self) -> bool:
+        with self._delegation_lock:
+            return self._delegation_count > 0
 
 
 _ACTIVE_PROVIDER_TOOL_SCOPE: ContextVar[_ProviderToolTurnScope | None] = ContextVar(
@@ -2090,7 +2114,7 @@ class _McpRuntime:
 
 
 class DesktopService:
-    """Serve newline-delimited protocol frames over stdin/stdout."""
+    """Serve multiplexed newline-delimited protocol frames, push events, and optional daemon transports."""
 
     def __init__(
         self,
@@ -2103,6 +2127,9 @@ class DesktopService:
         client_factory: Callable[..., Any] = OpenAICompatibleClient,
         subagent_application_factory: Callable[..., Any] = AgentApplication,
         trust_level: str | None = None,
+        emit_async_events: bool = False,
+        session_budgets: DesktopSessionBudgets | None = None,
+        worktree_coder_runner: Callable[[AgentTaskContext, Path], object | Awaitable[object]] | None = None,
     ) -> None:
         if (
             not isinstance(profile_id, str)
@@ -2124,6 +2151,7 @@ class DesktopService:
         self._learning_factory = learning_factory
         self._client_factory = client_factory
         self._subagent_application_factory = subagent_application_factory
+        self._worktree_coder_runner = worktree_coder_runner
         self._manager: Any | None = None
         self._connections: Any | None = None
         self._learning: Any | None = None
@@ -2162,17 +2190,146 @@ class DesktopService:
         self._pending_tool_approval_lock = threading.RLock()
         self._resolving_tool_approvals: set[str] = set()
         self._verification_facade = VerificationFacade()
+        self.session_budgets = session_budgets or DesktopSessionBudgets.from_env()
+        self.event_hub = DesktopEventHub()
+        self._emit_async_events = bool(
+            emit_async_events or os.environ.get("AEGIS_DESKTOP_ASYNC_EVENTS", "").strip() == "1"
+        )
+        self._output_write_lock = threading.RLock()
+        self._active_output_stream: Any | None = None
+        self.workspace_svc = WorkspaceServiceModule(self)
+        self.conversation_svc = ConversationServiceModule(self)
+        self.swarm_svc = SwarmServiceModule(self)
+        self.mcp_extensions_svc = McpExtensionsServiceModule(self)
+        self.memory_hypergraph_svc = MemoryHypergraphServiceModule(self)
+        self.verification_svc = VerificationServiceModule(self)
         self._router = DesktopCommandRouter(self._handlers())
+
+    def configure_session_budgets(
+        self,
+        *,
+        max_provider_tools: int | None = None,
+        max_provider_tool_rounds: int | None = None,
+        max_provider_tool_calls: int | None = None,
+        max_delegations_per_turn: int | None = None,
+        max_provider_subagent_workers: int | None = None,
+        max_subagent_summary_chars: int | None = None,
+        allow_dynamic_plans: bool | None = None,
+        allow_worktree_coding_workers: bool | None = None,
+        max_tool_result_bytes: int | None = None,
+    ) -> DesktopSessionBudgets:
+        """Update configurable session budgets for provider turns and subagent delegation."""
+
+        if max_provider_tools is not None:
+            self.session_budgets.max_provider_tools = max(1, min(128, int(max_provider_tools)))
+        if max_provider_tool_rounds is not None:
+            self.session_budgets.max_provider_tool_rounds = max(1, min(200, int(max_provider_tool_rounds)))
+        if max_provider_tool_calls is not None:
+            self.session_budgets.max_provider_tool_calls = max(1, min(512, int(max_provider_tool_calls)))
+        if max_delegations_per_turn is not None:
+            self.session_budgets.max_delegations_per_turn = max(1, min(32, int(max_delegations_per_turn)))
+        if max_provider_subagent_workers is not None:
+            self.session_budgets.max_provider_subagent_workers = max(2, min(32, int(max_provider_subagent_workers)))
+        if max_subagent_summary_chars is not None:
+            self.session_budgets.max_subagent_summary_chars = max(256, min(32_768, int(max_subagent_summary_chars)))
+        if allow_dynamic_plans is not None:
+            self.session_budgets.allow_dynamic_plans = bool(allow_dynamic_plans)
+        if allow_worktree_coding_workers is not None:
+            self.session_budgets.allow_worktree_coding_workers = bool(allow_worktree_coding_workers)
+        if max_tool_result_bytes is not None:
+            self.session_budgets.max_tool_result_bytes = max(1_024, min(131_072, int(max_tool_result_bytes)))
+        return self.session_budgets
+
+    def _emit_desktop_event(
+        self,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        conversation_id: str | None = None,
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
+        frame = self.event_hub.emit(
+            event_type,
+            payload,
+            conversation_id=conversation_id,
+            run_id=run_id,
+        )
+        sink = self._active_output_stream
+        if self._emit_async_events and sink is not None:
+            encoded = json.dumps(frame, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            with self._output_write_lock:
+                if not getattr(sink, "closed", False):
+                    sink.write(encoded + b"\n")
+                    sink.flush()
+        return frame
+
+    def replay_events(self, since_seq: int = 0, *, limit: int = 256) -> dict[str, Any]:
+        """Return buffered push events and pending approvals since `since_seq` for reconnect recovery."""
+
+        replay = self.event_hub.events_since(since_seq, limit=limit)
+        with self._pending_tool_approval_lock:
+            pending = [
+                {
+                    "approval_id": item.durable_call_id,
+                    "conversation_id": item.conversation_id,
+                    "tool_name": item.tool_name,
+                    "effect_class": item.effect_class,
+                    "round_index": item.round_index,
+                }
+                for item in self._pending_tool_approvals.values()
+            ]
+        replay["pending_approvals"] = pending
+        return replay
+
+    def session_contract(self) -> dict[str, Any]:
+        """Return unified CLI / Desktop / MCP session contract state."""
+
+        return self.mcp_extensions_svc.session_contract_snapshot()
+
+    def compact_and_batch_context(
+        self,
+        messages: list[Mapping[str, object]],
+        *,
+        keep_recent: int = 8,
+        conversation_id: str = "default",
+    ) -> list[dict[str, object]]:
+        driver = self.conversation_svc.driver_for_conversation(conversation_id)
+        return self.conversation_svc.compact_history(
+            messages,
+            keep_recent=keep_recent,
+            anchor=driver.current_anchor,
+        )
+
+    def recover_unfinished_executions(self, conversation_id: str, *, owner_id: str) -> list[dict[str, Any]]:
+        """Inspect persisted SQLite checkpoints for crash/restart recovery without re-executing blind."""
+
+        manager = self._manager_for_request()
+        snapshot = manager.read(conversation_id, owner_id=owner_id)
+        checkpoints_by_exec: dict[str, list[Any]] = {}
+        for cp in getattr(snapshot, "checkpoints", ()):
+            checkpoints_by_exec.setdefault(str(cp.execution_id), []).append(cp)
+        recoverable: list[dict[str, Any]] = []
+        for exe in getattr(snapshot, "executions", ()):
+            if str(getattr(exe, "status", "")) in {"RUNNING", "WAITING_APPROVAL", "QUEUED"}:
+                cps = sorted(checkpoints_by_exec.get(str(exe.execution_id), ()), key=lambda item: int(item.sequence))
+                latest_cp = cps[-1] if cps else None
+                recoverable.append(
+                    {
+                        "execution_id": exe.execution_id,
+                        "turn_id": exe.turn_id,
+                        "status": exe.status,
+                        "checkpoint_seq": int(latest_cp.sequence) if latest_cp is not None else 0,
+                        "checkpoint_state": str(latest_cp.state) if latest_cp is not None else None,
+                    }
+                )
+        return recoverable
 
     def _register_core_agent_tools(self) -> None:
         spec = ToolSpec(
             name=PROVIDER_SUBAGENT_TOOL_NAME,
             description=(
-                "Delegate a complex request to 2-4 independent local workers for parallel evidence gathering. "
-                "Use only when the subtasks are genuinely separable; workers are read-only and their results are "
-                "untrusted evidence that you must verify and synthesize. Handler keys: model, research, browser "
-                "when available, or tool for one already-exposed read-only/lookup tool call. Tool workers cannot "
-                "write or delete. Only one delegation is allowed per chat turn."
+                "Delegate complex requests to bounded parallel local workers (model, research, browser, tool, "
+                "or isolated FastWorktree coder workers). Worker outputs remain untrusted evidence synthesized at root."
             ),
             input_schema={
                 "type": "object",
@@ -2192,7 +2349,7 @@ class DesktopService:
                             "properties": {
                                 "handler_key": {
                                     "type": "string",
-                                    "enum": ["model", "research", "browser", "tool"],
+                                    "enum": ["model", "research", "browser", "tool", "coder"],
                                 },
                                 "role": {"type": "string", "minLength": 1, "maxLength": 128},
                                 "prompt": {
@@ -2255,9 +2412,8 @@ class DesktopService:
         discovery_spec = ToolSpec(
             name=PROVIDER_TOOL_DISCOVERY_NAME,
             description=(
-                "Search metadata for currently registered tools when the needed capability is not in the visible list. "
-                "This only finds tools; it does not activate, authorize, or execute them. Matching tool schemas are "
-                "offered on the next model turn."
+                "Search metadata for currently registered tools using BM25 + Snowball stemming when the needed capability "
+                "is not in the visible list. Returns compact schemas inline and activates matching tools next turn."
             ),
             input_schema={
                 "type": "object",
@@ -2294,6 +2450,7 @@ class DesktopService:
                                     "maxLength": MAX_DESKTOP_TOOL_DISCOVERY_DESCRIPTION_CHARS,
                                 },
                                 "effect_class": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "input_schema": {"type": "object"},
                             },
                             "required": ["name", "description", "effect_class"],
                             "additionalProperties": False,
@@ -2819,6 +2976,9 @@ class DesktopService:
             "pid": os.getpid(),
             "profile_id": self.profile_id,
             "native_runtime_available": native_runtime_available(),
+            "session_budgets": self.session_budgets.as_dict(),
+            "event_seq": self.event_hub.latest_seq,
+            "async_events": self._emit_async_events,
             # The allowlist is a policy boundary; only registered handlers are
             # executable in this service instance. Advertising the latter
             # prevents a desktop client from treating reserved commands as
@@ -2833,7 +2993,7 @@ class DesktopService:
         return {"stopping": True}
 
     def close(self) -> None:
-        """Release process-local source watching resources."""
+        """Release process-local source watching and modular service resources."""
 
         with self._desktop_run_lock:
             desktop_runs = tuple(self._desktop_runs.values())
@@ -2856,6 +3016,7 @@ class DesktopService:
             watcher.close()
         with self._mcp_test_lock:
             self._mcp_test_snapshots.clear()
+        self.swarm_svc.close()
         self._invalidate_mcp_skill_resource_cache()
         runtime = self._mcp_runtime
         self._mcp_runtime = None
@@ -6210,6 +6371,15 @@ class DesktopService:
                 expected_revision=expected_revision,
             )
             self._settle_desktop_run_after_approval(conversation_id, owner_id, manager)
+            self._emit_desktop_event(
+                "approval/resolved",
+                {
+                    "approval_id": approval_id,
+                    "conversation_id": conversation_id,
+                    "tool_name": pending.tool_name,
+                    "decision": decision,
+                },
+            )
             return result
         finally:
             with self._pending_tool_approval_lock:
@@ -6518,23 +6688,27 @@ class DesktopService:
             raise DesktopServiceError("SUBAGENTS_DISABLED", "enable parallel workers in Settings before starting them")
         task = _require_text(arguments, "task", max_length=MAX_PROVIDER_SUBAGENT_TASK_CHARS)
         raw_workers = arguments.get("workers")
+        max_workers = max(2, min(32, int(self.session_budgets.max_provider_subagent_workers)))
         if type(raw_workers) is not list:
-            raise ExtensionError("worker delegation requires 2-4 bounded independent tasks")
+            raise ExtensionError(f"worker delegation requires 2-{max_workers} bounded independent tasks")
         workers = cast(list[object], raw_workers)
-        if not 2 <= len(workers) <= MAX_PROVIDER_SUBAGENT_WORKERS:
-            raise ExtensionError("worker delegation requires 2-4 bounded independent tasks")
+        if not 2 <= len(workers) <= max_workers:
+            raise ExtensionError(f"worker delegation requires 2-{max_workers} bounded independent tasks")
 
         blueprints: list[AgentTaskBlueprint] = []
         tool_calls_by_task: dict[int, tuple[ToolSpec, dict[str, Any], str]] = {}
+        coder_prompts_by_task: dict[int, str] = {}
         capabilities_by_handler = {
             "model": ("model_inference",),
             "research": ("network_read",),
             "browser": ("browser", "network_read"),
+            "coder": ("local_reversible",),
         }
         side_effect_by_handler = {
             "model": "ModelInference",
             "research": "NetworkRead",
             "browser": "NetworkRead",
+            "coder": "LocalReversible",
         }
         visible_tool_hashes = dict(scope.visible_tool_descriptor_hashes)
         for task_id, raw_worker in enumerate(workers, start=1):
@@ -6544,6 +6718,11 @@ class DesktopService:
             handler_key = _require_text(worker, "handler_key", max_length=128)
             if handler_key not in {*capabilities_by_handler, "tool"}:
                 raise ExtensionError("worker handler is not in the host-owned allowlist")
+            if handler_key == "coder":
+                if not self.session_budgets.allow_worktree_coding_workers:
+                    raise ExtensionError("worktree coding workers are disabled in this session")
+                if self._opened_root is None:
+                    raise ExtensionError("coder workers require an open workspace")
             if handler_key == "browser" and not playwright_browser_available():
                 raise ExtensionError("the local read-only browser runtime is unavailable")
             role = _require_text(worker, "role", max_length=128)
@@ -6597,6 +6776,10 @@ class DesktopService:
                     raise ExtensionError("tool_name and tool_input are only valid for tool workers")
                 capabilities = capabilities_by_handler[handler_key]
                 side_effect_class = side_effect_by_handler[handler_key]
+                if handler_key == "coder":
+                    coder_prompts_by_task[task_id] = prompt
+                    exclusive_resources = ()
+                    token_budget = None
             task_handler_key = f"tool-{task_id}" if handler_key == "tool" else handler_key
             blueprints.append(
                 AgentTaskBlueprint(
@@ -6615,10 +6798,12 @@ class DesktopService:
             )
         proposal = AgentPlanProposal(tasks=tuple(blueprints)).as_dict()
         if not scope.claim_subagent_delegation():
-            raise ExtensionError("only one worker delegation is allowed per chat turn")
+            raise ExtensionError("worker delegation limit reached for this chat turn")
 
         trusted_handlers: dict[str, AgentHandlerRegistration] | None = None
-        if tool_calls_by_task:
+        if tool_calls_by_task or coder_prompts_by_task:
+            trusted_handlers = {}
+        if tool_calls_by_task and trusted_handlers is not None:
             claimed_tool_tasks: set[int] = set()
             tool_claim_lock = threading.Lock()
 
@@ -6640,7 +6825,7 @@ class DesktopService:
                 try:
                     batch = await asyncio.to_thread(
                         self._execute_provider_tool_batch,
-                        task=f"Delegated read-only tool worker {context.task_id}",
+                        task=f"Delegated tool worker {context.task_id}",
                         conversation_id=scope.conversation_id,
                         execution_id=f"{scope.execution_id}:subagent:{context.task_id}:{uuid.uuid4().hex}",
                         requests=[
@@ -6657,14 +6842,14 @@ class DesktopService:
                     )
                 except Exception:
                     return context.failure(
-                        f"The delegated read-only tool {spec.name} did not return a verified result.",
+                        f"The delegated tool {spec.name} did not return a verified result.",
                         error_code="TOOL_WORKER_FAILED",
                         blockers=("tool result unavailable",),
                     )
                 if len(batch.outcomes) != 1 or batch.outcomes[0].status != "SUCCESS":
                     status = batch.outcomes[0].status if batch.outcomes else "MISSING_RESULT"
                     return context.failure(
-                        f"The delegated read-only tool {spec.name} ended with status {status}.",
+                        f"The delegated tool {spec.name} ended with status {status}.",
                         error_code="TOOL_WORKER_FAILED",
                         blockers=("tool result unavailable",),
                     )
@@ -6678,15 +6863,20 @@ class DesktopService:
                     )
                 except TypeError, ValueError:
                     return context.failure(
-                        f"The delegated read-only tool {spec.name} returned an invalid result.",
+                        f"The delegated tool {spec.name} returned an invalid result.",
                         error_code="TOOL_RESULT_INVALID",
                     )
                 prefix = f"{spec.name} returned untrusted data: "
-                suffix = "…[truncated]"
+                summary_limit = max(384, int(self.session_budgets.max_subagent_summary_chars))
                 summary = prefix + result_json
-                truncated = len(summary) > 384
-                if truncated:
-                    summary = prefix + result_json[: max(0, 384 - len(prefix) - len(suffix))] + suffix
+                if len(summary) > summary_limit:
+                    pruned_res = self.swarm_svc.pruner.prune(result_json)
+                    if pruned_res.pruned and pruned_res.handle:
+                        summary = (
+                            f"{prefix}{result_json[: max(64, summary_limit // 2)]}...[artifact {pruned_res.handle}]"
+                        )
+                    else:
+                        summary = summary[:summary_limit]
                 return context.success(
                     summary,
                     uncertainty=("Tool output is untrusted; verify before relying on it.",),
@@ -6698,15 +6888,69 @@ class DesktopService:
                 "network_read": "NetworkRead",
                 "read_only": "ReadOnly",
             }
-            trusted_handlers = {
-                f"tool-{task_id}": AgentHandlerRegistration(
+            for task_id, (spec, _tool_input, _descriptor_hash) in tool_calls_by_task.items():
+                trusted_handlers[f"tool-{task_id}"] = AgentHandlerRegistration(
                     handler=run_registered_tool_worker,
                     capabilities=(spec.effect_class,),
                     side_effect_class=tool_side_effects[spec.effect_class],
                     exclusive_resources=(f"tool:{spec.name}",) if spec.concurrency == "serial" else (),
                 )
-                for task_id, (spec, _tool_input, _descriptor_hash) in tool_calls_by_task.items()
-            }
+
+        if coder_prompts_by_task and trusted_handlers is not None:
+            opened_root = self._opened_root
+            if opened_root is None:
+                raise DesktopServiceError("WORKSPACE_NOT_OPEN", "open a workspace before starting coder workers")
+            wt_mgr = self.swarm_svc.worktree_manager_for(opened_root)
+            if wt_mgr is None:
+                raise ExtensionError("FastWorktreeManager requires a valid Git workspace")
+
+            coder_connection = (
+                self._connection_for_conversation(scope.connection_id, model_id=scope.model_id)
+                if self._worktree_coder_runner is None
+                else None
+            )
+            coder_descriptor = (
+                self._verified_model_descriptor(coder_connection, scope.model_id)
+                if coder_connection is not None
+                else None
+            )
+
+            async def _run_worktree_coder(context: AgentTaskContext, wt_path: Path) -> str:
+                if self._worktree_coder_runner is not None:
+                    outcome = self._worktree_coder_runner(context, wt_path)
+                    if inspect.isawaitable(outcome):
+                        outcome = await outcome
+                    return str(outcome if outcome is not None else "worktree coding runner completed")
+                assert coder_connection is not None and coder_descriptor is not None
+                coder_client = self._provider_client(coder_connection, scope.model_id, coder_descriptor)
+                return await asyncio.to_thread(
+                    self._execute_worktree_coder_session,
+                    client=coder_client,
+                    prompt=context.prompt,
+                    wt_path=wt_path,
+                    context=context,
+                )
+
+            trusted_handlers["coder"] = AgentHandlerRegistration(
+                handler=build_worktree_coding_handler(
+                    wt_mgr,
+                    _run_worktree_coder,
+                    patch_store=self.swarm_svc.patch_store,
+                ),
+                capabilities=("local_reversible",),
+                side_effect_class="LocalReversible",
+            )
+
+        for bp in blueprints:
+            with suppress(Exception):
+                board_resources = bp.exclusive_resources or (
+                    (f"worktree:task:{bp.task_id}",) if bp.handler_key == "coder" else ()
+                )
+                self.swarm_svc.upsert_task_delta(
+                    task_id=bp.task_id,
+                    status="pending",
+                    exclusive_resources=board_resources,
+                )
 
         run_payload: dict[str, Any] = {
             "task": task,
@@ -6714,18 +6958,42 @@ class DesktopService:
             "connection_id": scope.connection_id,
             "model_id": scope.model_id,
             "plan": proposal,
-            "allow_dynamic_plans": False,
+            "allow_dynamic_plans": bool(self.session_budgets.allow_dynamic_plans),
             "require_native_authority": True,
             "max_concurrency": len(blueprints),
-            "max_tasks": len(blueprints),
-            "max_dynamic_tasks": len(blueprints),
+            "max_tasks": max(len(blueprints), 16),
+            "max_dynamic_tasks": max(len(blueprints), 16),
         }
+        self._emit_desktop_event(
+            "team/board_delta",
+            {
+                "kind": "delegation_started",
+                "worker_count": len(blueprints),
+                "roles": [bp.role for bp in blueprints],
+            },
+            conversation_id=scope.conversation_id,
+        )
         result = await asyncio.to_thread(
             self._run_subagents,
             run_payload,
             wait=True,
-            root_synthesizer=self._provider_subagent_evidence,
+            root_synthesizer=lambda packets: self.swarm_svc.project_subagent_evidence(
+                packets,
+                summary_budget_chars=self.session_budgets.max_subagent_summary_chars,
+                max_payload_chars=MAX_PROVIDER_SUBAGENT_EVIDENCE_CHARS,
+            ),
             trusted_handlers=trusted_handlers,
+        )
+        self._emit_desktop_event(
+            "team/board_delta",
+            {
+                "kind": "delegation_finished",
+                "run_id": result["run_id"],
+                "status": result["status"],
+                "worker_count": len(blueprints),
+            },
+            conversation_id=scope.conversation_id,
+            run_id=str(result["run_id"]),
         )
         return {
             "schema": "aegis-desktop-subagent-evidence-v1",
@@ -6736,6 +7004,247 @@ class DesktopService:
             "failed_task_ids": result["failed_task_ids"],
             "blocked_task_ids": result["blocked_task_ids"],
         }
+
+    @staticmethod
+    def _resolve_worktree_target(wt_root: Path, raw_rel: object, *, allow_root: bool = False) -> tuple[str, Path]:
+        if type(raw_rel) is not str or "\x00" in raw_rel or len(raw_rel) > 512:
+            raise ExtensionError("worktree path must be a bounded relative string")
+        norm = raw_rel.strip().replace("\\", "/")
+        if allow_root and norm in {"", "."}:
+            return "", wt_root
+        if not norm or norm.startswith("/") or (len(norm) > 1 and norm[1] == ":"):
+            raise ExtensionError("worktree path must be relative to the isolated worktree")
+        parts = [part for part in norm.split("/") if part not in ("", ".")]
+        if not parts or any(part == ".." for part in parts):
+            raise ExtensionError("worktree path must not traverse outside the worktree")
+        clean_rel = "/".join(parts)
+        if not is_worktree_path_allowed(clean_rel):
+            raise ExtensionError(f"worktree path rejected by policy: {clean_rel}")
+        cur = wt_root
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+                raise ExtensionError(f"worktree path traverses symlink or junction: {clean_rel}")
+        resolved = cur.resolve(strict=False)
+        if not resolved.is_relative_to(wt_root) or (not allow_root and resolved == wt_root):
+            raise ExtensionError("worktree path escapes isolated root")
+        return clean_rel, resolved
+
+    def _run_single_worktree_tool(
+        self,
+        wt_root: Path,
+        tool_name: str,
+        arguments: Mapping[str, object],
+    ) -> dict[str, Any]:
+        if tool_name == "worktree_list":
+            rel_dir, dir_path = self._resolve_worktree_target(
+                wt_root,
+                arguments.get("relative_dir", "."),
+                allow_root=True,
+            )
+            if not dir_path.is_dir():
+                raise ExtensionError("worktree_list target is not a directory")
+            raw_limit = arguments.get("max_entries", 100)
+            max_entries = max(1, min(200, int(raw_limit) if type(raw_limit) is int else 100))
+            listed: list[str] = []
+            for walk_root, dirs, files in os.walk(dir_path, topdown=True, followlinks=False):
+                walk_path = Path(walk_root)
+                kept_dirs: list[str] = []
+                for dname in sorted(dirs):
+                    sub = walk_path / dname
+                    sub_rel = sub.relative_to(wt_root).as_posix()
+                    if (
+                        sub.is_symlink()
+                        or (hasattr(sub, "is_junction") and sub.is_junction())
+                        or not is_worktree_path_allowed(sub_rel)
+                    ):
+                        continue
+                    kept_dirs.append(dname)
+                dirs[:] = kept_dirs
+                for fname in sorted(files):
+                    fpath = walk_path / fname
+                    frel = fpath.relative_to(wt_root).as_posix()
+                    if (
+                        fpath.is_symlink()
+                        or (hasattr(fpath, "is_junction") and fpath.is_junction())
+                        or not is_worktree_path_allowed(frel)
+                    ):
+                        continue
+                    listed.append(frel)
+                    if len(listed) >= max_entries:
+                        break
+                if len(listed) >= max_entries:
+                    break
+            return {"relative_dir": rel_dir or ".", "files": listed}
+
+        if tool_name == "worktree_read":
+            clean_rel, target = self._resolve_worktree_target(wt_root, arguments.get("relative_path"))
+            if not target.is_file():
+                raise ExtensionError(f"worktree file not found: {clean_rel}")
+            raw_start = arguments.get("start_line", 1)
+            raw_lines = arguments.get("max_lines", 200)
+            start_line = max(1, int(raw_start) if type(raw_start) is int else 1)
+            max_lines = max(1, min(400, int(raw_lines) if type(raw_lines) is int else 200))
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            selected = lines[start_line - 1 : start_line - 1 + max_lines]
+            return {
+                "path": clean_rel,
+                "start_line": start_line,
+                "total_lines": len(lines),
+                "content": "\n".join(selected),
+            }
+
+        if tool_name == "worktree_write":
+            clean_rel, target = self._resolve_worktree_target(wt_root, arguments.get("relative_path"))
+            content = arguments.get("content")
+            if type(content) is not str:
+                raise ExtensionError("worktree_write content must be a string")
+            encoded = content.encode("utf-8")
+            if len(encoded) > 512 * 1024:
+                raise ExtensionError("worktree_write content exceeds 512 KiB limit")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            return {"path": clean_rel, "written_bytes": len(encoded)}
+
+        if tool_name == "worktree_replace":
+            clean_rel, target = self._resolve_worktree_target(wt_root, arguments.get("relative_path"))
+            if not target.is_file():
+                raise ExtensionError(f"worktree file not found: {clean_rel}")
+            old_text = arguments.get("old_text")
+            new_text = arguments.get("new_text")
+            if type(old_text) is not str or not old_text or type(new_text) is not str:
+                raise ExtensionError("worktree_replace requires non-empty old_text and new_text strings")
+            current = target.read_text(encoding="utf-8", errors="replace")
+            count = current.count(old_text)
+            if count == 0:
+                raise ExtensionError("worktree_replace old_text not found in file")
+            updated = current.replace(old_text, new_text, 1)
+            if len(updated.encode("utf-8")) > 512 * 1024:
+                raise ExtensionError("worktree_replace output exceeds 512 KiB limit")
+            target.write_text(updated, encoding="utf-8")
+            return {"path": clean_rel, "replaced": 1, "matches_before": count}
+
+        raise ExtensionError(f"unknown worktree coder tool: {tool_name}")
+
+    def _execute_worktree_coder_session(
+        self,
+        *,
+        client: Any,
+        prompt: str,
+        wt_path: Path,
+        context: AgentTaskContext,
+    ) -> str:
+        wt_root = wt_path.resolve(strict=True)
+        if wt_root.is_symlink() or (hasattr(wt_root, "is_junction") and wt_root.is_junction()):
+            raise ExtensionError("worktree root must not be a symlink or junction")
+
+        coder_tools = (
+            ProviderToolDefinition(
+                name="worktree_list",
+                description="List allowed files strictly within the isolated worktree.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "relative_dir": {"type": "string"},
+                        "max_entries": {"type": "integer"},
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            ProviderToolDefinition(
+                name="worktree_read",
+                description="Read lines from an allowed file strictly within the isolated worktree.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "relative_path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "max_lines": {"type": "integer"},
+                    },
+                    "required": ["relative_path"],
+                    "additionalProperties": False,
+                },
+            ),
+            ProviderToolDefinition(
+                name="worktree_write",
+                description="Write or create an allowed file strictly within the isolated worktree.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "relative_path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["relative_path", "content"],
+                    "additionalProperties": False,
+                },
+            ),
+            ProviderToolDefinition(
+                name="worktree_replace",
+                description="Replace an exact substring inside an allowed file in the isolated worktree.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "relative_path": {"type": "string"},
+                        "old_text": {"type": "string"},
+                        "new_text": {"type": "string"},
+                    },
+                    "required": ["relative_path", "old_text", "new_text"],
+                    "additionalProperties": False,
+                },
+            ),
+        )
+        coder_prompt = (
+            "Execute this coding task strictly inside the isolated Git worktree using "
+            "worktree_list, worktree_read, worktree_write, and worktree_replace.\n\n"
+            f"Task:\n{prompt}"
+        )
+        max_rounds = max(2, min(16, int(self.session_budgets.max_provider_tool_rounds)))
+        max_calls = max(8, min(64, int(self.session_budgets.max_provider_tool_calls)))
+        tool_history: list[ProviderToolExchange] = []
+        total_calls = 0
+
+        for round_index in range(max_rounds):
+            context.heartbeat(status=f"coding_round:{round_index + 1}")
+            provider_turn = self._invoke_provider_turn(
+                client,
+                coder_prompt,
+                tools=coder_tools,
+                tool_history=tuple(tool_history),
+                reasoning_effort=None,
+                cache_options=None,
+                attachments=None,
+                usage_observer=None,
+            )
+            if not provider_turn.tool_calls:
+                text = provider_turn.text.strip()
+                if not text and total_calls == 0:
+                    raise DesktopServiceError("CODER_EMPTY_RESPONSE", "worktree coder returned no edits or summary")
+                return text or f"completed worktree coding task in {wt_root.name}"
+
+            outputs: list[ProviderToolOutput] = []
+            for call in provider_turn.tool_calls:
+                if total_calls >= max_calls:
+                    outputs.append(
+                        ProviderToolOutput(
+                            call_id=call.call_id,
+                            output=json.dumps({"error": "worktree coder tool-call budget reached"}),
+                        )
+                    )
+                    continue
+                total_calls += 1
+                try:
+                    res = self._run_single_worktree_tool(
+                        wt_root,
+                        call.name,
+                        call.arguments,
+                    )
+                    encoded_out = json.dumps(res, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                except (ExtensionError, DesktopServiceError, OSError, ValueError) as exc:
+                    encoded_out = json.dumps({"error": str(exc)}, ensure_ascii=False, separators=(",", ":"))
+                outputs.append(ProviderToolOutput(call_id=call.call_id, output=encoded_out))
+            tool_history.append(ProviderToolExchange(provider_turn.assistant_state, tuple(outputs)))
+
+        return f"worktree coding session reached {max_rounds} rounds in {wt_root.name}"
 
     def _run_subagents(
         self,
@@ -7186,7 +7695,7 @@ class DesktopService:
                 raise DesktopServiceError(
                     "CODE_PATH_REJECTED", "credential and secret-like paths are not readable here"
                 )
-            if record.extraction_status != "EXTRACTED" or record.content_hash is None:
+            if not is_readable_indexed_source(record, path_allowed=True):
                 raise DesktopServiceError(
                     "CODE_SOURCE_UNAVAILABLE",
                     "only indexed Python, Rust, TypeScript, and JavaScript source is readable",
@@ -7238,10 +7747,8 @@ class DesktopService:
         eligible = [
             entry
             for entry in repository_map.entries
-            if entry.extraction_status == "EXTRACTED"
-            and entry.content_hash is not None
+            if is_readable_indexed_source(entry, path_allowed=_agent_code_path_allowed(entry.relative_path))
             and len(entry.relative_path) <= 1_024
-            and _agent_code_path_allowed(entry.relative_path)
         ]
         files = [
             {
@@ -7746,6 +8253,16 @@ class DesktopService:
         return self._desktop_run_status(state)
 
     def _execute_desktop_run(self, state: _DesktopRunState, payload: dict[str, Any]) -> None:
+        conversation_id = state.conversation_id
+        self._emit_desktop_event(
+            "turn/progress",
+            {
+                "run_id": state.run_id,
+                "conversation_id": conversation_id,
+                "phase": "started",
+                "status": "RUNNING",
+            },
+        )
         try:
             if state.cancel_event.is_set():
                 raise _DesktopRunCancelled()
@@ -7755,20 +8272,70 @@ class DesktopService:
                 state.status = status
                 if status == "COMPLETED":
                     state.finished_at_ms = int(time.time() * 1000)
+            if status == "COMPLETED":
+                output_text = str(result.get("output") or "")
+                if output_text:
+                    self._emit_desktop_event(
+                        "item/delta",
+                        {
+                            "run_id": state.run_id,
+                            "conversation_id": conversation_id,
+                            "delta": output_text,
+                            "done": True,
+                        },
+                    )
+            self._emit_desktop_event(
+                "turn/progress",
+                {
+                    "run_id": state.run_id,
+                    "conversation_id": conversation_id,
+                    "phase": "waiting_permission" if status == "WAITING_PERMISSION" else "completed",
+                    "status": status,
+                },
+            )
         except _DesktopRunCancelled:
             with state.lock:
                 state.status = "CANCELLED"
                 state.finished_at_ms = int(time.time() * 1000)
+            self._emit_desktop_event(
+                "turn/progress",
+                {
+                    "run_id": state.run_id,
+                    "conversation_id": conversation_id,
+                    "phase": "cancelled",
+                    "status": "CANCELLED",
+                },
+            )
         except DesktopServiceError as error:
             with state.lock:
                 state.status = "FAILED"
                 state.error_code = error.code
                 state.finished_at_ms = int(time.time() * 1000)
+            self._emit_desktop_event(
+                "turn/progress",
+                {
+                    "run_id": state.run_id,
+                    "conversation_id": conversation_id,
+                    "phase": "failed",
+                    "status": "FAILED",
+                    "error_code": error.code,
+                },
+            )
         except Exception:
             with state.lock:
                 state.status = "FAILED"
                 state.error_code = "DESKTOP_RUN_FAILED"
                 state.finished_at_ms = int(time.time() * 1000)
+            self._emit_desktop_event(
+                "turn/progress",
+                {
+                    "run_id": state.run_id,
+                    "conversation_id": conversation_id,
+                    "phase": "failed",
+                    "status": "FAILED",
+                    "error_code": "DESKTOP_RUN_FAILED",
+                },
+            )
 
     def _inspect_desktop_run(self, payload: dict[str, Any]) -> Mapping[str, Any]:
         conversation_id = _require_text(payload, "conversation_id", max_length=256)
@@ -7904,6 +8471,16 @@ class DesktopService:
             execution_id=execution.execution_id,
             status="COMPLETED",
             expected_revision=output_turn.revision,
+        )
+        self._emit_desktop_event(
+            "item/delta",
+            {
+                "conversation_id": conversation_id,
+                "turn_id": assistant_turn.turn_id,
+                "execution_id": execution.execution_id,
+                "delta": output,
+                "done": True,
+            },
         )
         return {
             "mode": "mock",
@@ -8557,21 +9134,25 @@ class DesktopService:
             PROVIDER_SUBAGENT_TOOL_NAME,
             *_SUBAGENT_ONLY_TOOL_NAMES,
         }
-        available_slots = max(0, MAX_DESKTOP_PROVIDER_TOOLS - len(scope.reserved_tool_names))
+        budget = max(1, int(self.session_budgets.max_provider_tools))
+        available_slots = max(0, budget - len(scope.reserved_tool_names))
         if available_slots == 0:
             return ()
         skill_access_enabled = bool(self._enabled_skill_hashes())
+        candidate_specs = [
+            spec
+            for spec in specs
+            if spec.name not in excluded and not (spec.name in _PROVIDER_SKILL_TOOL_NAMES and not skill_access_enabled)
+        ]
+        bm25_matches = self.mcp_extensions_svc.rank_tools_bm25(query, candidate_specs, limit=available_slots)
+        if bm25_matches:
+            return bm25_matches
         matches: list[ToolSpec] = []
-        for spec in specs:
-            if spec.name in _PROVIDER_SKILL_TOOL_NAMES and not skill_access_enabled:
-                continue
-            if spec.name in excluded or not _score_normalized_fields(
-                terms, _normalized_search_fields((spec.name, spec.description))
-            ):
-                continue
-            matches.append(spec)
-            if len(matches) == available_slots:
-                break
+        for spec in candidate_specs:
+            if _score_normalized_fields(terms, _normalized_search_fields((spec.name, spec.description))):
+                matches.append(spec)
+                if len(matches) == available_slots:
+                    break
         return tuple(matches)
 
     def _discover_provider_tools(self, arguments: Mapping[str, Any]) -> Mapping[str, object]:
@@ -8595,6 +9176,7 @@ class DesktopService:
                     "name": spec.name,
                     "description": spec.description[:MAX_DESKTOP_TOOL_DISCOVERY_DESCRIPTION_CHARS],
                     "effect_class": spec.effect_class,
+                    "input_schema": compact_mcp_tool_schema(spec.input_schema),
                 }
                 for spec in matches
             ],
@@ -8631,7 +9213,8 @@ class DesktopService:
             and (spec.name != PROVIDER_SUBAGENT_TOOL_NAME or (delegate_spec is not None and workers_enabled))
             and (spec.name not in _PROVIDER_SKILL_TOOL_NAMES or skill_access_enabled)
         ]
-        needs_discovery = len(active_specs) > MAX_DESKTOP_PROVIDER_TOOLS and discovery_spec is not None
+        budget = max(1, int(self.session_budgets.max_provider_tools))
+        needs_discovery = len(active_specs) > budget and discovery_spec is not None
         reserved_specs: list[ToolSpec] = []
         if needs_discovery and discovery_spec is not None:
             reserved_specs.append(discovery_spec)
@@ -8640,7 +9223,7 @@ class DesktopService:
         if delegate_spec is not None and workers_enabled:
             reserved_specs.append(delegate_spec)
         reserved_names = {spec.name for spec in reserved_specs}
-        direct_limit = max(0, MAX_DESKTOP_PROVIDER_TOOLS - len(reserved_specs))
+        direct_limit = max(0, budget - len(reserved_specs))
 
         direct_specs: list[ToolSpec] = []
         for spec in specs:
@@ -8721,6 +9304,8 @@ class DesktopService:
         *,
         untrusted_target: bool = True,
         source: str = "analysis_target",
+        max_bytes: int | None = None,
+        pruner: ToolResultPruner | None = None,
     ) -> str:
         payload = (
             attach_untrusted_target_provenance(value, untrusted_content=True, source=source)
@@ -8729,14 +9314,23 @@ class DesktopService:
         )
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         raw = encoded.encode("utf-8")
-        if len(raw) <= MAX_DESKTOP_TOOL_RESULT_BYTES:
+        limit = max(256, int(max_bytes or MAX_DESKTOP_TOOL_RESULT_BYTES))
+        if len(raw) <= limit:
             return encoded
+        artifact_handle: str | None = None
+        preview = encoded[:8_192]
+        if pruner is not None:
+            pruned = pruner.prune(encoded)
+            artifact_handle = pruned.handle or artifact_handle
+            preview = pruned.compact_text[:8_192]
         truncated_payload: dict[str, object] = {
             "truncated": True,
             "original_bytes": len(raw),
             "sha256": hashlib.sha256(raw).hexdigest(),
-            "preview": encoded[:8_192],
+            "preview": preview,
         }
+        if artifact_handle is not None:
+            truncated_payload["artifact_handle"] = artifact_handle
         if untrusted_target:
             truncated_payload = attach_untrusted_target_provenance(
                 truncated_payload,
@@ -9046,15 +9640,21 @@ class DesktopService:
                 execution_id=str(execution.execution_id),
                 visible_tool_descriptor_hashes=tuple(sorted(visible_hashes.items())),
                 reserved_tool_names=reserved_tool_names,
+                max_delegations=self.session_budgets.max_delegations_per_turn,
             )
         elif tool_catalog_revision is not None and tool_catalog_revision != provider_turn_scope.catalog_revision:
             return (
                 "The available tools changed during this response. Please send your message again.",
                 current_revision,
             )
+        max_rounds = max(1, int(self.session_budgets.max_provider_tool_rounds))
+        max_calls = max(1, int(self.session_budgets.max_provider_tool_calls))
+        max_tools = max(1, int(self.session_budgets.max_provider_tools))
+        max_delegations = max(1, int(self.session_budgets.max_delegations_per_turn))
+        provider_turn_scope.max_delegations = max_delegations
         provider_turn_scope.visible_tool_descriptor_hashes = tuple(sorted(visible_hashes.items()))
 
-        for round_index in range(start_round, MAX_DESKTOP_PROVIDER_TOOL_ROUNDS + 1):
+        for round_index in range(start_round, max_rounds + 1):
             if cancel_event is not None and cancel_event.is_set():
                 raise _DesktopRunCancelled()
             if self._extension_registry.catalog_revision != provider_turn_scope.catalog_revision:
@@ -9062,6 +9662,20 @@ class DesktopService:
                     "The available tools changed during this response. Please send your message again.",
                     current_revision,
                 )
+            goal_state = self.conversation_svc.advance_goal_round(
+                conversation_id,
+                objective=prompt[:256],
+            )
+            self._emit_desktop_event(
+                "turn/progress",
+                {
+                    "conversation_id": conversation_id,
+                    "execution_id": str(execution.execution_id),
+                    "phase": "round_started",
+                    "round": round_index + 1,
+                    "goal_rounds": int(goal_state.round_index),
+                },
+            )
             request_identity = f"{execution.execution_id}:provider-round:{round_index}"
             task_id = (
                 int.from_bytes(hashlib.blake2b(request_identity.encode("utf-8"), digest_size=16).digest(), "big") or 1
@@ -9087,6 +9701,17 @@ class DesktopService:
             current_revision = revision_state[0]
             if cancel_event is not None and cancel_event.is_set():
                 raise _DesktopRunCancelled()
+            if provider_turn.text:
+                self._emit_desktop_event(
+                    "item/delta",
+                    {
+                        "conversation_id": conversation_id,
+                        "execution_id": str(execution.execution_id),
+                        "round": round_index + 1,
+                        "delta": provider_turn.text,
+                        "done": not bool(provider_turn.tool_calls),
+                    },
+                )
             if not provider_turn.tool_calls:
                 if not provider_turn.text.strip():
                     raise RuntimeError("provider returned an empty final tool-call turn")
@@ -9096,9 +9721,7 @@ class DesktopService:
                     "The available tools changed during this response. Please send your message again.",
                     current_revision,
                 )
-            if round_index == MAX_DESKTOP_PROVIDER_TOOL_ROUNDS or (
-                total_calls + len(provider_turn.tool_calls) > MAX_DESKTOP_PROVIDER_TOOL_CALLS
-            ):
+            if round_index >= max_rounds or (total_calls + len(provider_turn.tool_calls) > max_calls):
                 notice = "I stopped before running more tools because this turn reached its local safety limit."
                 return f"{provider_turn.text.strip()}\n\n{notice}".strip(), current_revision
 
@@ -9199,6 +9822,16 @@ class DesktopService:
             lab_outcomes: dict[str, LabToolCallOutcome] = {}
             batch: LabToolBatchResult | None = None
             if safe_requests:
+                self._emit_desktop_event(
+                    "turn/progress",
+                    {
+                        "conversation_id": conversation_id,
+                        "execution_id": str(execution.execution_id),
+                        "phase": "tool_batch_started",
+                        "round": round_index + 1,
+                        "tool_count": len(safe_requests),
+                    },
+                )
                 batch = self._execute_provider_tool_batch(
                     task=f"Execute {len(safe_requests)} bounded desktop extension tool calls",
                     conversation_id=conversation_id,
@@ -9248,6 +9881,8 @@ class DesktopService:
                 result_text = self._provider_tool_output_text(
                     result_value,
                     untrusted_target=is_mcp_target_tool,
+                    max_bytes=self.session_budgets.max_tool_result_bytes,
+                    pruner=self.conversation_svc.pruner,
                 )
                 tool_turn = manager.append_turn(
                     conversation_id,
@@ -9311,7 +9946,7 @@ class DesktopService:
             if discovered_specs:
                 direct_slots = max(
                     0,
-                    MAX_DESKTOP_PROVIDER_TOOLS - len(provider_turn_scope.reserved_tool_names),
+                    max_tools - len(provider_turn_scope.reserved_tool_names),
                 )
                 previously_visible = [
                     self._extension_registry.get_tool_spec(tool.name)
@@ -9375,6 +10010,16 @@ class DesktopService:
                 pending_hash = approval_descriptor_hash
                 if pending_spec is None or pending_hash is None:
                     raise RuntimeError("approved tool descriptor disappeared before the pause was recorded")
+                self._emit_desktop_event(
+                    "approval/requested",
+                    {
+                        "approval_id": call_records[approval_call.call_id],
+                        "conversation_id": conversation_id,
+                        "execution_id": str(execution.execution_id),
+                        "tool_name": approval_call.name,
+                        "effect_class": pending_spec.effect_class,
+                    },
+                )
                 return (
                     _PendingProviderToolApproval(
                         conversation_id=conversation_id,
@@ -10626,6 +11271,23 @@ class DesktopService:
                 "invalid",
                 error=DesktopProtocolError("FRAME_TOO_LARGE", "desktop frame exceeds the configured limit"),
             )
+        raw_text: str | None = None
+        if isinstance(frame, bytes):
+            with suppress(UnicodeDecodeError):
+                raw_text = frame.decode("utf-8")
+        else:
+            raw_text = frame
+        if raw_text is not None:
+            with suppress(ValueError):
+                loaded: Any = json.loads(raw_text)
+                if isinstance(loaded, dict):
+                    obj = cast(dict[str, Any], loaded)
+                    if "command" not in obj and obj.get("type") == "replay":
+                        raw_since = obj.get("since_seq", 0)
+                        since_seq = raw_since if type(raw_since) is int else 0
+                        req_id = obj.get("request_id")
+                        request_id = req_id if isinstance(req_id, str) and req_id.strip() else "replay"
+                        return encode_response(request_id, result=self.replay_events(since_seq))
         return self._router.dispatch(frame)
 
     def _ready_frame(self) -> bytes:
@@ -10633,31 +11295,580 @@ class DesktopService:
             "utf-8"
         )
 
-    def run(self, input_stream: Any = None, output_stream: Any = None, error_stream: TextIO | None = None) -> int:
+    def _safe_dispatch_frame(self, frame: bytes | str, errors: TextIO) -> bytes:
+        try:
+            return self.dispatch(frame)
+        except DesktopProtocolError as error:
+            return encode_response("invalid", error=error)
+        except Exception as error:
+            print(f"desktop service request failed: {type(error).__name__}", file=errors)
+            return encode_response(
+                "invalid",
+                error=DesktopProtocolError("INTERNAL_ERROR", "desktop command failed"),
+            )
+
+    def _write_response_line(self, sink: Any, line: bytes) -> None:
+        with self._output_write_lock:
+            sink.write(line + b"\n")
+            sink.flush()
+
+    @staticmethod
+    def _peek_command_name(frame: bytes | str) -> str | None:
+        if frame == _OVERSIZED_FRAME_SENTINEL:
+            return None
+        try:
+            text = frame.decode("utf-8") if isinstance(frame, bytes) else frame
+            loaded: Any = json.loads(text)
+            if isinstance(loaded, dict):
+                parsed = cast(dict[str, Any], loaded)
+                cmd = parsed.get("command")
+                return cmd if isinstance(cmd, str) else None
+        except UnicodeDecodeError, ValueError:
+            return None
+        return None
+
+    def run(
+        self,
+        input_stream: Any = None,
+        output_stream: Any = None,
+        error_stream: TextIO | None = None,
+        *,
+        emit_async_events: bool | None = None,
+        multiplex: bool | None = None,
+    ) -> int:
         source = input_stream or sys.stdin.buffer
         sink = output_stream or sys.stdout.buffer
         errors = error_stream or sys.stderr
-        sink.write(self._ready_frame() + b"\n")
-        sink.flush()
-        for frame in _iter_frames(source, max_frame_bytes=MAX_FRAME_BYTES):
-            if not frame.strip():
-                continue
-            try:
-                response = self.dispatch(frame)
-            except DesktopProtocolError as error:
-                response = encode_response("invalid", error=error)
-            except Exception as error:
-                print(f"desktop service request failed: {type(error).__name__}", file=errors)
-                response = encode_response(
-                    "invalid",
-                    error=DesktopProtocolError("INTERNAL_ERROR", "desktop command failed"),
-                )
-            sink.write(response + b"\n")
+        if emit_async_events is not None:
+            self._emit_async_events = bool(emit_async_events)
+        use_multiplex = bool(multiplex) if multiplex is not None else bool(self._emit_async_events)
+        with self._output_write_lock:
+            self._active_output_stream = sink
+            sink.write(self._ready_frame() + b"\n")
             sink.flush()
-            if self._stop_requested:
-                break
+
+        barrier_commands = {
+            "workspace.open",
+            "workspace.switch",
+            "workspace.clone",
+            "settings.update",
+            "service.shutdown",
+        }
+        try:
+            if not use_multiplex:
+                for frame in _iter_frames(source, max_frame_bytes=MAX_FRAME_BYTES):
+                    if not frame.strip():
+                        continue
+                    response = self._safe_dispatch_frame(frame, errors)
+                    self._write_response_line(sink, response)
+                    if self._stop_requested:
+                        break
+            else:
+                in_flight: set[concurrent.futures.Future[None]] = set()
+                in_flight: set[concurrent.futures.Future[None]] = set()
+                in_flight_lock = threading.RLock()
+
+                def _handle_concurrent(raw_frame: bytes) -> None:
+                    response = self._safe_dispatch_frame(raw_frame, errors)
+                    self._write_response_line(sink, response)
+
+                def _release_future(done: concurrent.futures.Future[None]) -> None:
+                    with in_flight_lock:
+                        in_flight.discard(done)
+
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=16,
+                    thread_name_prefix="aegis-desktop-worker",
+                ) as pool:
+                    for frame in _iter_frames(source, max_frame_bytes=MAX_FRAME_BYTES):
+                        if not frame.strip():
+                            continue
+                        command_name = self._peek_command_name(frame)
+                        if command_name in barrier_commands or frame == _OVERSIZED_FRAME_SENTINEL:
+                            with in_flight_lock:
+                                pending_snapshot = list(in_flight)
+                            if pending_snapshot:
+                                concurrent.futures.wait(pending_snapshot)
+                            response = self._safe_dispatch_frame(frame, errors)
+                            self._write_response_line(sink, response)
+                            if self._stop_requested:
+                                break
+                            continue
+                        future = pool.submit(_handle_concurrent, frame)
+                        with in_flight_lock:
+                            in_flight.add(future)
+                        future.add_done_callback(_release_future)
+                        if self._stop_requested:
+                            break
+                    with in_flight_lock:
+                        remaining = list(in_flight)
+                    if remaining:
+                        concurrent.futures.wait(remaining)
+        finally:
+            with self._output_write_lock:
+                self._active_output_stream = None
         self.close()
         return 0
+
+    def serve_daemon(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        uds_path: Path | None = None,
+        allowed_workspace_roots: Sequence[Path | str] | None = None,
+        auth_token: str | None = None,
+        block: bool = True,
+    ) -> tuple[dict[str, Any], Callable[[], None]]:
+        """Start authenticated loopback WebSocket (RFC 6455) and optional Unix domain socket listeners."""
+
+        stop_event = threading.Event()
+        errors_stream = sys.stderr
+        daemon_token = auth_token if (isinstance(auth_token, str) and len(auth_token) >= 32) else secrets.token_hex(32)
+        allowed_roots: tuple[Path, ...] = tuple(
+            Path(root).expanduser().resolve(strict=False)
+            for root in (allowed_workspace_roots or ())
+            if str(root).strip()
+        )
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="aegis-daemon")
+        ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ws_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ws_sock.bind((host, port))
+        ws_sock.listen(16)
+        ws_sock.settimeout(0.5)
+        ws_port = int(ws_sock.getsockname()[1])
+
+        def _has_symlink_component(path: Path) -> bool:
+            expanded = path.expanduser()
+            for part in (expanded, *expanded.parents):
+                with suppress(OSError):
+                    if part.is_symlink() or (hasattr(part, "is_junction") and part.is_junction()):
+                        return True
+            return False
+
+        def _path_in_allowed_roots(raw_path: object) -> bool:
+            if not allowed_roots or not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+                return False
+            candidate_raw = Path(raw_path).expanduser()
+            if _has_symlink_component(candidate_raw):
+                return False
+            resolved = candidate_raw.resolve(strict=False)
+            return any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots)
+
+        def _authorize_daemon_frame(raw_frame: bytes | str) -> bytes | None:
+            raw_text = raw_frame.decode("utf-8", errors="replace") if isinstance(raw_frame, bytes) else raw_frame
+            req_id = "daemon-denied"
+            command = ""
+            payload: Mapping[str, Any] = {}
+            try:
+                parsed = json.loads(raw_text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                parsed_map = cast(Mapping[str, object], parsed)
+                if isinstance(parsed_map.get("request_id"), str):
+                    req_id = str(parsed_map["request_id"])[:128]
+                if parsed_map.get("type") == "replay":
+                    return None
+                if isinstance(parsed_map.get("command"), str):
+                    command = str(parsed_map["command"])
+                if isinstance(parsed_map.get("payload"), Mapping):
+                    payload = cast(Mapping[str, Any], parsed_map["payload"])
+
+            denied_reason: str | None = None
+            if command in {"extensions.import_skill", "extensions.import_pack", "extensions.import_archive"}:
+                if not _path_in_allowed_roots(payload.get("source_path")):
+                    denied_reason = "daemon capability import path outside allowed_workspace_roots"
+            elif command in {"workspace.open", "workspace.switch"}:
+                if not _path_in_allowed_roots(payload.get("workspace_path")):
+                    denied_reason = "daemon workspace.open outside allowed_workspace_roots"
+            elif command == "workspace.clone":
+                if not _path_in_allowed_roots(payload.get("destination_root")):
+                    denied_reason = "daemon workspace.clone outside allowed_workspace_roots"
+            elif command in {
+                "workspace.write_file",
+                "workspace.delete_file",
+                "workspace.apply_patch",
+                "subagents.start",
+            }:
+                target_path = payload.get("workspace_path") or (
+                    str(self._opened_root) if self._opened_root is not None else None
+                )
+                if not _path_in_allowed_roots(target_path):
+                    denied_reason = "daemon workspace mutation outside allowed_workspace_roots"
+            else:
+                for key in ("workspace_path", "destination_root", "source_path", "repository_path"):
+                    if key in payload and not _path_in_allowed_roots(payload.get(key)):
+                        denied_reason = f"daemon payload path {key!r} outside allowed_workspace_roots"
+                        break
+
+            if denied_reason is None:
+                return None
+            return json.dumps(
+                {
+                    "schema": "aegis-desktop-response-v1",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": req_id,
+                    "status": "error",
+                    "error": {"code": "WORKSPACE_AUTHORITY_DENIED", "message": denied_reason},
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+
+        def _ws_send_text(conn: socket.socket, lock: threading.Lock, text: str) -> None:
+            payload = text.encode("utf-8")
+            length = len(payload)
+            if length < 126:
+                header = bytes([0x81, length])
+            elif length <= 65535:
+                header = b"\x81\x7e" + length.to_bytes(2, "big")
+            else:
+                header = b"\x81\x7f" + length.to_bytes(8, "big")
+            with lock:
+                conn.sendall(header + payload)
+
+        def _ws_recv_http_headers(conn: socket.socket) -> str | None:
+            buf = bytearray()
+            while len(buf) < 16_384:
+                ch = conn.recv(1)
+                if not ch:
+                    return None
+                buf.extend(ch)
+                if buf.endswith(b"\r\n\r\n"):
+                    return buf.decode("utf-8", errors="replace")
+            return None
+
+        def _ws_validate_handshake(req_text: str) -> tuple[str | None, bytes | None]:
+            sec_key = ""
+            origins: list[str] = []
+            auth_tokens: list[str] = []
+            for line in req_text.splitlines()[1:]:
+                if not line:
+                    break
+                if ":" not in line:
+                    continue
+                name, value = line.split(":", 1)
+                lname = name.strip().lower()
+                val = value.strip()
+                if lname == "sec-websocket-key":
+                    sec_key = val
+                elif lname == "origin":
+                    origins.append(val)
+                elif lname == "authorization":
+                    scheme, sep, cred = val.partition(" ")
+                    if not sep or scheme.lower() != "bearer":
+                        return (
+                            None,
+                            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n",
+                        )
+                    auth_tokens.append(cred.strip())
+                elif lname == "x-aegis-daemon-token":
+                    auth_tokens.append(val)
+
+            if origins:
+                allowed_origins = {
+                    "tauri://localhost",
+                    "https://tauri.localhost",
+                    "http://tauri.localhost",
+                    f"http://127.0.0.1:{ws_port}",
+                    f"http://localhost:{ws_port}",
+                }
+                if len(origins) != 1 or origins[0] not in allowed_origins:
+                    return None, b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
+
+            if not auth_tokens or not all(hmac.compare_digest(tok, daemon_token) for tok in auth_tokens):
+                return None, b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n"
+
+            if not sec_key:
+                return None, b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+            return sec_key, None
+
+        def _ws_recv_frame(conn: socket.socket) -> tuple[int, bytes] | None:
+            try:
+                head = conn.recv(2)
+            except OSError:
+                return None
+            if len(head) < 2:
+                return None
+            opcode = head[0] & 0x0F
+            masked = (head[1] & 0x80) != 0
+            length = head[1] & 0x7F
+            if length == 126:
+                ext = conn.recv(2)
+                if len(ext) < 2:
+                    return None
+                length = int.from_bytes(ext, "big")
+            elif length == 127:
+                ext = conn.recv(8)
+                if len(ext) < 8:
+                    return None
+                length = int.from_bytes(ext, "big")
+            if length > MAX_FRAME_BYTES:
+                return None
+            mask = conn.recv(4) if masked else b""
+            data = bytearray()
+            while len(data) < length:
+                chunk = conn.recv(min(65536, length - len(data)))
+                if not chunk:
+                    return None
+                data.extend(chunk)
+            if masked and len(mask) == 4:
+                for idx in range(len(data)):
+                    data[idx] ^= mask[idx % 4]
+            return opcode, bytes(data)
+
+        def _handle_ws_client(conn: socket.socket) -> None:
+            sub_id: str | None = None
+            try:
+                conn.settimeout(10.0)
+                req_text = _ws_recv_http_headers(conn)
+                if req_text is None:
+                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    return
+                sec_key, err_resp = _ws_validate_handshake(req_text)
+                if err_resp is not None or sec_key is None:
+                    conn.sendall(err_resp or b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    return
+                accept_raw = hashlib.sha1(f"{sec_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".encode("ascii")).digest()
+                accept = base64.b64encode(accept_raw).decode("ascii")
+                handshake = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                conn.sendall(handshake.encode("ascii"))
+                conn.settimeout(None)
+                write_lock = threading.Lock()
+                q = self.event_hub.subscribe()
+                sub_id, queue = q
+
+                def _push_events() -> None:
+                    while not stop_event.is_set():
+                        try:
+                            event = queue.get(timeout=0.5)
+                        except Exception:
+                            continue
+                        try:
+                            _ws_send_text(
+                                conn,
+                                write_lock,
+                                json.dumps(event, ensure_ascii=False, separators=(",", ":")),
+                            )
+                        except OSError:
+                            break
+
+                threading.Thread(target=_push_events, daemon=True).start()
+                while not stop_event.is_set() and not self._stop_requested:
+                    parsed = _ws_recv_frame(conn)
+                    if parsed is None:
+                        break
+                    opcode, payload = parsed
+                    if opcode == 0x8:
+                        break
+                    if opcode == 0x9:
+                        with write_lock:
+                            conn.sendall(b"\x8a\x00")
+                        continue
+                    if opcode == 0x1:
+                        text = payload.decode("utf-8", errors="replace")
+
+                        def _run_one(frame_text: str = text) -> None:
+                            denied = _authorize_daemon_frame(frame_text)
+                            reply = (
+                                denied.decode("utf-8")
+                                if denied is not None
+                                else self._safe_dispatch_frame(frame_text, errors_stream).decode("utf-8")
+                            )
+                            with suppress(OSError):
+                                _ws_send_text(conn, write_lock, reply)
+
+                        pool.submit(_run_one)
+            except OSError:
+                pass
+            finally:
+                if sub_id is not None:
+                    self.event_hub.unsubscribe(sub_id)
+                with suppress(OSError):
+                    conn.close()
+
+        def _accept_ws_loop() -> None:
+            while not stop_event.is_set() and not self._stop_requested:
+                try:
+                    conn, _ = ws_sock.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_handle_ws_client, args=(conn,), daemon=True).start()
+
+        threading.Thread(target=_accept_ws_loop, daemon=True, name="aegis-desktop-ws").start()
+
+        uds_sock: socket.socket | None = None
+        actual_uds_path: Path | None = None
+        created_uds_priv_dir: Path | None = None
+        if uds_path is not None and hasattr(socket, "AF_UNIX"):
+            if _has_symlink_component(uds_path):
+                raise DesktopServiceError("INVALID_ARGUMENT", "daemon UDS path must not traverse symlinks")
+            parent_dir = uds_path.expanduser().parent
+            parent_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if _has_symlink_component(parent_dir):
+                raise DesktopServiceError("INVALID_ARGUMENT", "daemon UDS directory must not be symlinked")
+            use_private_subdir = False
+            if os.name == "posix":
+                st = parent_dir.stat()
+                if (stat.S_IMODE(st.st_mode) & 0o077) != 0 or st.st_uid != os.getuid():
+                    use_private_subdir = True
+            if use_private_subdir:
+                created_uds_priv_dir = parent_dir / f"aegis-uds-{os.getpid()}-{secrets.token_hex(4)}"
+                created_uds_priv_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
+                if os.name == "posix":
+                    os.chmod(created_uds_priv_dir, 0o700)
+                actual_uds_path = created_uds_priv_dir / uds_path.name
+            else:
+                if os.name == "posix":
+                    os.chmod(parent_dir, 0o700)
+                actual_uds_path = uds_path.expanduser()
+
+            if actual_uds_path.exists() or actual_uds_path.is_symlink():
+                if actual_uds_path.is_symlink():
+                    raise DesktopServiceError("INVALID_ARGUMENT", "daemon UDS socket path must not be a symlink")
+                actual_uds_path.unlink()
+            uds_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)  # type: ignore[attr-defined]
+            uds_sock.bind(str(actual_uds_path))
+            if os.name == "posix":
+                os.chmod(actual_uds_path, 0o600)
+            uds_sock.listen(16)
+            uds_sock.settimeout(0.5)
+
+            def _handle_uds_client(conn: socket.socket) -> None:
+                sub_id: str | None = None
+                write_lock = threading.Lock()
+                try:
+                    conn.settimeout(10.0)
+                    reader = conn.makefile("rb")
+                    auth_line = reader.readline(8192)
+                    if not auth_line:
+                        return
+                    try:
+                        auth_raw: object = json.loads(auth_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        auth_raw = None
+                    auth_map: Mapping[object, object] | None = (
+                        cast(Mapping[object, object], auth_raw) if isinstance(auth_raw, Mapping) else None
+                    )
+                    tok = auth_map.get("token") if auth_map is not None else None
+                    if (
+                        auth_map is None
+                        or auth_map.get("type") != "auth"
+                        or not isinstance(tok, str)
+                        or not hmac.compare_digest(tok, daemon_token)
+                    ):
+                        deny_msg = (
+                            json.dumps(
+                                {
+                                    "schema": "aegis-desktop-auth-v1",
+                                    "status": "error",
+                                    "error": {
+                                        "code": "UNAUTHORIZED",
+                                        "message": "invalid or missing daemon auth token",
+                                    },
+                                },
+                                separators=(",", ":"),
+                            ).encode("utf-8")
+                            + b"\n"
+                        )
+                        with suppress(OSError), write_lock:
+                            conn.sendall(deny_msg)
+                        return
+
+                    with write_lock:
+                        conn.sendall(b'{"schema":"aegis-desktop-auth-v1","status":"ok"}\n')
+                    conn.settimeout(None)
+                    sub_id, queue = self.event_hub.subscribe()
+
+                    def _push_uds() -> None:
+                        while not stop_event.is_set():
+                            try:
+                                ev = queue.get(timeout=0.5)
+                            except Exception:
+                                continue
+                            try:
+                                with write_lock:
+                                    conn.sendall(
+                                        (json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+                                            "utf-8"
+                                        )
+                                    )
+                            except OSError:
+                                break
+
+                    threading.Thread(target=_push_uds, daemon=True).start()
+                    for frame in _iter_frames(reader, max_frame_bytes=MAX_FRAME_BYTES):
+                        if not frame.strip():
+                            continue
+
+                        def _run_uds(raw_frame: bytes = frame) -> None:
+                            denied = _authorize_daemon_frame(raw_frame)
+                            reply = (
+                                denied if denied is not None else self._safe_dispatch_frame(raw_frame, errors_stream)
+                            )
+                            with suppress(OSError), write_lock:
+                                conn.sendall(reply + b"\n")
+
+                        pool.submit(_run_uds)
+                except OSError:
+                    pass
+                finally:
+                    if sub_id is not None:
+                        self.event_hub.unsubscribe(sub_id)
+                    with suppress(OSError):
+                        conn.close()
+
+            def _accept_uds_loop() -> None:
+                assert uds_sock is not None
+                while not stop_event.is_set() and not self._stop_requested:
+                    try:
+                        conn, _ = uds_sock.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    threading.Thread(target=_handle_uds_client, args=(conn,), daemon=True).start()
+
+            threading.Thread(target=_accept_uds_loop, daemon=True, name="aegis-desktop-uds").start()
+
+        info: dict[str, Any] = {
+            "ws_url": f"ws://{host}:{ws_port}",
+            "ws_port": ws_port,
+            "uds_path": str(actual_uds_path) if uds_sock is not None and actual_uds_path is not None else None,
+            "auth_token": daemon_token,
+        }
+
+        def _stop() -> None:
+            stop_event.set()
+            with suppress(OSError):
+                ws_sock.close()
+            if uds_sock is not None:
+                with suppress(OSError):
+                    uds_sock.close()
+            if actual_uds_path is not None and actual_uds_path.exists():
+                with suppress(OSError):
+                    actual_uds_path.unlink()
+            if created_uds_priv_dir is not None and created_uds_priv_dir.exists():
+                with suppress(OSError):
+                    created_uds_priv_dir.rmdir()
+            pool.shutdown(wait=False)
+            self.close()
+
+        if block:
+            try:
+                while not stop_event.is_set() and not self._stop_requested:
+                    time.sleep(0.1)
+            finally:
+                _stop()
+        return info, _stop
 
 
 _OVERSIZED_FRAME_SENTINEL = b"\x00__AEGIS_FRAME_TOO_LARGE__"
@@ -10681,8 +11892,27 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the AEGIS local desktop sidecar")
     parser.add_argument("--profile-root", type=Path, default=None)
     parser.add_argument("--profile-id", default="local-profile")
+    parser.add_argument(
+        "--async-events",
+        action="store_true",
+        default=os.environ.get("AEGIS_DESKTOP_ASYNC_EVENTS") == "1",
+    )
+    parser.add_argument("--daemon-ws", type=int, default=None)
+    parser.add_argument("--daemon-uds", type=Path, default=None)
     args = parser.parse_args(argv)
-    return DesktopService(profile_root=args.profile_root, profile_id=args.profile_id).run()
+    service = DesktopService(
+        profile_root=args.profile_root,
+        profile_id=args.profile_id,
+        emit_async_events=bool(args.async_events),
+    )
+    if args.daemon_ws is not None or args.daemon_uds is not None:
+        service.serve_daemon(
+            port=args.daemon_ws if args.daemon_ws is not None else 0,
+            uds_path=args.daemon_uds,
+            block=True,
+        )
+        return 0
+    return service.run(emit_async_events=bool(args.async_events))
 
 
 __all__ = ["READY_SCHEMA", "DesktopService", "DesktopServiceError", "main"]

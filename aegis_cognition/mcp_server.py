@@ -8,17 +8,23 @@ loopback-only `streamable-http` (`127.0.0.1` / `::1`).
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 import http.server
+import io
 import ipaddress
 import json
+import math
 from pathlib import Path
+import queue
+import re
 import shutil
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Literal, TextIO, cast
 import uuid
 
@@ -41,18 +47,24 @@ from .hypergraph import (
 )
 from .team_protocol import (
     AdversarialAuditGate,
+    AgentCoordinationError,
     AuditVote,
+    BlindedAuditPacket,
     ChallengeFinding,
     GoalRoundDriver,
     ReconstructionObligationLedger,
     SharedTaskDeltaBoard,
     ToolResultPruner,
     make_compact_handle,
+    validate_compact_handle,
 )
 
 
 AEGIS_MCP_SERVER_NAME = "aegis-cognition-mcp"
 AEGIS_MCP_SERVER_VERSION = "0.2.0"
+CLAUDE_CODE_RESPONSE_BYTES = 80 * 1024
+CODE_MODE_TOOL_NAME = "aegis.code_mode"
+CODE_MODE_MAX_CALLS = 50
 
 _HOT_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -60,8 +72,92 @@ _HOT_TOOL_NAMES: frozenset[str] = frozenset(
         "aegis_hypergraph_query",
         "aegis_team_delta_sync",
         "aegis_goal_round_status",
+        CODE_MODE_TOOL_NAME,
     }
 )
+
+_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "is",
+        "it",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "this",
+        "to",
+        "with",
+    }
+)
+
+
+def _snowball_stem(token: str) -> str:
+    """Deterministic lightweight Snowball/Porter suffix stemmer with zero dependencies."""
+
+    word = token.lower().strip()
+    if len(word) <= 3:
+        return word
+    if len(word) > 4 and word.endswith(("ies", "ied")):
+        word = word[:-3] + "y"
+    elif word.endswith("sses") and len(word) > 5:
+        word = word[:-2]
+    elif word.endswith("s") and not word.endswith(("ss", "us", "is")) and len(word) > 3:
+        word = word[:-1]
+    for suffix, min_stem in (
+        ("ational", 3),
+        ("ization", 3),
+        ("fulness", 3),
+        ("iveness", 3),
+        ("ousness", 3),
+        ("ement", 3),
+        ("ation", 3),
+        ("ingly", 3),
+        ("edly", 3),
+        ("able", 3),
+        ("ible", 3),
+        ("ment", 3),
+        ("ness", 3),
+        ("ing", 3),
+        ("ion", 4),
+        ("ize", 3),
+        ("ise", 3),
+        ("ity", 3),
+        ("ful", 3),
+        ("ed", 3),
+        ("ly", 3),
+        ("er", 3),
+    ):
+        if word.endswith(suffix) and len(word) - len(suffix) >= min_stem:
+            word = word[: -len(suffix)]
+            break
+    if word.endswith("es") and len(word) > 4:
+        word = word[:-2]
+    return word
+
+
+def _tokenize_bm25(text: str) -> list[str]:
+    split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    raw_tokens = re.findall(r"[A-Za-z0-9]+", split_camel)
+    stems: list[str] = []
+    for raw in raw_tokens:
+        lowered = raw.lower()
+        if lowered in _STOPWORDS:
+            continue
+        stems.append(_snowball_stem(lowered))
+    return stems
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,14 +188,16 @@ class HubToolDefinition:
 class _McpSessionState:
     session_id: str
     negotiated_version: str = "2025-11-25"
+    client_name: str = ""
+    response_budget_bytes: int = 8_192
     activated_cold_tools: set[str] = field(default_factory=cast(Callable[[], set[str]], set))
     pending_notifications: list[dict[str, Any]] = field(default_factory=cast(Callable[[], list[dict[str, Any]]], list))
 
 
 class ProgressiveToolCatalog:
-    """Session-aware progressive disclosure (`full` vs `hot-cold` MCP tool catalog)."""
+    """Stateless BM25 + Snowball progressive tool catalog returning inline schemas on hits."""
 
-    def __init__(self, mode: Literal["full", "hot-cold"] = "full") -> None:
+    def __init__(self, mode: Literal["full", "hot-cold"] = "hot-cold") -> None:
         if mode not in {"full", "hot-cold"}:
             raise ValueError("catalog mode must be 'full' or 'hot-cold'")
         self.mode = mode
@@ -145,51 +243,163 @@ class ProgressiveToolCatalog:
             tool.mcp_descriptor() for tool in self.all_tools if tool.hot or tool.name in session.activated_cold_tools
         ]
 
-    def discover_and_activate(self, query: str, session: _McpSessionState) -> list[str]:
-        tokens = [tok for tok in query.casefold().split() if tok]
+    @staticmethod
+    def _tool_document_tokens(tool: HubToolDefinition) -> list[str]:
+        props = tool.input_schema.get("properties", {})
+        prop_text = ""
+        if isinstance(props, Mapping):
+            props_map = cast(Mapping[object, object], props)
+            prop_text = " ".join(
+                f"{k} {cast(Mapping[object, object], v).get('description', '') if isinstance(v, Mapping) else ''}"
+                for k, v in props_map.items()
+            )
+        name_tokens = _tokenize_bm25(tool.name)
+        desc_tokens = _tokenize_bm25(f"{tool.description} {prop_text}")
+        return [*name_tokens, *name_tokens, *desc_tokens]
+
+    def search_bm25(self, query: str, *, top_k: int = 8) -> list[tuple[HubToolDefinition, float]]:
+        tools = list(self.all_tools)
+        if not tools:
+            return []
+        q_tokens = _tokenize_bm25(query)
+        if not q_tokens:
+            return [(tool, 1.0) for tool in tools[:top_k]]
+        docs = [self._tool_document_tokens(tool) for tool in tools]
+        n_docs = len(docs)
+        avgdl = sum(len(d) for d in docs) / max(1, n_docs)
+        df: dict[str, int] = {}
+        for doc in docs:
+            for stem in set(doc):
+                df[stem] = df.get(stem, 0) + 1
+        k1 = 1.5
+        b = 0.75
+        q_lower = query.casefold().strip()
+        scored: list[tuple[float, int, str, HubToolDefinition]] = []
+        for tool, doc in zip(tools, docs, strict=True):
+            dl = max(1, len(doc))
+            tf_counts: dict[str, int] = {}
+            for stem in doc:
+                tf_counts[stem] = tf_counts.get(stem, 0) + 1
+            score = 0.0
+            for q_stem in q_tokens:
+                tf = tf_counts.get(q_stem, 0)
+                if tf == 0:
+                    continue
+                doc_freq = df.get(q_stem, 0)
+                idf = math.log(1.0 + (n_docs - doc_freq + 0.5) / (doc_freq + 0.5))
+                denom = tf + k1 * (1.0 - b + b * (dl / max(1.0, avgdl)))
+                score += idf * ((tf * (k1 + 1.0)) / denom)
+            exact_bonus = 1 if q_lower and q_lower in f"{tool.name} {tool.description}".casefold() else 0
+            if score > 0.0 or exact_bonus:
+                scored.append((score + exact_bonus * 2.0, exact_bonus, tool.name, tool))
+        scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        return [(item[3], round(item[0], 6)) for item in scored[:top_k]]
+
+    def discover_detailed(
+        self,
+        query: str,
+        session: _McpSessionState,
+        *,
+        top_k: int = 8,
+    ) -> list[dict[str, Any]]:
+        hits = self.search_bm25(query, top_k=top_k)
         newly_activated: list[str] = []
-        matched: list[str] = []
-        for tool in self.all_tools:
-            haystack = f"{tool.name} {tool.description}".casefold()
-            if not tokens or any(tok in haystack for tok in tokens):
-                matched.append(tool.name)
-                if not tool.hot and tool.name not in session.activated_cold_tools:
-                    session.activated_cold_tools.add(tool.name)
-                    newly_activated.append(tool.name)
+        detailed: list[dict[str, Any]] = []
+        for tool, score in hits:
+            if not tool.hot and tool.name not in session.activated_cold_tools:
+                session.activated_cold_tools.add(tool.name)
+                newly_activated.append(tool.name)
+            detailed.append(
+                {
+                    **tool.mcp_descriptor(),
+                    "bm25Score": score,
+                }
+            )
         if newly_activated and self.mode == "hot-cold":
             session.pending_notifications.append(
                 {"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {}}
             )
-        return matched
+        return detailed
+
+    def discover_and_activate(self, query: str, session: _McpSessionState, *, top_k: int = 16) -> list[str]:
+        return [item["name"] for item in self.discover_detailed(query, session, top_k=top_k)]
 
     def get(self, name: str) -> HubToolDefinition | None:
-        return self._tools.get(name)
+        direct = self._tools.get(name)
+        if direct is not None:
+            return direct
+        if name == "aegis_code_mode":
+            return self._tools.get(CODE_MODE_TOOL_NAME)
+        return None
+
+
+def _head_tail_40_60(max_inline_bytes: int) -> tuple[int, int]:
+    overhead = min(256, max(64, max_inline_bytes // 8))
+    usable = max(64, max_inline_bytes - overhead)
+    head_b = max(32, int(usable * 0.40))
+    tail_b = max(32, usable - head_b)
+    if head_b + tail_b >= max_inline_bytes:
+        tail_b = max(32, max_inline_bytes - head_b - 1)
+    return head_b, tail_b
 
 
 class SlimMcpResponse:
-    """Compact JSON formatter + UTF-8 head/tail handle pruner for MCP tool results."""
+    """Compact JSON formatter + UTF-8 head/tail handle pruner + client-aware 80 KiB cap."""
 
     def __init__(self, *, max_inline_bytes: int = 8_192) -> None:
+        self._default_max_bytes = max(512, int(max_inline_bytes))
+        head_b, tail_b = _head_tail_40_60(self._default_max_bytes)
         self._pruner = ToolResultPruner(
-            max_inline_bytes=max_inline_bytes,
-            head_bytes=max(256, max_inline_bytes // 2),
-            tail_bytes=max(128, max_inline_bytes // 4),
+            max_inline_bytes=self._default_max_bytes,
+            head_bytes=head_b,
+            tail_bytes=tail_b,
         )
+        self._extra_artifacts: dict[str, str] = {}
 
-    def format(self, payload: Mapping[str, Any], *, untrusted: bool = False) -> dict[str, Any]:
+    def resolve_artifact(self, handle: str) -> str | None:
+        if handle in self._extra_artifacts:
+            return self._extra_artifacts[handle]
+        try:
+            return self._pruner.resolve(handle)
+        except KeyError, AgentCoordinationError:
+            return None
+
+    def store_artifact(self, text: str) -> str:
+        handle = make_compact_handle("art", text.encode("utf-8"))
+        self._extra_artifacts[handle] = text
+        return handle
+
+    def format(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        untrusted: bool = False,
+        max_total_bytes: int | None = None,
+    ) -> dict[str, Any]:
         body: Mapping[str, Any] = (
             attach_untrusted_target_provenance(payload, untrusted_content=True, source="aegis_mcp_hub")
             if untrusted
             else dict(payload)
         )
         compact_json = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        pruned = self._pruner.prune(compact_json)
+        budget = max_total_bytes if max_total_bytes is not None else self._default_max_bytes
+        # Leave margin because MCP envelopes carry both text content + structuredContent.
+        if max_total_bytes is not None and len(compact_json.encode("utf-8")) * 2 > budget:
+            effective_inline = max(512, (budget - 512) // 2)
+            head_b, tail_b = _head_tail_40_60(effective_inline)
+            local_pruner = ToolResultPruner(max_inline_bytes=effective_inline, head_bytes=head_b, tail_bytes=tail_b)
+            pruned = local_pruner.prune(compact_json)
+            if pruned.handle:
+                self._extra_artifacts[pruned.handle] = compact_json
+        else:
+            pruned = self._pruner.prune(compact_json)
         structured: dict[str, Any] = dict(body)
         if pruned.pruned:
             structured = {
                 "pruned": True,
                 "artifact_handle": pruned.handle,
                 "original_bytes": pruned.original_bytes,
+                "browse_hint": "Call aegis_artifact_read(handle) to page the spilled artifact.",
             }
         return {
             "content": [{"type": "text", "text": pruned.compact_text}],
@@ -210,6 +420,7 @@ class HarnessDelegationResult:
     changed_files: tuple[str, ...]
     stdout_excerpt: str
     isolated_worktree_cleaned: bool
+    patch_persisted: bool = True
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -221,13 +432,14 @@ class HarnessDelegationResult:
             "changed_files": list(self.changed_files),
             "stdout_excerpt": self.stdout_excerpt,
             "isolated_worktree_cleaned": self.isolated_worktree_cleaned,
+            "patch_persisted": self.patch_persisted,
         }
 
 
 class HarnessDelegationAdapter:
-    """Builds non-interactive CLI invocations and executes harnesses inside `DisposableWorktree`."""
+    """Builds non-interactive/ACP CLI invocations, persists `@patch:` artifacts, and cleans isolated worktrees."""
 
-    SUPPORTED: tuple[str, ...] = ("claude_code", "codex", "antigravity", "dsh")
+    SUPPORTED: tuple[str, ...] = ("claude_code", "codex", "antigravity", "dsh", "cursor", "grok_build", "hermes", "acp")
 
     def __init__(
         self,
@@ -237,6 +449,12 @@ class HarnessDelegationAdapter:
     ) -> None:
         self.repo_root = repo_root.resolve()
         self._runner = runner or self._default_subprocess_runner
+        self._lock = threading.RLock()
+        self._patch_store: dict[str, bytes] = {}
+
+    def get_patch(self, patch_handle: str) -> bytes | None:
+        with self._lock:
+            return self._patch_store.get(patch_handle)
 
     @staticmethod
     def build_cli_command(harness: str, prompt: str, *, executable_override: str | None = None) -> tuple[str, ...]:
@@ -253,7 +471,19 @@ class HarnessDelegationAdapter:
             return (exe, "exec", "--json", "--ephemeral", prompt)
         if norm == "antigravity":
             exe = executable_override or "agy"
-            return (exe, "run", "--headless", "--output", "json", prompt)
+            return (exe, "-p", prompt)
+        if norm == "cursor":
+            exe = executable_override or "agent"
+            return (exe, "-p", prompt, "--output-format", "json")
+        if norm == "grok_build":
+            exe = executable_override or "grok"
+            return (exe, "agent", "--no-leader", "stdio")
+        if norm == "hermes":
+            exe = executable_override or "hermes"
+            return (exe, "acp")
+        if norm == "acp":
+            exe = executable_override or "aegis"
+            return (exe, "acp-serve")
         exe = executable_override or "dsh"
         return (exe, "run", "--non-interactive", prompt)
 
@@ -286,9 +516,17 @@ class HarnessDelegationAdapter:
     ) -> HarnessDelegationResult:
         if not 1.0 <= timeout_seconds <= 600.0:
             raise ExtensionError("timeout_seconds must be within [1.0, 600.0]")
-        cmd = self.build_cli_command(harness, prompt, executable_override=executable_override)
-        with DisposableWorktree(self.repo_root) as sandbox:
-            exit_code, stdout, stderr = self._runner(cmd, sandbox, timeout_seconds)
+        norm = harness.strip().casefold()
+        cmd = self.build_cli_command(norm, prompt, executable_override=executable_override)
+        with DisposableWorktree(self.repo_root, lock_worktree=True, use_worktreeinclude=True) as sandbox:
+            if norm in {"grok_build", "hermes", "acp"} and self._runner is self._default_subprocess_runner:
+                acp_client = AegisAcpClient(cmd, cwd=sandbox)
+                acp_res = acp_client.run_prompt(prompt, timeout_seconds=timeout_seconds)
+                exit_code = int(acp_res.get("exit_code", 0))
+                stdout = json.dumps(acp_res, ensure_ascii=False)
+                stderr = ""
+            else:
+                exit_code, stdout, stderr = self._runner(cmd, sandbox, timeout_seconds)
             diff_proc = subprocess.run(
                 ["git", "diff", "--binary", "HEAD"],
                 cwd=str(sandbox),
@@ -312,11 +550,13 @@ class HarnessDelegationAdapter:
                     if len(line) > 3
                 )
             )
+            patch_handle = make_compact_handle("patch", diff_bytes_raw or b"empty")
+            with self._lock:
+                self._patch_store[patch_handle] = diff_bytes_raw
         cleaned = not sandbox.exists()
-        patch_handle = make_compact_handle("patch", diff_bytes_raw or b"empty")
         combined_out = (stdout or stderr).strip()[:1_024]
         return HarnessDelegationResult(
-            harness=harness.strip().casefold(),
+            harness=norm,
             command=cmd,
             exit_code=exit_code,
             patch_handle=patch_handle,
@@ -324,7 +564,278 @@ class HarnessDelegationAdapter:
             changed_files=changed_files,
             stdout_excerpt=combined_out,
             isolated_worktree_cleaned=cleaned,
+            patch_persisted=True,
         )
+
+
+class AegisAcpServer:
+    """Native Agent Client Protocol (ACP) JSON-RPC server (`initialize`, `session/new`, `session/set_config_option`, `session/prompt`, `session/cancel`)."""
+
+    def __init__(
+        self,
+        *,
+        prompt_handler: Callable[[str, str, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+        mcp_hub: AegisMcpServer | None = None,
+    ) -> None:
+        self._prompt_handler = prompt_handler
+        self._mcp_hub = mcp_hub
+        self._lock = threading.RLock()
+        self._sessions: dict[str, dict[str, Any]] = {}
+
+    def handle_message(self, request: Mapping[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        req_id = request.get("id")
+        method = request.get("method")
+        raw_params = request.get("params")
+        params: Mapping[str, object] = cast(Mapping[str, object], raw_params) if isinstance(raw_params, Mapping) else {}
+        if type(method) is not str:
+            return ({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "invalid method"}}, [])
+
+        if method == "initialize":
+            return (
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {"loadSession": False, "mcpCapabilities": {"stdio": True}},
+                        "agentInfo": {"name": AEGIS_MCP_SERVER_NAME, "version": AEGIS_MCP_SERVER_VERSION},
+                    },
+                },
+                [],
+            )
+
+        if method == "session/new":
+            sid = f"acp-{uuid.uuid4().hex[:12]}"
+            mcp_servers: object = params.get("mcpServers", [])
+            servers_list = (
+                list(cast(Sequence[object], mcp_servers))
+                if isinstance(mcp_servers, Sequence) and not isinstance(mcp_servers, (str, bytes))
+                else []
+            )
+            with self._lock:
+                self._sessions[sid] = {
+                    "cwd": str(params.get("cwd", "")),
+                    "mcpServers": servers_list,
+                    "config": {},
+                    "cancelled": False,
+                }
+            return ({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}}, [])
+
+        if method == "session/set_config_option":
+            sid = str(params.get("sessionId", ""))
+            with self._lock:
+                sess = self._sessions.get(sid)
+                if sess is None:
+                    return (
+                        {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "unknown sessionId"}},
+                        [],
+                    )
+                config_id = str(params.get("configId", ""))
+                if config_id:
+                    sess["config"][config_id] = params.get("value")
+            return ({"jsonrpc": "2.0", "id": req_id, "result": {"updated": True}}, [])
+
+        if method == "session/cancel":
+            sid = str(params.get("sessionId", ""))
+            with self._lock:
+                sess = self._sessions.get(sid)
+                if sess is not None:
+                    sess["cancelled"] = True
+            return (None if req_id is None else {"jsonrpc": "2.0", "id": req_id, "result": {"cancelled": True}}, [])
+
+        if method == "session/prompt":
+            sid = str(params.get("sessionId", ""))
+            with self._lock:
+                sess = self._sessions.get(sid)
+                if sess is None:
+                    return (
+                        {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "unknown sessionId"}},
+                        [],
+                    )
+                sess["cancelled"] = False
+                sess_copy = dict(sess)
+            prompt_blocks: object = params.get("prompt", [])
+            prompt_text = (
+                "\n".join(
+                    str(cast(Mapping[object, object], b).get("text", ""))
+                    for b in cast(Sequence[object], prompt_blocks)
+                    if isinstance(b, Mapping)
+                )
+                if isinstance(prompt_blocks, Sequence) and not isinstance(prompt_blocks, (str, bytes))
+                else str(prompt_blocks)
+            )
+            if self._prompt_handler is not None:
+                output = dict(self._prompt_handler(sid, prompt_text, sess_copy))
+                text_out = str(output.get("text", json.dumps(output)))
+            else:
+                text_out = f"AEGIS ACP accepted prompt ({len(prompt_text)} chars) for session {sid}."
+            note = {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text_out}},
+                },
+            }
+            return (
+                {"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "text": text_out}},
+                [note],
+            )
+
+        return (
+            {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown ACP method: {method}"}},
+            [],
+        )
+
+    def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:
+        in_stream = stdin if stdin is not None else sys.stdin
+        out_stream = stdout if stdout is not None else sys.stdout
+        for raw in in_stream:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                decoded = json.loads(line)
+            except json.JSONDecodeError:
+                out_stream.write('{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}\n')
+                out_stream.flush()
+                continue
+            if not isinstance(decoded, Mapping):
+                continue
+            resp, notes = self.handle_message(cast(Mapping[str, Any], decoded))
+            for note in notes:
+                out_stream.write(json.dumps(note, ensure_ascii=False, separators=(",", ":")) + "\n")
+            if resp is not None:
+                out_stream.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n")
+            out_stream.flush()
+
+
+class AegisAcpClient:
+    """Native ACP JSON-RPC client speaking `initialize` -> `session/new` -> `session/set_config_option` -> `session/prompt`."""
+
+    def __init__(self, command: Sequence[str], *, cwd: Path | None = None) -> None:
+        self.command = tuple(command)
+        self.cwd = (cwd or Path.cwd()).resolve()
+
+    @staticmethod
+    def build_stdio_mcp_entry(server_id: str, command: str, args: Sequence[str]) -> dict[str, Any]:
+        # Grok ACP requires explicit `"type": "stdio"` on MCP server entries.
+        return {"name": server_id, "type": "stdio", "command": command, "args": list(args), "env": []}
+
+    def run_prompt(
+        self,
+        prompt: str,
+        *,
+        mcp_servers: Sequence[Mapping[str, Any]] = (),
+        config_options: Mapping[str, Any] | None = None,
+        in_process_server: AegisAcpServer | None = None,
+        timeout_seconds: float = 60.0,
+    ) -> dict[str, Any]:
+        req_seq = 0
+
+        def next_req(method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+            nonlocal req_seq
+            req_seq += 1
+            return {"jsonrpc": "2.0", "id": req_seq, "method": method, "params": dict(params)}
+
+        if in_process_server is not None:
+            init_resp, _ = in_process_server.handle_message(next_req("initialize", {"protocolVersion": 1}))
+            new_resp, _ = in_process_server.handle_message(
+                next_req("session/new", {"cwd": str(self.cwd), "mcpServers": list(mcp_servers)})
+            )
+            sid = str(cast(Mapping[str, Any], new_resp or {}).get("result", {}).get("sessionId", ""))
+            for cid, cval in (config_options or {}).items():
+                in_process_server.handle_message(
+                    next_req("session/set_config_option", {"sessionId": sid, "configId": cid, "value": cval})
+                )
+            prompt_resp, notes = in_process_server.handle_message(
+                next_req(
+                    "session/prompt",
+                    {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
+                )
+            )
+            return {
+                "exit_code": 0,
+                "initialize": init_resp,
+                "session_id": sid,
+                "notifications": notes,
+                "result": (prompt_resp or {}).get("result", {}),
+            }
+
+        resolved = shutil.which(self.command[0])
+        if resolved is None:
+            return {"exit_code": 127, "error": f"ACP executable not found on PATH: {self.command[0]}"}
+        msgs: list[dict[str, Any]] = [
+            next_req("initialize", {"protocolVersion": 1}),
+            next_req("session/new", {"cwd": str(self.cwd), "mcpServers": list(mcp_servers)}),
+        ]
+        # Note: stdio subprocess batch communicates sequentially or via interactive pipes
+        proc = subprocess.Popen(
+            [resolved, *self.command[1:]],
+            cwd=str(self.cwd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.write(json.dumps(msgs[0], separators=(",", ":")) + "\n")
+            proc.stdin.write(json.dumps(msgs[1], separators=(",", ":")) + "\n")
+            proc.stdin.flush()
+            init_line = proc.stdout.readline()
+            new_line = proc.stdout.readline()
+            raw_decoded: object = json.loads(new_line) if new_line.strip() else {}
+            new_decoded: Mapping[str, object] = (
+                cast(Mapping[str, object], raw_decoded) if isinstance(raw_decoded, Mapping) else {}
+            )
+            raw_result: object = new_decoded.get("result")
+            sid = (
+                str(cast(Mapping[str, object], raw_result).get("sessionId", "acp-default"))
+                if isinstance(raw_result, Mapping)
+                else "acp-default"
+            )
+            for cid, cval in (config_options or {}).items():
+                proc.stdin.write(
+                    json.dumps(
+                        next_req("session/set_config_option", {"sessionId": sid, "configId": cid, "value": cval}),
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+            prompt_req = next_req(
+                "session/prompt",
+                {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
+            )
+            target_id = prompt_req["id"]
+            proc.stdin.write(json.dumps(prompt_req, separators=(",", ":")) + "\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            notes: list[dict[str, Any]] = []
+            final_res: dict[str, Any] = {}
+            deadline = time.monotonic() + timeout_seconds
+            while time.monotonic() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                decoded = json.loads(line)
+                if decoded.get("id") == target_id:
+                    final_res = dict(decoded.get("result", {}))
+                    break
+                if "method" in decoded:
+                    notes.append(decoded)
+            rc = proc.wait(timeout=5.0)
+            return {
+                "exit_code": rc,
+                "initialize": json.loads(init_line) if init_line.strip() else {},
+                "session_id": sid,
+                "notifications": notes,
+                "result": final_res,
+            }
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
 
 
 def render_harness_mcp_config_snippet(
@@ -333,21 +844,17 @@ def render_harness_mcp_config_snippet(
     server_id: str = "aegis-cognition",
     python_executable: str | None = None,
 ) -> str:
-    """Generate an exact, valid MCP client configuration snippet for any of the 4 target harnesses."""
+    """Generate an exact, valid MCP client configuration snippet for supported harnesses."""
 
     norm = harness.strip().casefold()
     py_cmd = python_executable or "aegis"
     args = ["mcp-serve"] if py_cmd == "aegis" else ["-m", "aegis_cognition.cli", "mcp-serve"]
-    if norm in {"claude_code", "antigravity"}:
+    if norm in {"claude_code", "antigravity", "cursor", "grok_build", "hermes"}:
+        server_obj: dict[str, Any] = {"command": py_cmd, "args": args}
+        if norm in {"grok_build", "hermes"}:
+            server_obj["type"] = "stdio"
         return json.dumps(
-            {
-                "mcpServers": {
-                    server_id: {
-                        "command": py_cmd,
-                        "args": args,
-                    }
-                }
-            },
+            {"mcpServers": {server_id: server_obj}},
             indent=2,
             sort_keys=True,
         )
@@ -384,7 +891,7 @@ class AegisMcpServer:
         goal_driver: GoalRoundDriver | None = None,
         audit_ledger: ReconstructionObligationLedger | None = None,
         delegation_adapter: HarnessDelegationAdapter | None = None,
-        catalog_mode: Literal["full", "hot-cold"] = "full",
+        catalog_mode: Literal["full", "hot-cold"] = "hot-cold",
     ) -> None:
         self.workspace_root = (workspace_root or Path.cwd()).resolve()
         self.hypergraph = hypergraph or HypergraphEngine()
@@ -398,6 +905,7 @@ class AegisMcpServer:
         self.catalog = ProgressiveToolCatalog(mode=catalog_mode)
         self.slim = SlimMcpResponse()
         self._sessions: dict[str, _McpSessionState] = {}
+        self._audit_packets: dict[str, tuple[BlindedAuditPacket, dict[str, AuditVote], int]] = {}
         self._external_to_int_id: dict[str, int] = {}
         self._int_to_external_id: dict[int, str] = {}
         self._next_node_id = max(self.hypergraph.nodes.keys(), default=0) + 1
@@ -571,6 +1079,136 @@ class AegisMcpServer:
             handler=self._tool_goal_round_status,
         )
         self.catalog.register(
+            name=CODE_MODE_TOOL_NAME,
+            description=(
+                "Programmatic Tool Calling (PTC): run an isolated read-only Python script "
+                "using `call_tool(name, args)` across up to 50 hub calls, returning 40/60 "
+                "head-tail output with an `@art:` spill handle on overflow."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "script": {"type": "string", "minLength": 1, "maxLength": 16_384},
+                    "max_calls": {"type": "integer", "minimum": 1, "maximum": CODE_MODE_MAX_CALLS},
+                    "max_inline_bytes": {"type": "integer", "minimum": 256, "maximum": 32_768},
+                    "timeout_seconds": {"type": "number", "minimum": 0.1, "maximum": 10.0},
+                },
+                "required": ["script"],
+                "additionalProperties": False,
+            },
+            hot=True,
+            read_only=True,
+            handler=self._tool_code_mode,
+        )
+        self.catalog.register(
+            name="aegis_artifact_read",
+            description="Page or resolve a spilled content-addressed `@art:` artifact handle.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "handle": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 32_768},
+                },
+                "required": ["handle"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            handler=self._tool_artifact_read,
+        )
+        self.catalog.register(
+            name="aegis_patch_read",
+            description="Retrieve the persisted unified diff bytes for a delegated `@patch:` handle.",
+            input_schema={
+                "type": "object",
+                "properties": {"patch_handle": {"type": "string"}},
+                "required": ["patch_handle"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            handler=self._tool_patch_read,
+        )
+        self.catalog.register(
+            name="aegis_audit_open_packet",
+            description="Open a blinded adversarial audit packet (`author_agent_id` stripped) and register obligations.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "spec_text": {"type": "string"},
+                    "diff_hunks": {"type": "array", "items": {"type": "string"}},
+                    "evidence_handles": {"type": "array", "items": {"type": "string"}},
+                    "raw_claims": {"type": "array", "items": {"type": "string"}},
+                    "author_agent_id": {"type": "string"},
+                    "total_auditors": {"type": "integer", "minimum": 1},
+                    "obligations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "description": {"type": "string"},
+                                "required_receipt_ids": {"type": "array", "items": {"type": "string"}},
+                            },
+                            "required": ["description", "required_receipt_ids"],
+                        },
+                    },
+                    "verified_receipts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "receipt_id": {"type": "string"},
+                                "output_digest": {"type": "string"},
+                            },
+                            "required": ["receipt_id", "output_digest"],
+                        },
+                    },
+                },
+                "required": ["spec_text", "total_auditors"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=False,
+            handler=self._tool_audit_open_packet,
+        )
+        self.catalog.register(
+            name="aegis_audit_cast_vote",
+            description=(
+                "Cast a role-scoped, Ed25519-signed vote against an open audit packet with "
+                "verified receipt digests and proof-backed FATAL_COUNTEREXAMPLE validation."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "packet_id": {"type": "string"},
+                    "auditor_id": {"type": "string"},
+                    "voter_role": {"type": "string", "enum": ["auditor", "challenger", "verifier"]},
+                    "approved": {"type": "boolean"},
+                    "verified_receipt_ids": {"type": "array", "items": {"type": "string"}},
+                    "verified_receipt_digests": {"type": "object"},
+                    "auditor_pubkey_hex": {"type": "string"},
+                    "signature_hex": {"type": "string"},
+                    "fatal_counterexample": {"type": "string"},
+                    "reproducible_check": {"type": "string"},
+                    "exit_code": {"type": "integer"},
+                    "output_digest": {"type": "string"},
+                },
+                "required": [
+                    "packet_id",
+                    "auditor_id",
+                    "voter_role",
+                    "approved",
+                    "auditor_pubkey_hex",
+                    "signature_hex",
+                ],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=False,
+            handler=self._tool_audit_cast_vote,
+        )
+        self.catalog.register(
             name="aegis_audit_evaluate",
             description="Run blinded adversarial audit consensus with single-counterexample veto and floor(2N/3)+1 quorum.",
             input_schema={
@@ -590,8 +1228,13 @@ class AegisMcpServer:
                                 "auditor_id": {"type": "string"},
                                 "approved": {"type": "boolean"},
                                 "verified_receipt_ids": {"type": "array", "items": {"type": "string"}},
+                                "verified_receipt_digests": {"type": "object"},
+                                "auditor_pubkey_hex": {"type": "string"},
+                                "signature_hex": {"type": "string"},
                                 "fatal_counterexample": {"type": "string"},
                                 "reproducible_check": {"type": "string"},
+                                "exit_code": {"type": "integer"},
+                                "output_digest": {"type": "string"},
                             },
                             "required": ["auditor_id", "approved"],
                         },
@@ -606,13 +1249,13 @@ class AegisMcpServer:
         )
         self.catalog.register(
             name="aegis_harness_config_snippet",
-            description="Render MCP configuration snippet for claude_code, codex, antigravity, or dsh.",
+            description="Render MCP configuration snippet for claude_code, codex, antigravity, cursor, grok_build, hermes, or dsh.",
             input_schema={
                 "type": "object",
                 "properties": {
                     "harness": {
                         "type": "string",
-                        "enum": ["claude_code", "codex", "antigravity", "dsh"],
+                        "enum": list(HarnessDelegationAdapter.SUPPORTED),
                     },
                     "server_id": {"type": "string"},
                 },
@@ -625,13 +1268,13 @@ class AegisMcpServer:
         )
         self.catalog.register(
             name="aegis_delegate_harness",
-            description="Delegate a bounded task to claude_code, codex, antigravity, or dsh in a DisposableWorktree.",
+            description="Delegate a bounded task to an isolated worktree harness (claude_code, codex, antigravity, cursor, grok_build, hermes, dsh, acp).",
             input_schema={
                 "type": "object",
                 "properties": {
                     "harness": {
                         "type": "string",
-                        "enum": ["claude_code", "codex", "antigravity", "dsh"],
+                        "enum": list(HarnessDelegationAdapter.SUPPORTED),
                     },
                     "prompt": {"type": "string", "minLength": 1, "maxLength": 8192},
                     "timeout_seconds": {"type": "number", "minimum": 1.0, "maximum": 600.0},
@@ -646,8 +1289,14 @@ class AegisMcpServer:
 
     def _tool_discover(self, args: Mapping[str, Any], session: _McpSessionState) -> dict[str, Any]:
         query = str(args.get("query", ""))
-        matched = self.catalog.discover_and_activate(query, session)
-        return {"matched_tools": matched, "visible_count": len(self.catalog.visible_descriptors(session))}
+        top_k = max(1, min(32, int(args.get("top_k", 16))))
+        detailed = self.catalog.discover_detailed(query, session, top_k=top_k)
+        matched = [item["name"] for item in detailed]
+        return {
+            "matched_tools": matched,
+            "tools": detailed,
+            "visible_count": len(self.catalog.visible_descriptors(session)),
+        }
 
     def _tool_hypergraph_ingest(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
         raw_nodes = cast(Sequence[object], args.get("nodes", []))
@@ -803,11 +1452,331 @@ class AegisMcpServer:
             "tag": anchor.render_tag(),
         }
 
+    def _validate_code_mode_ast(self, script: str) -> ast.Module:
+        tree = ast.parse(script, mode="exec")
+        banned_calls = frozenset(
+            {
+                "__import__",
+                "breakpoint",
+                "classmethod",
+                "compile",
+                "delattr",
+                "dir",
+                "eval",
+                "exec",
+                "format",
+                "getattr",
+                "globals",
+                "hasattr",
+                "input",
+                "locals",
+                "object",
+                "open",
+                "property",
+                "setattr",
+                "staticmethod",
+                "super",
+                "type",
+                "vars",
+            }
+        )
+        banned_attrs = frozenset(
+            {
+                "format",
+                "format_map",
+                "mro",
+                "subclasses",
+                "globals",
+                "builtins",
+                "code",
+                "closure",
+                "frame",
+                "back",
+                "locals",
+                "gi_frame",
+                "gi_code",
+                "cr_frame",
+                "cr_code",
+                "ag_frame",
+                "ag_code",
+                "f_globals",
+                "f_locals",
+                "f_builtins",
+                "f_back",
+                "tb_frame",
+                "tb_next",
+                "func_globals",
+                "func_code",
+                "_getframe",
+            }
+        )
+        for node in ast.walk(tree):
+            if isinstance(
+                node,
+                (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef, ast.Await),
+            ):
+                raise ExtensionError(f"aegis.code_mode disallows AST node {type(node).__name__}")
+            if isinstance(node, ast.Attribute) and (node.attr.startswith("__") or node.attr in banned_attrs):
+                raise ExtensionError(f"aegis.code_mode disallows attribute access {node.attr!r}")
+            if isinstance(node, ast.Name) and (node.id.startswith("__") or node.id in banned_calls):
+                raise ExtensionError(f"aegis.code_mode disallows identifier {node.id}")
+            if isinstance(node, ast.FormattedValue) and node.format_spec is not None:
+                if "{" in ast.unparse(node.format_spec):
+                    raise ExtensionError("aegis.code_mode disallows dynamic/braced format_spec")
+                if isinstance(node.format_spec, ast.JoinedStr):
+                    for part in node.format_spec.values:
+                        if isinstance(part, ast.FormattedValue) or (
+                            isinstance(part, ast.Constant) and isinstance(part.value, str) and "{" in part.value
+                        ):
+                            raise ExtensionError("aegis.code_mode disallows dynamic/braced format_spec")
+        return tree
+
+    def _tool_code_mode(self, args: Mapping[str, Any], session: _McpSessionState) -> dict[str, Any]:
+        script = str(args.get("script", ""))
+        if not script.strip() or len(script) > 16_384 or "\x00" in script:
+            raise ExtensionError("script must be bounded non-empty Python code")
+        max_calls = max(1, min(CODE_MODE_MAX_CALLS, int(args.get("max_calls", CODE_MODE_MAX_CALLS))))
+        max_inline = max(256, min(32_768, int(args.get("max_inline_bytes", 4_096))))
+        timeout_s = max(0.1, min(10.0, float(args.get("timeout_seconds", 5.0))))
+        compiled = compile(self._validate_code_mode_ast(script), "<aegis.code_mode>", "exec")
+
+        call_log: list[str] = []
+
+        def sandboxed_call_tool(tool_name: str, tool_args: Mapping[str, Any] | None = None) -> dict[str, Any]:
+            if len(call_log) >= max_calls:
+                raise ExtensionError(f"aegis.code_mode call limit ({max_calls}) exceeded")
+            if tool_name in {CODE_MODE_TOOL_NAME, "aegis.code_mode", "aegis_code_mode"}:
+                raise ExtensionError("recursive aegis.code_mode calls are forbidden")
+            tool_def = self.catalog.get(tool_name)
+            if tool_def is None:
+                raise ExtensionError(f"unknown hub tool in code_mode: {tool_name}")
+            if not tool_def.read_only:
+                raise ExtensionError(f"aegis.code_mode only permits read-only hub tools, rejected {tool_name}")
+            call_log.append(tool_name)
+            return tool_def.handler(dict(tool_args or {}), session)
+
+        safe_builtins = {
+            "abs": abs,
+            "all": all,
+            "any": any,
+            "bool": bool,
+            "dict": dict,
+            "enumerate": enumerate,
+            "float": float,
+            "int": int,
+            "isinstance": isinstance,
+            "len": len,
+            "list": list,
+            "max": max,
+            "min": min,
+            "print": print,
+            "range": range,
+            "round": round,
+            "set": set,
+            "sorted": sorted,
+            "str": str,
+            "sum": sum,
+            "tuple": tuple,
+            "zip": zip,
+        }
+        sandbox_globals: dict[str, Any] = {
+            "__builtins__": safe_builtins,
+            "call_tool": sandboxed_call_tool,
+            "json": json,
+            "math": math,
+            "re": re,
+        }
+        result_box: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
+
+        def run_cell() -> None:
+            stdout_buf = io.StringIO()
+            try:
+                with redirect_stdout(stdout_buf):
+                    exec(compiled, sandbox_globals, sandbox_globals)
+                out_obj = sandbox_globals.get("result", sandbox_globals.get("output"))
+                result_box.put((True, (stdout_buf.getvalue(), out_obj)))
+            except Exception as exc:
+                result_box.put((False, f"{type(exc).__name__}: {exc}"))
+
+        worker = threading.Thread(target=run_cell, name="aegis-code-mode-cell", daemon=True)
+        worker.start()
+        worker.join(timeout=timeout_s)
+        if worker.is_alive():
+            raise ExtensionError(f"aegis.code_mode timed out after {timeout_s}s")
+        ok, outcome = result_box.get_nowait()
+        if not ok:
+            raise ExtensionError(str(outcome))
+        stdout_text, out_obj = cast(tuple[str, object], outcome)
+
+        combined_payload = json.dumps(
+            {"stdout": stdout_text, "result": out_obj, "calls": call_log},
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        head_bytes, tail_bytes = _head_tail_40_60(max_inline)
+        pruner = ToolResultPruner(max_inline_bytes=max_inline, head_bytes=head_bytes, tail_bytes=tail_bytes)
+        pruned = pruner.prune(combined_payload)
+        spill_handle = pruned.handle
+        if pruned.pruned and spill_handle:
+            self.slim._extra_artifacts[spill_handle] = combined_payload
+        return {
+            "schema": "aegis-code-mode-result-v1",
+            "tool_calls": call_log,
+            "call_count": len(call_log),
+            "stdout": stdout_text[:4096],
+            "result": out_obj if not pruned.pruned else None,
+            "pruned": pruned.pruned,
+            "artifact_handle": spill_handle,
+            "compact_output": pruned.compact_text,
+            "head_tail_ratio": "40/60",
+            "original_bytes": pruned.original_bytes,
+        }
+
+    def _tool_artifact_read(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        handle = validate_compact_handle(args.get("handle"), "artifact handle")
+        raw = self.slim.resolve_artifact(handle)
+        if raw is None:
+            raise ExtensionError(f"artifact handle not found: {handle}")
+        offset = max(0, int(args.get("offset", 0)))
+        limit = max(1, min(32_768, int(args.get("limit", 8_192))))
+        chunk = raw[offset : offset + limit]
+        return {
+            "handle": handle,
+            "offset": offset,
+            "total_chars": len(raw),
+            "has_more": offset + limit < len(raw),
+            "content": chunk,
+        }
+
+    def _tool_patch_read(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        handle = validate_compact_handle(args.get("patch_handle"), "patch_handle")
+        raw = self.delegation_adapter.get_patch(handle)
+        if raw is None:
+            raise ExtensionError(f"patch handle not found: {handle}")
+        return {
+            "patch_handle": handle,
+            "diff_bytes": len(raw),
+            "diff_text": raw.decode("utf-8", errors="replace"),
+        }
+
+    def _tool_audit_open_packet(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        for raw_rcpt in cast(Sequence[object], args.get("verified_receipts", [])):
+            if isinstance(raw_rcpt, Mapping):
+                rcpt_map = cast(Mapping[str, object], raw_rcpt)
+                self.audit_ledger.record_verified_receipt(
+                    str(rcpt_map["receipt_id"]),
+                    output_digest=str(rcpt_map["output_digest"]),
+                )
+        for raw_obl in cast(Sequence[object], args.get("obligations", [])):
+            if isinstance(raw_obl, Mapping):
+                obl_map = cast(Mapping[str, object], raw_obl)
+                self.audit_ledger.register_obligation(
+                    str(obl_map["description"]),
+                    required_receipt_ids=[
+                        str(r) for r in cast(Sequence[object], obl_map.get("required_receipt_ids", []))
+                    ],
+                )
+        packet = AdversarialAuditGate.blind_submission(
+            spec_text=str(args["spec_text"]),
+            diff_hunks=[str(x) for x in cast(Sequence[object], args.get("diff_hunks", []))],
+            evidence_handles=[str(x) for x in cast(Sequence[object], args.get("evidence_handles", []))],
+            raw_claims=[str(x) for x in cast(Sequence[object], args.get("raw_claims", []))],
+            author_agent_id=cast(str | None, args.get("author_agent_id")),
+        )
+        total_auditors = int(args["total_auditors"])
+        packet_id = f"pkt_{packet.submission_digest[:16]}_{uuid.uuid4().hex[:8]}"
+        with self._lock:
+            self._audit_packets[packet_id] = (packet, {}, total_auditors)
+        return {
+            "packet_id": packet_id,
+            "submission_digest": packet.submission_digest,
+            "spec_digest": packet.spec_digest,
+            "diff_hunks": list(packet.diff_hunks),
+            "evidence_handles": list(packet.evidence_handles),
+            "sanitized_claims": list(packet.sanitized_claims),
+            "total_auditors": total_auditors,
+        }
+
+    def _parse_audit_vote_payload(self, vote_map: Mapping[str, Any], submission_digest: str) -> AuditVote:
+        findings: list[ChallengeFinding] = []
+        fatal_ce = str(vote_map.get("fatal_counterexample", "")).strip()
+        if fatal_ce:
+            exit_code_val = vote_map.get("exit_code")
+            findings.append(
+                ChallengeFinding(
+                    severity="FATAL_COUNTEREXAMPLE",
+                    description=fatal_ce,
+                    reproducible_check=str(vote_map.get("reproducible_check", "")),
+                    exit_code=int(exit_code_val) if exit_code_val is not None else None,
+                    output_digest=str(vote_map.get("output_digest", "")),
+                )
+            )
+        raw_digests: object = vote_map.get("verified_receipt_digests", {})
+        digest_pairs: list[tuple[str, str]] = []
+        if isinstance(raw_digests, Mapping):
+            digest_pairs = sorted((str(k), str(v)) for k, v in cast(Mapping[object, object], raw_digests).items())
+        raw_role = str(vote_map.get("voter_role", "unspecified"))
+        role = cast(
+            Literal["auditor", "challenger", "verifier", "unspecified"],
+            raw_role if raw_role in {"auditor", "challenger", "verifier"} else "unspecified",
+        )
+        return AuditVote(
+            auditor_id=str(vote_map["auditor_id"]),
+            submission_digest=submission_digest,
+            approved=bool(vote_map["approved"]),
+            verified_receipt_ids=tuple(
+                str(r) for r in cast(Sequence[object], vote_map.get("verified_receipt_ids", []))
+            ),
+            findings=tuple(findings),
+            verified_receipt_digests=tuple(digest_pairs),
+            auditor_pubkey_hex=str(vote_map.get("auditor_pubkey_hex", "")),
+            signature_hex=str(vote_map.get("signature_hex", "")),
+            voter_role=role,
+        )
+
+    def _tool_audit_cast_vote(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        packet_id = str(args["packet_id"])
+        voter_role = str(args["voter_role"])
+        if voter_role not in {"auditor", "challenger", "verifier"}:
+            raise ExtensionError("voter_role must be auditor, challenger, or verifier")
+        with self._lock:
+            entry = self._audit_packets.get(packet_id)
+            if entry is None:
+                raise ExtensionError(f"unknown audit packet_id: {packet_id}")
+            packet, vote_map, total_auditors = entry
+            vote = self._parse_audit_vote_payload(args, packet.submission_digest)
+            if packet.is_author(vote.auditor_id):
+                raise ExtensionError("author cannot vote on their own submission packet")
+            vote.validate()
+            candidate_votes = {**vote_map, vote.auditor_id: vote}
+            verdict = self.audit_ledger.evaluate_consensus(
+                packet=packet,
+                votes=list(candidate_votes.values()),
+                total_auditors=total_auditors,
+                require_receipt_digests=True,
+                require_structured_counterexample=True,
+                require_signed_votes=True,
+                require_distinct_author=True,
+            )
+            self._audit_packets[packet_id] = (packet, candidate_votes, total_auditors)
+        return {
+            "packet_id": packet_id,
+            "vote_recorded_for": vote.auditor_id,
+            "voter_role": vote.voter_role,
+            "status": verdict.status,
+            "admitted": verdict.admitted,
+            "required_quorum": verdict.required_quorum,
+            "approved_votes": verdict.approved_votes,
+            "missing_obligations": list(verdict.missing_obligation_ids),
+            "ledger_digest": verdict.ledger_digest,
+        }
+
     def _tool_audit_evaluate(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
         packet = AdversarialAuditGate.blind_submission(
             spec_text=str(args["spec_text"]),
-            diff_hunks=[str(x) for x in args.get("diff_hunks", [])],
-            evidence_handles=[str(x) for x in args.get("evidence_handles", [])],
+            diff_hunks=[str(x) for x in cast(Sequence[object], args.get("diff_hunks", []))],
+            evidence_handles=[str(x) for x in cast(Sequence[object], args.get("evidence_handles", []))],
             raw_claims=[str(x) for x in cast(Sequence[object], args.get("raw_claims", []))],
             author_agent_id=cast(str | None, args.get("author_agent_id")),
         )
@@ -815,28 +1784,7 @@ class AegisMcpServer:
         for raw_vote in cast(Sequence[object], args.get("votes", [])):
             if not isinstance(raw_vote, Mapping):
                 continue
-            vote_map = cast(Mapping[str, Any], raw_vote)
-            findings: list[ChallengeFinding] = []
-            fatal_ce = str(vote_map.get("fatal_counterexample", "")).strip()
-            if fatal_ce:
-                findings.append(
-                    ChallengeFinding(
-                        severity="FATAL_COUNTEREXAMPLE",
-                        description=fatal_ce,
-                        reproducible_check=str(vote_map.get("reproducible_check", "pytest")),
-                    )
-                )
-            votes.append(
-                AuditVote(
-                    auditor_id=str(vote_map["auditor_id"]),
-                    submission_digest=packet.submission_digest,
-                    approved=bool(vote_map["approved"]),
-                    verified_receipt_ids=tuple(
-                        str(r) for r in cast(Sequence[object], vote_map.get("verified_receipt_ids", []))
-                    ),
-                    findings=tuple(findings),
-                )
-            )
+            votes.append(self._parse_audit_vote_payload(cast(Mapping[str, Any], raw_vote), packet.submission_digest))
         verdict = self.audit_ledger.evaluate_consensus(
             packet=packet,
             votes=votes,
@@ -900,6 +1848,14 @@ class AegisMcpServer:
                 else MCP_INTEROP_PROTOCOL_VERSIONS[0]
             )
             session.negotiated_version = selected_version
+            client_info: object = params.get("clientInfo")
+            if isinstance(client_info, Mapping):
+                cname = str(cast(Mapping[object, object], client_info).get("name", "")).strip()
+                session.client_name = cname[:128]
+                if "claude" in cname.casefold():
+                    session.response_budget_bytes = CLAUDE_CODE_RESPONSE_BYTES
+                else:
+                    session.response_budget_bytes = 256 * 1024
             return (
                 {
                     "jsonrpc": "2.0",
@@ -953,7 +1909,12 @@ class AegisMcpServer:
                 )
             try:
                 output = tool_def.handler(cast(Mapping[str, Any], raw_args), session)
-                formatted = self.slim.format(output)
+                cap_override = (
+                    session.response_budget_bytes
+                    if session.client_name and "claude" in session.client_name.casefold()
+                    else None
+                )
+                formatted = self.slim.format(output, max_total_bytes=cap_override)
             except Exception as error:
                 formatted = {
                     "content": [{"type": "text", "text": f"{type(error).__name__}: {error}"}],
@@ -1068,6 +2029,10 @@ class AegisMcpServer:
 __all__ = [
     "AEGIS_MCP_SERVER_NAME",
     "AEGIS_MCP_SERVER_VERSION",
+    "CLAUDE_CODE_RESPONSE_BYTES",
+    "CODE_MODE_TOOL_NAME",
+    "AegisAcpClient",
+    "AegisAcpServer",
     "AegisMcpServer",
     "HarnessDelegationAdapter",
     "HarnessDelegationResult",

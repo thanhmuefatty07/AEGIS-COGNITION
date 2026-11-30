@@ -1,5 +1,23 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  EVENT_SCHEMA,
+  addPreviewEventListener,
+  emitPreviewDesktopEvent,
+  replayPreviewBufferSince,
+  resetPreviewDesktopEvents,
+  type DesktopEventReplay,
+  type DesktopPushEvent,
+} from "./event_bus";
 import { previewRequest } from "./preview_backend";
+
+export {
+  EVENT_SCHEMA,
+  emitPreviewDesktopEvent,
+  resetPreviewDesktopEvents,
+  type DesktopEventReplay,
+  type DesktopPushEvent,
+};
 
 export const REQUEST_SCHEMA = "aegis-desktop-command-v1" as const;
 export const RESPONSE_SCHEMA = "aegis-desktop-response-v1" as const;
@@ -2386,4 +2404,113 @@ function isDesktopResponse<T>(value: unknown): value is DesktopResponse<T> {
     && candidate.protocol_version === PROTOCOL_VERSION
     && typeof candidate.request_id === "string"
     && (candidate.status === "ok" || candidate.status === "error");
+}
+
+export type DesktopEventSubscriber = (
+  handler: (event: DesktopPushEvent) => void,
+) => Promise<() => void> | (() => void);
+
+let desktopEventSubscribeOverride: DesktopEventSubscriber | null = null;
+
+/** Install a deterministic event subscription override for unit tests. */
+export function installDesktopEventSubscriber(subscriber: DesktopEventSubscriber | null): () => void {
+  const previous = desktopEventSubscribeOverride;
+  desktopEventSubscribeOverride = subscriber;
+  return () => {
+    desktopEventSubscribeOverride = previous;
+  };
+}
+
+/** Replay buffered push events and active pending approvals after `sinceSeq`. */
+export async function replayDesktopEvents(sinceSeq: number): Promise<DesktopEventReplay> {
+  const nativeRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  if (nativeRuntime) {
+    return invoke<DesktopEventReplay>("desktop_replay_events", { sinceSeq });
+  }
+  return replayPreviewBufferSince(sinceSeq);
+}
+
+/** Subscribe to real Tauri `aegis://event` push events with seq-based reconnect replay. */
+export function subscribeDesktopEvents(
+  onEvent: (event: DesktopPushEvent) => void,
+  options?: { initialSinceSeq?: number },
+): () => void {
+  if (desktopEventSubscribeOverride) {
+    const cleanupPromiseOrFn = desktopEventSubscribeOverride(onEvent);
+    return () => {
+      if (typeof cleanupPromiseOrFn === "function") {
+        cleanupPromiseOrFn();
+      } else {
+        void cleanupPromiseOrFn.then((unlisten) => unlisten());
+      }
+    };
+  }
+
+  let disposed = false;
+  let lastSeq = options?.initialSinceSeq ?? 0;
+  let unlistenTauri: UnlistenFn | null = null;
+  let unlistenPreview: (() => void) | null = null;
+
+  const deliver = (ev: DesktopPushEvent) => {
+    if (disposed || !isRecord(ev) || ev.schema !== EVENT_SCHEMA) {
+      return;
+    }
+    const seq = typeof ev.seq === "number" ? ev.seq : 0;
+    if (seq > 0 && seq <= lastSeq && ev.event !== "sidecar/restarted") {
+      return;
+    }
+    if (seq > lastSeq) {
+      lastSeq = seq;
+    }
+    onEvent(ev);
+    if (ev.event === "sidecar/restarted") {
+      void replayDesktopEvents(lastSeq).then((replay) => {
+        if (disposed) return;
+        for (const missed of replay.events) {
+          deliver(missed);
+        }
+        for (const pending of replay.pending_approvals) {
+          onEvent(pending);
+        }
+      });
+    }
+  };
+
+  const nativeRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  if (nativeRuntime) {
+    void listen<DesktopPushEvent>("aegis://event", (tauriEvent) => {
+      deliver(tauriEvent.payload);
+    }).then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenTauri = unlisten;
+      }
+    });
+    if ((options?.initialSinceSeq ?? -1) >= 0) {
+      void replayDesktopEvents(lastSeq).then((replay) => {
+        if (disposed) return;
+        for (const missed of replay.events) {
+          deliver(missed);
+        }
+        for (const pending of replay.pending_approvals) {
+          onEvent(pending);
+        }
+      });
+    }
+  } else {
+    unlistenPreview = addPreviewEventListener(deliver);
+  }
+
+  return () => {
+    disposed = true;
+    if (unlistenPreview) {
+      unlistenPreview();
+      unlistenPreview = null;
+    }
+    if (unlistenTauri) {
+      unlistenTauri();
+      unlistenTauri = null;
+    }
+  };
 }

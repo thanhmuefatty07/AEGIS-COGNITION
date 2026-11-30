@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,7 +68,17 @@ _NATIVE_RUNTIME_SIDE_EFFECT_CLASSES = {
     "Irreversible": "Irreversible",
     "Destructive": "Irreversible",
 }
-_MESSAGE_KINDS = frozenset({"TASK_REQUEST", "TASK_RESULT"})
+_MESSAGE_KINDS = frozenset(
+    {
+        "TASK_REQUEST",
+        "TASK_RESULT",
+        "BOARD_POST",
+        "PEER_DM",
+        "INTERJECTION",
+        "APPROVAL_REQUEST",
+    }
+)
+_PRINCIPAL_KINDS = frozenset({"human", "coordinator", "subagent", "peer", "tool", "system"})
 _RESULT_STATUSES = frozenset({"SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED", "TIMED_OUT"})
 
 _EXCLUSIVE_LOCK_REGISTRY: WeakValueDictionary[str, CrossLoopAsyncLock] = WeakValueDictionary()
@@ -85,6 +95,622 @@ class AgentCancellationError(AgentCoordinationError):
 
 class AgentPeerMessageError(AgentCoordinationError):
     """Raised when a bounded in-run peer exchange cannot be delivered."""
+
+
+@dataclass(frozen=True, slots=True)
+class Principal:
+    """Typed security & routing principal for peer swarm messages, interjections, and approvals."""
+
+    kind: str
+    principal_id: str
+    display_name: str = ""
+
+    def validate(self) -> None:
+        if self.kind not in _PRINCIPAL_KINDS:
+            raise AgentCoordinationError(f"unsupported principal kind: {self.kind!r}")
+        _non_empty(self.principal_id, "principal_id", limit=128)
+        if any(ch.isspace() for ch in self.principal_id):
+            raise AgentCoordinationError("principal_id must not contain whitespace")
+        if self.display_name and ("\x00" in self.display_name or len(self.display_name) > 128):
+            raise AgentCoordinationError("principal display_name must be bounded text")
+
+    @classmethod
+    def human(cls, user_id: str = "user") -> Principal:
+        clean = _non_empty(user_id, "human principal_id", limit=96)
+        pid = clean if clean.startswith("human:") else f"human:{clean}"
+        out = cls(kind="human", principal_id=pid, display_name=clean)
+        out.validate()
+        return out
+
+    @classmethod
+    def coordinator(cls, coordinator_id: str = "root") -> Principal:
+        out = cls(kind="coordinator", principal_id=_non_empty(coordinator_id, "coordinator_id", limit=96))
+        out.validate()
+        return out
+
+    @classmethod
+    def subagent(cls, task_id: int, *, name: str = "") -> Principal:
+        _positive_id(task_id, "subagent task_id")
+        out = cls(kind="subagent", principal_id=f"subagent:{task_id}", display_name=name[:128])
+        out.validate()
+        return out
+
+    @classmethod
+    def peer(cls, agent_id: str, *, kind: str = "peer") -> Principal:
+        clean = _non_empty(agent_id, "peer principal_id", limit=128)
+        out = cls(kind=kind, principal_id=clean, display_name=clean)
+        out.validate()
+        return out
+
+    @classmethod
+    def parse(cls, raw: Principal | str) -> Principal:
+        if isinstance(raw, Principal):
+            raw.validate()
+            return raw
+        text = _non_empty(raw, "principal", limit=128)
+        if text in {"root", "coordinator"}:
+            return cls(kind="coordinator", principal_id=text)
+        if text.startswith("human:"):
+            return cls(kind="human", principal_id=text)
+        if text.startswith("subagent:"):
+            return cls(kind="subagent", principal_id=text)
+        if text.startswith("tool:"):
+            return cls(kind="tool", principal_id=text)
+        if text in {"system", "@all", "@board", "board"}:
+            return cls(kind="system", principal_id=text)
+        return cls(kind="peer", principal_id=text)
+
+    def as_dict(self) -> dict[str, str]:
+        self.validate()
+        return {
+            "kind": self.kind,
+            "principal_id": self.principal_id,
+            "display_name": self.display_name,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ForkedAgentContext:
+    """Snapshot cloned via `fork(source_agent_id)` so spawned workers inherit prefix context cleanly."""
+
+    source_agent_id: str
+    new_agent_id: str
+    history: tuple[Mapping[str, object], ...]
+    pinned_handles: tuple[str, ...]
+    inherited_board_seq: int
+    forked_at_ms: int
+    fork_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class InterjectionRecord:
+    """Mid-turn steering or interruption queued against an active agent."""
+
+    seq: int
+    sender: Principal
+    target_agent_id: str
+    instruction: str
+    priority: str
+    created_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class SwarmBoardEntry:
+    """One persisted/indexed message on the durable Swarm Board (`BOARD_POST`/`PEER_DM`/`INTERJECTION`/`APPROVAL_REQUEST`)."""
+
+    seq: int
+    run_id: str
+    message_kind: str
+    sender: Principal
+    recipient_id: str
+    mentions: tuple[str, ...]
+    text: str
+    payload: Mapping[str, object]
+    created_at_ms: int
+    message_hash: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "seq": self.seq,
+            "run_id": self.run_id,
+            "message_kind": self.message_kind,
+            "sender": self.sender.as_dict(),
+            "recipient_id": self.recipient_id,
+            "mentions": list(self.mentions),
+            "text": self.text,
+            "payload": dict(self.payload),
+            "created_at_ms": self.created_at_ms,
+            "message_hash": self.message_hash,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SwarmBoardRead:
+    latest_seq: int
+    oldest_seq: int
+    entries: tuple[SwarmBoardEntry, ...]
+    resync_required: bool
+
+
+class HeartbeatWatchdog:
+    """Tracks per-worker heartbeats and flags stale agents instead of killing healthy long runs."""
+
+    def __init__(self, *, stale_after_ms: int = 30_000) -> None:
+        if type(stale_after_ms) is not int or stale_after_ms < 1:
+            raise AgentCoordinationError("stale_after_ms must be a positive integer")
+        self.stale_after_ms = stale_after_ms
+        self._lock = threading.RLock()
+        self._workers: dict[str, tuple[int, int, str]] = {}
+
+    def beat(
+        self, agent_id: str, *, status: str = "working", now_ms: int | None = None, ttl_ms: int | None = None
+    ) -> int:
+        clean_id = _non_empty(agent_id, "heartbeat agent_id", limit=128)
+        ts = max(1, int(time.time() * 1000)) if now_ms is None else _non_negative_int(now_ms, "heartbeat now_ms")
+        ttl = self.stale_after_ms if ttl_ms is None else _positive_int(ttl_ms, "heartbeat ttl_ms")
+        with self._lock:
+            self._workers[clean_id] = (ts, ttl, status[:64])
+        return ts
+
+    def unregister(self, agent_id: str) -> None:
+        with self._lock:
+            self._workers.pop(agent_id, None)
+
+    def stale_workers(self, *, now_ms: int | None = None) -> tuple[str, ...]:
+        ts = max(1, int(time.time() * 1000)) if now_ms is None else _non_negative_int(now_ms, "heartbeat now_ms")
+        with self._lock:
+            return tuple(
+                sorted(
+                    agent_id for agent_id, (last_ms, ttl_ms, _status) in self._workers.items() if ts - last_ms >= ttl_ms
+                )
+            )
+
+    def status_snapshot(self, *, now_ms: int | None = None) -> dict[str, dict[str, object]]:
+        ts = max(1, int(time.time() * 1000)) if now_ms is None else _non_negative_int(now_ms, "heartbeat now_ms")
+        with self._lock:
+            return {
+                agent_id: {
+                    "last_heartbeat_ms": last_ms,
+                    "age_ms": max(0, ts - last_ms),
+                    "stale": (ts - last_ms) >= ttl_ms,
+                    "status": st,
+                }
+                for agent_id, (last_ms, ttl_ms, st) in sorted(self._workers.items())
+            }
+
+
+class SwarmBoard:
+    """Durable SQLite-backed or in-memory peer Swarm Board with zero-cost `swarm_wait`, DM, interjections, and `fork`."""
+
+    _BOARD_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS swarm_board_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        message_kind TEXT NOT NULL,
+        sender_kind TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        recipient_id TEXT NOT NULL,
+        mentions_json TEXT NOT NULL,
+        text TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        message_hash TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_swarm_board_run_seq
+        ON swarm_board_messages (run_id, seq);
+    CREATE TABLE IF NOT EXISTS swarm_agent_states (
+        agent_id TEXT PRIMARY KEY,
+        history_json TEXT NOT NULL,
+        handles_json TEXT NOT NULL,
+        board_seq INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+    );
+    """
+
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        max_entries: int = 2_048,
+        mailbox: AgentMailbox | None = None,
+    ) -> None:
+        if type(max_entries) is not int or not 16 <= max_entries <= 65_536:
+            raise AgentCoordinationError("SwarmBoard max_entries must be within [16, 65536]")
+        self.db_path = None if db_path is None else Path(db_path).expanduser()
+        self.max_entries = max_entries
+        self._mailbox = mailbox
+        self._lock = threading.RLock()
+        self._entries: deque[SwarmBoardEntry] = deque()
+        self._next_seq = 0
+        self._agent_states: dict[str, tuple[tuple[Mapping[str, object], ...], tuple[str, ...], int]] = {}
+        self._interjections: dict[str, deque[InterjectionRecord]] = {}
+        self._loop_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        self._thread_cond = threading.Condition(self._lock)
+        if self.db_path is not None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = self._connect()
+            try:
+                conn.executescript(self._BOARD_SCHEMA)
+                rows = conn.execute(
+                    "SELECT seq, run_id, message_kind, sender_kind, sender_id, recipient_id, "
+                    "mentions_json, text, payload_json, message_hash, created_at_ms "
+                    "FROM swarm_board_messages ORDER BY seq DESC LIMIT ?",
+                    (self.max_entries,),
+                ).fetchall()
+                for row in reversed(rows):
+                    sender = Principal(kind=str(row["sender_kind"]), principal_id=str(row["sender_id"]))
+                    entry = SwarmBoardEntry(
+                        seq=int(row["seq"]),
+                        run_id=str(row["run_id"]),
+                        message_kind=str(row["message_kind"]),
+                        sender=sender,
+                        recipient_id=str(row["recipient_id"]),
+                        mentions=tuple(json.loads(str(row["mentions_json"]))),
+                        text=str(row["text"]),
+                        payload=json.loads(str(row["payload_json"])),
+                        created_at_ms=int(row["created_at_ms"]),
+                        message_hash=str(row["message_hash"]),
+                    )
+                    self._entries.append(entry)
+                    self._next_seq = max(self._next_seq, entry.seq)
+                if self._next_seq == 0:
+                    max_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM swarm_board_messages").fetchone()
+                    self._next_seq = int(max_row["m"]) if max_row else 0
+                state_rows = conn.execute(
+                    "SELECT agent_id, history_json, handles_json, board_seq FROM swarm_agent_states"
+                ).fetchall()
+                for srow in state_rows:
+                    self._agent_states[str(srow["agent_id"])] = (
+                        tuple(json.loads(str(srow["history_json"]))),
+                        tuple(json.loads(str(srow["handles_json"]))),
+                        int(srow["board_seq"]),
+                    )
+            finally:
+                conn.close()
+
+    def _connect(self) -> sqlite3.Connection:
+        assert self.db_path is not None
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        return conn
+
+    @staticmethod
+    def _extract_mentions(text: str, explicit: Iterable[str]) -> tuple[str, ...]:
+        found: list[str] = []
+        seen: set[str] = set()
+        for item in explicit:
+            clean = item.strip().lstrip("@")
+            if clean and clean not in seen:
+                seen.add(clean)
+                found.append(f"@{clean}")
+        for tok in text.split():
+            if tok.startswith("@") and len(tok) > 1:
+                cleaned = tok.rstrip(".,;:!?)]}\"'").lstrip("@")
+                if cleaned and cleaned not in seen and len(cleaned) <= 64:
+                    seen.add(cleaned)
+                    found.append(f"@{cleaned}")
+        return tuple(found)
+
+    def _wake_waiters_locked(self) -> None:
+        self._thread_cond.notify_all()
+        alive: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        for loop, ev in self._loop_waiters:
+            if not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(ev.set)
+                alive.append((loop, ev))
+        self._loop_waiters = alive
+
+    @property
+    def latest_seq(self) -> int:
+        with self._lock:
+            return self._next_seq
+
+    def post(
+        self,
+        sender: Principal | str,
+        message_kind: str,
+        text: str = "",
+        *,
+        recipient: Principal | str = "@all",
+        mentions: Iterable[str] = (),
+        payload: Mapping[str, object] | None = None,
+        run_id: str = "swarm",
+        task_id: int = 1,
+        now_ms: int | None = None,
+    ) -> SwarmBoardEntry:
+        sender_p = Principal.parse(sender)
+        recip_p = Principal.parse(recipient)
+        if message_kind not in {"BOARD_POST", "PEER_DM", "INTERJECTION", "APPROVAL_REQUEST"}:
+            raise AgentCoordinationError(f"unsupported peer/board message_kind: {message_kind}")
+        if message_kind == "PEER_DM" and sender_p.principal_id == recip_p.principal_id:
+            raise AgentCoordinationError("PEER_DM sender and recipient cannot be identical")
+        clean_run_id = _non_empty(run_id, "swarm run_id", limit=128)
+        clean_text = "" if not text else _non_empty(text, "swarm message text", limit=16_384)
+        all_mentions = self._extract_mentions(clean_text, mentions)
+        if recip_p.principal_id.startswith("@") and recip_p.principal_id not in all_mentions:
+            all_mentions = (*all_mentions, recip_p.principal_id)
+        body: dict[str, object] = dict(payload) if payload is not None else {}
+        if clean_text and "text" not in body:
+            body["text"] = clean_text
+        if all_mentions:
+            body["mentions"] = list(all_mentions)
+        body["sender_kind"] = sender_p.kind
+        ts = max(1, int(time.time() * 1000)) if now_ms is None else _non_negative_int(now_ms, "swarm now_ms")
+        env = AgentMessage(
+            schema=AGENT_MESSAGE_SCHEMA_V1,
+            message_kind=message_kind,
+            run_id=clean_run_id,
+            sender_id=sender_p.principal_id,
+            recipient_id=recip_p.principal_id,
+            task_id=task_id,
+            parent_task_id=None,
+            attempt_id=1,
+            idempotency_key=f"swarm:{clean_run_id}:{uuid.uuid4().hex}",
+            payload=body,
+        )
+        env.validate()
+
+        with self._lock:
+            if self.db_path is not None:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    cur = conn.execute(
+                        "INSERT INTO swarm_board_messages "
+                        "(run_id, message_kind, sender_kind, sender_id, recipient_id, "
+                        "mentions_json, text, payload_json, message_hash, created_at_ms) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            clean_run_id,
+                            message_kind,
+                            sender_p.kind,
+                            sender_p.principal_id,
+                            recip_p.principal_id,
+                            json.dumps(list(all_mentions)),
+                            clean_text,
+                            json.dumps(body, ensure_ascii=False, sort_keys=True),
+                            env.message_hash,
+                            ts,
+                        ),
+                    )
+                    seq = int(cur.lastrowid or 0)
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn.close()
+                self._next_seq = max(self._next_seq, seq)
+            else:
+                self._next_seq += 1
+                seq = self._next_seq
+
+            entry = SwarmBoardEntry(
+                seq=seq,
+                run_id=clean_run_id,
+                message_kind=message_kind,
+                sender=sender_p,
+                recipient_id=recip_p.principal_id,
+                mentions=all_mentions,
+                text=clean_text,
+                payload=body,
+                created_at_ms=ts,
+                message_hash=env.message_hash,
+            )
+            self._entries.append(entry)
+            while len(self._entries) > self.max_entries:
+                self._entries.popleft()
+            if message_kind == "INTERJECTION":
+                target = recip_p.principal_id.lstrip("@")
+                self._interjections.setdefault(target, deque()).append(
+                    InterjectionRecord(
+                        seq=seq,
+                        sender=sender_p,
+                        target_agent_id=target,
+                        instruction=clean_text or json.dumps(body),
+                        priority=str(body.get("priority", "high" if sender_p.kind == "human" else "normal")),
+                        created_at_ms=ts,
+                    )
+                )
+            self._wake_waiters_locked()
+
+        if self._mailbox is not None:
+            self._mailbox.enqueue(env, now_ms=ts)
+        return entry
+
+    def interject(
+        self,
+        sender: Principal | str,
+        target_agent_id: str,
+        instruction: str,
+        *,
+        run_id: str = "swarm",
+        task_id: int = 1,
+        priority: str | None = None,
+    ) -> SwarmBoardEntry:
+        sender_p = Principal.parse(sender)
+        if sender_p.kind not in {"human", "coordinator", "peer", "subagent"}:
+            raise AgentCoordinationError("interjection requires authorized human or agent sender")
+        clean_target = _non_empty(target_agent_id, "target_agent_id", limit=128)
+        prio = priority or ("high" if sender_p.kind == "human" else "normal")
+        return self.post(
+            sender_p,
+            "INTERJECTION",
+            instruction,
+            recipient=clean_target,
+            mentions=(clean_target,),
+            payload={"priority": prio, "source_kind": sender_p.kind},
+            run_id=run_id,
+            task_id=task_id,
+        )
+
+    def drain_interjections(self, agent_id: str) -> tuple[InterjectionRecord, ...]:
+        clean = _non_empty(agent_id, "agent_id", limit=128).lstrip("@")
+        with self._lock:
+            queue = self._interjections.get(clean)
+            if not queue:
+                return ()
+            items = tuple(queue)
+            queue.clear()
+            return items
+
+    def record_agent_state(
+        self,
+        agent_id: str,
+        *,
+        history: Sequence[Mapping[str, object]] = (),
+        pinned_handles: Iterable[str] = (),
+        board_seq: int | None = None,
+    ) -> None:
+        clean_id = _non_empty(agent_id, "agent_id", limit=128)
+        hist_tuple: tuple[dict[str, object], ...] = tuple({str(k): v for k, v in item.items()} for item in history)
+        handles_tuple = tuple(str(h) for h in pinned_handles)
+        ts = max(1, int(time.time() * 1000))
+        with self._lock:
+            seq = self._next_seq if board_seq is None else board_seq
+            self._agent_states[clean_id] = (hist_tuple, handles_tuple, seq)
+            if self.db_path is not None:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO swarm_agent_states "
+                        "(agent_id, history_json, handles_json, board_seq, updated_at_ms) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (
+                            clean_id,
+                            json.dumps(list(hist_tuple), ensure_ascii=False),
+                            json.dumps(list(handles_tuple), ensure_ascii=False),
+                            seq,
+                            ts,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                finally:
+                    conn.close()
+
+    def fork(
+        self,
+        source_agent_id: str,
+        new_agent_id: str,
+        *,
+        extra_instruction: str | None = None,
+    ) -> ForkedAgentContext:
+        src = _non_empty(source_agent_id, "source_agent_id", limit=128)
+        dst = _non_empty(new_agent_id, "new_agent_id", limit=128)
+        if src == dst:
+            raise AgentCoordinationError("fork target new_agent_id must differ from source_agent_id")
+        ts = max(1, int(time.time() * 1000))
+        with self._lock:
+            base = self._agent_states.get(src, ((), (), self._next_seq))
+            hist = list(base[0])
+            if extra_instruction and extra_instruction.strip():
+                hist.append({"role": "system", "content": extra_instruction.strip(), "forked_from": src})
+            handles = base[1]
+            seq = base[2]
+            self.record_agent_state(dst, history=hist, pinned_handles=handles, board_seq=seq)
+            digest = _sha256(
+                {
+                    "source_agent_id": src,
+                    "new_agent_id": dst,
+                    "history": hist,
+                    "handles": list(handles),
+                    "board_seq": seq,
+                }
+            )
+            return ForkedAgentContext(
+                source_agent_id=src,
+                new_agent_id=dst,
+                history=tuple(hist),
+                pinned_handles=handles,
+                inherited_board_seq=seq,
+                forked_at_ms=ts,
+                fork_digest=digest,
+            )
+
+    @staticmethod
+    def _matches_agent(entry: SwarmBoardEntry, agent_id: str, *, mentions_only: bool) -> bool:
+        if not mentions_only:
+            return True
+        norm = agent_id.lstrip("@")
+        target = f"@{norm}"
+        if entry.recipient_id in {norm, target, "@all"}:
+            return True
+        if "@all" in entry.mentions or target in entry.mentions:
+            return True
+        if "-" in norm:
+            prefix = f"@{norm.rsplit('-', 1)[0]}"
+            if prefix in entry.mentions:
+                return True
+        return False
+
+    def read_board(
+        self,
+        *,
+        since_seq: int = 0,
+        limit: int = 50,
+        agent_id: str | None = None,
+        mentions_only: bool = False,
+    ) -> SwarmBoardRead:
+        if type(since_seq) is not int or since_seq < 0:
+            raise AgentCoordinationError("since_seq must be non-negative")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise AgentCoordinationError("read_board limit must be within [1, 500]")
+        with self._lock:
+            oldest = self._entries[0].seq if self._entries else self._next_seq + 1
+            resync = bool(self._entries and since_seq < oldest - 1)
+            matched = [
+                entry
+                for entry in self._entries
+                if entry.seq > since_seq
+                and (agent_id is None or self._matches_agent(entry, agent_id, mentions_only=mentions_only))
+            ][:limit]
+            return SwarmBoardRead(
+                latest_seq=self._next_seq,
+                oldest_seq=oldest,
+                entries=tuple(matched),
+                resync_required=resync,
+            )
+
+    async def swarm_wait(
+        self,
+        agent_id: str,
+        *,
+        since_seq: int = 0,
+        mentions_only: bool = True,
+        timeout_seconds: float | None = None,
+    ) -> SwarmBoardRead:
+        """Zero-CPU wakeup wait for board/DM/interjection activity after `since_seq`."""
+
+        clean_agent = _non_empty(agent_id, "agent_id", limit=128)
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout_seconds is None else loop.time() + max(0.0, timeout_seconds)
+        while True:
+            event = asyncio.Event()
+            with self._lock:
+                snapshot = self.read_board(since_seq=since_seq, agent_id=clean_agent, mentions_only=mentions_only)
+                if snapshot.entries:
+                    return snapshot
+                self._loop_waiters.append((loop, event))
+            try:
+                if deadline is None:
+                    await event.wait()
+                else:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        return self.read_board(since_seq=since_seq, agent_id=clean_agent, mentions_only=mentions_only)
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=remaining)
+                    except TimeoutError:
+                        return self.read_board(since_seq=since_seq, agent_id=clean_agent, mentions_only=mentions_only)
+            finally:
+                with self._lock:
+                    self._loop_waiters = [pair for pair in self._loop_waiters if pair[1] is not event]
 
 
 def _bounded_peer_text(value: object, name: str) -> str:
@@ -616,11 +1242,27 @@ class AgentMessage:
                 raise AgentCoordinationError("message parent_task_id cannot equal task_id")
         _positive_int(self.attempt_id, "message attempt_id")
         _non_empty(self.idempotency_key, "message idempotency_key", limit=256)
+        sender_principal = Principal.parse(self.sender_id)
+        recipient_principal = Principal.parse(self.recipient_id)
         if self.message_kind == "TASK_REQUEST":
             if self.sender_id != "root" or self.recipient_id != f"subagent:{self.task_id}":
                 raise AgentCoordinationError("task request routing identity is invalid")
-        elif self.sender_id != f"subagent:{self.task_id}" or self.recipient_id != "root":
-            raise AgentCoordinationError("task result sender identity is invalid")
+        elif self.message_kind == "TASK_RESULT":
+            if self.sender_id != f"subagent:{self.task_id}" or self.recipient_id != "root":
+                raise AgentCoordinationError("task result sender identity is invalid")
+        elif self.message_kind == "PEER_DM":
+            if sender_principal.principal_id == recipient_principal.principal_id:
+                raise AgentCoordinationError("peer DM sender and recipient cannot match")
+        elif self.message_kind == "INTERJECTION":
+            if sender_principal.kind not in {"human", "coordinator", "peer", "subagent"}:
+                raise AgentCoordinationError("interjection requires authorized human or agent sender")
+            if sender_principal.principal_id == recipient_principal.principal_id:
+                raise AgentCoordinationError("interjection cannot target self")
+        elif self.message_kind == "APPROVAL_REQUEST":
+            if sender_principal.principal_id == recipient_principal.principal_id:
+                raise AgentCoordinationError("approval request cannot target self")
+        elif self.message_kind == "BOARD_POST":
+            pass
         payload_value: object = self.payload
         if not isinstance(payload_value, dict):
             raise AgentCoordinationError("message payload must be a JSON object")
@@ -1936,8 +2578,9 @@ class _AgentPeerChannel:
     graph cycle detection prevents circular deadlocks.
     """
 
-    def __init__(self, run_id: str) -> None:
+    def __init__(self, run_id: str, *, max_exchanges_per_task: int = _MAX_PEER_EXCHANGES_PER_TASK) -> None:
         self._run_id = run_id
+        self._max_exchanges_per_task = max(1, int(max_exchanges_per_task))
         self._known: set[int] = set()
         self._peer_enabled: set[int] = set()
         self._active: set[int] = set()
@@ -1986,7 +2629,7 @@ class _AgentPeerChannel:
                 task_id not in self._active
                 or task_id not in self._peer_enabled
                 or task_id in self._outgoing_by_sender
-                or self._exchange_counts.get(task_id, 0) >= _MAX_PEER_EXCHANGES_PER_TASK
+                or self._exchange_counts.get(task_id, 0) >= self._max_exchanges_per_task
             ):
                 return ()
             return tuple(
@@ -2003,7 +2646,7 @@ class _AgentPeerChannel:
         async with self._condition:
             return (
                 task_id in self._peer_enabled
-                and self._exchange_counts.get(task_id, 0) < _MAX_PEER_EXCHANGES_PER_TASK
+                and self._exchange_counts.get(task_id, 0) < self._max_exchanges_per_task
                 and any(
                     peer_id != task_id
                     and peer_id not in self._finished
@@ -2022,7 +2665,7 @@ class _AgentPeerChannel:
         async with self._condition:
             if sender_id not in self._active or sender_id not in self._peer_enabled:
                 raise AgentPeerMessageError("sending peer task is no longer active")
-            if self._exchange_counts.get(sender_id, 0) >= _MAX_PEER_EXCHANGES_PER_TASK:
+            if self._exchange_counts.get(sender_id, 0) >= self._max_exchanges_per_task:
                 raise AgentPeerMessageError("peer task reached its per-run exchange limit")
             if recipient_id not in self._active or recipient_id not in self._peer_enabled:
                 raise AgentPeerMessageError("receiving peer task is no longer active")
@@ -2169,16 +2812,23 @@ class _AgentPeerChannel:
 
 @dataclass(frozen=True, slots=True)
 class AgentTaskContext:
-    """Bounded child input plus narrow supervisor-owned coordination callbacks."""
+    """Bounded child input plus narrow supervisor-owned coordination & swarm callbacks."""
 
     request: AgentMessage
     dependency_results: tuple[AgentResultPacket, ...]
     _spawn_plan_callback: DynamicPlanSpawner | None = field(default=None, repr=False, compare=False)
     _peer_channel: _AgentPeerChannel | None = field(default=None, repr=False, compare=False)
+    _swarm_board: SwarmBoard | None = field(default=None, repr=False, compare=False)
+    _heartbeat_watchdog: HeartbeatWatchdog | None = field(default=None, repr=False, compare=False)
+    _agent_name: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def task_id(self) -> int:
         return self.request.task_id
+
+    @property
+    def agent_id(self) -> str:
+        return self._agent_name or f"subagent:{self.request.task_id}"
 
     @property
     def role(self) -> str:
@@ -2190,6 +2840,110 @@ class AgentTaskContext:
 
     def compact_dependency_context(self) -> tuple[dict[str, object], ...]:
         return tuple(result.compact_dict() for result in self.dependency_results)
+
+    def post_board(
+        self,
+        text: str,
+        *,
+        mentions: Iterable[str] = (),
+        recipient: Principal | str = "@all",
+        payload: Mapping[str, object] | None = None,
+    ) -> SwarmBoardEntry:
+        """Post a durable message onto the shared Swarm Board (`BOARD_POST`)."""
+
+        if self._swarm_board is None:
+            raise AgentPeerMessageError("swarm board is not attached to this supervisor")
+        return self._swarm_board.post(
+            Principal.subagent(self.task_id, name=self.role),
+            "BOARD_POST",
+            text,
+            recipient=recipient,
+            mentions=mentions,
+            payload=payload,
+            run_id=self.request.run_id,
+            task_id=self.task_id,
+        )
+
+    def send_peer_dm(
+        self,
+        recipient_agent_id: str,
+        text: str,
+        *,
+        payload: Mapping[str, object] | None = None,
+    ) -> SwarmBoardEntry:
+        """Send a durable direct message to another principal without star-topology root bounce."""
+
+        if self._swarm_board is None:
+            raise AgentPeerMessageError("swarm board is not attached to this supervisor")
+        return self._swarm_board.post(
+            Principal.subagent(self.task_id, name=self.role),
+            "PEER_DM",
+            text,
+            recipient=recipient_agent_id,
+            mentions=(recipient_agent_id,),
+            payload=payload,
+            run_id=self.request.run_id,
+            task_id=self.task_id,
+        )
+
+    def request_approval(self, reason: str, *, payload: Mapping[str, object] | None = None) -> SwarmBoardEntry:
+        """Emit an explicit durable `APPROVAL_REQUEST` onto the board."""
+
+        if self._swarm_board is None:
+            raise AgentPeerMessageError("swarm board is not attached to this supervisor")
+        return self._swarm_board.post(
+            Principal.subagent(self.task_id, name=self.role),
+            "APPROVAL_REQUEST",
+            reason,
+            recipient="coordinator",
+            mentions=("coordinator",),
+            payload=payload,
+            run_id=self.request.run_id,
+            task_id=self.task_id,
+        )
+
+    async def swarm_wait(
+        self,
+        *,
+        since_seq: int = 0,
+        mentions_only: bool = True,
+        timeout_seconds: float | None = None,
+    ) -> SwarmBoardRead:
+        """Sleep with zero polling CPU cost until matching Swarm Board entries arrive."""
+
+        if self._swarm_board is None:
+            raise AgentPeerMessageError("swarm board is not attached to this supervisor")
+        return await self._swarm_board.swarm_wait(
+            self.agent_id,
+            since_seq=since_seq,
+            mentions_only=mentions_only,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def drain_interjections(self) -> tuple[InterjectionRecord, ...]:
+        """Consume pending mid-turn steering interjections for this worker."""
+
+        if self._swarm_board is None:
+            return ()
+        items = list(self._swarm_board.drain_interjections(self.agent_id))
+        alt = f"subagent:{self.task_id}"
+        if alt != self.agent_id:
+            items.extend(self._swarm_board.drain_interjections(alt))
+        return tuple(sorted(items, key=lambda rec: rec.seq))
+
+    def heartbeat(self, *, status: str = "working") -> int:
+        """Renew this worker's liveness timestamp on the `HeartbeatWatchdog`."""
+
+        if self._heartbeat_watchdog is None:
+            return max(1, int(time.time() * 1000))
+        return self._heartbeat_watchdog.beat(self.agent_id, status=status)
+
+    def fork(self, new_agent_id: str, *, extra_instruction: str | None = None) -> ForkedAgentContext:
+        """Fork this worker's conversation/evidence context snapshot into a sibling lineage."""
+
+        if self._swarm_board is None:
+            raise AgentPeerMessageError("swarm board is not attached to this supervisor")
+        return self._swarm_board.fork(self.agent_id, new_agent_id, extra_instruction=extra_instruction)
 
     async def available_peer_task_ids(self) -> tuple[int, ...]:
         """List active same-run peers that remain within the exchange quota."""
@@ -2751,6 +3505,7 @@ def build_model_subagent_handler(
             prompt,
             max_output_tokens=first_call_budget,
         )
+        context.heartbeat(status="model_turn_complete")
         if allow_dynamic_plans:
             try:
                 dynamic_plan = parse_agent_plan(
@@ -2781,9 +3536,18 @@ def build_model_subagent_handler(
             if followups_remaining <= 0:
                 raise AgentPeerMessageError("peer follow-up token budget is exhausted")
             followups_remaining -= 1
+            context.heartbeat(status="followup_turn")
+            pending_steering = context.drain_interjections()
+            effective_prompt = followup_prompt
+            if pending_steering:
+                steering_notes = "\n".join(
+                    f"[{item.sender.kind.upper()} INTERJECTION seq={item.seq}] {item.instruction}"
+                    for item in pending_steering
+                )
+                effective_prompt = f"{followup_prompt}\n{steering_notes}"
             result = await _invoke_model(
                 invoker,
-                _bounded_model_prompt(followup_prompt, max_prompt_chars),
+                _bounded_model_prompt(effective_prompt, max_prompt_chars),
                 max_output_tokens=followup_budget,
             )
             calls.append(result)
@@ -3181,6 +3945,9 @@ class AgentSupervisor[RootOutputT]:
         cancel_event: threading.Event | None = None,
         dynamic_plan_binder: DynamicPlanBinder | None = None,
         evidence_board: AgentEvidenceBoard | None = None,
+        swarm_board: SwarmBoard | None = None,
+        heartbeat_watchdog: HeartbeatWatchdog | None = None,
+        max_peer_exchanges_per_task: int = _MAX_PEER_EXCHANGES_PER_TASK,
         max_dynamic_tasks: int = 128,
         max_total_tasks: int = _MAX_GRAPH_TASKS,
     ) -> None:
@@ -3208,6 +3975,10 @@ class AgentSupervisor[RootOutputT]:
             raise AgentCoordinationError(f"max_dynamic_tasks must be within [1, {_MAX_GRAPH_TASKS}]")
         if type(max_total_tasks) is not int or not 1 <= max_total_tasks <= _MAX_GRAPH_TASKS:
             raise AgentCoordinationError(f"max_total_tasks must be within [1, {_MAX_GRAPH_TASKS}]")
+        if swarm_board is not None and not isinstance(cast(object, swarm_board), SwarmBoard):
+            raise AgentCoordinationError("swarm_board must be a SwarmBoard")
+        if heartbeat_watchdog is not None and not isinstance(cast(object, heartbeat_watchdog), HeartbeatWatchdog):
+            raise AgentCoordinationError("heartbeat_watchdog must be a HeartbeatWatchdog")
         self._message_journal = message_journal
         self._message_mailbox = message_mailbox
         self._cancel_event = cancel_event
@@ -3215,9 +3986,41 @@ class AgentSupervisor[RootOutputT]:
         if evidence_board is not None and type(evidence_board) is not AgentEvidenceBoard:
             raise AgentCoordinationError("evidence_board must be an AgentEvidenceBoard")
         self._evidence_board = evidence_board
+        self._swarm_board = swarm_board
+        self._heartbeat_watchdog = heartbeat_watchdog or HeartbeatWatchdog()
+        self._max_peer_exchanges_per_task = _positive_int(max_peer_exchanges_per_task, "max_peer_exchanges_per_task")
         self._max_dynamic_tasks = max_dynamic_tasks
         self._max_total_tasks = max_total_tasks
         self._started = False
+
+    @property
+    def swarm_board(self) -> SwarmBoard | None:
+        return self._swarm_board
+
+    @property
+    def heartbeat_watchdog(self) -> HeartbeatWatchdog:
+        return self._heartbeat_watchdog
+
+    def interject(
+        self,
+        target_task_id: int | str,
+        instruction: str,
+        *,
+        sender: Principal | str = "coordinator",
+    ) -> SwarmBoardEntry:
+        if self._swarm_board is None:
+            self._swarm_board = SwarmBoard(mailbox=self._message_mailbox)
+        target = f"subagent:{target_task_id}" if type(target_task_id) is int else str(target_task_id)
+        return self._swarm_board.interject(
+            sender,
+            target,
+            instruction,
+            run_id=self.run_id,
+            task_id=target_task_id if type(target_task_id) is int else 1,
+        )
+
+    def stale_workers(self, *, now_ms: int | None = None) -> tuple[str, ...]:
+        return self._heartbeat_watchdog.stale_workers(now_ms=now_ms)
 
     def _cancel_requested(self) -> bool:
         return self._cancel_event is not None and self._cancel_event.is_set()
@@ -3306,7 +4109,7 @@ class AgentSupervisor[RootOutputT]:
         graph_authority = cast(str, initial_graph_result.get("authority"))
         semaphore = asyncio.Semaphore(self.max_concurrency)
         task_futures: dict[int, asyncio.Task[AgentResultPacket]] = {}
-        peer_channel = _AgentPeerChannel(self.run_id)
+        peer_channel = _AgentPeerChannel(self.run_id, max_exchanges_per_task=self._max_peer_exchanges_per_task)
 
         def peer_enabled_for(spec: AgentTaskSpec) -> bool:
             if not _is_async_callable(spec.handler):
@@ -3413,6 +4216,9 @@ class AgentSupervisor[RootOutputT]:
                 dependency_results=dependencies,
                 _spawn_plan_callback=expand_plan if self._dynamic_plan_binder is not None else None,
                 _peer_channel=peer_channel if peer_enabled_for(spec) else None,
+                _swarm_board=self._swarm_board,
+                _heartbeat_watchdog=self._heartbeat_watchdog,
+                _agent_name=f"subagent:{spec.task_id}",
             )
             try:
                 async with asyncio.timeout(spec.timeout_seconds):
@@ -3434,9 +4240,11 @@ class AgentSupervisor[RootOutputT]:
                         ),
                     ):
                         await peer_channel.activate(spec.task_id)
+                        self._heartbeat_watchdog.beat(context.agent_id, status="started")
                         try:
                             raw_result = await _call_handler(spec.handler, context)
                         finally:
+                            self._heartbeat_watchdog.unregister(context.agent_id)
                             await peer_channel.finish(spec.task_id)
                 if isinstance(raw_result, str):
                     result = context.success(raw_result)
@@ -3596,6 +4404,13 @@ __all__ = [
     "AgentTaskSpec",
     "DynamicPlanBinder",
     "DynamicPlanSpawner",
+    "ForkedAgentContext",
+    "HeartbeatWatchdog",
+    "InterjectionRecord",
+    "Principal",
+    "SwarmBoard",
+    "SwarmBoardEntry",
+    "SwarmBoardRead",
     "build_model_subagent_handler",
     "build_root_synthesizer",
     "parse_agent_plan",

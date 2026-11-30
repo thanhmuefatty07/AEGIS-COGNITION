@@ -1,3 +1,4 @@
+import { emitPreviewDesktopEvent } from "./event_bus";
 import type {
   Conversation,
   ConversationSnapshot,
@@ -153,6 +154,11 @@ function finishRun(run: PreviewRun, status: string, summary: string) {
     event_cursor: run.events.length,
   };
   event(run, "TASK_RESULT", 0, { status, summary });
+  emitPreviewDesktopEvent(
+    "team/board_delta",
+    { run_id: run.runId, status, summary, seq: run.events.length },
+    { run_id: run.runId },
+  );
 }
 
 function desktopRunStatus(run: PreviewDesktopRun): DesktopRunStatus {
@@ -197,6 +203,16 @@ function settleDesktopRun(run: PreviewDesktopRun, status: "COMPLETED" | "CANCELL
     updated_at_ms: run.finishedAt,
   };
   previewConversations.set(run.conversationId, snapshot.conversation);
+  emitPreviewDesktopEvent(
+    "turn/progress",
+    {
+      run_id: run.runId,
+      conversation_id: run.conversationId,
+      phase: status === "COMPLETED" ? "completed" : "cancelled",
+      status,
+    },
+    { conversation_id: run.conversationId, run_id: run.runId },
+  );
 }
 
 function advanceRun(run: PreviewRun) {

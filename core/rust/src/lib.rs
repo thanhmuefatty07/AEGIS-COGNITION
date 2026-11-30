@@ -29,6 +29,7 @@ pub mod distributed;
 pub mod eac;
 pub mod evidence_index;
 pub mod execution;
+pub mod fast_worktree;
 pub mod ffi;
 pub mod goal_intake;
 pub mod governance;

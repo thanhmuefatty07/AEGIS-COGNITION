@@ -8,18 +8,24 @@ candidate observation into an authoritative result.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import fnmatch
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, cast
 
 
 OBSERVATION_PACK_SCHEMA_V1 = "aegis-observation-pack-v1"
@@ -418,13 +424,23 @@ def _ignore_disposable_worktree_entries(directory: str, names: list[str]) -> set
 class DisposableWorktree:
     """Create a ref checkout or filtered working-tree copy under repository-local scratch."""
 
-    def __init__(self, repository: Path, *, ref: str | None = None, lineage: str = "root") -> None:
+    def __init__(
+        self,
+        repository: Path,
+        *,
+        ref: str | None = None,
+        lineage: str = "root",
+        use_worktreeinclude: bool = False,
+        lock_worktree: bool = False,
+    ) -> None:
         self.repository = repository.expanduser().resolve()
         self.ref = "HEAD" if ref is None else _require_text(ref, "ref", 512)
         if "\x00" in self.ref:
             raise ValueError("ref must not contain NUL")
         self._explicit_ref = ref is not None
         self.lineage = _require_text(lineage, "lineage", 512)
+        self._use_worktreeinclude = use_worktreeinclude
+        self._lock_worktree = lock_worktree
         self.path: Path | None = None
         self._scratch_root: Path | None = None
         self._temporary_root: Path | None = None
@@ -513,6 +529,15 @@ class DisposableWorktree:
 
     def _remove_git_worktree(self, temporary: Path, scratch_root: Path) -> None:
         self._assert_owned_temporary(temporary, scratch_root)
+        if self._lock_worktree:
+            subprocess.run(
+                ("git", "worktree", "unlock", str(temporary)),
+                cwd=self.repository,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
         try:
             result = subprocess.run(
                 ("git", "worktree", "remove", "--force", str(temporary)),
@@ -563,6 +588,20 @@ class DisposableWorktree:
                 self._cleanup_failed_git_add(temporary, scratch_root)
                 raise RuntimeError("could not create the requested Git ref worktree")
             self._git_worktree = True
+            if self._lock_worktree:
+                lock_res = subprocess.run(
+                    ("git", "worktree", "lock", "--reason", f"aegis:{self.lineage}", str(temporary)),
+                    cwd=self.repository,
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                    check=False,
+                )
+                if lock_res.returncode != 0:
+                    self._cleanup_failed_git_add(temporary, scratch_root)
+                    raise RuntimeError("could not lock disposable Git worktree")
+            if self._use_worktreeinclude:
+                _apply_worktreeinclude(self.repository, temporary, clone_policy="cow_or_hardlink")
         else:
             temporary.rmdir()
             try:
@@ -589,6 +628,495 @@ class DisposableWorktree:
         self._scratch_root = None
         self._temporary_root = None
         self._git_worktree = False
+
+
+_HARD_BLOCKED_SEGMENTS = frozenset({".git", ".ssh", ".aws", ".gnupg", ".netrc", ".npmrc", ".pypirc"})
+_HARD_BLOCKED_FILES = frozenset(
+    {"authorized_keys", "known_hosts", "service-account.json", "token.json", "credentials.json"}
+)
+_HARD_BLOCKED_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".p7b", ".p7c"})
+_ENV_TEMPLATE_FILES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+def is_worktree_path_allowed(relative_path: str) -> bool:
+    """Hard security guard matching core/rust fast_worktree.rs; rejects .env/.env.*, SSH keys, credentials."""
+
+    if not relative_path or len(relative_path) > 1_024 or "\x00" in relative_path:
+        return False
+    if relative_path.startswith(("/", "\\")) or (len(relative_path) > 1 and relative_path[1] == ":"):
+        return False
+    normalized = relative_path.replace("\\", "/")
+    parts = [part for part in normalized.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        return False
+    lowered = [part.casefold() for part in parts]
+    for idx, seg in enumerate(lowered):
+        is_leaf = idx + 1 == len(lowered)
+        if seg in _HARD_BLOCKED_SEGMENTS:
+            return False
+        if "secret" in seg or "credential" in seg or "password" in seg:
+            return False
+        if (seg == ".env" or seg.startswith(".env")) and not (is_leaf and seg in _ENV_TEMPLATE_FILES):
+            return False
+        if seg.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")) or seg in _HARD_BLOCKED_FILES:
+            return False
+        if is_leaf and any(seg.endswith(suffix) for suffix in _HARD_BLOCKED_SUFFIXES):
+            return False
+    return True
+
+
+def _is_redirected(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def cow_clone_file(
+    src: Path,
+    dst: Path,
+    *,
+    policy: Literal["cow_or_copy", "cow_or_hardlink"] = "cow_or_copy",
+) -> Literal["clonefile", "ficlone", "hardlink", "copy"]:
+    """Clone regular file with OS CoW (`clonefile`/`FICLONE`) and isolated copy or hardlink fallback."""
+
+    if _is_redirected(src) or not src.is_file():
+        raise ValueError(f"cow_clone_file refuses non-regular or redirected file: {src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or _is_redirected(dst):
+        dst.unlink(missing_ok=True)
+
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL("libSystem.B.dylib")
+            rc = libc.clonefile(os.fsencode(src), os.fsencode(dst), ctypes.c_uint32(0))
+            if rc == 0:
+                return "clonefile"
+        except OSError:
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            import fcntl
+
+            ficlone_ioctl = 0x40049409
+            ioctl_fn = getattr(fcntl, "ioctl", None)
+            if callable(ioctl_fn):
+                typed_ioctl = cast(Callable[[int, int, int], int], ioctl_fn)
+                with src.open("rb") as src_f, dst.open("wb") as dst_f:
+                    typed_ioctl(dst_f.fileno(), ficlone_ioctl, src_f.fileno())
+                shutil.copymode(src, dst)
+                return "ficlone"
+        except OSError:
+            dst.unlink(missing_ok=True)
+
+    if policy == "cow_or_hardlink":
+        try:
+            os.link(src, dst)
+            return "hardlink"
+        except OSError:
+            dst.unlink(missing_ok=True)
+
+    shutil.copy2(src, dst)
+    return "copy"
+
+
+def _parse_worktreeinclude(repository: Path) -> list[str]:
+    include_file = repository / ".worktreeinclude"
+    if not include_file.exists() or _is_redirected(include_file) or not include_file.is_file():
+        return []
+    raw = include_file.read_text(encoding="utf-8", errors="replace")
+    patterns: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("!"):
+            continue
+        patterns.append(stripped.replace("\\", "/").removeprefix("./").rstrip("/"))
+    return patterns
+
+
+def _match_include_pattern(pattern: str, rel_path: str) -> bool:
+    if not pattern:
+        return False
+    if rel_path == pattern or rel_path.startswith(f"{pattern}/"):
+        return True
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3]
+        if rel_path == prefix or rel_path.startswith(f"{prefix}/"):
+            return True
+    if "/" not in pattern and fnmatch.fnmatch(Path(rel_path).name, pattern):
+        return True
+    return fnmatch.fnmatch(rel_path, pattern)
+
+
+def _apply_worktreeinclude(
+    repository: Path,
+    target_root: Path,
+    *,
+    clone_policy: Literal["cow_or_copy", "cow_or_hardlink"] = "cow_or_hardlink",
+    skip_paths: set[str] | None = None,
+) -> tuple[int, int, int, int, int, set[str]]:
+    patterns = _parse_worktreeinclude(repository)
+    if not patterns:
+        return (0, 0, 0, 0, 0, set())
+    included = blocked = cow_count = hardlink_count = copy_count = 0
+    included_paths: set[str] = set()
+    seen_skipped = skip_paths or set()
+    for root, dirs, files in os.walk(repository, topdown=True, followlinks=False):
+        rel_dir = Path(root).relative_to(repository).as_posix()
+        rel_dir = "" if rel_dir == "." else rel_dir
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirs):
+            rel = f"{rel_dir}/{dirname}" if rel_dir else dirname
+            full = Path(root) / dirname
+            if rel in {".git", ".local"} or rel.startswith((".git/", ".local/tmp/fast-worktrees")):
+                continue
+            if _is_redirected(full):
+                if any(_match_include_pattern(pat, rel) for pat in patterns):
+                    blocked += 1
+                continue
+            if not is_worktree_path_allowed(rel):
+                if any(_match_include_pattern(pat, rel) for pat in patterns):
+                    blocked += 1
+                continue
+            kept_dirs.append(dirname)
+        dirs[:] = kept_dirs
+        for fname in sorted(files):
+            rel = f"{rel_dir}/{fname}" if rel_dir else fname
+            if rel in seen_skipped:
+                continue
+            if not any(_match_include_pattern(pat, rel) for pat in patterns):
+                continue
+            full = Path(root) / fname
+            if _is_redirected(full) or not is_worktree_path_allowed(rel):
+                blocked += 1
+                continue
+            backend = cow_clone_file(full, target_root / rel, policy=clone_policy)
+            included += 1
+            included_paths.add(rel)
+            if backend in {"clonefile", "ficlone"}:
+                cow_count += 1
+            elif backend == "hardlink":
+                hardlink_count += 1
+            else:
+                copy_count += 1
+    return (included, blocked, cow_count, hardlink_count, copy_count, included_paths)
+
+
+@dataclass(frozen=True, slots=True)
+class FastWorktreeStats:
+    tracked_files: int
+    included_files: int
+    blocked_files: int
+    cow_cloned_files: int
+    hardlinked_files: int
+    copied_files: int
+    pool_hit: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FastWorktreeHandle:
+    worktree_id: str
+    path: Path
+    base_ref: str
+    lock_reason: str
+    locked: bool
+    created_at_ms: int
+    stats: FastWorktreeStats
+
+
+class FastWorktreeManager:
+    """CoW worktree pool using `git worktree add --no-checkout`, `git worktree lock`, `.worktreeinclude`, and GC."""
+
+    def __init__(
+        self,
+        repository: Path,
+        *,
+        scratch_root: Path | None = None,
+        tracked_clone_policy: Literal["cow_or_copy", "cow_or_hardlink"] = "cow_or_copy",
+        include_clone_policy: Literal["cow_or_copy", "cow_or_hardlink"] = "cow_or_hardlink",
+        max_pool_size: int = 4,
+    ) -> None:
+        raw_repo = repository.expanduser().resolve(strict=True)
+        top_proc = self._git(raw_repo, ("rev-parse", "--show-toplevel"))
+        self.repository = Path(top_proc.stdout.strip()).resolve(strict=True)
+        target_scratch = scratch_root or (self.repository / ".local" / "tmp" / "fast-worktrees")
+        for ancestor in (
+            (
+                self.repository / ".local",
+                self.repository / ".local" / "tmp",
+                target_scratch,
+            )
+            if scratch_root is None
+            else (target_scratch,)
+        ):
+            if ancestor.exists() and _is_redirected(ancestor):
+                raise ValueError("FastWorktreeManager scratch directory must not use symlink or junction")
+            ancestor.mkdir(parents=True, exist_ok=True)
+        self.scratch_root = target_scratch.resolve(strict=True)
+        self.tracked_clone_policy: Literal["cow_or_copy", "cow_or_hardlink"] = tracked_clone_policy
+        self.include_clone_policy: Literal["cow_or_copy", "cow_or_hardlink"] = include_clone_policy
+        self.max_pool_size = max(0, min(16, int(max_pool_size)))
+        self._lock = threading.RLock()
+        self._seq = 0
+        self._active: dict[Path, FastWorktreeHandle] = {}
+        self._idle_pool: deque[tuple[str, Path, int, FastWorktreeStats]] = deque()
+        self._included_by_wt: dict[Path, set[str]] = {}
+
+    @staticmethod
+    def _git(cwd: Path, args: tuple[str, ...], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(
+            ("git", *args),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+        return proc
+
+    @property
+    def idle_pool_len(self) -> int:
+        with self._lock:
+            return len(self._idle_pool)
+
+    @property
+    def active_leases(self) -> tuple[FastWorktreeHandle, ...]:
+        with self._lock:
+            return tuple(self._active.values())
+
+    def included_paths_for(self, wt_path: Path) -> set[str]:
+        with self._lock:
+            return set(self._included_by_wt.get(wt_path.resolve(strict=False), ()))
+
+    def _is_clean(self, wt_path: Path) -> bool:
+        proc = self._git(wt_path, ("status", "--porcelain", "-z", "--untracked-files=all"), check=False)
+        if proc.returncode != 0:
+            return False
+        if not proc.stdout:
+            return True
+        allowed = self._included_by_wt.get(wt_path.resolve(strict=False), set())
+        for entry in proc.stdout.split("\0"):
+            if not entry:
+                continue
+            if not entry.startswith("?? ") or entry[3:] not in allowed:
+                return False
+        return True
+
+    def acquire(
+        self,
+        *,
+        base_ref: str = "HEAD",
+        lease_id: str = "worker",
+        reason: str = "subagent-execution",
+    ) -> FastWorktreeHandle:
+        clean_ref = _require_text(base_ref, "base_ref", 256)
+        if clean_ref.startswith("-") or "\x00" in clean_ref or any(ch.isspace() for ch in clean_ref):
+            raise ValueError("base_ref must be a safe Git ref")
+        clean_lease = _require_text(lease_id, "lease_id", 48)
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", clean_lease):
+            raise ValueError("lease_id contains unsafe characters")
+        lock_reason = f"aegis-fast-worktree:{clean_lease}:{reason.strip()[:128]}"
+        now_ms = int(time.time() * 1000)
+
+        with self._lock:
+            for idx, (pooled_ref, pooled_path, _idle_since, pooled_stats) in enumerate(self._idle_pool):
+                if pooled_ref == clean_ref:
+                    del self._idle_pool[idx]
+                    if pooled_path.exists() and self._is_clean(pooled_path):
+                        self._git(self.repository, ("worktree", "lock", "--reason", lock_reason, str(pooled_path)))
+                        handle = FastWorktreeHandle(
+                            worktree_id=clean_lease,
+                            path=pooled_path,
+                            base_ref=clean_ref,
+                            lock_reason=lock_reason,
+                            locked=True,
+                            created_at_ms=now_ms,
+                            stats=FastWorktreeStats(
+                                tracked_files=pooled_stats.tracked_files,
+                                included_files=pooled_stats.included_files,
+                                blocked_files=pooled_stats.blocked_files,
+                                cow_cloned_files=pooled_stats.cow_cloned_files,
+                                hardlinked_files=pooled_stats.hardlinked_files,
+                                copied_files=pooled_stats.copied_files,
+                                pool_hit=True,
+                            ),
+                        )
+                        self._active[handle.path] = handle
+                        return handle
+                    self._remove_worktree_path(pooled_path)
+                    break
+
+            self._seq += 1
+            worktree_id = f"{clean_lease}-{self._seq}"
+            wt_path = self.scratch_root / f"wt-{worktree_id}"
+            self._git(
+                self.repository,
+                ("worktree", "add", "--no-checkout", "--detach", str(wt_path), clean_ref),
+            )
+            try:
+                self._git(self.repository, ("worktree", "lock", "--reason", lock_reason, str(wt_path)))
+                tree_proc = self._git(self.repository, ("rev-parse", "--verify", f"{clean_ref}^{{tree}}"), check=False)
+                if tree_proc.returncode == 0 and tree_proc.stdout.strip():
+                    self._git(wt_path, ("read-tree", tree_proc.stdout.strip()))
+                stats = self._populate_worktree(wt_path, clean_ref)
+                self._git(wt_path, ("update-index", "--refresh", "-q"), check=False)
+            except BaseException:
+                self._remove_worktree_path(wt_path)
+                raise
+            resolved_wt = wt_path.resolve(strict=True)
+            handle = FastWorktreeHandle(
+                worktree_id=worktree_id,
+                path=resolved_wt,
+                base_ref=clean_ref,
+                lock_reason=lock_reason,
+                locked=True,
+                created_at_ms=now_ms,
+                stats=stats,
+            )
+            self._active[resolved_wt] = handle
+            return handle
+
+    @staticmethod
+    def _git_with_stdin(cwd: Path, args: tuple[str, ...], input_bytes: bytes, *, check: bool = True) -> None:
+        proc = subprocess.run(
+            ("git", *args),
+            cwd=cwd,
+            input=input_bytes,
+            capture_output=True,
+            timeout=30.0,
+            check=False,
+        )
+        if check and proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git {' '.join(args)} failed: {stderr}")
+
+    def _populate_worktree(self, wt_path: Path, base_ref: str) -> FastWorktreeStats:
+        head_oid = self._git(self.repository, ("rev-parse", "HEAD"), check=False).stdout.strip()
+        ref_oid = self._git(self.repository, ("rev-parse", base_ref), check=False).stdout.strip()
+        matches_head = bool(head_oid and head_oid == ref_oid)
+        raw_entries: list[str] = []
+        if self._git(self.repository, ("rev-parse", "--verify", f"{base_ref}^{{tree}}"), check=False).returncode == 0:
+            ls_proc = self._git(self.repository, ("ls-tree", "-r", "-z", "--name-only", base_ref))
+            raw_entries = [item for item in ls_proc.stdout.split("\0") if item]
+        tracked_set: set[str] = set()
+        allowed_paths: list[str] = []
+        blocked_paths: list[str] = []
+        tracked_files = blocked_files = cow_count = hardlink_count = copy_count = 0
+
+        for rel in raw_entries:
+            if not is_worktree_path_allowed(rel):
+                blocked_files += 1
+                blocked_paths.append(rel)
+                continue
+            tracked_set.add(rel)
+            allowed_paths.append(rel)
+
+        fallback_paths: list[str] = []
+        if matches_head:
+            for rel in allowed_paths:
+                src = self.repository / rel
+                if src.exists() and not _is_redirected(src) and src.is_file():
+                    backend = cow_clone_file(src, wt_path / rel, policy=self.tracked_clone_policy)
+                    tracked_files += 1
+                    if backend in {"clonefile", "ficlone"}:
+                        cow_count += 1
+                    elif backend == "hardlink":
+                        hardlink_count += 1
+                    else:
+                        copy_count += 1
+                else:
+                    fallback_paths.append(rel)
+        else:
+            fallback_paths.extend(allowed_paths)
+
+        if fallback_paths:
+            stdin_payload = ("\0".join(fallback_paths) + "\0").encode("utf-8")
+            self._git_with_stdin(wt_path, ("checkout-index", "-q", "-f", "-z", "--stdin"), stdin_payload)
+            tracked_files += len(fallback_paths)
+        if blocked_paths:
+            skip_payload = ("\0".join(blocked_paths) + "\0").encode("utf-8")
+            self._git_with_stdin(
+                wt_path,
+                ("update-index", "--skip-worktree", "-z", "--stdin"),
+                skip_payload,
+                check=False,
+            )
+
+        include_skip_paths = set(tracked_set)
+        parent_index_proc = self._git(self.repository, ("ls-files", "-z"), check=False)
+        if parent_index_proc.returncode == 0 and parent_index_proc.stdout:
+            include_skip_paths.update(item for item in parent_index_proc.stdout.split("\0") if item)
+        inc_count, inc_blocked, inc_cow, inc_hard, inc_copy, inc_paths = _apply_worktreeinclude(
+            self.repository,
+            wt_path,
+            clone_policy=self.include_clone_policy,
+            skip_paths=include_skip_paths,
+        )
+        self._included_by_wt[wt_path.resolve(strict=False)] = inc_paths
+        return FastWorktreeStats(
+            tracked_files=tracked_files,
+            included_files=inc_count,
+            blocked_files=blocked_files + inc_blocked,
+            cow_cloned_files=cow_count + inc_cow,
+            hardlinked_files=hardlink_count + inc_hard,
+            copied_files=copy_count + inc_copy,
+            pool_hit=False,
+        )
+
+    def release(self, handle: FastWorktreeHandle, *, pool_reclaim: bool = False) -> None:
+        with self._lock:
+            self._active.pop(handle.path, None)
+            if handle.locked:
+                self._git(self.repository, ("worktree", "unlock", str(handle.path)), check=False)
+            if (
+                pool_reclaim
+                and len(self._idle_pool) < self.max_pool_size
+                and handle.path.exists()
+                and self._is_clean(handle.path)
+            ):
+                self._idle_pool.append((handle.base_ref, handle.path, int(time.time() * 1000), handle.stats))
+                return
+            self._remove_worktree_path(handle.path)
+
+    def gc_idle_pool(self, *, max_idle_ms: int = 300_000, now_ms: int | None = None) -> int:
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+        removed = 0
+        with self._lock:
+            kept: deque[tuple[str, Path, int, FastWorktreeStats]] = deque()
+            while self._idle_pool:
+                entry = self._idle_pool.popleft()
+                if now - entry[2] >= max_idle_ms:
+                    self._remove_worktree_path(entry[1])
+                    removed += 1
+                else:
+                    kept.append(entry)
+            self._idle_pool = kept
+            self._git(self.repository, ("worktree", "prune"), check=False)
+        return removed
+
+    def _remove_worktree_path(self, wt_path: Path) -> None:
+        resolved = wt_path.resolve(strict=False)
+        self._included_by_wt.pop(resolved, None)
+        if resolved != self.scratch_root and not resolved.is_relative_to(self.scratch_root):
+            raise ValueError("refusing to remove worktree outside scratch_root")
+        self._git(self.repository, ("worktree", "unlock", str(wt_path)), check=False)
+        proc = self._git(self.repository, ("worktree", "remove", "--force", str(wt_path)), check=False)
+        if proc.returncode != 0 or wt_path.exists():
+            shutil.rmtree(wt_path, ignore_errors=True)
+            self._git(self.repository, ("worktree", "prune"), check=False)
+
+    def close(self) -> None:
+        with self._lock:
+            for handle in list(self._active.values()):
+                self.release(handle, pool_reclaim=False)
+            while self._idle_pool:
+                _, pooled_path, _, _ = self._idle_pool.popleft()
+                self._remove_worktree_path(pooled_path)
+
+    def __enter__(self) -> FastWorktreeManager:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -702,8 +1230,13 @@ __all__ = [
     "EvidencePreservingReducer",
     "EvidenceReceipt",
     "EvidenceReduction",
+    "FastWorktreeHandle",
+    "FastWorktreeManager",
+    "FastWorktreeStats",
     "ObservationPack",
     "ObservationProjection",
+    "cow_clone_file",
     "evaluate_capability_floor",
+    "is_worktree_path_allowed",
     "managed_scratch_dir",
 ]

@@ -4,7 +4,7 @@
 //! must hold before any child is admitted: identity, dependency closure,
 //! acyclicity and disjoint artifact namespaces.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use blake3::Hasher;
 use serde::{Deserialize, Serialize};
@@ -411,15 +411,21 @@ pub fn detect_unserialized_resource_conflicts(
     Ok(conflicts)
 }
 
-/// Validate compact machine handle syntax (`@sym:<hex>`, `@ev:<hex>`, `@fold:<hex>`, `@obl:<hex>`).
+/// Validate compact machine handle syntax (`@sym:`, `@ev:`, `@fold:`, `@obl:`, `@art:`, `@patch:`).
 pub fn is_valid_compact_handle(handle: &str) -> bool {
+    if handle.len() > 96 || handle.contains('\0') {
+        return false;
+    }
     let Some((prefix, digest)) = handle.split_once(':') else {
         return false;
     };
-    if !matches!(prefix, "@sym" | "@ev" | "@fold" | "@obl") {
+    if !matches!(
+        prefix,
+        "@sym" | "@ev" | "@fold" | "@obl" | "@art" | "@patch"
+    ) {
         return false;
     }
-    (16..=64).contains(&digest.len())
+    (8..=64).contains(&digest.len())
         && digest
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -429,6 +435,7 @@ pub fn is_valid_compact_handle(handle: &str) -> bool {
 pub enum TeamTaskStatus {
     Pending,
     Claimed,
+    Blocked,
     Completed,
     Failed,
 }
@@ -443,14 +450,42 @@ pub struct TeamTaskRecord {
     pub owner_agent_id: Option<String>,
     pub result_handles: Vec<String>,
     pub updated_seq: u64,
+    #[serde(default)]
+    pub lease_fence_token: u64,
+    #[serde(default)]
+    pub lease_expires_at_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TeamBoardDelta {
+    pub latest_seq: u64,
+    pub oldest_retained_seq: u64,
+    pub resync_required: bool,
+    pub changed_tasks: Vec<TeamTaskRecord>,
+}
+
+const DEFAULT_MAX_DELTA_LOG: usize = 2_048;
+
 /// Monotonic delta-synchronized multi-agent task board (`AIP-v2`) enforcing
-/// DAG readiness, hierarchical file/symbol leases, and compact handle envelopes.
-#[derive(Clone, Debug, Default)]
+/// DAG acyclicity, hierarchical file/symbol leases, TTL fencing, rollback cascade,
+/// bounded delta history, and 6-prefix compact handle envelopes.
+#[derive(Clone, Debug)]
 pub struct TeamTaskDeltaBoard {
     seq: u64,
+    max_delta_log: usize,
     tasks: BTreeMap<u128, TeamTaskRecord>,
+    history: VecDeque<(u64, u128)>,
+}
+
+impl Default for TeamTaskDeltaBoard {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            max_delta_log: DEFAULT_MAX_DELTA_LOG,
+            tasks: BTreeMap::new(),
+            history: VecDeque::new(),
+        }
+    }
 }
 
 impl TeamTaskDeltaBoard {
@@ -458,8 +493,102 @@ impl TeamTaskDeltaBoard {
         Self::default()
     }
 
+    pub fn with_max_delta_log(max_delta_log: usize) -> Result<Self, &'static str> {
+        if !(16..=65_536).contains(&max_delta_log) {
+            return Err("max_delta_log must be within [16, 65536]");
+        }
+        Ok(Self {
+            seq: 0,
+            max_delta_log,
+            tasks: BTreeMap::new(),
+            history: VecDeque::new(),
+        })
+    }
+
     pub fn latest_seq(&self) -> u64 {
         self.seq
+    }
+
+    pub fn get_task(&self, task_id: u128) -> Option<&TeamTaskRecord> {
+        self.tasks.get(&task_id)
+    }
+
+    fn has_dependency_path(&self, start_id: u128, target_id: u128) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![start_id];
+        while let Some(cur) = stack.pop() {
+            if cur == target_id {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(rec) = self.tasks.get(&cur) {
+                stack.extend(&rec.blocked_by);
+            }
+        }
+        false
+    }
+
+    fn record_deltas(&mut self, seq: u64, task_ids: &[u128]) {
+        let mut seen = BTreeSet::new();
+        for &tid in task_ids {
+            if seen.insert(tid) {
+                self.history.push_back((seq, tid));
+            }
+        }
+        while self.history.len() > self.max_delta_log {
+            let Some(&(oldest_seq, _)) = self.history.front() else {
+                break;
+            };
+            if oldest_seq == seq && seen.len() <= self.max_delta_log {
+                break;
+            }
+            while self
+                .history
+                .front()
+                .is_some_and(|&(entry_seq, _)| entry_seq == oldest_seq)
+            {
+                self.history.pop_front();
+            }
+            if oldest_seq == seq {
+                break;
+            }
+        }
+    }
+
+    /// Reclaim any active `Claimed` leases whose `lease_expires_at_ms <= now_ms`,
+    /// bumping `lease_fence_token` atomically under one new board sequence number.
+    pub fn expire_stale_leases(&mut self, now_ms: u64) -> Vec<u128> {
+        let expired_ids: Vec<u128> = self
+            .tasks
+            .iter()
+            .filter_map(|(&tid, rec)| {
+                if rec.status == TeamTaskStatus::Claimed
+                    && rec.lease_expires_at_ms.is_some_and(|exp| now_ms >= exp)
+                {
+                    Some(tid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if expired_ids.is_empty() {
+            return Vec::new();
+        }
+        self.seq = self.seq.saturating_add(1);
+        let expire_seq = self.seq;
+        for &tid in &expired_ids {
+            if let Some(rec) = self.tasks.get_mut(&tid) {
+                rec.status = TeamTaskStatus::Pending;
+                rec.owner_agent_id = None;
+                rec.updated_seq = expire_seq;
+                rec.lease_fence_token = rec.lease_fence_token.saturating_add(1);
+                rec.lease_expires_at_ms = None;
+            }
+        }
+        self.record_deltas(expire_seq, &expired_ids);
+        expired_ids
     }
 
     pub fn upsert_task(
@@ -476,15 +605,36 @@ impl TeamTaskDeltaBoard {
         if blocked_by.contains(&task_id) {
             return Err("team task cannot block itself");
         }
+        for &dep_id in &blocked_by {
+            if dep_id == 0 {
+                return Err("dependency task_id must be positive");
+            }
+            if self.has_dependency_path(dep_id, task_id) {
+                return Err("task dependency update introduces a cycle");
+            }
+        }
         lease_resources.sort();
         lease_resources.dedup();
+        if self.tasks.len() >= MAX_AGENT_GRAPH_TASKS && !self.tasks.contains_key(&task_id) {
+            return Err("team task board capacity exceeded");
+        }
+
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        let existing_blocks = self
+        let previous = self.tasks.get(&task_id).cloned();
+        let existing_blocks: Vec<u128> = self
             .tasks
-            .get(&task_id)
-            .map(|r| r.blocks.clone())
-            .unwrap_or_default();
+            .iter()
+            .filter_map(|(&tid, rec)| {
+                if tid != task_id && rec.blocked_by.contains(&task_id) {
+                    Some(tid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let fence_token = previous.as_ref().map_or(0, |rec| rec.lease_fence_token);
+
         self.tasks.insert(
             task_id,
             TeamTaskRecord {
@@ -494,27 +644,72 @@ impl TeamTaskDeltaBoard {
                 lease_resources,
                 status: TeamTaskStatus::Pending,
                 owner_agent_id: None,
-                result_handles: Vec::new(),
+                result_handles: previous
+                    .as_ref()
+                    .map(|rec| rec.result_handles.clone())
+                    .unwrap_or_default(),
                 updated_seq: seq,
+                lease_fence_token: fence_token,
+                lease_expires_at_ms: None,
             },
         );
-        for dep_id in blocked_by {
+
+        let mut touched = vec![task_id];
+        let prev_deps: BTreeSet<u128> = previous
+            .map(|rec| rec.blocked_by.into_iter().collect())
+            .unwrap_or_default();
+        let cur_deps: BTreeSet<u128> = blocked_by.iter().copied().collect();
+
+        for &dep_id in cur_deps.difference(&prev_deps) {
             if let Some(dep_task) = self.tasks.get_mut(&dep_id) {
                 if !dep_task.blocks.contains(&task_id) {
                     dep_task.blocks.push(task_id);
                     dep_task.blocks.sort_unstable();
                     dep_task.updated_seq = seq;
+                    touched.push(dep_id);
                 }
             }
         }
+        for &removed_id in prev_deps.difference(&cur_deps) {
+            if let Some(dep_task) = self.tasks.get_mut(&removed_id) {
+                let before_len = dep_task.blocks.len();
+                dep_task.blocks.retain(|&id| id != task_id);
+                if dep_task.blocks.len() != before_len {
+                    dep_task.updated_seq = seq;
+                    touched.push(removed_id);
+                }
+            }
+        }
+        self.record_deltas(seq, &touched);
         Ok(seq)
     }
 
     pub fn claim_task(&mut self, task_id: u128, agent_id: &str) -> Result<u64, &'static str> {
+        let rec = self.claim_task_with_lease(task_id, agent_id, None, 0, None)?;
+        Ok(rec.updated_seq)
+    }
+
+    pub fn claim_task_with_lease(
+        &mut self,
+        task_id: u128,
+        agent_id: &str,
+        lease_ttl_ms: Option<u64>,
+        now_ms: u64,
+        expected_fence_token: Option<u64>,
+    ) -> Result<TeamTaskRecord, &'static str> {
         if agent_id.trim().is_empty() {
             return Err("agent_id cannot be empty");
         }
+        if lease_ttl_ms == Some(0) {
+            return Err("lease_ttl_ms must be positive");
+        }
+        self.expire_stale_leases(now_ms);
         let target = self.tasks.get(&task_id).ok_or("unknown team task")?;
+        if let Some(expected_fence) = expected_fence_token {
+            if target.lease_fence_token != expected_fence {
+                return Err("stale lease fence token");
+            }
+        }
         if target.status != TeamTaskStatus::Pending {
             return Err("team task is not pending");
         }
@@ -542,7 +737,94 @@ impl TeamTaskDeltaBoard {
         record.status = TeamTaskStatus::Claimed;
         record.owner_agent_id = Some(agent_id.trim().to_string());
         record.updated_seq = seq;
-        Ok(seq)
+        record.lease_fence_token = record.lease_fence_token.saturating_add(1);
+        record.lease_expires_at_ms = lease_ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
+        let out = record.clone();
+        self.record_deltas(seq, &[task_id]);
+        Ok(out)
+    }
+
+    pub fn heartbeat_task(
+        &mut self,
+        task_id: u128,
+        agent_id: &str,
+        lease_fence_token: u64,
+        extend_ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<TeamTaskRecord, &'static str> {
+        if agent_id.trim().is_empty() || extend_ttl_ms == 0 {
+            return Err("heartbeat requires non-empty agent_id and positive extend_ttl_ms");
+        }
+        self.expire_stale_leases(now_ms);
+        let record = self.tasks.get(&task_id).ok_or("unknown team task")?;
+        if record.status != TeamTaskStatus::Claimed {
+            return Err("team task does not hold an active lease");
+        }
+        if record.owner_agent_id.as_deref() != Some(agent_id.trim())
+            || record.lease_fence_token != lease_fence_token
+        {
+            return Err("heartbeat owner_agent_id or lease_fence_token mismatch");
+        }
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        let mut_rec = self.tasks.get_mut(&task_id).expect("checked");
+        mut_rec.updated_seq = seq;
+        mut_rec.lease_expires_at_ms = Some(now_ms.saturating_add(extend_ttl_ms));
+        let out = mut_rec.clone();
+        self.record_deltas(seq, &[task_id]);
+        Ok(out)
+    }
+
+    pub fn rollback_task_cascade(
+        &mut self,
+        task_id: u128,
+        status: TeamTaskStatus,
+    ) -> Result<Vec<TeamTaskRecord>, &'static str> {
+        if !matches!(status, TeamTaskStatus::Failed | TeamTaskStatus::Pending) {
+            return Err("rollback status must be Failed or Pending");
+        }
+        let root_blocks = self
+            .tasks
+            .get(&task_id)
+            .ok_or("unknown team task")?
+            .blocks
+            .clone();
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        let mut changed = Vec::new();
+        {
+            let root = self.tasks.get_mut(&task_id).expect("checked");
+            root.status = status;
+            root.owner_agent_id = None;
+            root.updated_seq = seq;
+            root.lease_fence_token = root.lease_fence_token.saturating_add(1);
+            root.lease_expires_at_ms = None;
+            changed.push(root.clone());
+        }
+        let mut visited = BTreeSet::from([task_id]);
+        let mut queue: VecDeque<u128> = root_blocks.into_iter().collect();
+        while let Some(dep_id) = queue.pop_front() {
+            if !visited.insert(dep_id) {
+                continue;
+            }
+            let Some(next_blocks) = self.tasks.get(&dep_id).map(|rec| rec.blocks.clone()) else {
+                continue;
+            };
+            queue.extend(next_blocks);
+            if let Some(dep_rec) = self.tasks.get_mut(&dep_id) {
+                if dep_rec.status != TeamTaskStatus::Completed {
+                    dep_rec.status = TeamTaskStatus::Blocked;
+                    dep_rec.owner_agent_id = None;
+                    dep_rec.updated_seq = seq;
+                    dep_rec.lease_fence_token = dep_rec.lease_fence_token.saturating_add(1);
+                    dep_rec.lease_expires_at_ms = None;
+                    changed.push(dep_rec.clone());
+                }
+            }
+        }
+        let touched: Vec<u128> = changed.iter().map(|r| r.task_id).collect();
+        self.record_deltas(seq, &touched);
+        Ok(changed)
     }
 
     pub fn complete_task(
@@ -553,7 +835,7 @@ impl TeamTaskDeltaBoard {
     ) -> Result<u64, &'static str> {
         for handle in &handles {
             if !is_valid_compact_handle(handle) {
-                return Err("team result must use compact @sym/@ev/@fold/@obl handles");
+                return Err("team result must use compact @sym/@ev/@fold/@obl/@art/@patch handles");
             }
         }
         let record = self.tasks.get_mut(&task_id).ok_or("unknown team task")?;
@@ -563,18 +845,42 @@ impl TeamTaskDeltaBoard {
             return Err("team task is not claimed by this agent");
         }
         self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
         record.status = TeamTaskStatus::Completed;
         record.result_handles = handles;
-        record.updated_seq = self.seq;
-        Ok(self.seq)
+        record.updated_seq = seq;
+        record.lease_expires_at_ms = None;
+        self.record_deltas(seq, &[task_id]);
+        Ok(seq)
     }
 
     pub fn delta_since(&self, since_seq: u64) -> Vec<TeamTaskRecord> {
-        self.tasks
-            .values()
-            .filter(|record| record.updated_seq > since_seq)
-            .cloned()
-            .collect()
+        self.delta_board_since(since_seq).changed_tasks
+    }
+
+    pub fn delta_board_since(&self, since_seq: u64) -> TeamBoardDelta {
+        let oldest = self.history.front().map(|&(s, _)| s).unwrap_or(self.seq);
+        let resync = !self.history.is_empty() && since_seq < oldest.saturating_sub(1);
+        let changed = if resync {
+            self.tasks.values().cloned().collect()
+        } else {
+            let mut seen = BTreeSet::new();
+            let mut touched = Vec::new();
+            for &(seq, tid) in &self.history {
+                if seq > since_seq && seen.insert(tid) {
+                    if let Some(rec) = self.tasks.get(&tid) {
+                        touched.push(rec.clone());
+                    }
+                }
+            }
+            touched
+        };
+        TeamBoardDelta {
+            latest_seq: self.seq,
+            oldest_retained_seq: oldest,
+            resync_required: resync,
+            changed_tasks: changed,
+        }
     }
 }
 
@@ -582,7 +888,8 @@ impl TeamTaskDeltaBoard {
 mod tests {
     use super::{
         AGENT_GRAPH_SCHEMA_V1, AgentGraphError, AgentGraphRequest, AgentGraphTask,
-        MAX_AGENT_GRAPH_RESOURCES, validate,
+        MAX_AGENT_GRAPH_RESOURCES, TeamTaskDeltaBoard, TeamTaskStatus, is_valid_compact_handle,
+        validate,
     };
 
     fn task(task_id: u128, dependency_ids: Vec<u128>, namespace: &str) -> AgentGraphTask {
@@ -657,5 +964,91 @@ mod tests {
             r#"{"schema":"aegis-agent-graph-v1","tasks":[{"task_id":1,"artifact_namespace":"agent/1"}]}"#,
         );
         assert!(decoded.is_err());
+    }
+
+    #[test]
+    fn compact_handles_accept_all_six_prefixes_and_8_to_64_hex() {
+        for prefix in ["@sym", "@ev", "@fold", "@obl", "@art", "@patch"] {
+            assert!(is_valid_compact_handle(&format!("{prefix}:{}", "a".repeat(8))));
+            assert!(is_valid_compact_handle(&format!("{prefix}:{}", "f".repeat(64))));
+            assert!(!is_valid_compact_handle(&format!("{prefix}:{}", "a".repeat(7))));
+            assert!(!is_valid_compact_handle(&format!("{prefix}:{}", "a".repeat(65))));
+            assert!(!is_valid_compact_handle(&format!("{prefix}:ABCDEF12")));
+        }
+        assert!(!is_valid_compact_handle("@unknown:deadbeef"));
+    }
+
+    #[test]
+    fn delta_board_enforces_cycles_leases_fences_heartbeat_rollback_and_resync() {
+        let mut board = TeamTaskDeltaBoard::with_max_delta_log(16).expect("board");
+        board
+            .upsert_task(1, vec![], vec!["path:core/rust/src".to_owned()])
+            .expect("upsert 1");
+        board
+            .upsert_task(2, vec![1], vec!["file:core/rust/src/sac.rs".to_owned()])
+            .expect("upsert 2");
+        board.upsert_task(3, vec![2], vec![]).expect("upsert 3");
+
+        // Adding 1 -> 3 introduces cycle 1 <- 2 <- 3 <- 1
+        assert_eq!(
+            board.upsert_task(1, vec![3], vec![]),
+            Err("task dependency update introduces a cycle")
+        );
+
+        let lease1 = board
+            .claim_task_with_lease(1, "coder-1", Some(1_000), 10_000, None)
+            .expect("claim 1");
+        assert_eq!(lease1.lease_fence_token, 1);
+        assert_eq!(lease1.lease_expires_at_ms, Some(11_000));
+
+        // Heartbeat with wrong fence fails; right fence extends TTL
+        assert!(board.heartbeat_task(1, "coder-1", 99, 1_000, 10_500).is_err());
+        let renewed = board
+            .heartbeat_task(1, "coder-1", 1, 2_000, 10_500)
+            .expect("renew lease");
+        assert_eq!(renewed.lease_expires_at_ms, Some(12_500));
+
+        // After TTL expires, reclaim advances fence token to 2
+        let expired = board.expire_stale_leases(12_500);
+        assert_eq!(expired, vec![1]);
+        assert!(
+            board
+                .claim_task_with_lease(1, "coder-2", Some(500), 12_600, Some(1))
+                .is_err()
+        );
+        let reclaimed = board
+            .claim_task_with_lease(1, "coder-2", Some(500), 12_600, Some(2))
+            .expect("reclaim w/ fence 2");
+        assert_eq!(reclaimed.lease_fence_token, 3);
+
+        // Rollback cascade transitions downstream pending tasks (2, 3) to Blocked
+        let cascaded = board
+            .rollback_task_cascade(1, TeamTaskStatus::Failed)
+            .expect("rollback");
+        assert_eq!(cascaded.len(), 3);
+        assert_eq!(board.get_task(2).unwrap().status, TeamTaskStatus::Blocked);
+        assert_eq!(board.get_task(3).unwrap().status, TeamTaskStatus::Blocked);
+
+        // Bounded delta log overflow marks stale cursor with resync_required=true
+        for idx in 10..40_u128 {
+            board.upsert_task(idx, vec![], vec![]).expect("fill delta log");
+        }
+        let stale_delta = board.delta_board_since(1);
+        assert!(stale_delta.resync_required);
+        assert!(stale_delta.changed_tasks.len() >= 30);
+
+        // New complete handles with @art/@patch accepted
+        board.upsert_task(99, vec![], vec![]).expect("upsert 99");
+        board.claim_task(99, "coder-3").expect("claim 99");
+        board
+            .complete_task(
+                99,
+                "coder-3",
+                vec![
+                    "@art:deadbeef".to_owned(),
+                    "@patch:0123456789abcdef".to_owned(),
+                ],
+            )
+            .expect("complete with @art/@patch");
     }
 }
