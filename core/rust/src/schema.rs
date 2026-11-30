@@ -35,7 +35,7 @@ impl SchemaRegistry {
     }
 
     pub fn has_required_alignment(&self) -> bool {
-        self.alignment == 64 && self.alignment.is_power_of_two()
+        matches!(self.alignment, 64 | 128) && self.alignment.is_power_of_two()
     }
 
     pub fn fields_are_monotonic(&self) -> bool {
@@ -83,3 +83,29 @@ pub const NERVE_SCHEMA: SchemaRegistry = SchemaRegistry {
     alignment: 64,
     fields: NERVE_FIELDS,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_accepts_64_and_128_alignment_and_rejects_other_alignments() {
+        assert!(NERVE_SCHEMA.has_required_alignment());
+        let reg_128 = SchemaRegistry {
+            alignment: 128,
+            ..NERVE_SCHEMA.clone()
+        };
+        assert!(reg_128.has_required_alignment());
+        assert!(reg_128.is_valid());
+        assert!(reg_128.validate(NERVE_SCHEMA.schema_id, 1).is_ok());
+
+        for bad in [0usize, 32, 96, 256] {
+            let reg_bad = SchemaRegistry {
+                alignment: bad,
+                ..NERVE_SCHEMA.clone()
+            };
+            assert!(!reg_bad.has_required_alignment());
+            assert!(reg_bad.validate(NERVE_SCHEMA.schema_id, 1).is_err());
+        }
+    }
+}

@@ -2,7 +2,11 @@ use memmap2::{MmapMut, MmapOptions};
 use std::fs::OpenOptions;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 
-pub const SEQLOCK_HEADER_BYTES: usize = 64;
+pub const SEQLOCK_HEADER_BYTES: usize = if cfg!(target_arch = "aarch64") {
+    128
+} else {
+    64
+};
 const SEQLOCK_MAGIC: u64 = 0xAE61_55EC_10C4_0001;
 
 #[repr(C, align(64))]
@@ -25,7 +29,7 @@ pub fn validate_region(region: &SharedMemoryRegion) -> Result<(), &'static str> 
     if region.size == 0 {
         return Err("zero-sized region");
     }
-    if region.alignment != 64 {
+    if !matches!(region.alignment, 64 | 128) {
         return Err("unsupported region alignment");
     }
     if !region.alignment.is_power_of_two() {
@@ -46,6 +50,10 @@ pub fn region_capacity(region: &SharedMemoryRegion) -> usize {
 
 pub fn region_is_64_aligned(region: &SharedMemoryRegion) -> bool {
     region.alignment == 64 && region.is_aligned()
+}
+
+pub fn region_is_cache_line_aligned(region: &SharedMemoryRegion) -> bool {
+    matches!(region.alignment, 64 | 128) && region.is_aligned()
 }
 
 pub fn create_region(
@@ -199,9 +207,10 @@ where
     }
 }
 
-/// Cache-line-aligned 64-byte atomic seqlock header placed at the start of a
-/// `SharedMemoryRegion` so readers never observe torn payloads.
-#[repr(C, align(64))]
+/// Cache-line-aligned atomic seqlock header (128B on `aarch64`, 64B elsewhere)
+/// placed at the start of a `SharedMemoryRegion` so readers never observe torn payloads.
+#[cfg_attr(target_arch = "aarch64", repr(C, align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
 pub struct SeqlockRegionHeader {
     pub magic: AtomicU64,
     pub sequence: AtomicU64,
@@ -213,19 +222,23 @@ pub struct SeqlockRegionHeader {
 const _: () = assert!(std::mem::size_of::<SeqlockRegionHeader>() == SEQLOCK_HEADER_BYTES);
 
 /// Publish `payload` into `region` using an odd/even atomic seqlock protocol
-/// with `AtomicU8` relaxed byte stores (100% data-race-free in the Rust memory
-/// model) and BLAKE3 integrity tag binding.
+/// with `AtomicU64` word stores + `AtomicU8` tail stores (100% data-race-free
+/// in the Rust memory model) and BLAKE3 integrity tag binding.
 ///
 /// # Safety
 ///
 /// `region` must point to a live, writable mapping of at least `region.size`
-/// bytes aligned to 64 bytes, and concurrent writers must coordinate externally
+/// bytes aligned to `align_of::<SeqlockRegionHeader>()` (64B on `x86_64`,
+/// 128B on `aarch64`), and concurrent writers must coordinate externally
 /// (single-writer / multi-reader seqlock contract).
 pub unsafe fn write_seqlock_frame(
     region: &SharedMemoryRegion,
     payload: &[u8],
 ) -> Result<u64, &'static str> {
     validate_region(region)?;
+    if !(region.ptr as usize).is_multiple_of(core::mem::align_of::<SeqlockRegionHeader>()) {
+        return Err("region pointer misaligned for seqlock header");
+    }
     if region.size <= SEQLOCK_HEADER_BYTES {
         return Err("region too small for seqlock header");
     }
@@ -234,18 +247,13 @@ pub unsafe fn write_seqlock_frame(
         return Err("payload exceeds seqlock region capacity");
     }
 
-    // SAFETY: `validate_region` proved `region.ptr` is non-null and 64-byte aligned,
-    // and `region.size > SEQLOCK_HEADER_BYTES` guarantees the 64-byte header fits
-    // within the live mapping. All fields of `SeqlockRegionHeader` are atomic.
+    // SAFETY: `validate_region` and the `align_of::<SeqlockRegionHeader>()` check
+    // guarantee `region.ptr` is non-null and aligned for `SeqlockRegionHeader`, and
+    // `region.size > SEQLOCK_HEADER_BYTES` guarantees the header fits inside the mapping.
     let header = unsafe { &*(region.ptr as *const SeqlockRegionHeader) };
-    // SAFETY: `region.ptr.add(SEQLOCK_HEADER_BYTES)` lies within the live mapping of
-    // length `region.size`, and `AtomicU8` has alignment 1 and identical layout to `u8`.
-    let body = unsafe {
-        core::slice::from_raw_parts(
-            region.ptr.add(SEQLOCK_HEADER_BYTES) as *const AtomicU8,
-            max_payload,
-        )
-    };
+    // SAFETY: `SEQLOCK_HEADER_BYTES` is divisible by 8 (64 or 128), so `body_ptr` is
+    // 8-byte aligned and covers `max_payload` bytes within the live mapping.
+    let body_ptr = unsafe { region.ptr.add(SEQLOCK_HEADER_BYTES) };
 
     let prev = header.sequence.load(Ordering::Relaxed);
     let odd_seq = if prev & 1 == 1 {
@@ -257,8 +265,27 @@ pub unsafe fn write_seqlock_frame(
     header.sequence.store(odd_seq, Ordering::Release);
     fence(Ordering::AcqRel);
 
-    for (slot, byte) in body.iter().zip(payload.iter()) {
-        slot.store(*byte, Ordering::Relaxed);
+    let word_count = payload.len() / 8;
+    let word_bytes = word_count * 8;
+    if word_count > 0 {
+        // SAFETY: `body_ptr` is 8-byte aligned and `word_bytes <= payload.len() <= max_payload`.
+        let body_words = unsafe {
+            core::slice::from_raw_parts(body_ptr as *const AtomicU64, word_count)
+        };
+        let (word_chunks, _) = payload[..word_bytes].as_chunks::<8>();
+        for (slot, chunk) in body_words.iter().zip(word_chunks.iter()) {
+            slot.store(u64::from_ne_bytes(*chunk), Ordering::Relaxed);
+        }
+    }
+    let tail_len = payload.len() - word_bytes;
+    if tail_len > 0 {
+        // SAFETY: `word_bytes + tail_len == payload.len() <= max_payload`.
+        let body_tail = unsafe {
+            core::slice::from_raw_parts(body_ptr.add(word_bytes) as *const AtomicU8, tail_len)
+        };
+        for (slot, byte) in body_tail.iter().zip(payload[word_bytes..].iter()) {
+            slot.store(*byte, Ordering::Relaxed);
+        }
     }
     header
         .payload_len
@@ -278,34 +305,34 @@ pub unsafe fn write_seqlock_frame(
     Ok(even_seq)
 }
 
-/// Read a consistent, untorn snapshot from a seqlock-protected `SharedMemoryRegion`,
-/// verifying both sequence stability and the embedded BLAKE3 integrity tag.
+/// Read a consistent, untorn snapshot from a seqlock-protected `SharedMemoryRegion`
+/// into a caller-supplied `scratch` buffer using `AtomicU64` word loads + `AtomicU8`
+/// tail loads, reusing scratch capacity across retries and successive calls.
 ///
 /// # Safety
 ///
 /// `region` must point to a live, readable mapping of at least `region.size`
-/// bytes aligned to 64 bytes.
-pub unsafe fn read_seqlock_frame(
+/// bytes aligned to `align_of::<SeqlockRegionHeader>()`.
+pub unsafe fn read_seqlock_frame_into(
     region: &SharedMemoryRegion,
     max_retries: usize,
-) -> Result<(u64, Vec<u8>), &'static str> {
+    scratch: &mut Vec<u8>,
+) -> Result<u64, &'static str> {
     validate_region(region)?;
+    if !(region.ptr as usize).is_multiple_of(core::mem::align_of::<SeqlockRegionHeader>()) {
+        return Err("region pointer misaligned for seqlock header");
+    }
     if region.size <= SEQLOCK_HEADER_BYTES {
         return Err("region too small for seqlock header");
     }
     let max_payload = region.size - SEQLOCK_HEADER_BYTES;
     let retries = max_retries.max(1);
 
-    // SAFETY: `validate_region` verified non-null 64-byte alignment and `region.size`
-    // covers the 64-byte atomic header and `max_payload` atomic byte slots.
+    // SAFETY: `validate_region` and the `align_of::<SeqlockRegionHeader>()` check
+    // verified non-null header alignment and `region.size` covers the header and body.
     let header = unsafe { &*(region.ptr as *const SeqlockRegionHeader) };
-    // SAFETY: `SEQLOCK_HEADER_BYTES + max_payload == region.size` within the live mapping.
-    let body = unsafe {
-        core::slice::from_raw_parts(
-            region.ptr.add(SEQLOCK_HEADER_BYTES) as *const AtomicU8,
-            max_payload,
-        )
-    };
+    // SAFETY: `SEQLOCK_HEADER_BYTES` is 8-byte aligned and `max_payload` fits within mapping.
+    let body_ptr = unsafe { region.ptr.add(SEQLOCK_HEADER_BYTES) };
 
     for _ in 0..retries {
         let seq1 = header.sequence.load(Ordering::Acquire);
@@ -321,9 +348,28 @@ pub unsafe fn read_seqlock_frame(
             std::hint::spin_loop();
             continue;
         }
-        let mut buf = vec![0u8; len];
-        for (dst, src) in buf.iter_mut().zip(body[..len].iter()) {
-            *dst = src.load(Ordering::Relaxed);
+        scratch.resize(len, 0);
+        let word_count = len / 8;
+        let word_bytes = word_count * 8;
+        if word_count > 0 {
+            // SAFETY: `body_ptr` is 8-byte aligned and `word_bytes <= len <= max_payload`.
+            let body_words = unsafe {
+                core::slice::from_raw_parts(body_ptr as *const AtomicU64, word_count)
+            };
+            let (dst_chunks, _) = scratch[..word_bytes].as_chunks_mut::<8>();
+            for (dst_chunk, slot) in dst_chunks.iter_mut().zip(body_words.iter()) {
+                *dst_chunk = slot.load(Ordering::Relaxed).to_ne_bytes();
+            }
+        }
+        let tail_len = len - word_bytes;
+        if tail_len > 0 {
+            // SAFETY: `word_bytes + tail_len == len <= max_payload`.
+            let body_tail = unsafe {
+                core::slice::from_raw_parts(body_ptr.add(word_bytes) as *const AtomicU8, tail_len)
+            };
+            for (dst, src) in scratch[word_bytes..len].iter_mut().zip(body_tail.iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
         }
         let mut expected_digest = [0u8; 32];
         for (idx, word_slot) in header.blake3_words.iter().enumerate() {
@@ -336,10 +382,97 @@ pub unsafe fn read_seqlock_frame(
             std::hint::spin_loop();
             continue;
         }
-        if blake3::hash(&buf).as_bytes() != &expected_digest {
+        if blake3::hash(&scratch[..len]).as_bytes() != &expected_digest {
             return Err("seqlock frame blake3 mismatch");
         }
-        return Ok((seq2, buf));
+        return Ok(seq2);
     }
     Err("seqlock read contention budget exhausted")
+}
+
+/// Read a consistent, untorn snapshot from a seqlock-protected `SharedMemoryRegion`,
+/// verifying both sequence stability and the embedded BLAKE3 integrity tag.
+///
+/// # Safety
+///
+/// `region` must point to a live, readable mapping of at least `region.size`
+/// bytes aligned to `align_of::<SeqlockRegionHeader>()`.
+pub unsafe fn read_seqlock_frame(
+    region: &SharedMemoryRegion,
+    max_retries: usize,
+) -> Result<(u64, Vec<u8>), &'static str> {
+    let mut scratch = Vec::new();
+    // SAFETY: Caller upholds identical `region` validity contract.
+    let seq = unsafe { read_seqlock_frame_into(region, max_retries, &mut scratch)? };
+    Ok((seq, scratch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C, align(128))]
+    struct Aligned128([u8; 512]);
+
+    #[test]
+    fn seqlock_header_matches_architecture_cache_line() {
+        let expected = if cfg!(target_arch = "aarch64") {
+            128
+        } else {
+            64
+        };
+        assert_eq!(core::mem::size_of::<SeqlockRegionHeader>(), expected);
+        assert_eq!(core::mem::align_of::<SeqlockRegionHeader>(), expected);
+        assert_eq!(SEQLOCK_HEADER_BYTES, expected);
+    }
+
+    #[test]
+    fn validate_region_accepts_64_and_128_alignment_and_rejects_others() {
+        let mut buf = Aligned128([0u8; 512]);
+        let r64 = SharedMemoryRegion {
+            ptr: buf.0.as_mut_ptr(),
+            size: buf.0.len(),
+            alignment: 64,
+        };
+        let r128 = SharedMemoryRegion {
+            ptr: buf.0.as_mut_ptr(),
+            size: buf.0.len(),
+            alignment: 128,
+        };
+        let r32 = SharedMemoryRegion {
+            ptr: buf.0.as_mut_ptr(),
+            size: buf.0.len(),
+            alignment: 32,
+        };
+        assert!(validate_region(&r64).is_ok());
+        assert!(validate_region(&r128).is_ok());
+        assert!(region_is_cache_line_aligned(&r64));
+        assert!(region_is_cache_line_aligned(&r128));
+        assert!(validate_region(&r32).is_err());
+    }
+
+    #[test]
+    fn seqlock_word_chunks_tail_bytes_and_scratch_reuse_roundtrip() {
+        let mut buf = Aligned128([0u8; 512]);
+        let region = SharedMemoryRegion {
+            ptr: buf.0.as_mut_ptr(),
+            size: buf.0.len(),
+            alignment: 128,
+        };
+        let mut scratch = Vec::with_capacity(256);
+        let original_ptr = scratch.as_ptr();
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 63, 64, 131] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let seq_w = unsafe { write_seqlock_frame(&region, &payload) }.expect("write");
+            let seq_r =
+                unsafe { read_seqlock_frame_into(&region, 4, &mut scratch) }.expect("read_into");
+            assert_eq!(seq_w, seq_r);
+            assert_eq!(&scratch[..], &payload[..]);
+            assert_eq!(scratch.as_ptr(), original_ptr, "scratch reused without realloc");
+
+            let (seq_r2, owned) = unsafe { read_seqlock_frame(&region, 4) }.expect("read");
+            assert_eq!(seq_r2, seq_w);
+            assert_eq!(owned, payload);
+        }
+    }
 }

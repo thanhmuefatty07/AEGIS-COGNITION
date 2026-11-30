@@ -46,7 +46,7 @@ impl RuntimeLayoutBudget {
     pub fn is_valid(&self) -> bool {
         self.max_live_slots > 0
             && self.max_payload_bytes > 0
-            && self.payload_alignment == RUNTIME_LAYOUT_PAYLOAD_ALIGNMENT
+            && matches!(self.payload_alignment, 64 | 128)
     }
 
     pub fn max_live_slots(&self) -> usize {
@@ -87,14 +87,19 @@ impl RuntimeLayoutBudget {
 }
 
 /// # INVARIANT: Cache-Line Alignment to prevent False Sharing across P-Cores
-#[repr(align(64))]
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlabHeader {
     pub free_list_head: u32,
     pub capacity: u32,
-    // Padding to ensure exactly 64 bytes
+    // Padding to ensure minimum 64-byte layout; `align(128)` pads `aarch64` to 128B.
     pub _pad: [u8; 56],
 }
+
+const _: () = assert!(
+    std::mem::size_of::<SlabHeader>() == if cfg!(target_arch = "aarch64") { 128 } else { 64 }
+);
 
 /// # INVARIANT: Null Pointer Optimization for Generation tracking
 /// Option<SlotId> takes exactly 8 bytes, not 12.
@@ -571,6 +576,7 @@ fn pool_class_for_payload_len(len: usize) -> u16 {
 pub struct CogniFoldStore {
     pub frames: GenerationalSlab<MemoryFrame>,
     pub order: Vec<SlotId>,
+    frame_index: std::collections::HashMap<(u128, u128), SlotId>,
 }
 
 pub trait MemoryCrystallization {
@@ -624,6 +630,7 @@ impl CogniFoldStore {
         Self {
             frames: GenerationalSlab::new(),
             order: Vec::new(),
+            frame_index: std::collections::HashMap::new(),
         }
     }
 
@@ -631,6 +638,7 @@ impl CogniFoldStore {
         Self {
             frames: GenerationalSlab::with_capacity(capacity),
             order: Vec::with_capacity(capacity),
+            frame_index: std::collections::HashMap::with_capacity(capacity),
         }
     }
 
@@ -638,8 +646,10 @@ impl CogniFoldStore {
         if !frame.is_valid() {
             return Err("invalid memory frame");
         }
+        let key = (frame.frame_id, frame.session_id);
         let slot = self.frames.try_insert(frame)?;
         self.order.push(slot);
+        self.frame_index.insert(key, slot);
         Ok(())
     }
 
@@ -842,15 +852,27 @@ impl SemanticPointerResolver for CogniFoldStore {
             return Err("invalid semantic pointer");
         }
 
-        let frame = self
-            .frames
-            .iter()
-            .find(|frame| {
+        let fast_hit = self
+            .frame_index
+            .get(&(pointer.node_id, pointer.session_id))
+            .and_then(|&slot| self.frames.get(slot))
+            .filter(|frame| {
                 frame.frame_id == pointer.node_id
                     && frame.session_id == pointer.session_id
                     && frame.payload.as_slice() == pointer.artifact_hash
-            })
-            .ok_or("semantic pointer not found")?;
+            });
+        let frame = match fast_hit {
+            Some(frame) => frame,
+            None => self
+                .frames
+                .iter()
+                .find(|frame| {
+                    frame.frame_id == pointer.node_id
+                        && frame.session_id == pointer.session_id
+                        && frame.payload.as_slice() == pointer.artifact_hash
+                })
+                .ok_or("semantic pointer not found")?,
+        };
 
         let mut artifact_hash = [0u8; 32];
         artifact_hash.copy_from_slice(&frame.payload[..32]);
@@ -890,18 +912,8 @@ impl SemanticPointerResolver for CogniFoldStore {
     }
 }
 
-impl CognitiveFolding for CogniFoldEngine {
-    fn fold_memory(&self, graph: &mut MemoryGraph) -> Result<(), &'static str> {
-        if !self.config.is_valid() {
-            return Err("invalid folding config");
-        }
-        reinforce_active_paths(graph, self.config.reinforce_factor)?;
-        self.decay_links(graph)?;
-        deduplicate_edges(graph);
-        Ok(())
-    }
-
-    fn decay_links(&self, graph: &mut MemoryGraph) -> Result<(), &'static str> {
+impl CogniFoldEngine {
+    fn decay_links_without_rebuild(&self, graph: &mut MemoryGraph) -> Result<(), &'static str> {
         if !self.config.is_valid() {
             return Err("invalid folding config");
         }
@@ -915,6 +927,24 @@ impl CognitiveFolding for CogniFoldEngine {
         graph
             .edges
             .retain(|edge| edge.weight >= self.config.pruning_threshold);
+        Ok(())
+    }
+}
+
+impl CognitiveFolding for CogniFoldEngine {
+    fn fold_memory(&self, graph: &mut MemoryGraph) -> Result<(), &'static str> {
+        if !self.config.is_valid() {
+            return Err("invalid folding config");
+        }
+        reinforce_active_paths(graph, self.config.reinforce_factor)?;
+        self.decay_links_without_rebuild(graph)?;
+        deduplicate_edges_without_rebuild(graph);
+        graph.rebuild_indices();
+        Ok(())
+    }
+
+    fn decay_links(&self, graph: &mut MemoryGraph) -> Result<(), &'static str> {
+        self.decay_links_without_rebuild(graph)?;
         graph.rebuild_indices();
         Ok(())
     }
@@ -935,7 +965,7 @@ fn reinforce_active_paths(
     Ok(())
 }
 
-fn deduplicate_edges(graph: &mut MemoryGraph) {
+fn deduplicate_edges_without_rebuild(graph: &mut MemoryGraph) {
     graph
         .edges
         .sort_by_key(|edge| (edge.from_node, edge.to_node, edge.edge_id));
@@ -956,7 +986,6 @@ fn deduplicate_edges(graph: &mut MemoryGraph) {
         }
     }
     graph.edges = compacted;
-    graph.rebuild_indices();
 }
 
 fn hex32(bytes: &[u8; 32]) -> String {
@@ -967,4 +996,114 @@ fn hex32(bytes: &[u8; 32]) -> String {
         output.push(HEX[(byte & 0x0f) as usize] as char);
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slab_header_and_layout_budget_respect_cache_line_architectures() {
+        let expected = if cfg!(target_arch = "aarch64") {
+            128
+        } else {
+            64
+        };
+        assert_eq!(core::mem::align_of::<SlabHeader>(), expected);
+        assert_eq!(core::mem::size_of::<SlabHeader>(), expected);
+        assert!(RuntimeLayoutBudget::new(4, 1024, 64).is_ok());
+        assert!(RuntimeLayoutBudget::new(4, 1024, 128).is_ok());
+        assert!(RuntimeLayoutBudget::new(4, 1024, 32).is_err());
+    }
+
+    #[test]
+    fn cognifold_store_resolve_pointer_uses_index_and_handles_direct_slab_insert() {
+        let mut store = CogniFoldStore::new();
+        let node = store
+            .commit_semantic_memory(42, b"alpha-memory", 0.9)
+            .expect("commit");
+        let ptr = SemanticPointer {
+            node_id: node.node_id,
+            session_id: 42,
+            artifact_hash: node.artifact_hash,
+        };
+        let resolved = store.resolve_pointer(&ptr).expect("indexed resolve");
+        assert_eq!(resolved.node_id, node.node_id);
+
+        // Simulate caller bypassing `ingest` by inserting directly into `frames`
+        let direct_hash = *blake3::hash(b"direct-slab").as_bytes();
+        let direct_frame = MemoryFrame {
+            frame_id: 999,
+            session_id: 77,
+            payload: direct_hash.to_vec(),
+            fidelity: 0.75,
+        };
+        store.frames.try_insert(direct_frame).expect("direct insert");
+        let direct_ptr = SemanticPointer {
+            node_id: 999,
+            session_id: 77,
+            artifact_hash: direct_hash,
+        };
+        let fallback_resolved = store
+            .resolve_pointer(&direct_ptr)
+            .expect("fallback scan resolve");
+        assert_eq!(fallback_resolved.node_id, 999);
+    }
+
+    #[test]
+    fn fold_memory_reinforces_decays_dedups_and_rebuilds_edge_index() {
+        let mut graph = MemoryGraph::new();
+        let h1 = *blake3::hash(b"n1").as_bytes();
+        let h2 = *blake3::hash(b"n2").as_bytes();
+        graph.nodes.push(SemanticNode {
+            node_id: 1,
+            session_id: 10,
+            artifact_hash: h1,
+            ast_fingerprint: 0,
+            fidelity: 0.8,
+        });
+        graph.nodes.push(SemanticNode {
+            node_id: 2,
+            session_id: 10,
+            artifact_hash: h2,
+            ast_fingerprint: 0,
+            fidelity: 0.8,
+        });
+        graph.edges.push(MemoryEdge {
+            edge_id: 100,
+            from_node: 1,
+            to_node: 2,
+            weight: 0.4,
+            time_since_last_access: 0.0,
+        });
+        graph.edges.push(MemoryEdge {
+            edge_id: 101,
+            from_node: 1,
+            to_node: 2,
+            weight: 0.7,
+            time_since_last_access: 0.0,
+        });
+        graph.edges.push(MemoryEdge {
+            edge_id: 102,
+            from_node: 2,
+            to_node: 1,
+            weight: 0.1,
+            time_since_last_access: 50.0,
+        });
+        graph.rebuild_indices();
+
+        let engine = CogniFoldEngine {
+            config: FoldingConfig {
+                decay_rate: 0.1,
+                reinforce_factor: 0.2,
+                pruning_threshold: 0.05,
+            },
+        };
+        engine.fold_memory(&mut graph).expect("fold");
+        assert_eq!(graph.edges.len(), 1);
+        assert_eq!(graph.edges[0].edge_id, 100);
+        assert!((graph.edges[0].weight - 0.9).abs() < 1e-5);
+        assert!(graph.get_edge(100).is_some());
+        assert!(graph.get_edge(102).is_none());
+    }
 }
