@@ -1458,18 +1458,56 @@ class AegisMcpServer:
             {
                 "__import__",
                 "breakpoint",
+                "classmethod",
                 "compile",
                 "delattr",
                 "dir",
                 "eval",
                 "exec",
+                "format",
                 "getattr",
                 "globals",
+                "hasattr",
                 "input",
                 "locals",
+                "object",
                 "open",
+                "property",
                 "setattr",
+                "staticmethod",
+                "super",
+                "type",
                 "vars",
+            }
+        )
+        banned_attrs = frozenset(
+            {
+                "format",
+                "format_map",
+                "mro",
+                "subclasses",
+                "globals",
+                "builtins",
+                "code",
+                "closure",
+                "frame",
+                "back",
+                "locals",
+                "gi_frame",
+                "gi_code",
+                "cr_frame",
+                "cr_code",
+                "ag_frame",
+                "ag_code",
+                "f_globals",
+                "f_locals",
+                "f_builtins",
+                "f_back",
+                "tb_frame",
+                "tb_next",
+                "func_globals",
+                "func_code",
+                "_getframe",
             }
         )
         for node in ast.walk(tree):
@@ -1478,10 +1516,19 @@ class AegisMcpServer:
                 (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef, ast.Await),
             ):
                 raise ExtensionError(f"aegis.code_mode disallows AST node {type(node).__name__}")
-            if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
-                raise ExtensionError("aegis.code_mode disallows double-underscore attributes")
+            if isinstance(node, ast.Attribute) and (node.attr.startswith("__") or node.attr in banned_attrs):
+                raise ExtensionError(f"aegis.code_mode disallows attribute access {node.attr!r}")
             if isinstance(node, ast.Name) and (node.id.startswith("__") or node.id in banned_calls):
                 raise ExtensionError(f"aegis.code_mode disallows identifier {node.id}")
+            if isinstance(node, ast.FormattedValue) and node.format_spec is not None:
+                if "{" in ast.unparse(node.format_spec):
+                    raise ExtensionError("aegis.code_mode disallows dynamic/braced format_spec")
+                if isinstance(node.format_spec, ast.JoinedStr):
+                    for part in node.format_spec.values:
+                        if isinstance(part, ast.FormattedValue) or (
+                            isinstance(part, ast.Constant) and isinstance(part.value, str) and "{" in part.value
+                        ):
+                            raise ExtensionError("aegis.code_mode disallows dynamic/braced format_spec")
         return tree
 
     def _tool_code_mode(self, args: Mapping[str, Any], session: _McpSessionState) -> dict[str, Any]:

@@ -13,9 +13,9 @@ use std::ffi::CString;
 use std::fs::{self, Metadata};
 #[cfg(target_os = "linux")]
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -180,7 +180,13 @@ pub fn is_worktree_path_allowed(relative_path: &str) -> bool {
         if seg.contains("secret") || seg.contains("credential") || seg.contains("password") {
             return false;
         }
-        if seg.starts_with(".env") && seg.contains("secret") {
+        if (seg == ".env" || seg.starts_with(".env"))
+            && !(is_leaf
+                && matches!(
+                    seg.as_str(),
+                    ".env.example" | ".env.sample" | ".env.template"
+                ))
+        {
             return false;
         }
         if seg.starts_with("id_rsa")
@@ -376,6 +382,28 @@ fn run_git(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, FastWorktreeError
         .args(args)
         .current_dir(repo_root)
         .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(FastWorktreeError::GitCommand {
+            command: format!("git {}", args.join(" ")),
+            detail: stderr,
+        });
+    }
+    Ok(output.stdout)
+}
+
+fn run_git_with_stdin(repo_root: &Path, args: &[&str], stdin_bytes: &[u8]) -> Result<Vec<u8>, FastWorktreeError> {
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_bytes)?;
+    }
+    let output = child.wait_with_output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(FastWorktreeError::GitCommand {
@@ -653,16 +681,19 @@ impl FastWorktreeManager {
         &self,
         wt_path: &Path,
         wt_str: &str,
-        _base_ref: &str,
+        base_ref: &str,
         lock_reason: &str,
     ) -> Result<(), FastWorktreeError> {
         run_git(
             &self.repo_root,
             &["worktree", "lock", "--reason", lock_reason, wt_str],
         )?;
-        // Populate index from HEAD tree when the repo already has commits.
-        if run_git(wt_path, &["rev-parse", "--verify", "HEAD^{tree}"]).is_ok() {
-            run_git(wt_path, &["read-tree", "HEAD"])?;
+        let tree_spec = format!("{base_ref}^{{tree}}");
+        if let Ok(tree_out) = run_git(&self.repo_root, &["rev-parse", "--verify", &tree_spec]) {
+            let tree_oid = String::from_utf8_lossy(&tree_out).trim().to_owned();
+            if !tree_oid.is_empty() {
+                run_git(wt_path, &["read-tree", &tree_oid])?;
+            }
         }
         Ok(())
     }
@@ -690,8 +721,14 @@ impl FastWorktreeManager {
             .map(|b| String::from_utf8_lossy(&b).trim().to_owned());
         let matches_head = head_oid.is_some() && head_oid == ref_oid;
 
-        let tracked_raw = run_git(wt_path, &["ls-files", "-z"])?;
+        let tree_spec = format!("{base_ref}^{{tree}}");
+        let tracked_raw = if run_git(&self.repo_root, &["rev-parse", "--verify", &tree_spec]).is_ok() {
+            run_git(&self.repo_root, &["ls-tree", "-r", "-z", "--name-only", base_ref])?
+        } else {
+            Vec::new()
+        };
         let mut tracked_paths: Vec<String> = Vec::new();
+        let mut blocked_paths: Vec<String> = Vec::new();
         let mut tracked_set: BTreeSet<String> = BTreeSet::new();
         for slice in tracked_raw.split(|b| *b == 0) {
             if slice.is_empty() {
@@ -700,14 +737,15 @@ impl FastWorktreeManager {
             let rel = String::from_utf8_lossy(slice).into_owned();
             if !is_worktree_path_allowed(&rel) {
                 stats.blocked_files += 1;
+                blocked_paths.push(rel);
                 continue;
             }
             tracked_set.insert(rel.clone());
             tracked_paths.push(rel);
         }
 
+        let mut fallback_paths: Vec<String> = Vec::new();
         if matches_head {
-            let mut missing_or_fallback = Vec::new();
             for rel in &tracked_paths {
                 let src = self.repo_root.join(rel);
                 let dst = wt_path.join(rel);
@@ -722,19 +760,44 @@ impl FastWorktreeManager {
                         continue;
                     }
                 }
-                missing_or_fallback.push(rel.clone());
+                fallback_paths.push(rel.clone());
             }
-            if !missing_or_fallback.is_empty() {
-                run_git(wt_path, &["checkout-index", "-q", "-f", "-a"])?;
-                stats.tracked_files += missing_or_fallback.len();
+        } else {
+            fallback_paths.extend(tracked_paths.iter().cloned());
+        }
+
+        if !fallback_paths.is_empty() {
+            let mut stdin_bytes = Vec::new();
+            for rel in &fallback_paths {
+                stdin_bytes.extend_from_slice(rel.as_bytes());
+                stdin_bytes.push(0);
             }
-        } else if !tracked_paths.is_empty() {
-            run_git(wt_path, &["checkout-index", "-q", "-f", "-a"])?;
-            stats.tracked_files = tracked_paths.len();
+            run_git_with_stdin(wt_path, &["checkout-index", "-q", "-f", "-z", "--stdin"], &stdin_bytes)?;
+            stats.tracked_files += fallback_paths.len();
+        }
+        if !blocked_paths.is_empty() {
+            let mut skip_bytes = Vec::new();
+            for rel in &blocked_paths {
+                skip_bytes.extend_from_slice(rel.as_bytes());
+                skip_bytes.push(0);
+            }
+            let _ = run_git_with_stdin(
+                wt_path,
+                &["update-index", "--skip-worktree", "-z", "--stdin"],
+                &skip_bytes,
+            );
         }
 
         let patterns = parse_worktreeinclude(&self.repo_root)?;
-        let (include_paths, blocked_includes) = self.collect_include_candidates(&patterns, &tracked_set)?;
+        let mut include_skip_set = tracked_set;
+        if let Ok(index_raw) = run_git(&self.repo_root, &["ls-files", "-z"]) {
+            for slice in index_raw.split(|b| *b == 0) {
+                if !slice.is_empty() {
+                    include_skip_set.insert(String::from_utf8_lossy(slice).into_owned());
+                }
+            }
+        }
+        let (include_paths, blocked_includes) = self.collect_include_candidates(&patterns, &include_skip_set)?;
         stats.blocked_files += blocked_includes;
         let mut inc_set = BTreeSet::new();
         for rel in include_paths {
@@ -860,7 +923,16 @@ mod tests {
     fn worktree_path_guard_hard_blocks_secrets_ssh_and_credentials() {
         assert!(is_worktree_path_allowed("src/lib.rs"));
         assert!(is_worktree_path_allowed(".env.example"));
+        assert!(is_worktree_path_allowed(".env.sample"));
+        assert!(is_worktree_path_allowed(".env.template"));
+        assert!(is_worktree_path_allowed("config/.env.example"));
         assert!(is_worktree_path_allowed("config/local.toml"));
+        assert!(!is_worktree_path_allowed(".env"));
+        assert!(!is_worktree_path_allowed(".ENV"));
+        assert!(!is_worktree_path_allowed(".env.local"));
+        assert!(!is_worktree_path_allowed(".env.production"));
+        assert!(!is_worktree_path_allowed("config/.env.dev"));
+        assert!(!is_worktree_path_allowed(".envrc"));
         assert!(!is_worktree_path_allowed(".env.secret"));
         assert!(!is_worktree_path_allowed(".env.prod.secret"));
         assert!(!is_worktree_path_allowed("secrets/api.env"));
@@ -872,6 +944,56 @@ mod tests {
         assert!(!is_worktree_path_allowed(".aws/config"));
         assert!(!is_worktree_path_allowed("../outside.txt"));
         assert!(!is_worktree_path_allowed(".git/config"));
+    }
+
+    #[test]
+    fn fast_worktree_blocks_env_wildcards_and_non_head_ref_tracked_secrets() {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let repo = std::env::temp_dir().join(format!("aegis_fast_wt_ref_test_{}_{}", std::process::id(), id));
+        if repo.exists() {
+            let _ = fs::remove_dir_all(&repo);
+        }
+        fs::create_dir_all(repo.join("src")).expect("create test repo");
+        run_git(&repo, &["init"]).expect("git init");
+        run_git(&repo, &["config", "user.name", "Test Bot"]).expect("git config name");
+        run_git(&repo, &["config", "user.email", "test@aegis.local"]).expect("git config email");
+        fs::write(repo.join("src/app.rs"), "pub fn v() -> u32 { 1 }\n").expect("write c1 app");
+        fs::write(repo.join("deploy.pem"), "PRIVATE_PEM_MATERIAL\n").expect("write c1 pem");
+        run_git(&repo, &["add", "src/app.rs", "deploy.pem"]).expect("git add c1");
+        run_git(&repo, &["commit", "-m", "c1"]).expect("git commit c1");
+
+        fs::write(repo.join("src/v2.rs"), "pub fn v2() -> u32 { 2 }\n").expect("write c2 v2");
+        run_git(&repo, &["add", "src/v2.rs"]).expect("git add c2");
+        run_git(&repo, &["commit", "-m", "c2"]).expect("git commit c2");
+
+        // Adversarial .worktreeinclude with wildcards trying to pull .env* and keys
+        fs::write(repo.join(".worktreeinclude"), "*\n.env*\nkeys/**\n.ssh/**\n").expect("write include");
+        fs::write(repo.join(".env"), "DB_PASS=secret\n").expect("write .env");
+        fs::write(repo.join(".env.local"), "LOCAL_SECRET=1\n").expect("write .env.local");
+        fs::write(repo.join(".env.example"), "PORT=8080\n").expect("write .env.example");
+        fs::write(repo.join(".env.sample"), "HOST=localhost\n").expect("write .env.sample");
+        fs::write(repo.join(".env.template"), "LOG=info\n").expect("write .env.template");
+
+        let mut manager = FastWorktreeManager::new(&repo, None).expect("manager");
+        let head_wt = manager.acquire("HEAD", "worker-head", "env-test").expect("acquire HEAD");
+        assert!(head_wt.worktree_path.join("src/v2.rs").is_file());
+        assert!(head_wt.worktree_path.join(".env.example").is_file());
+        assert!(head_wt.worktree_path.join(".env.sample").is_file());
+        assert!(head_wt.worktree_path.join(".env.template").is_file());
+        assert!(!head_wt.worktree_path.join(".env").exists());
+        assert!(!head_wt.worktree_path.join(".env.local").exists());
+        assert!(!head_wt.worktree_path.join("deploy.pem").exists());
+
+        // Non-HEAD ref (`HEAD~1`) must NEVER invoke `checkout-index -a` or extract tracked `deploy.pem`
+        let c1_wt = manager.acquire("HEAD~1", "worker-c1", "non-head-test").expect("acquire c1");
+        assert!(c1_wt.worktree_path.join("src/app.rs").is_file());
+        assert!(!c1_wt.worktree_path.join("src/v2.rs").exists());
+        assert!(!c1_wt.worktree_path.join("deploy.pem").exists());
+        assert!(c1_wt.stats.blocked_files >= 1);
+        assert!(manager.is_worktree_clean(&c1_wt.worktree_path).expect("clean check"));
+
+        drop(manager);
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]

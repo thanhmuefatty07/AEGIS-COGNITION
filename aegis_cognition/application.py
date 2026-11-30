@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 
-from .agent_efficiency import FastWorktreeManager
+from .agent_efficiency import FastWorktreeManager, is_worktree_path_allowed
 from .config import AgentConfig
 from .extensions import ExtensionRegistry
 from .infrastructure import build_gateway, build_learning_manager
@@ -143,7 +143,55 @@ def build_worktree_coding_handler(
         dirty_or_modified = True
         try:
             context.heartbeat(status="worktree_acquired")
+            included_paths = worktree_manager.included_paths_for(handle.path)
+            pre_untracked_proc = await asyncio.to_thread(
+                subprocess.run,
+                ("git", "ls-files", "--others", "--exclude-standard", "-z"),
+                cwd=handle.path,
+                capture_output=True,
+                timeout=15.0,
+                check=False,
+            )
+            pre_untracked: set[str] = (
+                {item for item in pre_untracked_proc.stdout.decode("utf-8", errors="replace").split("\0") if item}
+                if pre_untracked_proc.returncode == 0
+                else set()
+            )
+            baseline_untracked = included_paths | pre_untracked
+
             outcome = await _call_handler(runner, context, handle.path)
+
+            post_untracked_proc = await asyncio.to_thread(
+                subprocess.run,
+                ("git", "ls-files", "--others", "--exclude-standard", "-z"),
+                cwd=handle.path,
+                capture_output=True,
+                timeout=15.0,
+                check=False,
+            )
+            if post_untracked_proc.returncode == 0:
+                new_allowed = [
+                    rel
+                    for rel in post_untracked_proc.stdout.decode("utf-8", errors="replace").split("\0")
+                    if rel
+                    and rel not in baseline_untracked
+                    and is_worktree_path_allowed(rel)
+                    and not (handle.path / rel).is_symlink()
+                    and not (hasattr(handle.path / rel, "is_junction") and (handle.path / rel).is_junction())
+                    and (handle.path / rel).is_file()
+                ]
+                if new_allowed:
+                    nul_paths = ("\0".join(new_allowed) + "\0").encode("utf-8")
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        ("git", "add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"),
+                        cwd=handle.path,
+                        input=nul_paths,
+                        capture_output=True,
+                        timeout=15.0,
+                        check=False,
+                    )
+
             diff_proc = await asyncio.to_thread(
                 subprocess.run,
                 ("git", "diff", "--binary", "HEAD"),

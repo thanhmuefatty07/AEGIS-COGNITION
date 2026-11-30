@@ -3,7 +3,7 @@
 mod sidecar;
 
 use serde_json::Value;
-use sidecar::{AsyncSidecarClient, PROTOCOL_VERSION};
+use sidecar::{AsyncSidecarClient, DaemonRequestAuthorizer, PROTOCOL_VERSION};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -186,7 +186,7 @@ fn validate_ipc_caller_window_label(label: &str) -> Result<(), String> {
 async fn desktop_request(
     window: tauri::Window,
     state: State<'_, Arc<AsyncSidecarClient>>,
-    authority: State<'_, Mutex<WorkspaceAuthority>>,
+    authority: State<'_, Arc<Mutex<WorkspaceAuthority>>>,
     frame: String,
 ) -> Result<String, String> {
     validate_ipc_caller_window_label(window.label())?;
@@ -232,6 +232,7 @@ fn desktop_daemon_info(
     Ok(serde_json::json!({
         "ws_url": ws_url,
         "uds_path": uds_path,
+        "auth_token": state.daemon_auth_token(),
         "restarts": state.restart_count.load(Ordering::Relaxed),
     }))
 }
@@ -246,7 +247,7 @@ fn authorize_workspace_request(frame: &str, authority: &WorkspaceAuthority) -> R
     let payload = request.get("payload").and_then(Value::as_object);
     if matches!(
         command,
-        "extensions.import_skill" | "extensions.import_pack"
+        "extensions.import_skill" | "extensions.import_pack" | "extensions.import_archive"
     ) {
         return Err("capability imports must use the native folder picker".to_string());
     }
@@ -275,7 +276,7 @@ fn authorize_workspace_request(frame: &str, authority: &WorkspaceAuthority) -> R
 #[tauri::command]
 fn pick_workspace(
     window: tauri::Window,
-    authority: State<'_, Mutex<WorkspaceAuthority>>,
+    authority: State<'_, Arc<Mutex<WorkspaceAuthority>>>,
 ) -> Result<Option<String>, String> {
     validate_ipc_caller_window_label(window.label())?;
     let Some(path) = rfd::FileDialog::new()
@@ -410,7 +411,7 @@ async fn import_extension_pack_path(
 #[tauri::command]
 fn approve_workspace_path(
     window: tauri::Window,
-    authority: State<'_, Mutex<WorkspaceAuthority>>,
+    authority: State<'_, Arc<Mutex<WorkspaceAuthority>>>,
     path: String,
 ) -> Result<String, String> {
     validate_ipc_caller_window_label(window.label())?;
@@ -440,13 +441,22 @@ fn approve_workspace_path(
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            let client = AsyncSidecarClient::start_with_command(
+            let authority = Arc::new(Mutex::new(WorkspaceAuthority::default()));
+            let daemon_authority = Arc::clone(&authority);
+            let authorizer: DaemonRequestAuthorizer = Arc::new(move |frame: &str| {
+                let guard = daemon_authority
+                    .lock()
+                    .map_err(|_| "workspace authority is poisoned".to_string())?;
+                authorize_workspace_request(frame, &guard)
+            });
+            let client = AsyncSidecarClient::start_with_command_and_authorizer(
                 build_service_command,
                 Some(app.handle().clone()),
+                Some(authorizer),
             )
             .map_err(std::io::Error::other)?;
             app.manage(client);
-            app.manage(Mutex::new(WorkspaceAuthority::default()));
+            app.manage(authority);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -467,7 +477,8 @@ fn main() {
 mod tests {
     use super::{
         authorize_workspace_request, bundled_service_path_for_executable,
-        validate_ipc_caller_window_label, Value, WorkspaceAuthority, BUNDLED_SERVICE_NAME,
+        validate_ipc_caller_window_label, AsyncSidecarClient, Ordering, Value, WorkspaceAuthority,
+        BUNDLED_SERVICE_NAME,
     };
     use crate::sidecar::{
         read_bounded_json_line, wait_for_service_exit, MAX_FRAME_BYTES, READY_SCHEMA,
@@ -939,6 +950,292 @@ mod tests {
             websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    #[test]
+    fn daemon_csprng_token_and_ws_origin_auth_enforced() {
+        use crate::sidecar::{
+            constant_time_eq, generate_daemon_auth_token, validate_ws_handshake_headers,
+        };
+
+        let t1 = generate_daemon_auth_token().expect("CSPRNG token 1 must succeed");
+        let t2 = generate_daemon_auth_token().expect("CSPRNG token 2 must succeed");
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert_ne!(t1, t2);
+        assert!(constant_time_eq(t1.as_bytes(), t1.as_bytes()));
+        assert!(!constant_time_eq(t1.as_bytes(), t2.as_bytes()));
+        assert!(!constant_time_eq(t1.as_bytes(), &t1.as_bytes()[..32]));
+
+        let port = 45678u16;
+        let missing_auth = "GET / HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        assert!(validate_ws_handshake_headers(missing_auth, port, &t1)
+            .expect_err("missing auth must return 401")
+            .starts_with("HTTP/1.1 401"));
+
+        let wrong_auth = format!(
+            "GET / HTTP/1.1\r\nAuthorization: Bearer {t2}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        assert!(validate_ws_handshake_headers(&wrong_auth, port, &t1)
+            .expect_err("wrong bearer must return 401")
+            .starts_with("HTTP/1.1 401"));
+
+        for bad_origin in [
+            "https://evil.attacker.example",
+            "http://127.0.0.1:9999",
+            "http://localhost:9999",
+            "null",
+        ] {
+            let req = format!(
+                "GET / HTTP/1.1\r\nOrigin: {bad_origin}\r\nAuthorization: Bearer {t1}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            assert!(
+                validate_ws_handshake_headers(&req, port, &t1)
+                    .expect_err("disallowed origin must return 403")
+                    .starts_with("HTTP/1.1 403"),
+                "origin={bad_origin}"
+            );
+        }
+
+        let localhost_origin = format!("http://localhost:{port}");
+        let loopback_origin = format!("http://127.0.0.1:{port}");
+        for good_origin in [
+            "tauri://localhost",
+            "https://tauri.localhost",
+            "http://tauri.localhost",
+            localhost_origin.as_str(),
+            loopback_origin.as_str(),
+        ] {
+            let req_bearer = format!(
+                "GET / HTTP/1.1\r\nOrigin: {good_origin}\r\nAuthorization: Bearer {t1}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            assert!(validate_ws_handshake_headers(&req_bearer, port, &t1).is_ok());
+
+            let req_hdr = format!(
+                "GET / HTTP/1.1\r\nOrigin: {good_origin}\r\nX-Aegis-Daemon-Token: {t1}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            assert!(validate_ws_handshake_headers(&req_hdr, port, &t1).is_ok());
+        }
+    }
+
+    #[test]
+    fn loopback_ws_daemon_enforces_auth_origin_workspace_authority_and_respawn() {
+        use crate::sidecar::{DaemonRequestAuthorizer, PROTOCOL_VERSION as SIDECAR_PV};
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::sync::{Arc, Mutex};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("aegis-ws-auth-test-{unique}"));
+        let unapproved_dir = base.join("forbidden-ws");
+        let _cleanup = TempDirectory(base.clone());
+        fs::create_dir_all(&unapproved_dir).expect("test dir creatable");
+        let crash_marker = base.join("crashed.marker");
+
+        let mock_src = base.join("mock_sidecar.rs");
+        let mock_exe = base.join(if cfg!(windows) {
+            "mock_sidecar.exe"
+        } else {
+            "mock_sidecar"
+        });
+        let code = r#"
+use std::io::{self, BufRead, Write};
+fn main() {
+    let mut out = io::stdout();
+    let _ = writeln!(out, "{{\"schema\":\"aegis-desktop-ready-v1\",\"protocol_version\":1,\"capabilities\":{{}}}}");
+    let _ = out.flush();
+    if std::env::var("AEGIS_TEST_MOCK_SIDECAR").as_deref() == Ok("crash_once") {
+        let marker = std::env::var("AEGIS_TEST_CRASH_MARKER").unwrap_or_default();
+        if !std::path::Path::new(&marker).exists() {
+            let _ = std::fs::write(&marker, b"crashed");
+            return;
+        }
+    }
+    let stdin = io::stdin();
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break; };
+        let req_id = line
+            .split("\"request_id\":\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("r");
+        let reply = format!(
+            "{{\"schema\":\"aegis-desktop-response-v1\",\"protocol_version\":1,\"request_id\":\"{req_id}\",\"status\":\"ok\",\"result\":{{}}}}"
+        );
+        let _ = writeln!(out, "{reply}");
+        let _ = out.flush();
+        if line.contains("\"service.shutdown\"") {
+            break;
+        }
+    }
+}
+"#;
+        fs::write(&mock_src, code).expect("write mock sidecar src");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compiled = std::process::Command::new(rustc)
+            .arg(&mock_src)
+            .arg("-o")
+            .arg(&mock_exe)
+            .output()
+            .expect("rustc must compile mock sidecar");
+        assert!(
+            compiled.status.success(),
+            "mock sidecar compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+
+        let authority = Arc::new(Mutex::new(WorkspaceAuthority::default()));
+        let auth_clone = Arc::clone(&authority);
+        let authorizer: DaemonRequestAuthorizer = Arc::new(move |frame: &str| {
+            let guard = auth_clone.lock().map_err(|_| "poisoned".to_string())?;
+            authorize_workspace_request(frame, &guard)
+        });
+
+        let exe_for_client = mock_exe.clone();
+        let marker_for_client = crash_marker.clone();
+        let client = AsyncSidecarClient::start_with_command_and_authorizer(
+            move || {
+                let mut cmd = std::process::Command::new(&exe_for_client);
+                cmd.env("AEGIS_TEST_MOCK_SIDECAR", "crash_once")
+                    .env("AEGIS_TEST_CRASH_MARKER", &marker_for_client);
+                Ok(cmd)
+            },
+            None,
+            Some(authorizer),
+        )
+        .expect("AsyncSidecarClient must start cleanly");
+
+        // Wait briefly for crash_once child to recover via supervisor backoff loop.
+        let wait_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < wait_deadline && client.restart_count.load(Ordering::Relaxed) == 0 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            client.restart_count.load(Ordering::Relaxed) >= 1,
+            "supervisor must respawn after unexpected exit"
+        );
+
+        let addr = client
+            .daemon_ws_addr
+            .lock()
+            .expect("daemon ws addr mutex")
+            .expect("daemon ws addr must be bound");
+        let token = client.daemon_auth_token().to_string();
+
+        // 1. Unauthenticated request rejected with 401
+        {
+            let mut s = TcpStream::connect(addr).expect("connect ws");
+            let req = format!(
+                "GET / HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = [0u8; 512];
+            let n = s.read(&mut resp).unwrap();
+            assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 401"));
+        }
+
+        // 2. Evil Origin rejected with 403 even when token is valid
+        {
+            let mut s = TcpStream::connect(addr).expect("connect ws");
+            let req = format!(
+                "GET / HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.attacker.example\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = [0u8; 512];
+            let n = s.read(&mut resp).unwrap();
+            assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 403"));
+        }
+
+        // 3. Valid token + allowed Origin upgrades and enforces WorkspaceAuthority before forwarding
+        {
+            let mut s = TcpStream::connect(addr).expect("connect ws");
+            let req = format!(
+                "GET / HTTP/1.1\r\nHost: {addr}\r\nOrigin: tauri://localhost\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut hdr_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while s.read(&mut b).unwrap() == 1 {
+                hdr_buf.push(b[0]);
+                if hdr_buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(String::from_utf8_lossy(&hdr_buf).starts_with("HTTP/1.1 101"));
+
+            let bad_open = serde_json::json!({
+                "schema": "aegis-desktop-command-v1",
+                "protocol_version": SIDECAR_PV,
+                "request_id": "ws-unauth-open",
+                "command": "workspace.open",
+                "payload": {"workspace_path": unapproved_dir.to_string_lossy()}
+            })
+            .to_string();
+            let payload = bad_open.as_bytes();
+            let mask = [0x11u8, 0x22, 0x33, 0x44];
+            let mut frame = Vec::with_capacity(10 + payload.len());
+            frame.push(0x81u8);
+            if payload.len() < 126 {
+                frame.push(0x80u8 | (payload.len() as u8));
+            } else {
+                frame.push(0x80u8 | 126u8);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            for (idx, byte) in payload.iter().enumerate() {
+                frame.push(byte ^ mask[idx % 4]);
+            }
+            s.write_all(&frame).unwrap();
+            s.flush().unwrap();
+
+            let mut head = [0u8; 2];
+            s.read_exact(&mut head).unwrap();
+            let mut rlen = (head[1] & 0x7F) as usize;
+            if rlen == 126 {
+                let mut ext = [0u8; 2];
+                s.read_exact(&mut ext).unwrap();
+                rlen = u16::from_be_bytes(ext) as usize;
+            }
+            let mut rbuf = vec![0u8; rlen];
+            s.read_exact(&mut rbuf).unwrap();
+            let reply_val: Value = serde_json::from_slice(&rbuf).unwrap();
+            assert_eq!(
+                reply_val.pointer("/error/code").and_then(Value::as_str),
+                Some("WORKSPACE_AUTHORITY_DENIED")
+            );
+        }
+
+        assert!(
+            client
+                .authorize_daemon_frame(&serde_json::json!({
+                    "command": "workspace.open",
+                    "payload": {"workspace_path": unapproved_dir.to_string_lossy()}
+                }).to_string())
+                .is_err()
+        );
+
+        let default_exe = mock_exe;
+        let default_client = AsyncSidecarClient::start_with_command(
+            move || {
+                let mut cmd = std::process::Command::new(&default_exe);
+                cmd.env("AEGIS_TEST_MOCK_SIDECAR", "ok");
+                Ok(cmd)
+            },
+            None,
+        )
+        .expect("default AsyncSidecarClient must start");
+        assert!(default_client
+            .authorize_daemon_frame(&serde_json::json!({
+                "command": "workspace.open",
+                "payload": {"workspace_path": unapproved_dir.to_string_lossy()}
+            }).to_string())
+            .is_err());
+        default_client.shutdown();
+
+        client.shutdown();
     }
 }
 

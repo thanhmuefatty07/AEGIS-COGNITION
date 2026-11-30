@@ -43,6 +43,7 @@ from types import SimpleNamespace
 from typing import Any, TextIO, TypeGuard, cast
 from urllib.parse import urlsplit, urlunsplit
 
+from .agent_efficiency import is_worktree_path_allowed
 from .application import AgentApplication, build_worktree_coding_handler
 from .team_protocol import ToolResultPruner
 from .browser_adapters import build_readonly_browser_handler, playwright_browser_available
@@ -2128,6 +2129,7 @@ class DesktopService:
         trust_level: str | None = None,
         emit_async_events: bool = False,
         session_budgets: DesktopSessionBudgets | None = None,
+        worktree_coder_runner: Callable[[AgentTaskContext, Path], object | Awaitable[object]] | None = None,
     ) -> None:
         if (
             not isinstance(profile_id, str)
@@ -2149,6 +2151,7 @@ class DesktopService:
         self._learning_factory = learning_factory
         self._client_factory = client_factory
         self._subagent_application_factory = subagent_application_factory
+        self._worktree_coder_runner = worktree_coder_runner
         self._manager: Any | None = None
         self._connections: Any | None = None
         self._learning: Any | None = None
@@ -6901,8 +6904,32 @@ class DesktopService:
             if wt_mgr is None:
                 raise ExtensionError("FastWorktreeManager requires a valid Git workspace")
 
+            coder_connection = (
+                self._connection_for_conversation(scope.connection_id, model_id=scope.model_id)
+                if self._worktree_coder_runner is None
+                else None
+            )
+            coder_descriptor = (
+                self._verified_model_descriptor(coder_connection, scope.model_id)
+                if coder_connection is not None
+                else None
+            )
+
             async def _run_worktree_coder(context: AgentTaskContext, wt_path: Path) -> str:
-                return f"prepared isolated FastWorktree at {wt_path.name} for: {context.prompt[:256]}"
+                if self._worktree_coder_runner is not None:
+                    outcome = self._worktree_coder_runner(context, wt_path)
+                    if inspect.isawaitable(outcome):
+                        outcome = await outcome
+                    return str(outcome if outcome is not None else "worktree coding runner completed")
+                assert coder_connection is not None and coder_descriptor is not None
+                coder_client = self._provider_client(coder_connection, scope.model_id, coder_descriptor)
+                return await asyncio.to_thread(
+                    self._execute_worktree_coder_session,
+                    client=coder_client,
+                    prompt=context.prompt,
+                    wt_path=wt_path,
+                    context=context,
+                )
 
             trusted_handlers["coder"] = AgentHandlerRegistration(
                 handler=build_worktree_coding_handler(
@@ -6977,6 +7004,247 @@ class DesktopService:
             "failed_task_ids": result["failed_task_ids"],
             "blocked_task_ids": result["blocked_task_ids"],
         }
+
+    @staticmethod
+    def _resolve_worktree_target(wt_root: Path, raw_rel: object, *, allow_root: bool = False) -> tuple[str, Path]:
+        if type(raw_rel) is not str or "\x00" in raw_rel or len(raw_rel) > 512:
+            raise ExtensionError("worktree path must be a bounded relative string")
+        norm = raw_rel.strip().replace("\\", "/")
+        if allow_root and norm in {"", "."}:
+            return "", wt_root
+        if not norm or norm.startswith("/") or (len(norm) > 1 and norm[1] == ":"):
+            raise ExtensionError("worktree path must be relative to the isolated worktree")
+        parts = [part for part in norm.split("/") if part not in ("", ".")]
+        if not parts or any(part == ".." for part in parts):
+            raise ExtensionError("worktree path must not traverse outside the worktree")
+        clean_rel = "/".join(parts)
+        if not is_worktree_path_allowed(clean_rel):
+            raise ExtensionError(f"worktree path rejected by policy: {clean_rel}")
+        cur = wt_root
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+                raise ExtensionError(f"worktree path traverses symlink or junction: {clean_rel}")
+        resolved = cur.resolve(strict=False)
+        if not resolved.is_relative_to(wt_root) or (not allow_root and resolved == wt_root):
+            raise ExtensionError("worktree path escapes isolated root")
+        return clean_rel, resolved
+
+    def _run_single_worktree_tool(
+        self,
+        wt_root: Path,
+        tool_name: str,
+        arguments: Mapping[str, object],
+    ) -> dict[str, Any]:
+        if tool_name == "worktree_list":
+            rel_dir, dir_path = self._resolve_worktree_target(
+                wt_root,
+                arguments.get("relative_dir", "."),
+                allow_root=True,
+            )
+            if not dir_path.is_dir():
+                raise ExtensionError("worktree_list target is not a directory")
+            raw_limit = arguments.get("max_entries", 100)
+            max_entries = max(1, min(200, int(raw_limit) if type(raw_limit) is int else 100))
+            listed: list[str] = []
+            for walk_root, dirs, files in os.walk(dir_path, topdown=True, followlinks=False):
+                walk_path = Path(walk_root)
+                kept_dirs: list[str] = []
+                for dname in sorted(dirs):
+                    sub = walk_path / dname
+                    sub_rel = sub.relative_to(wt_root).as_posix()
+                    if (
+                        sub.is_symlink()
+                        or (hasattr(sub, "is_junction") and sub.is_junction())
+                        or not is_worktree_path_allowed(sub_rel)
+                    ):
+                        continue
+                    kept_dirs.append(dname)
+                dirs[:] = kept_dirs
+                for fname in sorted(files):
+                    fpath = walk_path / fname
+                    frel = fpath.relative_to(wt_root).as_posix()
+                    if (
+                        fpath.is_symlink()
+                        or (hasattr(fpath, "is_junction") and fpath.is_junction())
+                        or not is_worktree_path_allowed(frel)
+                    ):
+                        continue
+                    listed.append(frel)
+                    if len(listed) >= max_entries:
+                        break
+                if len(listed) >= max_entries:
+                    break
+            return {"relative_dir": rel_dir or ".", "files": listed}
+
+        if tool_name == "worktree_read":
+            clean_rel, target = self._resolve_worktree_target(wt_root, arguments.get("relative_path"))
+            if not target.is_file():
+                raise ExtensionError(f"worktree file not found: {clean_rel}")
+            raw_start = arguments.get("start_line", 1)
+            raw_lines = arguments.get("max_lines", 200)
+            start_line = max(1, int(raw_start) if type(raw_start) is int else 1)
+            max_lines = max(1, min(400, int(raw_lines) if type(raw_lines) is int else 200))
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            selected = lines[start_line - 1 : start_line - 1 + max_lines]
+            return {
+                "path": clean_rel,
+                "start_line": start_line,
+                "total_lines": len(lines),
+                "content": "\n".join(selected),
+            }
+
+        if tool_name == "worktree_write":
+            clean_rel, target = self._resolve_worktree_target(wt_root, arguments.get("relative_path"))
+            content = arguments.get("content")
+            if type(content) is not str:
+                raise ExtensionError("worktree_write content must be a string")
+            encoded = content.encode("utf-8")
+            if len(encoded) > 512 * 1024:
+                raise ExtensionError("worktree_write content exceeds 512 KiB limit")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            return {"path": clean_rel, "written_bytes": len(encoded)}
+
+        if tool_name == "worktree_replace":
+            clean_rel, target = self._resolve_worktree_target(wt_root, arguments.get("relative_path"))
+            if not target.is_file():
+                raise ExtensionError(f"worktree file not found: {clean_rel}")
+            old_text = arguments.get("old_text")
+            new_text = arguments.get("new_text")
+            if type(old_text) is not str or not old_text or type(new_text) is not str:
+                raise ExtensionError("worktree_replace requires non-empty old_text and new_text strings")
+            current = target.read_text(encoding="utf-8", errors="replace")
+            count = current.count(old_text)
+            if count == 0:
+                raise ExtensionError("worktree_replace old_text not found in file")
+            updated = current.replace(old_text, new_text, 1)
+            if len(updated.encode("utf-8")) > 512 * 1024:
+                raise ExtensionError("worktree_replace output exceeds 512 KiB limit")
+            target.write_text(updated, encoding="utf-8")
+            return {"path": clean_rel, "replaced": 1, "matches_before": count}
+
+        raise ExtensionError(f"unknown worktree coder tool: {tool_name}")
+
+    def _execute_worktree_coder_session(
+        self,
+        *,
+        client: Any,
+        prompt: str,
+        wt_path: Path,
+        context: AgentTaskContext,
+    ) -> str:
+        wt_root = wt_path.resolve(strict=True)
+        if wt_root.is_symlink() or (hasattr(wt_root, "is_junction") and wt_root.is_junction()):
+            raise ExtensionError("worktree root must not be a symlink or junction")
+
+        coder_tools = (
+            ProviderToolDefinition(
+                name="worktree_list",
+                description="List allowed files strictly within the isolated worktree.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "relative_dir": {"type": "string"},
+                        "max_entries": {"type": "integer"},
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            ProviderToolDefinition(
+                name="worktree_read",
+                description="Read lines from an allowed file strictly within the isolated worktree.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "relative_path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "max_lines": {"type": "integer"},
+                    },
+                    "required": ["relative_path"],
+                    "additionalProperties": False,
+                },
+            ),
+            ProviderToolDefinition(
+                name="worktree_write",
+                description="Write or create an allowed file strictly within the isolated worktree.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "relative_path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["relative_path", "content"],
+                    "additionalProperties": False,
+                },
+            ),
+            ProviderToolDefinition(
+                name="worktree_replace",
+                description="Replace an exact substring inside an allowed file in the isolated worktree.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "relative_path": {"type": "string"},
+                        "old_text": {"type": "string"},
+                        "new_text": {"type": "string"},
+                    },
+                    "required": ["relative_path", "old_text", "new_text"],
+                    "additionalProperties": False,
+                },
+            ),
+        )
+        coder_prompt = (
+            "Execute this coding task strictly inside the isolated Git worktree using "
+            "worktree_list, worktree_read, worktree_write, and worktree_replace.\n\n"
+            f"Task:\n{prompt}"
+        )
+        max_rounds = max(2, min(16, int(self.session_budgets.max_provider_tool_rounds)))
+        max_calls = max(8, min(64, int(self.session_budgets.max_provider_tool_calls)))
+        tool_history: list[ProviderToolExchange] = []
+        total_calls = 0
+
+        for round_index in range(max_rounds):
+            context.heartbeat(status=f"coding_round:{round_index + 1}")
+            provider_turn = self._invoke_provider_turn(
+                client,
+                coder_prompt,
+                tools=coder_tools,
+                tool_history=tuple(tool_history),
+                reasoning_effort=None,
+                cache_options=None,
+                attachments=None,
+                usage_observer=None,
+            )
+            if not provider_turn.tool_calls:
+                text = provider_turn.text.strip()
+                if not text and total_calls == 0:
+                    raise DesktopServiceError("CODER_EMPTY_RESPONSE", "worktree coder returned no edits or summary")
+                return text or f"completed worktree coding task in {wt_root.name}"
+
+            outputs: list[ProviderToolOutput] = []
+            for call in provider_turn.tool_calls:
+                if total_calls >= max_calls:
+                    outputs.append(
+                        ProviderToolOutput(
+                            call_id=call.call_id,
+                            output=json.dumps({"error": "worktree coder tool-call budget reached"}),
+                        )
+                    )
+                    continue
+                total_calls += 1
+                try:
+                    res = self._run_single_worktree_tool(
+                        wt_root,
+                        call.name,
+                        call.arguments,
+                    )
+                    encoded_out = json.dumps(res, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                except (ExtensionError, DesktopServiceError, OSError, ValueError) as exc:
+                    encoded_out = json.dumps({"error": str(exc)}, ensure_ascii=False, separators=(",", ":"))
+                outputs.append(ProviderToolOutput(call_id=call.call_id, output=encoded_out))
+            tool_history.append(ProviderToolExchange(provider_turn.assistant_state, tuple(outputs)))
+
+        return f"worktree coding session reached {max_rounds} rounds in {wt_root.name}"
 
     def _run_subagents(
         self,
@@ -11097,11 +11365,16 @@ class DesktopService:
                         break
             else:
                 in_flight: set[concurrent.futures.Future[None]] = set()
-                in_flight_lock = threading.Lock()
+                in_flight: set[concurrent.futures.Future[None]] = set()
+                in_flight_lock = threading.RLock()
 
                 def _handle_concurrent(raw_frame: bytes) -> None:
                     response = self._safe_dispatch_frame(raw_frame, errors)
                     self._write_response_line(sink, response)
+
+                def _release_future(done: concurrent.futures.Future[None]) -> None:
+                    with in_flight_lock:
+                        in_flight.discard(done)
 
                 with concurrent.futures.ThreadPoolExecutor(
                     max_workers=16,
@@ -11124,7 +11397,7 @@ class DesktopService:
                         future = pool.submit(_handle_concurrent, frame)
                         with in_flight_lock:
                             in_flight.add(future)
-                        future.add_done_callback(lambda done: in_flight.discard(done))
+                        future.add_done_callback(_release_future)
                         if self._stop_requested:
                             break
                     with in_flight_lock:
@@ -11143,12 +11416,20 @@ class DesktopService:
         host: str = "127.0.0.1",
         port: int = 0,
         uds_path: Path | None = None,
+        allowed_workspace_roots: Sequence[Path | str] | None = None,
+        auth_token: str | None = None,
         block: bool = True,
     ) -> tuple[dict[str, Any], Callable[[], None]]:
-        """Start local loopback WebSocket (RFC 6455) and optional Unix domain socket listeners."""
+        """Start authenticated loopback WebSocket (RFC 6455) and optional Unix domain socket listeners."""
 
         stop_event = threading.Event()
         errors_stream = sys.stderr
+        daemon_token = auth_token if (isinstance(auth_token, str) and len(auth_token) >= 32) else secrets.token_hex(32)
+        allowed_roots: tuple[Path, ...] = tuple(
+            Path(root).expanduser().resolve(strict=False)
+            for root in (allowed_workspace_roots or ())
+            if str(root).strip()
+        )
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="aegis-daemon")
         ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         ws_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -11156,6 +11437,84 @@ class DesktopService:
         ws_sock.listen(16)
         ws_sock.settimeout(0.5)
         ws_port = int(ws_sock.getsockname()[1])
+
+        def _has_symlink_component(path: Path) -> bool:
+            expanded = path.expanduser()
+            for part in (expanded, *expanded.parents):
+                with suppress(OSError):
+                    if part.is_symlink() or (hasattr(part, "is_junction") and part.is_junction()):
+                        return True
+            return False
+
+        def _path_in_allowed_roots(raw_path: object) -> bool:
+            if not allowed_roots or not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+                return False
+            candidate_raw = Path(raw_path).expanduser()
+            if _has_symlink_component(candidate_raw):
+                return False
+            resolved = candidate_raw.resolve(strict=False)
+            return any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots)
+
+        def _authorize_daemon_frame(raw_frame: bytes | str) -> bytes | None:
+            raw_text = raw_frame.decode("utf-8", errors="replace") if isinstance(raw_frame, bytes) else raw_frame
+            req_id = "daemon-denied"
+            command = ""
+            payload: Mapping[str, Any] = {}
+            try:
+                parsed = json.loads(raw_text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                parsed_map = cast(Mapping[str, object], parsed)
+                if isinstance(parsed_map.get("request_id"), str):
+                    req_id = str(parsed_map["request_id"])[:128]
+                if parsed_map.get("type") == "replay":
+                    return None
+                if isinstance(parsed_map.get("command"), str):
+                    command = str(parsed_map["command"])
+                if isinstance(parsed_map.get("payload"), Mapping):
+                    payload = cast(Mapping[str, Any], parsed_map["payload"])
+
+            denied_reason: str | None = None
+            if command in {"extensions.import_skill", "extensions.import_pack", "extensions.import_archive"}:
+                if not _path_in_allowed_roots(payload.get("source_path")):
+                    denied_reason = "daemon capability import path outside allowed_workspace_roots"
+            elif command in {"workspace.open", "workspace.switch"}:
+                if not _path_in_allowed_roots(payload.get("workspace_path")):
+                    denied_reason = "daemon workspace.open outside allowed_workspace_roots"
+            elif command == "workspace.clone":
+                if not _path_in_allowed_roots(payload.get("destination_root")):
+                    denied_reason = "daemon workspace.clone outside allowed_workspace_roots"
+            elif command in {
+                "workspace.write_file",
+                "workspace.delete_file",
+                "workspace.apply_patch",
+                "subagents.start",
+            }:
+                target_path = payload.get("workspace_path") or (
+                    str(self._opened_root) if self._opened_root is not None else None
+                )
+                if not _path_in_allowed_roots(target_path):
+                    denied_reason = "daemon workspace mutation outside allowed_workspace_roots"
+            else:
+                for key in ("workspace_path", "destination_root", "source_path", "repository_path"):
+                    if key in payload and not _path_in_allowed_roots(payload.get(key)):
+                        denied_reason = f"daemon payload path {key!r} outside allowed_workspace_roots"
+                        break
+
+            if denied_reason is None:
+                return None
+            return json.dumps(
+                {
+                    "schema": "aegis-desktop-response-v1",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": req_id,
+                    "status": "error",
+                    "error": {"code": "WORKSPACE_AUTHORITY_DENIED", "message": denied_reason},
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
 
         def _ws_send_text(conn: socket.socket, lock: threading.Lock, text: str) -> None:
             payload = text.encode("utf-8")
@@ -11168,6 +11527,62 @@ class DesktopService:
                 header = b"\x81\x7f" + length.to_bytes(8, "big")
             with lock:
                 conn.sendall(header + payload)
+
+        def _ws_recv_http_headers(conn: socket.socket) -> str | None:
+            buf = bytearray()
+            while len(buf) < 16_384:
+                ch = conn.recv(1)
+                if not ch:
+                    return None
+                buf.extend(ch)
+                if buf.endswith(b"\r\n\r\n"):
+                    return buf.decode("utf-8", errors="replace")
+            return None
+
+        def _ws_validate_handshake(req_text: str) -> tuple[str | None, bytes | None]:
+            sec_key = ""
+            origins: list[str] = []
+            auth_tokens: list[str] = []
+            for line in req_text.splitlines()[1:]:
+                if not line:
+                    break
+                if ":" not in line:
+                    continue
+                name, value = line.split(":", 1)
+                lname = name.strip().lower()
+                val = value.strip()
+                if lname == "sec-websocket-key":
+                    sec_key = val
+                elif lname == "origin":
+                    origins.append(val)
+                elif lname == "authorization":
+                    scheme, sep, cred = val.partition(" ")
+                    if not sep or scheme.lower() != "bearer":
+                        return (
+                            None,
+                            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n",
+                        )
+                    auth_tokens.append(cred.strip())
+                elif lname == "x-aegis-daemon-token":
+                    auth_tokens.append(val)
+
+            if origins:
+                allowed_origins = {
+                    "tauri://localhost",
+                    "https://tauri.localhost",
+                    "http://tauri.localhost",
+                    f"http://127.0.0.1:{ws_port}",
+                    f"http://localhost:{ws_port}",
+                }
+                if len(origins) != 1 or origins[0] not in allowed_origins:
+                    return None, b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
+
+            if not auth_tokens or not all(hmac.compare_digest(tok, daemon_token) for tok in auth_tokens):
+                return None, b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n"
+
+            if not sec_key:
+                return None, b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+            return sec_key, None
 
         def _ws_recv_frame(conn: socket.socket) -> tuple[int, bytes] | None:
             try:
@@ -11207,17 +11622,13 @@ class DesktopService:
             sub_id: str | None = None
             try:
                 conn.settimeout(10.0)
-                raw_req = conn.recv(8192)
-                req_text = raw_req.decode("utf-8", errors="replace")
-                sec_key = ""
-                for line in req_text.splitlines():
-                    if ":" in line:
-                        name, value = line.split(":", 1)
-                        if name.strip().lower() == "sec-websocket-key":
-                            sec_key = value.strip()
-                            break
-                if not sec_key:
+                req_text = _ws_recv_http_headers(conn)
+                if req_text is None:
                     conn.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    return
+                sec_key, err_resp = _ws_validate_handshake(req_text)
+                if err_resp is not None or sec_key is None:
+                    conn.sendall(err_resp or b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                     return
                 accept_raw = hashlib.sha1(f"{sec_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".encode("ascii")).digest()
                 accept = base64.b64encode(accept_raw).decode("ascii")
@@ -11264,7 +11675,12 @@ class DesktopService:
                         text = payload.decode("utf-8", errors="replace")
 
                         def _run_one(frame_text: str = text) -> None:
-                            reply = self._safe_dispatch_frame(frame_text, errors_stream).decode("utf-8")
+                            denied = _authorize_daemon_frame(frame_text)
+                            reply = (
+                                denied.decode("utf-8")
+                                if denied is not None
+                                else self._safe_dispatch_frame(frame_text, errors_stream).decode("utf-8")
+                            )
                             with suppress(OSError):
                                 _ws_send_text(conn, write_lock, reply)
 
@@ -11290,18 +11706,87 @@ class DesktopService:
         threading.Thread(target=_accept_ws_loop, daemon=True, name="aegis-desktop-ws").start()
 
         uds_sock: socket.socket | None = None
+        actual_uds_path: Path | None = None
+        created_uds_priv_dir: Path | None = None
         if uds_path is not None and hasattr(socket, "AF_UNIX"):
-            if uds_path.exists():
-                uds_path.unlink()
+            if _has_symlink_component(uds_path):
+                raise DesktopServiceError("INVALID_ARGUMENT", "daemon UDS path must not traverse symlinks")
+            parent_dir = uds_path.expanduser().parent
+            parent_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if _has_symlink_component(parent_dir):
+                raise DesktopServiceError("INVALID_ARGUMENT", "daemon UDS directory must not be symlinked")
+            use_private_subdir = False
+            if os.name == "posix":
+                st = parent_dir.stat()
+                if (stat.S_IMODE(st.st_mode) & 0o077) != 0 or st.st_uid != os.getuid():
+                    use_private_subdir = True
+            if use_private_subdir:
+                created_uds_priv_dir = parent_dir / f"aegis-uds-{os.getpid()}-{secrets.token_hex(4)}"
+                created_uds_priv_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
+                if os.name == "posix":
+                    os.chmod(created_uds_priv_dir, 0o700)
+                actual_uds_path = created_uds_priv_dir / uds_path.name
+            else:
+                if os.name == "posix":
+                    os.chmod(parent_dir, 0o700)
+                actual_uds_path = uds_path.expanduser()
+
+            if actual_uds_path.exists() or actual_uds_path.is_symlink():
+                if actual_uds_path.is_symlink():
+                    raise DesktopServiceError("INVALID_ARGUMENT", "daemon UDS socket path must not be a symlink")
+                actual_uds_path.unlink()
             uds_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)  # type: ignore[attr-defined]
-            uds_sock.bind(str(uds_path))
+            uds_sock.bind(str(actual_uds_path))
+            if os.name == "posix":
+                os.chmod(actual_uds_path, 0o600)
             uds_sock.listen(16)
             uds_sock.settimeout(0.5)
 
             def _handle_uds_client(conn: socket.socket) -> None:
-                sub_id, queue = self.event_hub.subscribe()
+                sub_id: str | None = None
                 write_lock = threading.Lock()
                 try:
+                    conn.settimeout(10.0)
+                    reader = conn.makefile("rb")
+                    auth_line = reader.readline(8192)
+                    if not auth_line:
+                        return
+                    try:
+                        auth_raw: object = json.loads(auth_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        auth_raw = None
+                    auth_map: Mapping[object, object] | None = (
+                        cast(Mapping[object, object], auth_raw) if isinstance(auth_raw, Mapping) else None
+                    )
+                    tok = auth_map.get("token") if auth_map is not None else None
+                    if (
+                        auth_map is None
+                        or auth_map.get("type") != "auth"
+                        or not isinstance(tok, str)
+                        or not hmac.compare_digest(tok, daemon_token)
+                    ):
+                        deny_msg = (
+                            json.dumps(
+                                {
+                                    "schema": "aegis-desktop-auth-v1",
+                                    "status": "error",
+                                    "error": {
+                                        "code": "UNAUTHORIZED",
+                                        "message": "invalid or missing daemon auth token",
+                                    },
+                                },
+                                separators=(",", ":"),
+                            ).encode("utf-8")
+                            + b"\n"
+                        )
+                        with suppress(OSError), write_lock:
+                            conn.sendall(deny_msg)
+                        return
+
+                    with write_lock:
+                        conn.sendall(b'{"schema":"aegis-desktop-auth-v1","status":"ok"}\n')
+                    conn.settimeout(None)
+                    sub_id, queue = self.event_hub.subscribe()
 
                     def _push_uds() -> None:
                         while not stop_event.is_set():
@@ -11320,13 +11805,15 @@ class DesktopService:
                                 break
 
                     threading.Thread(target=_push_uds, daemon=True).start()
-                    reader = conn.makefile("rb")
                     for frame in _iter_frames(reader, max_frame_bytes=MAX_FRAME_BYTES):
                         if not frame.strip():
                             continue
 
                         def _run_uds(raw_frame: bytes = frame) -> None:
-                            reply = self._safe_dispatch_frame(raw_frame, errors_stream)
+                            denied = _authorize_daemon_frame(raw_frame)
+                            reply = (
+                                denied if denied is not None else self._safe_dispatch_frame(raw_frame, errors_stream)
+                            )
                             with suppress(OSError), write_lock:
                                 conn.sendall(reply + b"\n")
 
@@ -11334,7 +11821,8 @@ class DesktopService:
                 except OSError:
                     pass
                 finally:
-                    self.event_hub.unsubscribe(sub_id)
+                    if sub_id is not None:
+                        self.event_hub.unsubscribe(sub_id)
                     with suppress(OSError):
                         conn.close()
 
@@ -11354,7 +11842,8 @@ class DesktopService:
         info: dict[str, Any] = {
             "ws_url": f"ws://{host}:{ws_port}",
             "ws_port": ws_port,
-            "uds_path": str(uds_path) if uds_sock is not None and uds_path is not None else None,
+            "uds_path": str(actual_uds_path) if uds_sock is not None and actual_uds_path is not None else None,
+            "auth_token": daemon_token,
         }
 
         def _stop() -> None:
@@ -11364,6 +11853,12 @@ class DesktopService:
             if uds_sock is not None:
                 with suppress(OSError):
                     uds_sock.close()
+            if actual_uds_path is not None and actual_uds_path.exists():
+                with suppress(OSError):
+                    actual_uds_path.unlink()
+            if created_uds_priv_dir is not None and created_uds_priv_dir.exists():
+                with suppress(OSError):
+                    created_uds_priv_dir.rmdir()
             pool.shutdown(wait=False)
             self.close()
 

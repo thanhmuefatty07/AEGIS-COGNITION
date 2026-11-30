@@ -635,10 +635,11 @@ _HARD_BLOCKED_FILES = frozenset(
     {"authorized_keys", "known_hosts", "service-account.json", "token.json", "credentials.json"}
 )
 _HARD_BLOCKED_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".p7b", ".p7c"})
+_ENV_TEMPLATE_FILES = frozenset({".env.example", ".env.sample", ".env.template"})
 
 
 def is_worktree_path_allowed(relative_path: str) -> bool:
-    """Hard security guard matching core/rust fast_worktree.rs; rejects .env*secret*, SSH keys, credentials."""
+    """Hard security guard matching core/rust fast_worktree.rs; rejects .env/.env.*, SSH keys, credentials."""
 
     if not relative_path or len(relative_path) > 1_024 or "\x00" in relative_path:
         return False
@@ -654,6 +655,8 @@ def is_worktree_path_allowed(relative_path: str) -> bool:
         if seg in _HARD_BLOCKED_SEGMENTS:
             return False
         if "secret" in seg or "credential" in seg or "password" in seg:
+            return False
+        if (seg == ".env" or seg.startswith(".env")) and not (is_leaf and seg in _ENV_TEMPLATE_FILES):
             return False
         if seg.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")) or seg in _HARD_BLOCKED_FILES:
             return False
@@ -880,6 +883,10 @@ class FastWorktreeManager:
         with self._lock:
             return tuple(self._active.values())
 
+    def included_paths_for(self, wt_path: Path) -> set[str]:
+        with self._lock:
+            return set(self._included_by_wt.get(wt_path.resolve(strict=False), ()))
+
     def _is_clean(self, wt_path: Path) -> bool:
         proc = self._git(wt_path, ("status", "--porcelain", "-z", "--untracked-files=all"), check=False)
         if proc.returncode != 0:
@@ -947,8 +954,9 @@ class FastWorktreeManager:
             )
             try:
                 self._git(self.repository, ("worktree", "lock", "--reason", lock_reason, str(wt_path)))
-                if self._git(wt_path, ("rev-parse", "--verify", "HEAD^{tree}"), check=False).returncode == 0:
-                    self._git(wt_path, ("read-tree", "HEAD"))
+                tree_proc = self._git(self.repository, ("rev-parse", "--verify", f"{clean_ref}^{{tree}}"), check=False)
+                if tree_proc.returncode == 0 and tree_proc.stdout.strip():
+                    self._git(wt_path, ("read-tree", tree_proc.stdout.strip()))
                 stats = self._populate_worktree(wt_path, clean_ref)
                 self._git(wt_path, ("update-index", "--refresh", "-q"), check=False)
             except BaseException:
@@ -967,22 +975,44 @@ class FastWorktreeManager:
             self._active[resolved_wt] = handle
             return handle
 
+    @staticmethod
+    def _git_with_stdin(cwd: Path, args: tuple[str, ...], input_bytes: bytes, *, check: bool = True) -> None:
+        proc = subprocess.run(
+            ("git", *args),
+            cwd=cwd,
+            input=input_bytes,
+            capture_output=True,
+            timeout=30.0,
+            check=False,
+        )
+        if check and proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git {' '.join(args)} failed: {stderr}")
+
     def _populate_worktree(self, wt_path: Path, base_ref: str) -> FastWorktreeStats:
         head_oid = self._git(self.repository, ("rev-parse", "HEAD"), check=False).stdout.strip()
         ref_oid = self._git(self.repository, ("rev-parse", base_ref), check=False).stdout.strip()
         matches_head = bool(head_oid and head_oid == ref_oid)
-        ls_proc = self._git(wt_path, ("ls-files", "-z"))
-        raw_entries = [item for item in ls_proc.stdout.split("\0") if item]
+        raw_entries: list[str] = []
+        if self._git(self.repository, ("rev-parse", "--verify", f"{base_ref}^{{tree}}"), check=False).returncode == 0:
+            ls_proc = self._git(self.repository, ("ls-tree", "-r", "-z", "--name-only", base_ref))
+            raw_entries = [item for item in ls_proc.stdout.split("\0") if item]
         tracked_set: set[str] = set()
+        allowed_paths: list[str] = []
+        blocked_paths: list[str] = []
         tracked_files = blocked_files = cow_count = hardlink_count = copy_count = 0
-        fallback_checkout = False
 
         for rel in raw_entries:
             if not is_worktree_path_allowed(rel):
                 blocked_files += 1
+                blocked_paths.append(rel)
                 continue
             tracked_set.add(rel)
-            if matches_head:
+            allowed_paths.append(rel)
+
+        fallback_paths: list[str] = []
+        if matches_head:
+            for rel in allowed_paths:
                 src = self.repository / rel
                 if src.exists() and not _is_redirected(src) and src.is_file():
                     backend = cow_clone_file(src, wt_path / rel, policy=self.tracked_clone_policy)
@@ -994,18 +1024,32 @@ class FastWorktreeManager:
                     else:
                         copy_count += 1
                 else:
-                    fallback_checkout = True
-            else:
-                fallback_checkout = True
-        if fallback_checkout and tracked_set:
-            self._git(wt_path, ("checkout-index", "-q", "-f", "-a"))
-            tracked_files = len(tracked_set)
+                    fallback_paths.append(rel)
+        else:
+            fallback_paths.extend(allowed_paths)
 
+        if fallback_paths:
+            stdin_payload = ("\0".join(fallback_paths) + "\0").encode("utf-8")
+            self._git_with_stdin(wt_path, ("checkout-index", "-q", "-f", "-z", "--stdin"), stdin_payload)
+            tracked_files += len(fallback_paths)
+        if blocked_paths:
+            skip_payload = ("\0".join(blocked_paths) + "\0").encode("utf-8")
+            self._git_with_stdin(
+                wt_path,
+                ("update-index", "--skip-worktree", "-z", "--stdin"),
+                skip_payload,
+                check=False,
+            )
+
+        include_skip_paths = set(tracked_set)
+        parent_index_proc = self._git(self.repository, ("ls-files", "-z"), check=False)
+        if parent_index_proc.returncode == 0 and parent_index_proc.stdout:
+            include_skip_paths.update(item for item in parent_index_proc.stdout.split("\0") if item)
         inc_count, inc_blocked, inc_cow, inc_hard, inc_copy, inc_paths = _apply_worktreeinclude(
             self.repository,
             wt_path,
             clone_policy=self.include_clone_policy,
-            skip_paths=tracked_set,
+            skip_paths=include_skip_paths,
         )
         self._included_by_wt[wt_path.resolve(strict=False)] = inc_paths
         return FastWorktreeStats(

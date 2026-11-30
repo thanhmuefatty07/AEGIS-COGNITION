@@ -26,6 +26,7 @@ from aegis_cognition.desktop_service import (
     _normalize_windows_workspace_path,
     _ProviderToolTurnScope,
 )
+from aegis_cognition.runtime import _native_module
 from aegis_cognition.desktop_services.workspace_svc import is_readable_indexed_source
 from aegis_cognition.mcp_server import (
     CODE_MODE_TOOL_NAME,
@@ -53,6 +54,7 @@ from aegis_cognition.team_protocol import (
     generate_ed25519_keypair,
 )
 from types import SimpleNamespace
+from core.python.aegis.connection_clients import ProviderToolCall, ProviderTurn
 import tests.test_desktop_protocol as desktop_fixtures
 
 
@@ -383,6 +385,19 @@ def test_mcp_code_mode_ptc_and_40_60_artifact_spill() -> None:
     full_restored = "".join(collected)
     assert big_text in full_restored
 
+    # AST sandbox blocks format/attribute/f-string/type introspection escapes
+    for escape_script in (
+        'result = "{0.__class__.__mro__}".format("hi")',
+        'result = "{x}".format_map({"x": 1})',
+        "x = 10\nresult = f\"{'hi':{x}}\"",
+        'result = type("hi")',
+        "result = object()",
+        "result = (lambda: 0).__code__",
+        "result = [].__class__",
+    ):
+        denied = _mcp_tool_call(srv, CODE_MODE_TOOL_NAME, {"script": escape_script})
+        assert denied.get("isError") is True, escape_script
+
 
 def test_harness_delegation_agy_cli_patch_store_and_acp_roundtrip(tmp_path: Path) -> None:
     # Real temporary git repository
@@ -498,10 +513,30 @@ def test_parallel_worktree_coding_workers_end_to_end(tmp_path: Path) -> None:
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-m", "initial"], cwd=repo, check=True, capture_output=True)
 
-    (repo / ".worktreeinclude").write_text("*.txt\n.env.secret\n", encoding="utf-8")
+    (repo / "deploy.pem").write_text("SECRET_PEM\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add tracked pem c1"], cwd=repo, check=True, capture_output=True)
+    (repo / "v2.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "commit c2"], cwd=repo, check=True, capture_output=True)
+
+    (repo / ".worktreeinclude").write_text("*\n*.txt\n.env*\n", encoding="utf-8")
     (repo / "notes.txt").write_text("local dev note\n", encoding="utf-8")
+    (repo / ".env").write_text("RAW_ENV=1\n", encoding="utf-8")
+    (repo / ".env.local").write_text("LOCAL_ENV=1\n", encoding="utf-8")
+    (repo / ".env.production").write_text("PROD_ENV=1\n", encoding="utf-8")
     (repo / ".env.secret").write_text("DO_NOT_COPY\n", encoding="utf-8")
+    (repo / ".env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
+    (repo / ".env.sample").write_text("SAMPLE=1\n", encoding="utf-8")
+    (repo / ".env.template").write_text("TEMPLATE=1\n", encoding="utf-8")
     assert is_worktree_path_allowed("notes.txt") is True
+    assert is_worktree_path_allowed(".env.example") is True
+    assert is_worktree_path_allowed(".env.sample") is True
+    assert is_worktree_path_allowed(".env.template") is True
+    assert is_worktree_path_allowed(".env") is False
+    assert is_worktree_path_allowed(".ENV") is False
+    assert is_worktree_path_allowed(".env.local") is False
+    assert is_worktree_path_allowed(".env.production") is False
     assert is_worktree_path_allowed(".env.secret") is False
     assert is_worktree_path_allowed(".ssh/id_rsa") is False
 
@@ -509,9 +544,25 @@ def test_parallel_worktree_coding_workers_end_to_end(tmp_path: Path) -> None:
     try:
         wt1 = fwm.acquire(lease_id="worker-1")
         assert (wt1.path / "notes.txt").exists()
+        assert (wt1.path / ".env.example").exists()
+        assert (wt1.path / ".env.sample").exists()
+        assert (wt1.path / ".env.template").exists()
+        assert not (wt1.path / ".env").exists()
+        assert not (wt1.path / ".env.local").exists()
+        assert not (wt1.path / ".env.production").exists()
         assert not (wt1.path / ".env.secret").exists()
+        assert not (wt1.path / "deploy.pem").exists()
         fwm.release(wt1, pool_reclaim=True)
         assert fwm.gc_idle_pool(max_idle_ms=0, now_ms=int(time.time() * 1000) + 10_000) >= 1
+
+        # Even with `*` wildcard active, non-HEAD ref (`HEAD~1`) must not extract `v2.txt` or `deploy.pem`
+        wt_old = fwm.acquire(base_ref="HEAD~1", lease_id="worker-old")
+        assert (wt_old.path / "hello.txt").exists()
+        assert not (wt_old.path / "v2.txt").exists()
+        assert not (wt_old.path / "deploy.pem").exists()
+        assert wt_old.stats.blocked_files >= 1
+        assert fwm._is_clean(wt_old.path) is True
+        fwm.release(wt_old, pool_reclaim=False)
     finally:
         fwm.close()
 
@@ -662,12 +713,79 @@ def test_desktop_code_read_gate_allows_rust_ts_js_and_service_daemon_ws(tmp_path
             assert rel in json.dumps(read_res)
             assert "content" in read_res or "lines" in read_res
 
+        def _ws_send_masked(s: socket.socket, text_payload: str | bytes) -> None:
+            raw = text_payload if isinstance(text_payload, bytes) else text_payload.encode("utf-8")
+            mask = b"\x11\x22\x33\x44"
+            head = bytearray([0x81])
+            if len(raw) < 126:
+                head.append(0x80 | len(raw))
+            else:
+                head.append(0x80 | 126)
+                head.extend(len(raw).to_bytes(2, "big"))
+            head.extend(mask)
+            masked = bytes(b ^ mask[idx % 4] for idx, b in enumerate(raw))
+            s.sendall(bytes(head) + masked)
+
+        def _ws_recv_text(s: socket.socket) -> str:
+            head = s.recv(2)
+            assert len(head) == 2
+            length = head[1] & 0x7F
+            if length == 126:
+                length = int.from_bytes(s.recv(2), "big")
+            elif length == 127:
+                length = int.from_bytes(s.recv(8), "big")
+            data = bytearray()
+            while len(data) < length:
+                chunk = s.recv(length - len(data))
+                assert chunk
+                data.extend(chunk)
+            return bytes(data).decode("utf-8")
+
         info, stop_daemon = svc.serve_daemon(block=False)
         try:
-            sock = socket.create_connection(("127.0.0.1", info["ws_port"]), timeout=3.0)
+            token = str(info["auth_token"])
+            assert len(token) == 64
+            port = int(info["ws_port"])
+
+            # 1. Missing token -> 401 Unauthorized
+            s_unauth = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            try:
+                sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
+                s_unauth.sendall(
+                    (
+                        f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {sec_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                    ).encode("ascii")
+                )
+                assert "401 Unauthorized" in s_unauth.recv(1024).decode("ascii")
+            finally:
+                s_unauth.close()
+
+            # 2. Evil Origin -> 403 Forbidden (even with valid Bearer token)
+            s_evil = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            try:
+                sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
+                s_evil.sendall(
+                    (
+                        f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        f"Origin: https://evil.attacker.example\r\n"
+                        f"Authorization: Bearer {token}\r\n"
+                        f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {sec_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                    ).encode("ascii")
+                )
+                assert "403 Forbidden" in s_evil.recv(1024).decode("ascii")
+            finally:
+                s_evil.close()
+
+            # 3. Valid Bearer token + exact loopback Origin -> 101 Switching Protocols, fail-closed workspace.open
+            sock = socket.create_connection(("127.0.0.1", port), timeout=3.0)
             sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
             req = (
-                f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{info['ws_port']}\r\n"
+                f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Origin: http://127.0.0.1:{port}\r\n"
+                f"Authorization: Bearer {token}\r\n"
                 f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {sec_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
             )
@@ -678,9 +796,40 @@ def test_desktop_code_read_gate_allows_rust_ts_js_and_service_daemon_ws(tmp_path
             ).decode("ascii")
             assert "101 Switching Protocols" in resp
             assert expected_accept in resp
+
+            _ws_send_masked(sock, desktop_fixtures._request("workspace.open", {"workspace_path": str(ws_root)}))
+            denied_reply = json.loads(_ws_recv_text(sock))
+            assert denied_reply["status"] == "error"
+            assert denied_reply["error"]["code"] == "WORKSPACE_AUTHORITY_DENIED"
             sock.close()
         finally:
             stop_daemon()
+
+        # 4. Explicit allowed_workspace_roots permits allowlisted root and blocks sibling
+        other_root = _normalize_windows_workspace_path(tmp_path / "other_ws")
+        other_root.mkdir(parents=True)
+        svc2 = DesktopService(profile_root=tmp_path / "profile2", emit_async_events=True)
+        info2, stop_daemon2 = svc2.serve_daemon(allowed_workspace_roots=[ws_root], block=False)
+        try:
+            sock2 = socket.create_connection(("127.0.0.1", int(info2["ws_port"])), timeout=3.0)
+            sec_key2 = base64.b64encode(os.urandom(16)).decode("ascii")
+            sock2.sendall(
+                (
+                    f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{info2['ws_port']}\r\n"
+                    f"Origin: tauri://localhost\r\n"
+                    f"X-Aegis-Daemon-Token: {info2['auth_token']}\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {sec_key2}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+            )
+            assert "101 Switching Protocols" in sock2.recv(4096).decode("ascii")
+            _ws_send_masked(sock2, desktop_fixtures._request("workspace.open", {"workspace_path": str(other_root)}))
+            assert json.loads(_ws_recv_text(sock2))["error"]["code"] == "WORKSPACE_AUTHORITY_DENIED"
+            _ws_send_masked(sock2, desktop_fixtures._request("workspace.open", {"workspace_path": str(ws_root)}))
+            assert json.loads(_ws_recv_text(sock2))["status"] == "ok"
+            sock2.close()
+        finally:
+            stop_daemon2()
 
         ev = svc._emit_desktop_event("turn/progress", {"conversation_id": "c1", "phase": "round_started"})
         replay_resp = json.loads(svc.dispatch(json.dumps({"type": "replay", "request_id": "rp-1", "since_seq": 0})))
@@ -704,10 +853,54 @@ def test_desktop_lifted_budgets_allow_multiple_delegations_and_coder_worktree(tm
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
+    class _ScriptedWorktreeCoderClient:
+        requires_api_key = False
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def invoke_turn(self, prompt: str, *, tools, tool_history, **_kwargs):
+            assert {t.name for t in tools} >= {"worktree_list", "worktree_read", "worktree_write", "worktree_replace"}
+            self.calls += 1
+            tag = "a" if "module A" in prompt else "b" if "module B" in prompt else "c" if "module C" in prompt else "d"
+            if self.calls == 1:
+                return ProviderTurn(
+                    "",
+                    (
+                        ProviderToolCall(
+                            "c-1",
+                            "worktree_replace",
+                            {"relative_path": "main.py", "old_text": "VALUE = 1", "new_text": f"VALUE = 42  # {tag}"},
+                        ),
+                        ProviderToolCall(
+                            "c-2",
+                            "worktree_write",
+                            {"relative_path": f"generated_{tag}.py", "content": f"GENERATED = '{tag}'\n"},
+                        ),
+                        ProviderToolCall(
+                            "c-3",
+                            "worktree_write",
+                            {"relative_path": "../escape.txt", "content": "BAD\n"},
+                        ),
+                        ProviderToolCall(
+                            "c-4",
+                            "worktree_write",
+                            {"relative_path": ".env", "content": "SECRET=1\n"},
+                        ),
+                    ),
+                    {"role": "assistant", "tool_calls": [{"id": "c-1", "type": "function"}]},
+                    "tool_calls",
+                )
+            last_outputs = {out.call_id: json.loads(out.output) for out in tool_history[-1].outputs}
+            assert "error" in last_outputs["c-3"]
+            assert "error" in last_outputs["c-4"]
+            assert last_outputs["c-1"]["replaced"] == 1
+            return ProviderTurn(f"applied verified edits in worktree ({tag})", (), {}, "stop")
+
     svc = DesktopService(
         profile_root=tmp_path / "profile",
         connection_catalog_factory=desktop_fixtures._ToolCapableConnectionCatalog,
-        client_factory=lambda *_args, **_kwargs: desktop_fixtures._FakeSubagentClient(),
+        client_factory=lambda *_args, **_kwargs: _ScriptedWorktreeCoderClient(),
         emit_async_events=True,
     )
     try:
@@ -745,6 +938,16 @@ def test_desktop_lifted_budgets_allow_multiple_delegations_and_coder_worktree(tm
         assert pack["schema"] == "aegis-observation-pack-batch-v1"
         assert pack["count"] == 2
         assert len(pack["projections"]) == 2
+
+        orig_run = svc._run_subagents
+
+        def _worktree_run(payload: dict[str, object], **kwargs: object) -> dict[str, object]:
+            assert payload["require_native_authority"] is True
+            if _native_module() is None:
+                payload = {**payload, "require_native_authority": False}
+            return orig_run(payload, **kwargs)
+
+        monkeypatch.setattr(svc, "_run_subagents", _worktree_run)
 
         scope = _ProviderToolTurnScope(
             connection_id="local",
@@ -791,6 +994,14 @@ def test_desktop_lifted_budgets_allow_multiple_delegations_and_coder_worktree(tm
         delta = svc.swarm_svc.task_board.delta_since(0)
         assert len(delta.changed_tasks) >= 2
 
+        # Real provider-driven coder edits materialized non-empty @patch: artifacts without mutating parent repo
+        assert len(svc.swarm_svc.patch_store) >= 4
+        all_diffs = b"\n".join(svc.swarm_svc.patch_store.values()).decode("utf-8", errors="replace")
+        assert "VALUE = 42" in all_diffs
+        assert "GENERATED = " in all_diffs
+        assert (repo / "main.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+        assert not (repo / "generated_a.py").exists()
+
         replayed = json.loads(svc.dispatch(json.dumps({"type": "replay", "request_id": "rp-2", "since_seq": 0})))
         assert replayed["status"] == "ok"
         methods = [ev["event"] for ev in replayed["result"]["events"]]
@@ -798,3 +1009,76 @@ def test_desktop_lifted_budgets_allow_multiple_delegations_and_coder_worktree(tm
         assert "team/board_delta" in methods
     finally:
         svc.close()
+
+    # Also verify explicit host-injected worktree_coder_runner hook materializes @patch:
+    hook_calls: list[str] = []
+
+    def _custom_runner(context, wt_path: Path) -> str:
+        hook_calls.append(context.prompt)
+        (wt_path / "hook_file.txt").write_text("from hook\n", encoding="utf-8")
+        return "custom runner patched"
+
+    svc_hook = DesktopService(
+        profile_root=tmp_path / "profile_hook",
+        connection_catalog_factory=desktop_fixtures._ToolCapableConnectionCatalog,
+        client_factory=lambda *_args, **_kwargs: desktop_fixtures._FakeSubagentClient(),
+        worktree_coder_runner=_custom_runner,
+    )
+    try:
+        assert (
+            json.loads(svc_hook.dispatch(desktop_fixtures._request("workspace.open", {"workspace_path": str(repo)})))[
+                "status"
+            ]
+            == "ok"
+        )
+        rev_h = json.loads(svc_hook.dispatch(desktop_fixtures._request("settings.get", {})))["result"]["revision"]
+        assert (
+            json.loads(
+                svc_hook.dispatch(
+                    desktop_fixtures._request(
+                        "settings.update",
+                        {"settings": {"parallel_workers_enabled": True}, "expected_revision": rev_h},
+                    )
+                )
+            )["status"]
+            == "ok"
+        )
+        orig_hook_run = svc_hook._run_subagents
+
+        def _hook_run(payload: dict[str, object], **kwargs: object) -> dict[str, object]:
+            assert payload["require_native_authority"] is True
+            if _native_module() is None:
+                payload = {**payload, "require_native_authority": False}
+            return orig_hook_run(payload, **kwargs)
+
+        monkeypatch.setattr(svc_hook, "_run_subagents", _hook_run)
+
+        scope_h = _ProviderToolTurnScope(
+            connection_id="local",
+            model_id="mock-model",
+            owner_id="local-profile",
+            catalog_revision=svc_hook._extension_registry.catalog_revision,
+            conversation_id="conv-1",
+            execution_id="exec-hook-1",
+            max_delegations=svc_hook.session_budgets.max_delegations_per_turn,
+        )
+        tok_h = _ACTIVE_PROVIDER_TOOL_SCOPE.set(scope_h)
+        try:
+            hook_out = asyncio.run(
+                svc_hook._delegate_provider_subagents(
+                    {
+                        "task": "Hook coder test",
+                        "workers": [
+                            {"handler_key": "coder", "role": "hook-a", "prompt": "Write hook A"},
+                            {"handler_key": "coder", "role": "hook-b", "prompt": "Write hook B"},
+                        ],
+                    }
+                )
+            )
+            assert hook_out["failed_task_ids"] == []
+            assert len(hook_calls) == 2
+            assert any(b"from hook" in raw for raw in svc_hook.swarm_svc.patch_store.values())
+        finally:
+            _ACTIVE_PROVIDER_TOOL_SCOPE.reset(tok_h)
+    finally:
+        svc_hook.close()
