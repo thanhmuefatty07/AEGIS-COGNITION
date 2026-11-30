@@ -2993,3 +2993,63 @@ def test_provider_adapter_does_not_dispatch_when_payload_checkpoint_fails():
     with pytest.raises(RuntimeError, match="checkpoint unavailable"):
         client.invoke("private dispatch sentinel", _aegis_payload_observer=checkpoint_failure)
     assert called is False
+
+
+def test_http_loopback_and_https_provider_endpoint_policy_remains_strict():
+    assert _require_provider_endpoint("http://127.0.0.1:8080/v1/chat/completions") == "http://127.0.0.1:8080/v1"
+    assert _require_provider_endpoint("http://localhost:11434/v1") == "http://localhost:11434/v1"
+    assert _require_provider_endpoint("https://api.openai.com/v1/responses") == "https://api.openai.com/v1"
+
+    for invalid_endpoint in (
+        "http://198.51.100.10:8080/v1",
+        "http://127.evil:8080/v1",
+        "https://user:pass@api.example.test/v1",
+        "https://api.example.test/v1#frag",
+        "lora://vn-as923-2/921400/0123456789abcdef0123456789abcdef",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(DesktopServiceError):
+            _require_provider_endpoint(invalid_endpoint)
+
+
+def test_connection_catalog_forwards_pinned_beyond_internet_endpoints_and_revision_locks():
+    bridge = MagicMock()
+    pinned_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    lora_uri = f"lora://vn-as923-2/921400/{pinned_key}"
+    bridge.aegis_upsert_connection.return_value = json.dumps(
+        {
+            "schema": "aegis-connection-record-v1",
+            "status": "committed",
+            "record": {
+                "connection_id": "vn-lora-1",
+                "provider_kind": "lora-rnode",
+                "endpoint": lora_uri,
+                "protocol": "aegis-aip2-bin",
+                "secret_ref": "keychain:aegis-node-static",
+                "enabled": True,
+                "revision": 1,
+                "updated_at_ms": 1_700_000_000_000,
+            },
+        }
+    )
+    bridge.aegis_check_connection_egress.return_value = '{"allowed": false}'
+    catalog = ConnectionCatalog(bridge)
+
+    record = catalog.register_connection(
+        "vn-lora-1",
+        provider_kind="lora-rnode",
+        endpoint=lora_uri,
+        protocol="aegis-aip2-bin",
+        secret_ref="keychain:aegis-node-static",
+        timestamp=1_700_000_000_000,
+    )
+    assert record.endpoint == lora_uri
+    assert record.revision == 1
+    assert not catalog.check_egress(
+        "ws-1",
+        "owner-1",
+        "vn-lora-1",
+        "PROJECT_RAW_SOURCE",
+        "tx",
+        timestamp=1_700_000_000_010,
+    )
