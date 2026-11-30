@@ -1,0 +1,465 @@
+//! Live generational `DeltaOverlay` + `GraphSnapshot` uniting `MmapCsr` with `<5ms` incremental patches.
+
+use crate::model::{ExtractedFile, Lang, PackedEdgeMeta, Provenance, RelKind, ResolvedEdge, SymKind};
+use crate::store::format::{FileBuildRecord, SymBuildRecord, build_csr_bytes};
+use crate::store::mmap_csr::MmapCsr;
+use fixedbitset::FixedBitSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct OverlayFile {
+    pub file_id: u32,
+    pub rel_path: String,
+    pub lang: Lang,
+    pub flags: u8,
+    pub blake3_hash: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct OverlaySym {
+    pub sym_id: u32,
+    pub file_id: u32,
+    pub parent_sym_id: Option<u32>,
+    pub short_name: String,
+    pub qualname: String,
+    pub signature: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub kind: SymKind,
+    pub lang: Lang,
+    pub flags: u16,
+    pub community_id: u32,
+    pub ast_hash: u64,
+}
+
+/// Owned snapshot view returned across base CSR and delta overlay.
+#[derive(Clone, Debug)]
+pub struct SymRecord {
+    pub sym_id: u32,
+    pub file_id: u32,
+    pub parent_sym_id: Option<u32>,
+    pub short_name: String,
+    pub qualname: String,
+    pub signature: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub kind: SymKind,
+    pub lang: Lang,
+    pub flags: u16,
+    pub community_id: u32,
+    pub ast_hash: u64,
+}
+
+/// Owned file view across base CSR and delta overlay.
+#[derive(Clone, Debug)]
+pub struct FileRecord {
+    pub file_id: u32,
+    pub rel_path: String,
+    pub lang: Lang,
+    pub blake3_hash: [u8; 32],
+}
+
+/// Generational delta overlay with bitset tombstones for base CSR records.
+#[derive(Clone, Debug)]
+pub struct DeltaOverlay {
+    pub base_file_count: u32,
+    pub base_sym_count: u32,
+    pub tombstoned_files: FixedBitSet,
+    pub tombstoned_syms: FixedBitSet,
+    pub added_files: Vec<OverlayFile>,
+    pub added_syms: Vec<OverlaySym>,
+    pub added_tombstones_overlay_files: BTreeSet<u32>,
+    pub added_tombstones_overlay_syms: BTreeSet<u32>,
+    pub added_fwd: BTreeMap<u32, Vec<(u32, PackedEdgeMeta)>>,
+    pub added_rev: BTreeMap<u32, Vec<(u32, PackedEdgeMeta)>>,
+    pub added_ident: BTreeMap<String, Vec<u32>>,
+    pub file_by_path: BTreeMap<String, u32>,
+    pub syms_by_file: BTreeMap<u32, Vec<u32>>,
+    pub extracted_cache: BTreeMap<u32, Arc<ExtractedFile>>,
+    pub file_imports: BTreeMap<u32, Vec<u32>>,
+    pub reverse_importers: BTreeMap<u32, BTreeSet<u32>>,
+    pub communities: BTreeMap<u32, u32>,
+    pub scip_edge_count: usize,
+    pub dynamic_cov_edge_count: usize,
+}
+
+impl DeltaOverlay {
+    pub fn for_base(base: Option<&MmapCsr>) -> Self {
+        let base_file_count = base.map_or(0, |b| b.header().file_count);
+        let base_sym_count = base.map_or(0, |b| b.header().sym_count);
+        let mut file_by_path = BTreeMap::new();
+        let mut syms_by_file: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut communities = BTreeMap::new();
+
+        if let Some(csr) = base {
+            for fid in 0..base_file_count {
+                if let Some(fv) = csr.file(fid) {
+                    file_by_path.insert(fv.rel_path.to_owned(), fid);
+                }
+            }
+            for sid in 0..base_sym_count {
+                if let Some(sv) = csr.sym(sid) {
+                    syms_by_file.entry(sv.file_id).or_default().push(sid);
+                    if sv.community_id != 0 {
+                        communities.insert(sid, sv.community_id);
+                    }
+                }
+            }
+        }
+
+        Self {
+            base_file_count,
+            base_sym_count,
+            tombstoned_files: FixedBitSet::with_capacity(base_file_count as usize),
+            tombstoned_syms: FixedBitSet::with_capacity(base_sym_count as usize),
+            added_files: Vec::new(),
+            added_syms: Vec::new(),
+            added_tombstones_overlay_files: BTreeSet::new(),
+            added_tombstones_overlay_syms: BTreeSet::new(),
+            added_fwd: BTreeMap::new(),
+            added_rev: BTreeMap::new(),
+            added_ident: BTreeMap::new(),
+            file_by_path,
+            syms_by_file,
+            extracted_cache: BTreeMap::new(),
+            file_imports: BTreeMap::new(),
+            reverse_importers: BTreeMap::new(),
+            communities,
+            scip_edge_count: 0,
+            dynamic_cov_edge_count: 0,
+        }
+    }
+
+    pub fn tombstone_ratio(&self) -> f64 {
+        let total = self.base_sym_count as usize + self.added_syms.len();
+        if total == 0 {
+            return 0.0;
+        }
+        let dead = self.tombstoned_syms.count_ones(..) + self.added_tombstones_overlay_syms.len();
+        dead as f64 / total as f64
+    }
+
+    pub fn next_file_id(&self) -> u32 {
+        self.base_file_count + self.added_files.len() as u32
+    }
+
+    pub fn next_sym_id(&self) -> u32 {
+        self.base_sym_count + self.added_syms.len() as u32
+    }
+
+    pub fn tombstone_file(&mut self, file_id: u32) {
+        if file_id < self.base_file_count {
+            self.tombstoned_files.insert(file_id as usize);
+        } else {
+            self.added_tombstones_overlay_files.insert(file_id);
+        }
+        if let Some(sids) = self.syms_by_file.remove(&file_id) {
+            for sid in sids {
+                self.tombstone_sym(sid);
+            }
+        }
+    }
+
+    pub fn tombstone_sym(&mut self, sym_id: u32) {
+        if sym_id < self.base_sym_count {
+            self.tombstoned_syms.insert(sym_id as usize);
+        } else {
+            self.added_tombstones_overlay_syms.insert(sym_id);
+        }
+        self.communities.remove(&sym_id);
+    }
+
+    pub fn add_edge(&mut self, edge: ResolvedEdge) {
+        if edge.src_sym_id == edge.dst_sym_id {
+            return;
+        }
+        let fwd_list = self.added_fwd.entry(edge.src_sym_id).or_default();
+        if !fwd_list
+            .iter()
+            .any(|&(t, m)| t == edge.dst_sym_id && m.rel_kind() == edge.meta.rel_kind())
+        {
+            fwd_list.push((edge.dst_sym_id, edge.meta));
+        }
+        let rev_list = self.added_rev.entry(edge.dst_sym_id).or_default();
+        if !rev_list
+            .iter()
+            .any(|&(s, m)| s == edge.src_sym_id && m.rel_kind() == edge.meta.rel_kind())
+        {
+            rev_list.push((edge.src_sym_id, edge.meta));
+        }
+        if edge.meta.provenance() == Provenance::CompilerProven {
+            self.scip_edge_count += 1;
+        } else if edge.meta.rel_kind() == RelKind::DynamicCovered {
+            self.dynamic_cov_edge_count += 1;
+        }
+    }
+}
+
+/// Immutable point-in-time graph snapshot published via `ArcSwap`.
+#[derive(Clone)]
+pub struct GraphSnapshot {
+    pub epoch: u64,
+    pub merkle_root: [u8; 32],
+    pub base: Option<Arc<MmapCsr>>,
+    pub overlay: Arc<DeltaOverlay>,
+}
+
+impl GraphSnapshot {
+    pub fn total_sym_capacity(&self) -> u32 {
+        self.overlay.next_sym_id()
+    }
+
+    pub fn total_file_capacity(&self) -> u32 {
+        self.overlay.next_file_id()
+    }
+
+    pub fn is_file_alive(&self, file_id: u32) -> bool {
+        if file_id < self.overlay.base_file_count {
+            !self.overlay.tombstoned_files.contains(file_id as usize)
+        } else {
+            let idx = (file_id - self.overlay.base_file_count) as usize;
+            idx < self.overlay.added_files.len()
+                && !self.overlay.added_tombstones_overlay_files.contains(&file_id)
+        }
+    }
+
+    pub fn is_sym_alive(&self, sym_id: u32) -> bool {
+        if sym_id < self.overlay.base_sym_count {
+            !self.overlay.tombstoned_syms.contains(sym_id as usize)
+        } else {
+            let idx = (sym_id - self.overlay.base_sym_count) as usize;
+            idx < self.overlay.added_syms.len()
+                && !self.overlay.added_tombstones_overlay_syms.contains(&sym_id)
+        }
+    }
+
+    pub fn file(&self, file_id: u32) -> Option<FileRecord> {
+        if !self.is_file_alive(file_id) {
+            return None;
+        }
+        if file_id < self.overlay.base_file_count {
+            let fv = self.base.as_ref()?.file(file_id)?;
+            Some(FileRecord {
+                file_id,
+                rel_path: fv.rel_path.to_owned(),
+                lang: fv.lang,
+                blake3_hash: *fv.blake3_hash,
+            })
+        } else {
+            let idx = (file_id - self.overlay.base_file_count) as usize;
+            let ov = self.overlay.added_files.get(idx)?;
+            Some(FileRecord {
+                file_id: ov.file_id,
+                rel_path: ov.rel_path.clone(),
+                lang: ov.lang,
+                blake3_hash: ov.blake3_hash,
+            })
+        }
+    }
+
+    pub fn sym(&self, sym_id: u32) -> Option<SymRecord> {
+        if !self.is_sym_alive(sym_id) {
+            return None;
+        }
+        let comm = self.overlay.communities.get(&sym_id).copied();
+        if sym_id < self.overlay.base_sym_count {
+            let sv = self.base.as_ref()?.sym(sym_id)?;
+            let short = sv
+                .qualname
+                .rsplit(['.', ':'])
+                .next()
+                .unwrap_or(sv.qualname)
+                .to_owned();
+            Some(SymRecord {
+                sym_id,
+                file_id: sv.file_id,
+                parent_sym_id: sv.parent_sym_id,
+                short_name: short,
+                qualname: sv.qualname.to_owned(),
+                signature: sv.signature.to_owned(),
+                start_line: sv.start_line,
+                end_line: sv.end_line,
+                kind: sv.kind,
+                lang: sv.lang,
+                flags: sv.flags,
+                community_id: comm.unwrap_or(sv.community_id),
+                ast_hash: sv.ast_hash,
+            })
+        } else {
+            let idx = (sym_id - self.overlay.base_sym_count) as usize;
+            let ov = self.overlay.added_syms.get(idx)?;
+            Some(SymRecord {
+                sym_id: ov.sym_id,
+                file_id: ov.file_id,
+                parent_sym_id: ov.parent_sym_id,
+                short_name: ov.short_name.clone(),
+                qualname: ov.qualname.clone(),
+                signature: ov.signature.clone(),
+                start_line: ov.start_line,
+                end_line: ov.end_line,
+                kind: ov.kind,
+                lang: ov.lang,
+                flags: ov.flags,
+                community_id: comm.unwrap_or(ov.community_id),
+                ast_hash: ov.ast_hash,
+            })
+        }
+    }
+
+    pub fn fwd_edges(&self, sym_id: u32) -> Vec<(u32, PackedEdgeMeta)> {
+        if !self.is_sym_alive(sym_id) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if sym_id < self.overlay.base_sym_count
+            && let Some(ref base) = self.base {
+                for (dst, meta) in base.fwd_edges(sym_id) {
+                    if self.is_sym_alive(dst) {
+                        out.push((dst, meta));
+                    }
+                }
+            }
+        if let Some(extra) = self.overlay.added_fwd.get(&sym_id) {
+            for &(dst, meta) in extra {
+                if self.is_sym_alive(dst) {
+                    out.push((dst, meta));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn rev_edges(&self, sym_id: u32) -> Vec<(u32, PackedEdgeMeta)> {
+        if !self.is_sym_alive(sym_id) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if sym_id < self.overlay.base_sym_count
+            && let Some(ref base) = self.base {
+                for (src, meta) in base.rev_edges(sym_id) {
+                    if self.is_sym_alive(src) {
+                        out.push((src, meta));
+                    }
+                }
+            }
+        if let Some(extra) = self.overlay.added_rev.get(&sym_id) {
+            for &(src, meta) in extra {
+                if self.is_sym_alive(src) {
+                    out.push((src, meta));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn lookup_ident(&self, short_name: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Some(ref base) = self.base {
+            for sid in base.lookup_ident(short_name) {
+                if self.is_sym_alive(sid) {
+                    out.push(sid);
+                }
+            }
+        }
+        let lower = short_name.to_ascii_lowercase();
+        if let Some(extra) = self.overlay.added_ident.get(&lower) {
+            for &sid in extra {
+                if self.is_sym_alive(sid) {
+                    out.push(sid);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    pub fn live_syms(&self) -> Vec<SymRecord> {
+        let cap = self.total_sym_capacity();
+        let mut out = Vec::new();
+        for sid in 0..cap {
+            if let Some(s) = self.sym(sid) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    pub fn live_files(&self) -> Vec<FileRecord> {
+        let cap = self.total_file_capacity();
+        let mut out = Vec::new();
+        for fid in 0..cap {
+            if let Some(f) = self.file(fid) {
+                out.push(f);
+            }
+        }
+        out
+    }
+
+    pub fn live_edge_count(&self) -> usize {
+        let cap = self.total_sym_capacity();
+        (0..cap).map(|sid| self.fwd_edges(sid).len()).sum()
+    }
+
+    /// Compact base CSR + live overlay into a fresh tombstone-free binary CSR image.
+    pub fn compact_to_bytes(&self) -> Vec<u8> {
+        let mut old_to_new_fid: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut files = Vec::new();
+        for f in self.live_files() {
+            let new_fid = files.len() as u32;
+            old_to_new_fid.insert(f.file_id, new_fid);
+            files.push(FileBuildRecord {
+                rel_path: f.rel_path,
+                lang: f.lang,
+                flags: 0,
+                blake3_hash: f.blake3_hash,
+            });
+        }
+
+        let mut old_to_new_sid: BTreeMap<u32, u32> = BTreeMap::new();
+        let live_s = self.live_syms();
+        for (idx, s) in live_s.iter().enumerate() {
+            old_to_new_sid.insert(s.sym_id, idx as u32);
+        }
+
+        let mut syms = Vec::with_capacity(live_s.len());
+        for s in &live_s {
+            let new_fid = old_to_new_fid.get(&s.file_id).copied().unwrap_or(0);
+            let new_parent = s
+                .parent_sym_id
+                .and_then(|p| old_to_new_sid.get(&p).copied())
+                .unwrap_or(u32::MAX);
+            syms.push(SymBuildRecord {
+                file_id: new_fid,
+                parent_sym_id: new_parent,
+                short_name: s.short_name.clone(),
+                qualname: s.qualname.clone(),
+                signature: s.signature.clone(),
+                start_line: s.start_line,
+                end_line: s.end_line,
+                kind: s.kind,
+                lang: s.lang,
+                flags: s.flags,
+                community_id: s.community_id,
+                ast_hash: s.ast_hash,
+            });
+        }
+
+        let mut edges = Vec::new();
+        for s in &live_s {
+            let new_src = old_to_new_sid[&s.sym_id];
+            for (dst, meta) in self.fwd_edges(s.sym_id) {
+                if let Some(&new_dst) = old_to_new_sid.get(&dst) {
+                    edges.push(ResolvedEdge {
+                        src_sym_id: new_src,
+                        dst_sym_id: new_dst,
+                        meta,
+                    });
+                }
+            }
+        }
+
+        build_csr_bytes(self.epoch, self.merkle_root, &files, &syms, &edges)
+    }
+}

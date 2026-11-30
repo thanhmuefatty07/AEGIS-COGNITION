@@ -467,3 +467,95 @@ def test_context_compiler_neutralizes_delimiter_tags_in_rendered_content():
     assert "[\u200b/SOURCE]" in result.rendered
     assert "[\u200b/AUTHORIZED HYDRATED CONTEXT]" in result.rendered
     assert "[\u200bCONFIRMED FILE RELATION" in result.rendered
+
+
+def test_context_compiler_supports_more_than_eight_verified_file_relations():
+    assert ContextCompiler is not None
+    learning = _CapturingSelectorLearning({})
+    memories = []
+    relations = []
+    for idx in range(1, 15):
+        mem_id = f"0x{100 + idx:x}"
+        mem = _active_memory(memory_id=mem_id, content=f"verified file memory item {idx}")
+        memories.append(mem)
+        relations.append(
+            MemoryFileRelation(
+                relation_id=f"0x{200 + idx:x}",
+                memory_id=mem_id,
+                scope_kind="USER_PRIVATE",
+                project_id="project:polyglot",
+                relative_path=f"src/module_{idx:02}.py",
+                source_revision="rev-1",
+                source_content_hash=f"{idx:064x}",
+                memory_revision=1,
+                memory_content_hash=mem.content_hash,
+                created_at_ms=idx,
+                memory_lifecycle="ACTIVE",
+                memory_validation="ACCEPTED",
+                memory_content_current=True,
+            )
+        )
+
+    result = ContextCompiler(learning, token_budget=4096).compile(
+        "verified file memory",
+        [],
+        active_memories=memories,
+        verified_file_relations=relations,
+    )
+
+    assert result.status == "compiled"
+    assert len(result.items) == 14
+    assert all(len(item.file_relations) == 1 for item in result.items)
+    assert all(len(item["relations"]) == 1 for item in result.manifest["items"])
+
+
+def test_context_compiler_handles_legacy_eight_relation_v2_cap():
+    class _LegacyV2CapLearning(_CapturingSelectorLearning):
+        def select_context_items_v2(
+            self,
+            items,
+            relation_graph,
+            token_budget,
+            *,
+            mandatory_session_ids=(),
+        ):
+            del items, token_budget, mandatory_session_ids
+            if len(relation_graph["relations"]) > 8:
+                raise ValueError("context relation graph exceeds legacy 8-relation cap")
+            raise AssertionError("should have triggered ValueError fallback")
+
+    learning = _LegacyV2CapLearning({})
+    memories = []
+    relations = []
+    for idx in range(1, 11):
+        mem_id = f"0x{300 + idx:x}"
+        mem = _active_memory(memory_id=mem_id, content=f"legacy fallback relation {idx}")
+        memories.append(mem)
+        relations.append(
+            MemoryFileRelation(
+                relation_id=f"0x{400 + idx:x}",
+                memory_id=mem_id,
+                scope_kind="USER_PRIVATE",
+                project_id="project:polyglot",
+                relative_path=f"pkg/file_{idx:02}.rs",
+                source_revision="rev-2",
+                source_content_hash=f"{idx + 100:064x}",
+                memory_revision=1,
+                memory_content_hash=mem.content_hash,
+                created_at_ms=idx,
+                memory_lifecycle="ACTIVE",
+                memory_validation="ACCEPTED",
+                memory_content_current=True,
+            )
+        )
+
+    result = ContextCompiler(learning, token_budget=4096).compile(
+        "legacy fallback relation",
+        [],
+        active_memories=memories,
+        verified_file_relations=relations,
+    )
+
+    assert result.status == "compiled"
+    assert len(result.items) == 10
+    assert len(result.manifest["selected_relation_ids"]) == 10

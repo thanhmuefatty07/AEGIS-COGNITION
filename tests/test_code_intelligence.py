@@ -128,7 +128,7 @@ def test_pattern_extractor_ignores_comments_and_strings(tmp_path):
     snapshot = SourceMapper(tmp_path).snapshot()
 
     record = snapshot.files[0]
-    assert record.extraction_status == "LEXICAL_CANDIDATE"
+    assert record.extraction_status == "EXTRACTED"
     assert {symbol.name for symbol in record.symbols} == {"text", "real"}
 
 
@@ -1758,3 +1758,154 @@ def test_source_reader_rejects_hard_link_to_file_outside_workspace(tmp_path):
         code_intelligence_module.read_file_beneath_root(workspace, "module.py", max_bytes=128)
 
     assert raised.value.reason == "unsafe_path"
+
+
+def test_rust_lifetimes_raw_strings_and_full_use_imports_extracted(tmp_path):
+    rust_file = tmp_path / "router.rs"
+    rust_file.write_text(
+        "\n".join(
+            (
+                "use std::collections::{HashMap, BTreeSet};",
+                "use crate::auth::jwt::verify_token;",
+                'const PATTERN: &str = r#"fn fake_inside_raw() {} \'a use bogus::path;"#;',
+                "/* nested /* fn commented_out() {} */ still comment */",
+                "pub struct SessionRef<'a> { pub token: &'a str }",
+                "impl<'a> SessionRef<'a> {",
+                "    pub fn parse_header<'b>(&self, raw: &'b str) -> Option<&'b str> {",
+                "        let marker = 'x';",
+                "        let escaped = '\\n';",
+                "        let _ = (marker, escaped);",
+                "        Some(raw)",
+                "    }",
+                "}",
+                "pub fn after_lifetimes<'a>(input: &'a str) -> usize { input.len() }",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    snapshot = SourceMapper(tmp_path).snapshot()
+    record = snapshot.files[0]
+
+    assert record.extraction_status == "EXTRACTED"
+    names = {sym.name: sym for sym in record.symbols}
+    assert set(names) == {"SessionRef", "parse_header", "after_lifetimes"}
+    assert "fake_inside_raw" not in names
+    assert "commented_out" not in names
+    assert names["parse_header"].parent == "SessionRef"
+    assert names["parse_header"].end_line is not None and names["parse_header"].end_line >= names["parse_header"].line
+    assert "std::collections::HashMap" in record.imports
+    assert "std::collections::BTreeSet" in record.imports
+    assert "crate::auth::jwt::verify_token" in record.imports
+    assert "bogus::path" not in record.imports
+
+
+def test_ts_skips_local_vars_extracts_methods_and_untruncated_imports(tmp_path):
+    ts_file = tmp_path / "service.ts"
+    ts_file.write_text(
+        "\n".join(
+            (
+                'import { verifyToken } from "@acme/auth/jwt";',
+                'export { SessionInfo } from "./session/types";',
+                'const helperFs = require("./utils/fs-wrap");',
+                "export const TOP_LIMIT = 42;",
+                "export const arrowHandler = async (id: string) => {",
+                "    const innerScratch = id.trim();",
+                "    let counter = 0;",
+                "    if (counter === 0) {",
+                "        var blockTemp = innerScratch;",
+                "        return blockTemp;",
+                "    }",
+                "    return helperFs;",
+                "};",
+                "export class TokenService {",
+                "    public validate(tok: string): boolean {",
+                "        const localValid = tok.length > 0;",
+                "        return localValid;",
+                "    }",
+                "}",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    snapshot = SourceMapper(tmp_path).snapshot()
+    record = snapshot.files[0]
+
+    assert record.extraction_status == "EXTRACTED"
+    sym_map = {sym.name: sym for sym in record.symbols}
+    assert {"TOP_LIMIT", "arrowHandler", "TokenService", "validate"}.issubset(sym_map)
+    assert "innerScratch" not in sym_map
+    assert "counter" not in sym_map
+    assert "blockTemp" not in sym_map
+    assert "localValid" not in sym_map
+    assert sym_map["arrowHandler"].kind == "function"
+    assert sym_map["validate"].kind == "method"
+    assert sym_map["validate"].parent == "TokenService"
+    assert set(record.imports) == {"@acme/auth/jwt", "./session/types", "./utils/fs-wrap"}
+
+
+def test_watcher_snapshot_and_apply_delta_skip_unchanged_files(tmp_path, monkeypatch):
+    for idx in range(10):
+        (tmp_path / f"mod_{idx}.py").write_text(f"def fn_{idx}():\n    return {idx}\n", encoding="utf-8")
+    mapper = SourceMapper(tmp_path)
+    before = mapper.snapshot()
+
+    (tmp_path / "mod_3.py").write_text("def fn_3():\n    return 99\n", encoding="utf-8")
+    (tmp_path / "mod_8.py").unlink()
+
+    watcher = BoundedSnapshotWatcher()
+    watcher.notify("mod_3.py")
+    extract_calls: list[str] = []
+    orig_extract = code_intelligence_module._extract_text
+
+    def tracking_extract(language, text):
+        extract_calls.append(language)
+        return orig_extract(language, text)
+
+    monkeypatch.setattr(code_intelligence_module, "_extract_text", tracking_extract)
+    incremental = mapper.snapshot(before, watcher=watcher)
+    assert incremental.stale_paths == ("mod_3.py",)
+    assert incremental.deleted_paths == ("mod_8.py",)
+    assert len(extract_calls) == 1
+
+    extract_calls.clear()
+    (tmp_path / "mod_5.py").write_text("def fn_5():\n    return 500\n", encoding="utf-8")
+    delta_watcher = BoundedSnapshotWatcher()
+    delta_watcher.notify("mod_5.py")
+    delta_snap = mapper.apply_delta(incremental, watcher=delta_watcher)
+    assert delta_snap.stale_paths == ("mod_5.py",)
+    assert len(extract_calls) == 1
+    assert delta_snap.revision == mapper.snapshot().revision
+
+
+def test_compact_skeleton_compression_and_camel_case_ranking(tmp_path):
+    target = tmp_path / "user_token.py"
+    target.write_text(
+        "\n".join(
+            (
+                "def get_user_token(user_id: str) -> str:",
+                '    secret_marker = "private-body-never-emitted"',
+                "    return user_id",
+                "",
+                "def refresh_session_cookie(session_id: str) -> str:",
+                "    return session_id",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "unrelated.py").write_text("def unrelated_helper():\n    return 1\n", encoding="utf-8")
+
+    snapshot = SourceMapper(tmp_path).snapshot()
+    standard = build_repository_map(snapshot, query="getUserToken", token_budget=2048)
+    skeleton = code_intelligence_module.build_compact_skeleton(snapshot, query="getUserToken", token_budget=2048)
+
+    assert standard.entries[0].relative_path == "user_token.py"
+    assert skeleton.entries[0].relative_path == "user_token.py"
+    assert "@sym:function:get_user_token@L1-L3" in skeleton.rendered
+    assert "private-body-never-emitted" not in skeleton.rendered
+    assert skeleton.token_count < standard.token_count
+    assert skeleton.token_count <= skeleton.token_budget

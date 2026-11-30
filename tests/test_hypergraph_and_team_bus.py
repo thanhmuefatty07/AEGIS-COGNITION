@@ -86,8 +86,12 @@ def test_10_stage_entity_deduplicator_guards_and_unicode_normalization() -> None
 
     engine = HypergraphEngine()
     # 1 & 2: true duplicate alias in same file -> merges into 1 node
-    engine.upsert_node(HypergraphNodeSpec(1, "MemoryGraphIndex", kind="symbol", source_file="src/mem.rs", lifecycle_rank=1))
-    engine.upsert_node(HypergraphNodeSpec(2, "memory_graph_index", kind="symbol", source_file="src/mem.rs", lifecycle_rank=3))
+    engine.upsert_node(
+        HypergraphNodeSpec(1, "MemoryGraphIndex", kind="symbol", source_file="src/mem.rs", lifecycle_rank=1)
+    )
+    engine.upsert_node(
+        HypergraphNodeSpec(2, "memory_graph_index", kind="symbol", source_file="src/mem.rs", lifecycle_rank=3)
+    )
     # 3 & 4: antonym pair -> must remain distinct
     engine.upsert_node(HypergraphNodeSpec(3, "channel_sender_loop", kind="symbol", source_file="src/ipc.rs"))
     engine.upsert_node(HypergraphNodeSpec(4, "channel_receiver_loop", kind="symbol", source_file="src/ipc.rs"))
@@ -107,9 +111,7 @@ def test_hypergraph_leiden_jaccard_blast_radius_diff_and_reflect() -> None:
     assert normalize_repo_relative_path(".\\core\\rust\\src\\sac.rs") == "core/rust/src/sac.rs"
 
     # Single uncorroborated observation MUST remain NEUTRAL_UNVERIFIED (zero boost)
-    unverified = evaluate_experiential_reflect(
-        0.70, supporting_outcomes=1, contradicting_outcomes=0, elapsed_days=0.0
-    )
+    unverified = evaluate_experiential_reflect(0.70, supporting_outcomes=1, contradicting_outcomes=0, elapsed_days=0.0)
     assert unverified.disposition == "NEUTRAL_UNVERIFIED"
     assert unverified.decayed_boost == 0.0
 
@@ -124,9 +126,7 @@ def test_hypergraph_leiden_jaccard_blast_radius_diff_and_reflect() -> None:
     assert abs(aged.decayed_boost - fresh.decayed_boost * 0.5) < 1e-6
 
     # Mixed outcomes -> CONTESTED; stale code fingerprint -> STALE_CODE_FINGERPRINT
-    contested = evaluate_experiential_reflect(
-        0.80, supporting_outcomes=3, contradicting_outcomes=1, elapsed_days=1.0
-    )
+    contested = evaluate_experiential_reflect(0.80, supporting_outcomes=3, contradicting_outcomes=1, elapsed_days=1.0)
     assert contested.disposition == "CONTESTED"
     stale = evaluate_experiential_reflect(
         0.80, supporting_outcomes=5, contradicting_outcomes=0, elapsed_days=0.0, code_fingerprint_current=False
@@ -137,10 +137,34 @@ def test_hypergraph_leiden_jaccard_blast_radius_diff_and_reflect() -> None:
     # Build two connected clusters + an inter-community INFERRED bridge + file hub
     eng = HypergraphEngine()
     eng.upsert_node(HypergraphNodeSpec(1, "core/rust/src/sac.rs", kind="file", source_file="core/rust/src/sac.rs"))
-    eng.upsert_node(HypergraphNodeSpec(2, "byzantine_witness_threshold", kind="symbol", source_file="core/rust/src/sac.rs", code_fingerprint=10))
-    eng.upsert_node(HypergraphNodeSpec(3, "verify_quorum_seal", kind="symbol", source_file="core/rust/src/sac.rs", code_fingerprint=10))
-    eng.upsert_node(HypergraphNodeSpec(4, "leiden_modularity_pass", kind="symbol", source_file="core/rust/src/memory/hypergraph.rs", code_fingerprint=20))
-    eng.upsert_node(HypergraphNodeSpec(5, "jaccard_cluster_remap", kind="symbol", source_file="core/rust/src/memory/hypergraph.rs", code_fingerprint=20))
+    eng.upsert_node(
+        HypergraphNodeSpec(
+            2, "byzantine_witness_threshold", kind="symbol", source_file="core/rust/src/sac.rs", code_fingerprint=10
+        )
+    )
+    eng.upsert_node(
+        HypergraphNodeSpec(
+            3, "verify_quorum_seal", kind="symbol", source_file="core/rust/src/sac.rs", code_fingerprint=10
+        )
+    )
+    eng.upsert_node(
+        HypergraphNodeSpec(
+            4,
+            "leiden_modularity_pass",
+            kind="symbol",
+            source_file="core/rust/src/memory/hypergraph.rs",
+            code_fingerprint=20,
+        )
+    )
+    eng.upsert_node(
+        HypergraphNodeSpec(
+            5,
+            "jaccard_cluster_remap",
+            kind="symbol",
+            source_file="core/rust/src/memory/hypergraph.rs",
+            code_fingerprint=20,
+        )
+    )
 
     # Self-loop edge must fail closed
     with pytest.raises(ValueError, match="self-loop"):
@@ -149,7 +173,9 @@ def test_hypergraph_leiden_jaccard_blast_radius_diff_and_reflect() -> None:
     eng.upsert_edge(HypergraphEdgeSpec(1, "defines", (1,), (2, 3), provenance="EXTRACTED"))
     eng.upsert_edge(HypergraphEdgeSpec(2, "calls", (3,), (2,), provenance="EXTRACTED"))
     eng.upsert_edge(HypergraphEdgeSpec(3, "calls", (4,), (5,), provenance="EXTRACTED"))
-    eng.upsert_edge(HypergraphEdgeSpec(4, "inferred_invariant_bridge", (3,), (4,), provenance="INFERRED", confidence=0.85))
+    eng.upsert_edge(
+        HypergraphEdgeSpec(4, "inferred_invariant_bridge", (3,), (4,), provenance="INFERRED", confidence=0.85)
+    )
 
     report = eng.analyze(
         deduplicate=True,
@@ -186,7 +212,9 @@ def test_hypergraph_leiden_jaccard_blast_radius_diff_and_reflect() -> None:
                     code_fingerprint=999 if nid == 2 else spec.code_fingerprint,
                 )
             )
-    newer.upsert_node(HypergraphNodeSpec(6, "new_hyperedge_index", kind="symbol", source_file="core/rust/src/memory/hypergraph.rs"))
+    newer.upsert_node(
+        HypergraphNodeSpec(6, "new_hyperedge_index", kind="symbol", source_file="core/rust/src/memory/hypergraph.rs")
+    )
     diff = eng.diff(newer)
     assert "new_hyperedge_index" in diff["added_nodes"]
     assert "jaccard_cluster_remap" in diff["removed_nodes"]
@@ -220,9 +248,7 @@ def test_workspace_ast_hypergraph_and_rag_honest_tier_and_fence_escape(tmp_path:
     class _StubLearning:
         def search_past(self, query: str, top_k: int) -> object:
             del query, top_k
-            return SimpleNamespace(
-                results=(SimpleNamespace(evidence_ref_hash="abc123", segment_id=7, score=0.9),)
-            )
+            return SimpleNamespace(results=(SimpleNamespace(evidence_ref_hash="abc123", segment_id=7, score=0.9),))
 
     rendered = RAGManager(learning_manager=_StubLearning(), top_k=1).retrieve_and_format("quorum")
     assert "Match Tier: unknown" in rendered
@@ -276,10 +302,7 @@ def test_hierarchical_resource_leases_and_1024_task_graph() -> None:
         return f"done-{ctx.task_id}"
 
     # Graph scale up to 256 tasks (> legacy 32-task ceiling) validates cleanly
-    large_specs = [
-        _make_task_spec(idx, _noop, deps=((idx - 1,) if idx > 1 else ()))
-        for idx in range(1, 257)
-    ]
+    large_specs = [_make_task_spec(idx, _noop, deps=((idx - 1,) if idx > 1 else ())) for idx in range(1, 257)]
     large_plan = validate_agent_graph_locally(
         {"schema": AGENT_GRAPH_SCHEMA_V1, "tasks": [s.graph_dict() for s in large_specs]}
     )
@@ -613,3 +636,243 @@ def test_aip_v2_delta_board_goal_round_pruner_compaction_and_blinded_audit() -> 
     )
     assert admitted_verdict.admitted is True
     assert admitted_verdict.status == "QUORUM_ADMITTED"
+
+
+def test_stack_b_polyglot_ast_class_methods_rust_calls_scoping_and_reflect_deprecated(tmp_path: Path) -> None:
+    (tmp_path / "app").mkdir()
+    (tmp_path / "native").mkdir()
+    (tmp_path / "app" / "helpers.py").write_text(
+        "def ping(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    for idx in range(5):
+        (tmp_path / "app" / f"extra_{idx}.py").write_text(
+            "def ping(x: int) -> int:\n    return x\n",
+            encoding="utf-8",
+        )
+    (tmp_path / "app" / "auth.py").write_text(
+        "\n".join(
+            (
+                "import app.helpers",
+                "from app.helpers import ping",
+                "",
+                "class TokenValidator:",
+                "    def _check(self, raw: str) -> bool:",
+                "        return len(raw) > 2",
+                "",
+                "    def validate(self, raw: str) -> bool:",
+                "        items = []",
+                "        items.append(raw)",
+                "        _ = ping(1)",
+                "        return self._check(raw) and verify_sig(raw)",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "native" / "crypto.rs").write_text(
+        "\n".join(
+            (
+                "pub struct Registry<'a> { pub label: &'a str }",
+                "impl<'a> Registry<'a> {",
+                "    pub fn append(&mut self, item: &'a str) -> usize { item.len() }",
+                "}",
+                "fn helper_hash<'a>(s: &'a str) -> usize { s.len() }",
+                "#[pyfunction]",
+                "pub fn verify_sig<'a>(raw: &'a str) -> bool {",
+                "    helper_hash(raw) > 0",
+                "}",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "test_auth.py").write_text(
+        "\n".join(
+            (
+                "from app.auth import TokenValidator",
+                "def test_validator():",
+                "    v = TokenValidator()",
+                "    assert v.validate('abc') is True",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    eng = build_workspace_hypergraph(tmp_path)
+    assert eng.source_revision
+    node_by_id = eng.nodes
+    syms_by_name: dict[str, list[HypergraphNodeSpec]] = {}
+    for n in node_by_id.values():
+        if n.kind == "symbol":
+            syms_by_name.setdefault(n.label, []).append(n)
+
+    # Rust lifetime functions and helper extracted cleanly
+    assert "verify_sig" in syms_by_name
+    assert "helper_hash" in syms_by_name
+    assert "validate" in syms_by_name
+    assert "_check" in syms_by_name
+
+    edges = list(eng.hyperedges.values())
+    assert any(
+        e.relation == "has_method"
+        and node_by_id[e.sources[0]].label == "TokenValidator"
+        and node_by_id[e.targets[0]].label == "validate"
+        and e.source_location
+        and e.source_revision == eng.source_revision
+        for e in edges
+    )
+    assert any(
+        e.relation == "calls"
+        and node_by_id[e.sources[0]].label == "verify_sig"
+        and node_by_id[e.targets[0]].label == "helper_hash"
+        and e.source_location
+        for e in edges
+    )
+    assert any(
+        e.relation == "calls_pyo3_seam"
+        and node_by_id[e.sources[0]].label == "validate"
+        and node_by_id[e.targets[0]].label == "verify_sig"
+        and e.source_location
+        for e in edges
+    )
+    assert any(
+        e.relation == "tested_by"
+        and node_by_id[e.sources[0]].label == "validate"
+        and node_by_id[e.targets[0]].label == "test_validator"
+        and e.source_location
+        for e in edges
+    )
+    # No blind cross-language Python list.append() -> Rust Registry::append pollution!
+    assert not any(
+        e.relation == "calls"
+        and node_by_id[e.sources[0]].label == "validate"
+        and node_by_id[e.targets[0]].label == "append"
+        for e in edges
+    )
+    # >4 targets (6 `ping` functions) still resolves via imported `app/helpers.py` rather than dropping!
+    assert any(
+        e.relation == "calls"
+        and node_by_id[e.sources[0]].label == "validate"
+        and node_by_id[e.targets[0]].label == "ping"
+        and node_by_id[e.targets[0]].source_file == "app/helpers.py"
+        for e in edges
+    )
+
+    # Python fallback `DEPRECATED` reflect disposition strictly penalizes score
+    reflect_eng = HypergraphEngine()
+    reflect_eng.upsert_node(HypergraphNodeSpec(1, "legacy_session_validator", kind="symbol", summary="token validator"))
+    reflect_eng.upsert_node(HypergraphNodeSpec(2, "modern_session_validator", kind="symbol", summary="token validator"))
+    reflect_eng.record_reflect(1, supporting=False, observed_at_ms=1_700_000_000_000)
+    reflect_eng.record_reflect(1, supporting=False, observed_at_ms=1_700_000_000_100)
+    reflect_eng.record_reflect(2, supporting=True, observed_at_ms=1_700_000_000_000)
+    reflect_eng.record_reflect(2, supporting=True, observed_at_ms=1_700_000_000_100)
+    res = reflect_eng.analyze(
+        query="session token validator",
+        at_timestamp_ms=1_700_000_000_200,
+        prefer_native=False,
+    )
+    hits = {h["node_id"]: h for h in res["retrieval_hits"]}
+    assert hits[1]["reflect_disposition"] == "DEPRECATED"
+    assert hits[2]["reflect_disposition"] == "CORROBORATED"
+    assert hits[2]["fused_score"] > hits[1]["fused_score"] * 2.0
+
+
+def test_stack_b_chunked_session_v2_and_legacy_reflect_safety_guard(monkeypatch) -> None:
+    import sys
+
+    calls_seen: list[dict[str, object]] = []
+    session_store: dict[str, dict[str, object]] = {}
+
+    class _FakeNerve:
+        @staticmethod
+        def aegis_hypergraph_analyze_json(payload_json: str) -> str:
+            assert len(payload_json.encode("utf-8")) <= 16 * 1024 * 1024
+            req = json.loads(payload_json)
+            op = req.get("op", "analyze")
+            calls_seen.append({"op": op, "nodes": len(req.get("nodes", []))})
+            caps = ["reflect_records", "session_v2"]
+            if op == "session_begin":
+                sid = str(req["session_id"])
+                session_store[sid] = {"nodes": {}, "edges": {}, "reflect": {}}
+                return json.dumps({"schema": "aegis-hypergraph-session-v2", "op": op, "native_capabilities": caps})
+            if op == "session_append":
+                st = session_store[str(req["session_id"])]
+                for n in req.get("nodes", []):
+                    st["nodes"][n["node_id"]] = n  # type: ignore[index]
+                for e in req.get("hyperedges", []):
+                    st["edges"][e["hyperedge_id"]] = e  # type: ignore[index]
+                st["reflect"].update(req.get("reflect_records", {}))  # type: ignore[union-attr]
+                return json.dumps({"schema": "aegis-hypergraph-session-v2", "op": op, "native_capabilities": caps})
+            if op == "session_finalize":
+                return json.dumps({"schema": "aegis-hypergraph-session-v2", "op": op, "native_capabilities": caps})
+            if op == "session_analyze":
+                st = session_store[str(req["session_id"])]
+                return json.dumps(
+                    {
+                        "schema": "aegis-hypergraph-analysis-v1",
+                        "node_count": len(st["nodes"]),  # type: ignore[arg-type]
+                        "hyperedge_count": len(st["edges"]),  # type: ignore[arg-type]
+                        "reflect_count": len(st["reflect"]),  # type: ignore[arg-type]
+                        "dedup_report": None,
+                        "communities": [],
+                        "god_nodes": [],
+                        "surprising_connections": [],
+                        "affected_nodes": [],
+                        "retrieval_hits": [{"node_id": 1, "fused_score": 1.0}],
+                        "native_capabilities": caps,
+                    }
+                )
+            if op == "session_drop":
+                session_store.pop(str(req["session_id"]), None)
+                return json.dumps({"schema": "aegis-hypergraph-session-v2", "op": op, "native_capabilities": caps})
+            return json.dumps(
+                {
+                    "schema": "aegis-hypergraph-analysis-v1",
+                    "node_count": len(req.get("nodes", [])),
+                    "hyperedge_count": len(req.get("hyperedges", [])),
+                    "reflect_count": len(req.get("reflect_records", {})),
+                    "dedup_report": None,
+                    "communities": [],
+                    "god_nodes": [],
+                    "surprising_connections": [],
+                    "affected_nodes": [],
+                    "retrieval_hits": [],
+                    "native_capabilities": caps,
+                }
+            )
+
+    monkeypatch.setitem(sys.modules, "aegis_nerve", _FakeNerve)
+    eng = HypergraphEngine()
+    for i in range(1, 3005):
+        eng.upsert_node(HypergraphNodeSpec(i, f"node_{i}_sym", kind="symbol"))
+    eng.record_reflect(1, supporting=False, observed_at_ms=100)
+
+    r1 = eng.analyze(deduplicate=False, cluster_leiden=False, query="node 1")
+    assert r1["authority"] == "rust_native"
+    assert r1["node_count"] == 3004
+    assert r1["reflect_count"] == 1
+    assert any(c["op"] == "session_begin" for c in calls_seen)
+    assert sum(c["op"] == "session_append" for c in calls_seen) >= 2
+
+    # Second query reuses cached Rust session with zero re-uploads
+    before_len = len(calls_seen)
+    r2 = eng.analyze(deduplicate=False, cluster_leiden=False, query="node 1")
+    assert r2["authority"] == "rust_native"
+    assert calls_seen[before_len:] == [{"op": "session_analyze", "nodes": 0}]
+    eng.close_native_session()
+
+    # Legacy native binary without `reflect_records` capability must NOT silently ignore reflections
+    class _LegacyNerve:
+        @staticmethod
+        def aegis_hypergraph_analyze_json(_payload_json: str) -> str:
+            return json.dumps({"schema": "aegis-hypergraph-analysis-v1", "retrieval_hits": []})
+
+    monkeypatch.setitem(sys.modules, "aegis_nerve", _LegacyNerve)
+    small = HypergraphEngine()
+    small.upsert_node(HypergraphNodeSpec(10, "auth_handler", kind="symbol"))
+    small.record_reflect(10, supporting=False, observed_at_ms=100)
+    fallback_res = small.analyze(query="auth handler", prefer_native=True)
+    assert fallback_res["authority"] == "python_fallback"
+    assert fallback_res["retrieval_hits"][0]["reflect_disposition"] == "DEPRECATED"

@@ -28,6 +28,12 @@ def test_candidate_report_never_claims_quality_or_hydrated_context() -> None:
     assert "aabbcc" in report
     assert "QUALITY GUARANTEES" not in report
     assert "Độ tin cậy" not in report
+    assert "Data sources:" in report
+    assert "Retrieval method:" in report
+    assert "Retrieval level:" in report
+    assert "Result limit:" in report
+    assert "Nguồn dữ liệu" not in report
+    assert "Kỹ thuật truy xuất" not in report
 
 
 def test_candidate_search_is_exposed_without_promoting_references() -> None:

@@ -7,16 +7,38 @@ when compiled, with deterministic pure-Python parity fallback for uninstalled/pu
 from __future__ import annotations
 
 import ast
+import fnmatch
 import hashlib
 import json
 import math
+import os
 import re
+import subprocess
 import unicodedata
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
+
+try:
+    from core.python.aegis.code_intelligence import (
+        SourceFileReadError,
+        SourceMapper,
+        SourceSnapshot,
+        _mask_comments_and_strings,
+        _mask_comments_only,
+        read_file_beneath_root,
+    )
+except ImportError:  # pragma: no cover
+    from aegis.code_intelligence import (
+        SourceFileReadError,
+        SourceMapper,
+        SourceSnapshot,
+        _mask_comments_and_strings,
+        _mask_comments_only,
+        read_file_beneath_root,
+    )
 
 HYPERGRAPH_SCHEMA_V1 = "aegis-hypergraph-analysis-v1"
 LSH_THRESHOLD = 0.7
@@ -27,6 +49,47 @@ COMMUNITY_BOOST = 5.0
 MIN_COMMUNITY_COHESION = 0.05
 HALF_LIFE_DEFAULT_DAYS = 30.0
 MIN_REFLECT_CORROBORATION = 2
+_NATIVE_SAFE_FRAME_BYTES = 12 * 1024 * 1024
+_NATIVE_SINGLE_SHOT_NODE_LIMIT = 2_500
+_NATIVE_NODE_CHUNK_SIZE = 2_500
+_NATIVE_EDGE_CHUNK_SIZE = 5_000
+_NATIVE_REFLECT_CHUNK_SIZE = 5_000
+_WORKSPACE_IGNORED_DIRS: frozenset[str] = frozenset(
+    {
+        ".aegis",
+        ".cache",
+        ".git",
+        ".hg",
+        ".local",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".svn",
+        ".tox",
+        ".venv",
+        "__pycache__",
+        "build",
+        "dist",
+        "node_modules",
+        "target",
+        "vendor",
+        "venv",
+    }
+)
+_SUPPORTED_SOURCE_EXTS: dict[str, str] = {
+    ".py": "python",
+    ".pyi": "python",
+    ".rs": "rust",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".go": "go",
+    ".sql": "sql",
+    ".proto": "proto",
+}
 
 type ProvenanceKind = Literal["EXTRACTED", "INFERRED", "AMBIGUOUS"]
 type NodeKindLiteral = Literal["symbol", "file", "module", "concept", "memory", "session", "task", "evidence"]
@@ -244,9 +307,11 @@ class HypergraphEdgeSpec:
     valid_from_ms: int = 1
     invalidated_at_ms: int | None = None
     code_fingerprint: int | None = None
+    source_location: str | None = None
+    source_revision: str | None = None
 
     def to_rust_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "hyperedge_id": int(self.hyperedge_id),
             "relation": self.relation,
             "sources": [int(s) for s in self.sources],
@@ -260,6 +325,11 @@ class HypergraphEdgeSpec:
                 int(self.code_fingerprint) & 0xFFFF_FFFF_FFFF_FFFF if self.code_fingerprint is not None else None
             ),
         }
+        if self.source_location is not None:
+            out["source_location"] = self.source_location
+        if self.source_revision is not None:
+            out["source_revision"] = self.source_revision
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,6 +442,55 @@ class HypergraphEngine:
     reflections: dict[int, tuple[int, int, int, int | None]] = field(
         default_factory=cast(Callable[[], dict[int, tuple[int, int, int, int | None]]], dict)
     )
+    _mutation_version: int = field(default=0, init=False, repr=False, compare=False)
+    _native_session_id: str | None = field(default=None, init=False, repr=False, compare=False)
+    _native_synced_state: tuple[int, int, int, int] | None = field(default=None, init=False, repr=False, compare=False)
+    source_revision: str | None = field(default=None, init=False, repr=False, compare=False)
+    source_snapshot: Any = field(default=None, init=False, repr=False, compare=False)
+
+    def _bump_version(self) -> None:
+        self._mutation_version += 1
+
+    def invalidate_file(
+        self,
+        relative_path: str,
+        *,
+        observed_at_ms: int = 1_700_000_000_000,
+        remove_symbols: bool = True,
+    ) -> int:
+        """Invalidate or purge all nodes and edges associated with a stale/deleted/unreadable file."""
+        norm_target = normalize_repo_relative_path(relative_path)
+        if not norm_target:
+            return 0
+        affected_ids = {
+            nid
+            for nid, node in self.nodes.items()
+            if node.source_file and normalize_repo_relative_path(node.source_file) == norm_target
+        }
+        if not affected_ids:
+            return 0
+        if remove_symbols:
+            for nid in affected_ids:
+                self.nodes.pop(nid, None)
+                self.reflections.pop(nid, None)
+            stale_edge_ids = [
+                eid
+                for eid, edge in self.hyperedges.items()
+                if any(s in affected_ids for s in edge.sources) or any(t in affected_ids for t in edge.targets)
+            ]
+            for eid in stale_edge_ids:
+                self.hyperedges.pop(eid, None)
+        else:
+            for nid in affected_ids:
+                node = self.nodes[nid]
+                node.code_fingerprint = ((node.code_fingerprint or 0) ^ 0xDEAD_BEEF) & 0xFFFF_FFFF_FFFF_FFFF
+            for edge in self.hyperedges.values():
+                if edge.invalidated_at_ms is None and (
+                    any(s in affected_ids for s in edge.sources) or any(t in affected_ids for t in edge.targets)
+                ):
+                    edge.invalidated_at_ms = max(edge.valid_from_ms, int(observed_at_ms))
+        self._bump_version()
+        return len(affected_ids)
 
     def upsert_node(self, spec: HypergraphNodeSpec) -> None:
         if spec.node_id <= 0 or not spec.label.strip():
@@ -394,6 +513,7 @@ class HypergraphEngine:
             if spec.source_file:
                 spec.source_file = normalize_repo_relative_path(spec.source_file)
             self.nodes[spec.node_id] = spec
+        self._bump_version()
 
     def upsert_edge(self, spec: HypergraphEdgeSpec) -> None:
         if spec.hyperedge_id <= 0 or not spec.relation.strip() or not spec.sources or not spec.targets:
@@ -404,6 +524,7 @@ class HypergraphEngine:
             if endpoint not in self.nodes:
                 raise ValueError(f"hyperedge endpoint {endpoint} missing from hypergraph")
         self.hyperedges[spec.hyperedge_id] = spec
+        self._bump_version()
 
     def invalidate_edge(self, hyperedge_id: int, invalidated_at_ms: int) -> bool:
         edge = self.hyperedges.get(hyperedge_id)
@@ -412,6 +533,7 @@ class HypergraphEngine:
         if invalidated_at_ms < edge.valid_from_ms:
             raise ValueError("invalidation timestamp precedes valid_from_ms")
         edge.invalidated_at_ms = invalidated_at_ms
+        self._bump_version()
         return True
 
     def record_reflect(
@@ -435,7 +557,161 @@ class HypergraphEngine:
         if code_fingerprint is not None:
             fp = code_fingerprint
         self.reflections[node_id] = (sup, con, last_ms, fp)
+        self._bump_version()
         return self.evaluate_reflect(node_id, now_ms=observed_at_ms)
+
+    def _reflect_payload(self) -> dict[str, dict[str, int | None]]:
+        return {
+            str(nid): {
+                "supporting_outcomes": int(sup),
+                "contradicting_outcomes": int(con),
+                "last_reflected_at_ms": max(1, int(last_ms)),
+                "recorded_code_fingerprint": (int(fp) & 0xFFFF_FFFF_FFFF_FFFF if fp is not None else None),
+            }
+            for nid, (sup, con, last_ms, fp) in self.reflections.items()
+        }
+
+    def close_native_session(self) -> None:
+        sid = self._native_session_id
+        self._native_session_id = None
+        self._native_synced_state = None
+        if not sid:
+            return
+        try:
+            try:
+                import aegis_nerve  # type: ignore[import-not-found]
+            except ImportError:
+                from . import aegis_nerve  # type: ignore[attr-defined]
+            fn = getattr(cast(object, aegis_nerve), "aegis_hypergraph_analyze_json", None)
+            if callable(fn):
+                fn(json.dumps({"op": "session_drop", "session_id": sid}, separators=(",", ":")))
+        except Exception:
+            pass
+
+    def _analyze_via_native_json(
+        self,
+        fn: Callable[[str], Any],
+        analysis_opts: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        state_key = (len(self.nodes), len(self.hyperedges), len(self.reflections), self._mutation_version)
+        if self._native_synced_state == state_key and self._native_session_id is not None:
+            req = {"op": "session_analyze", "session_id": self._native_session_id, **analysis_opts}
+            raw_res = fn(json.dumps(req, ensure_ascii=False, separators=(",", ":")))
+            if isinstance(raw_res, (str, bytes, bytearray)):
+                res = cast(dict[str, Any], json.loads(raw_res))
+                if "session_v2" in res.get("native_capabilities", ()):
+                    res["authority"] = "rust_native"
+                    return res
+
+        reflect_map = self._reflect_payload()
+        use_chunked = (
+            len(self.nodes) > _NATIVE_SINGLE_SHOT_NODE_LIMIT
+            or len(self.hyperedges) > _NATIVE_SINGLE_SHOT_NODE_LIMIT * 4
+        )
+        if not use_chunked:
+            single_payload: dict[str, Any] = {
+                "nodes": [n.to_rust_dict() for n in self.nodes.values()],
+                "hyperedges": [e.to_rust_dict() for e in self.hyperedges.values()],
+                **({"reflect_records": reflect_map} if reflect_map else {}),
+                **analysis_opts,
+            }
+            encoded = json.dumps(single_payload, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded.encode("utf-8")) <= _NATIVE_SAFE_FRAME_BYTES:
+                raw_res = fn(encoded)
+                if isinstance(raw_res, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw_res))
+                    caps = res.get("native_capabilities", ())
+                    if self.reflections and "reflect_records" not in caps:
+                        return None
+                    res["authority"] = "rust_native"
+                    return res
+                return None
+
+        if self._native_session_id is not None:
+            self.close_native_session()
+        sid = f"py-hg-{id(self):x}-{self._mutation_version}"
+        begin_raw = fn(
+            json.dumps(
+                {
+                    "op": "session_begin",
+                    "session_id": sid,
+                    "graph_revision": f"v{self._mutation_version}-{len(self.nodes)}-{len(self.hyperedges)}",
+                },
+                separators=(",", ":"),
+            )
+        )
+        if not isinstance(begin_raw, (str, bytes, bytearray)):
+            return None
+        begin_res = cast(dict[str, Any], json.loads(begin_raw))
+        if "session_v2" not in begin_res.get("native_capabilities", ()):
+            if not self.reflections and not use_chunked:
+                return None
+            return None
+        if self.reflections and "reflect_records" not in begin_res.get("native_capabilities", ()):
+            return None
+
+        def _send_bounded_chunks(kind_key: str, items: list[Any], initial_batch: int) -> None:
+            idx = 0
+            total = len(items)
+            while idx < total:
+                batch_sz = min(initial_batch, total - idx)
+                while True:
+                    chunk = items[idx : idx + batch_sz]
+                    frame = json.dumps(
+                        {"op": "session_append", "session_id": sid, kind_key: chunk},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    if len(frame.encode("utf-8")) <= _NATIVE_SAFE_FRAME_BYTES or batch_sz <= 1:
+                        fn(frame)
+                        idx += len(chunk)
+                        break
+                    batch_sz = max(1, batch_sz // 2)
+
+        try:
+            node_dicts = [n.to_rust_dict() for n in self.nodes.values()]
+            edge_dicts = [e.to_rust_dict() for e in self.hyperedges.values()]
+            _send_bounded_chunks("nodes", node_dicts, _NATIVE_NODE_CHUNK_SIZE)
+            _send_bounded_chunks("hyperedges", edge_dicts, _NATIVE_EDGE_CHUNK_SIZE)
+            if reflect_map:
+                reflect_items = list(reflect_map.items())
+                r_idx = 0
+                while r_idx < len(reflect_items):
+                    chunk_dict = dict(reflect_items[r_idx : r_idx + _NATIVE_REFLECT_CHUNK_SIZE])
+                    frame = json.dumps(
+                        {"op": "session_append", "session_id": sid, "reflect_records": chunk_dict},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    fn(frame)
+                    r_idx += _NATIVE_REFLECT_CHUNK_SIZE
+            fn(
+                json.dumps(
+                    {
+                        "op": "session_finalize",
+                        "session_id": sid,
+                        "graph_revision": f"v{self._mutation_version}",
+                    },
+                    separators=(",", ":"),
+                )
+            )
+            self._native_session_id = sid
+            self._native_synced_state = state_key
+            raw_res = fn(
+                json.dumps(
+                    {"op": "session_analyze", "session_id": sid, **analysis_opts},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+            if isinstance(raw_res, (str, bytes, bytearray)):
+                res = cast(dict[str, Any], json.loads(raw_res))
+                res["authority"] = "rust_native"
+                return res
+        except Exception:
+            self.close_native_session()
+            return None
+        return None
 
     def evaluate_reflect(self, node_id: int, *, now_ms: int) -> ReflectEvaluation:
         node = self.nodes[node_id]
@@ -531,9 +807,7 @@ class HypergraphEngine:
             if retrieval_ablation is not None
             else None
         )
-        payload: dict[str, Any] = {
-            "nodes": [n.to_rust_dict() for n in self.nodes.values()],
-            "hyperedges": [e.to_rust_dict() for e in self.hyperedges.values()],
+        analysis_opts: dict[str, Any] = {
             "deduplicate": bool(deduplicate),
             "dedup_guards": merged_dedup_guards,
             "cluster_leiden": bool(cluster_leiden),
@@ -548,7 +822,7 @@ class HypergraphEngine:
             "at_timestamp_ms": at_timestamp_ms,
             "retrieval_ablation": merged_retrieval_ablation,
         }
-        if prefer_native and not self.reflections:
+        if prefer_native:
             try:
                 try:
                     import aegis_nerve  # type: ignore[import-not-found]
@@ -557,13 +831,9 @@ class HypergraphEngine:
 
                 fn = getattr(cast(object, aegis_nerve), "aegis_hypergraph_analyze_json", None)
                 if callable(fn):
-                    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-                    if len(encoded.encode("utf-8")) <= 16 * 1024 * 1024:
-                        raw_result = fn(encoded)
-                        if isinstance(raw_result, (str, bytes, bytearray)):
-                            result = cast(dict[str, Any], json.loads(raw_result))
-                            result["authority"] = "rust_native"
-                            return result
+                    native_res = self._analyze_via_native_json(fn, analysis_opts)
+                    if native_res is not None:
+                        return native_res
             except ImportError:
                 pass
         return self._analyze_python_fallback(
@@ -975,7 +1245,23 @@ class HypergraphEngine:
                 active_tiers = int(b > 0.01) + int(v > 0.01) + int(p > 0.01)
                 if active_tiers == 0:
                     continue
-                fused = 0.45 * b + 0.25 * v + 0.30 * p
+                enable_b, enable_v, enable_p = ab["enable_bm25"], ab["enable_vector"], ab["enable_ppr"]
+                if enable_b and enable_v and enable_p:
+                    fused = 0.45 * b + 0.25 * v + 0.30 * p
+                elif enable_b and enable_v:
+                    fused = 0.65 * b + 0.35 * v
+                elif enable_b and enable_p:
+                    fused = 0.60 * b + 0.40 * p
+                elif enable_v and enable_p:
+                    fused = 0.55 * v + 0.45 * p
+                elif enable_b:
+                    fused = b
+                elif enable_v:
+                    fused = v
+                elif enable_p:
+                    fused = p
+                else:
+                    fused = 0.0
                 ref_eval = (
                     self.evaluate_reflect(nid, now_ms=now_val)
                     if nid in self.nodes
@@ -986,6 +1272,8 @@ class HypergraphEngine:
                         fused *= 1.0 + 0.35 * ref_eval.decayed_boost
                     elif ref_eval.disposition == "CONTESTED":
                         fused *= 0.72
+                    elif ref_eval.disposition == "DEPRECATED":
+                        fused *= max(0.15, min(0.65, ref_eval.effective_score))
                     elif ref_eval.disposition == "STALE_CODE_FINGERPRINT":
                         fused *= 0.25
                 retrieval_hits.append(
@@ -1094,41 +1382,859 @@ class HypergraphEngine:
         }
 
 
+_RUST_CALL_IGNORED = frozenset(
+    {
+        "if",
+        "else",
+        "for",
+        "while",
+        "match",
+        "loop",
+        "return",
+        "fn",
+        "let",
+        "mut",
+        "pub",
+        "crate",
+        "super",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "mod",
+        "use",
+        "where",
+        "async",
+        "await",
+        "unsafe",
+        "move",
+        "Some",
+        "None",
+        "Ok",
+        "Err",
+        "Box",
+        "Vec",
+        "Arc",
+        "Rc",
+        "sizeof",
+    }
+)
+_TS_CALL_IGNORED = frozenset(
+    {
+        "if",
+        "else",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "return",
+        "function",
+        "class",
+        "new",
+        "typeof",
+        "delete",
+        "void",
+        "await",
+        "throw",
+        "try",
+        "super",
+        "import",
+        "export",
+        "from",
+        "require",
+        "fetch",
+        "invoke",
+        "console",
+        "Promise",
+        "Array",
+        "Object",
+        "Number",
+        "String",
+        "Boolean",
+    }
+)
+_GO_CALL_IGNORED = frozenset(
+    {
+        "if",
+        "for",
+        "switch",
+        "select",
+        "return",
+        "func",
+        "type",
+        "struct",
+        "interface",
+        "go",
+        "defer",
+        "make",
+        "new",
+        "len",
+        "cap",
+        "append",
+        "copy",
+        "delete",
+        "close",
+        "panic",
+        "recover",
+    }
+)
+_COMMON_METHOD_NOISE = frozenset(
+    {
+        "append",
+        "clear",
+        "clone",
+        "copy",
+        "default",
+        "expect",
+        "extend",
+        "filter",
+        "fmt",
+        "from",
+        "get",
+        "insert",
+        "into",
+        "is_empty",
+        "items",
+        "join",
+        "keys",
+        "len",
+        "map",
+        "pop",
+        "push",
+        "reduce",
+        "set",
+        "split",
+        "strip",
+        "to_string",
+        "trim",
+        "unwrap",
+        "update",
+        "values",
+    }
+)
+
+
+_PY_GENERIC_ATTR_NAMES = frozenset(
+    {
+        "append",
+        "apply",
+        "build",
+        "call",
+        "check",
+        "clear",
+        "clone",
+        "close",
+        "copy",
+        "create",
+        "decode",
+        "default",
+        "delete",
+        "emit",
+        "encode",
+        "execute",
+        "expect",
+        "extend",
+        "filter",
+        "finish",
+        "fmt",
+        "from",
+        "get",
+        "handle",
+        "insert",
+        "into",
+        "is_empty",
+        "items",
+        "join",
+        "keys",
+        "len",
+        "list",
+        "load",
+        "map",
+        "name",
+        "new",
+        "open",
+        "ping",
+        "pop",
+        "process",
+        "push",
+        "query",
+        "read",
+        "reduce",
+        "reset",
+        "run",
+        "save",
+        "send",
+        "set",
+        "split",
+        "start",
+        "state",
+        "status",
+        "stop",
+        "strip",
+        "to_string",
+        "trim",
+        "unwrap",
+        "update",
+        "validate",
+        "values",
+        "write",
+    }
+)
+_RUST_PREV_ATTR_MODIFIERS = frozenset({"pub", "async", "unsafe", "const", "extern"})
+
+
+def _language_for_path(rel: str) -> str:
+    return _SUPPORTED_SOURCE_EXTS.get(Path(rel).suffix.casefold(), "")
+
+
+def _family_for_lang(lang: str) -> str:
+    if lang in {"typescript", "javascript"}:
+        return "ts_js"
+    return lang
+
+
+def _depth_from_brace_list(brace_pos: list[int], brace_depths: list[int], pos: int) -> int:
+    d = 0
+    for bp, bd in zip(brace_pos, brace_depths, strict=True):
+        if bp < pos:
+            d = bd
+        else:
+            break
+    return d
+
+
+def _py_attr_chain(expr: ast.AST) -> str:
+    parts: list[str] = []
+    cur: ast.AST = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    else:
+        parts.append("*")
+    parts.reverse()
+    return ".".join(parts)
+
+
+def _extract_py_calls_in_scope(
+    root_node: ast.AST,
+    *,
+    default_line: int = 1,
+) -> list[tuple[str | None, str, int]]:
+    out_calls: list[tuple[str | None, str, int]] = []
+    stack: list[ast.AST] = list(ast.iter_child_nodes(root_node))
+    while stack:
+        cur = stack.pop()
+        if cur is not root_node and isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(cur, ast.Call):
+            call_line = int(getattr(cur, "lineno", default_line))
+            if isinstance(cur.func, ast.Name):
+                out_calls.append((None, cur.func.id, call_line))
+                if (
+                    cur.func.id == "getattr"
+                    and len(cur.args) >= 2
+                    and isinstance(cur.args[1], ast.Constant)
+                    and isinstance(cur.args[1].value, str)
+                ):
+                    attr_target = cur.args[1].value
+                    recv_chain = _py_attr_chain(cur.args[0])
+                    out_calls.append((f"getattr:{recv_chain}", attr_target, call_line))
+            elif isinstance(cur.func, ast.Attribute):
+                chain = _py_attr_chain(cur.func.value)
+                owner = "self" if chain in {"self", "cls"} else f"attr:{chain}"
+                out_calls.append((owner, cur.func.attr, call_line))
+        stack.extend(ast.iter_child_nodes(cur))
+    return out_calls
+
+
+def _count_brackets_outside_strings(line: str) -> tuple[int, int]:
+    opens = 0
+    closes = 0
+    in_str: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == '"':
+            in_str = '"'
+        elif ch == "[" and not (i > 0 and line[i - 1] == "'"):
+            opens += 1
+        elif ch == "]" and not (i > 0 and line[i - 1] == "'"):
+            closes += 1
+        elif ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        i += 1
+    return opens, closes
+
+
+def _extract_rust_preceding_attrs(raw_text: str, char_pos: int) -> list[str]:
+    """Collect preceding `#[...]` attribute blocks for a Rust item without fixed byte caps."""
+    line_idx = raw_text.count("\n", 0, max(0, char_pos))
+    raw_lines = raw_text.splitlines()
+    if line_idx >= len(raw_lines):
+        return []
+    line_start = raw_text.rfind("\n", 0, max(0, char_pos)) + 1
+    col = max(0, char_pos - line_start)
+    attrs: list[str] = []
+
+    same_line_prefix = raw_lines[line_idx][:col].strip()
+    if same_line_prefix and "#[" in same_line_prefix:
+        attrs.extend(
+            attr_m.group(0) for attr_m in re.finditer(r"#\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]", same_line_prefix)
+        )
+
+    min_line = max(0, line_idx - 80)
+    bracket_balance = 0
+    buf: list[str] = []
+    in_block_comment = False
+    i = line_idx - 1
+    while i >= min_line:
+        ln = raw_lines[i].strip()
+        if in_block_comment:
+            if "/*" in ln:
+                in_block_comment = False
+            i -= 1
+            continue
+        if bracket_balance > 0:
+            buf.append(ln)
+            opens, closes = _count_brackets_outside_strings(ln)
+            bracket_balance += closes - opens
+            if bracket_balance <= 0:
+                joined = "\n".join(reversed(buf))
+                buf.clear()
+                if joined.lstrip().startswith("#[") and bracket_balance == 0:
+                    attrs.append(joined)
+                else:
+                    break
+            i -= 1
+            continue
+        if not ln or ln.startswith("//"):
+            i -= 1
+            continue
+        if ln.endswith("*/"):
+            if "/*" not in ln:
+                in_block_comment = True
+            i -= 1
+            continue
+        if ln.endswith("]"):
+            opens, closes = _count_brackets_outside_strings(ln)
+            if ln.startswith("#[") and opens == closes and opens > 0:
+                attrs.append(ln)
+                i -= 1
+                continue
+            if closes > 0:
+                bracket_balance = closes - opens
+                buf = [ln]
+                i -= 1
+                continue
+        if all(
+            tok in _RUST_PREV_ATTR_MODIFIERS or tok.startswith(("pub(", "("))
+            for tok in ln.replace('extern "C"', "extern").split()
+        ):
+            i -= 1
+            continue
+        break
+    return attrs
+
+
+def _ts_skip_quoted(src: str, pos: int) -> int:
+    quote = src[pos]
+    i = pos + 1
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        i += 1
+    return n
+
+
+def _ts_skip_balanced_parens(src: str, pos: int) -> int:
+    if pos >= len(src) or src[pos] != "(":
+        return -1
+    depth = 0
+    i = pos
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch in {"'", '"', "`"}:
+            i = _ts_skip_quoted(src, i)
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _ts_skip_balanced_generics(src: str, pos: int, max_span: int = 512) -> int:
+    if pos >= len(src) or src[pos] != "<":
+        return -1
+    angle_depth = 0
+    inner_depth = 0
+    i = pos
+    limit = min(len(src), pos + max_span)
+    while i < limit:
+        ch = src[i]
+        if ch in {"'", '"', "`"}:
+            i = _ts_skip_quoted(src, i)
+            continue
+        if ch == "=" and i + 1 < limit and src[i + 1] == ">":
+            i += 2
+            continue
+        if ch in {"(", "[", "{"}:
+            inner_depth += 1
+        elif ch in {")", "]", "}"}:
+            if inner_depth == 0:
+                return -1
+            inner_depth -= 1
+        elif ch == "<" and inner_depth == 0:
+            angle_depth += 1
+        elif ch == ">" and inner_depth == 0:
+            angle_depth -= 1
+            if angle_depth == 0:
+                return i + 1
+        elif ch == ";" and inner_depth == 0:
+            return -1
+        i += 1
+    return -1
+
+
+def _find_ts_concise_end(code: str, start: int) -> int:
+    depth = 0
+    i = start
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch in {"(", "[", "{"}:
+            depth += 1
+        elif ch in {")", "]", "}"}:
+            if depth == 0:
+                return i
+            depth -= 1
+        elif ch in {";", ","} and depth == 0:
+            return i
+        elif ch == "\n" and depth == 0:
+            j = i + 1
+            while j < n and code[j] in " \t":
+                j += 1
+            if j >= n or code[j] not in {".", "?", ":"}:
+                return i
+        i += 1
+    return n
+
+
+def _scan_ts_seams(comment_free: str) -> tuple[list[tuple[int, str, int]], list[tuple[int, str, int]]]:
+    """Scan TypeScript/JavaScript text for Tauri `invoke<...>("cmd")` and `fetch("/path")` seams."""
+    invokes: list[tuple[int, str, int]] = []
+    fetches: list[tuple[int, str, int]] = []
+    n = len(comment_free)
+    arg_re = re.compile(r"\s*([\"'])([A-Za-z_][A-Za-z0-9_]*)\1")
+    fetch_arg_re = re.compile(r"\s*([\"'`])(/[^\"'`\s?#)$]+)")
+
+    for m in re.finditer(r"\binvoke\b", comment_free):
+        p = m.end()
+        while p < n and comment_free[p].isspace():
+            p += 1
+        if p < n and comment_free[p] == "<":
+            p = _ts_skip_balanced_generics(comment_free, p)
+            if p < 0:
+                continue
+            while p < n and comment_free[p].isspace():
+                p += 1
+        if p < n and comment_free[p] == "(":
+            am = arg_re.match(comment_free, p + 1)
+            if am:
+                line_no = comment_free.count("\n", 0, m.start()) + 1
+                invokes.append((m.start(), am.group(2), line_no))
+
+    for m in re.finditer(r"\bfetch\b", comment_free):
+        p = m.end()
+        while p < n and comment_free[p].isspace():
+            p += 1
+        if p < n and comment_free[p] == "<":
+            p = _ts_skip_balanced_generics(comment_free, p)
+            if p < 0:
+                continue
+            while p < n and comment_free[p].isspace():
+                p += 1
+        if p < n and comment_free[p] == "(":
+            fm = fetch_arg_re.match(comment_free, p + 1)
+            if fm:
+                line_no = comment_free.count("\n", 0, m.start()) + 1
+                fetches.append((m.start(), fm.group(2), line_no))
+
+    return invokes, fetches
+
+
+def _parse_ts_arrow_after_eq(code: str, eq_pos: int) -> tuple[int, int, int] | None:
+    """Parse `(async)? (<...>)? (<params> | ident) (: Ret)? => ({...} | expr)` starting after `=`."""
+    n = len(code)
+    p = eq_pos + 1
+    while p < n and code[p].isspace():
+        p += 1
+    if code.startswith("async", p) and p + 5 < n and not (code[p + 5].isalnum() or code[p + 5] in {"_", "$"}):
+        p += 5
+        while p < n and code[p].isspace():
+            p += 1
+    if p < n and code[p] == "<":
+        p = _ts_skip_balanced_generics(code, p)
+        if p < 0:
+            return None
+        while p < n and code[p].isspace():
+            p += 1
+    if p < n and code[p] == "(":
+        p = _ts_skip_balanced_parens(code, p)
+        if p < 0:
+            return None
+    else:
+        im = re.match(r"[A-Za-z_$][A-Za-z0-9_$]*", code[p:])
+        if not im:
+            return None
+        p += im.end()
+    while p < n and code[p].isspace():
+        p += 1
+    if p < n and code[p] == ":":
+        # Skip return type annotation until `=>` at top paren/angle/brace depth
+        p += 1
+        paren_d = 0
+        brace_d = 0
+        bracket_d = 0
+        angle_d = 0
+        found_arrow = False
+        limit = min(n, p + 512)
+        while p < limit:
+            ch = code[p]
+            if (
+                ch == "="
+                and p + 1 < limit
+                and code[p + 1] == ">"
+                and paren_d == 0
+                and brace_d == 0
+                and bracket_d == 0
+                and angle_d == 0
+            ):
+                found_arrow = True
+                break
+            if ch in {";", "\n"} and paren_d == 0 and brace_d == 0 and bracket_d == 0 and angle_d == 0:
+                return None
+            if ch == "(":
+                paren_d += 1
+            elif ch == ")" and paren_d > 0:
+                paren_d -= 1
+            elif ch == "{":
+                brace_d += 1
+            elif ch == "}" and brace_d > 0:
+                brace_d -= 1
+            elif ch == "[":
+                bracket_d += 1
+            elif ch == "]" and bracket_d > 0:
+                bracket_d -= 1
+            elif ch == "<":
+                angle_d += 1
+            elif ch == ">" and angle_d > 0:
+                angle_d -= 1
+            p += 1
+        if not found_arrow:
+            return None
+    if not code.startswith("=>", p):
+        return None
+    arrow_end = p + 2
+    while arrow_end < n and code[arrow_end].isspace():
+        arrow_end += 1
+    if arrow_end < n and code[arrow_end] == "{":
+        return (arrow_end, arrow_end, -1)
+    return (-1, arrow_end, _find_ts_concise_end(code, arrow_end))
+
+
+def _scan_to_top_level_equals(code: str, start: int) -> int:
+    """Find `=` on a `const|let|var name (: Type)? =` declaration at zero nesting depth."""
+    n = min(len(code), start + 512)
+    p = start
+    paren_d = 0
+    brace_d = 0
+    bracket_d = 0
+    angle_d = 0
+    while p < n:
+        ch = code[p]
+        if (
+            ch == "="
+            and p + 1 < n
+            and code[p + 1] != ">"
+            and paren_d == 0
+            and brace_d == 0
+            and bracket_d == 0
+            and angle_d == 0
+        ):
+            return p
+        if ch in {";", "\n"} and paren_d == 0 and brace_d == 0 and bracket_d == 0 and angle_d == 0:
+            return -1
+        if ch == "(":
+            paren_d += 1
+        elif ch == ")" and paren_d > 0:
+            paren_d -= 1
+        elif ch == "{":
+            brace_d += 1
+        elif ch == "}" and brace_d > 0:
+            brace_d -= 1
+        elif ch == "[":
+            bracket_d += 1
+        elif ch == "]" and bracket_d > 0:
+            bracket_d -= 1
+        elif ch == "<":
+            angle_d += 1
+        elif ch == ">" and angle_d > 0:
+            angle_d -= 1
+        p += 1
+    return -1
+
+
+def _glob_matches(rel: str, include_globs: tuple[str, ...]) -> bool:
+    posix = PurePosixPath(rel)
+    for raw_pat in include_globs:
+        pat = normalize_repo_relative_path(raw_pat)
+        if not pat:
+            continue
+        full_match = getattr(posix, "full_match", None)
+        if callable(full_match):
+            if full_match(pat):
+                return True
+        elif posix.match(pat) or fnmatch.fnmatch(rel, pat):
+            return True
+    return False
+
+
+def _git_ignored_supplemental(
+    root: Path,
+    rel_paths: list[str],
+) -> set[str]:
+    if not rel_paths or not (root / ".git").exists():
+        return set()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "--stdin", "-z", "--no-index"],
+            input=b"\0".join(os.fsencode(p) for p in rel_paths) + b"\0",
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode not in {0, 1}:
+            return set()
+        return {os.fsdecode(part) for part in proc.stdout.split(b"\0") if part}
+    except OSError, subprocess.SubprocessError:
+        return set()
+
+
+def _discover_supplemental_files(
+    root: Path,
+    *,
+    already_seen: set[str],
+    use_gitignore: bool,
+    include_globs: tuple[str, ...] | None,
+    remaining_budget: int,
+) -> list[str]:
+    if remaining_budget <= 0:
+        return []
+    candidates: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if d.casefold() not in _WORKSPACE_IGNORED_DIRS and not (Path(dirpath) / d).is_symlink()
+        )
+        for fname in sorted(filenames):
+            if fname.casefold() == ".env" or fname.casefold().startswith(".env."):
+                continue
+            full = Path(dirpath) / fname
+            if full.is_symlink():
+                continue
+            rel = normalize_repo_relative_path(full.relative_to(root).as_posix())
+            if rel in already_seen:
+                continue
+            lang = _language_for_path(rel)
+            if lang not in {"go", "sql", "proto"}:
+                continue
+            if include_globs is not None and not _glob_matches(rel, include_globs):
+                continue
+            candidates.append(rel)
+    if use_gitignore and candidates:
+        ignored = _git_ignored_supplemental(root, candidates)
+        candidates = [c for c in candidates if c not in ignored]
+    return candidates[:remaining_budget]
+
+
+def _find_matching_braces(code: str) -> dict[int, int]:
+    stack: list[int] = []
+    close_for_open: dict[int, int] = {}
+    for idx, ch in enumerate(code):
+        if ch == "{":
+            stack.append(idx)
+        elif ch == "}" and stack:
+            close_for_open[stack.pop()] = idx
+    return close_for_open
+
+
+def _collect_body_calls(
+    body_code: str,
+    ignored: frozenset[str],
+    base_line: int,
+) -> list[tuple[str | None, str, int]]:
+    calls: list[tuple[str | None, str, int]] = []
+    for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|\.)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(", body_code):
+        recv, name = m.group(1), m.group(2)
+        if name in ignored:
+            continue
+        call_line = base_line + body_code.count("\n", 0, m.start())
+        if recv in {"self", "Self", "this"}:
+            calls.append(("self", name, call_line))
+        elif "::" in m.group(0):
+            calls.append((f"scoped:{recv}", name, call_line))
+        else:
+            calls.append((f"attr:{recv}", name, call_line))
+    for m in re.finditer(r"(?<![A-Za-z0-9_.:])([A-Za-z_][A-Za-z0-9_]*)\s*\(", body_code):
+        name = m.group(1)
+        if name not in ignored:
+            call_line = base_line + body_code.count("\n", 0, m.start())
+            calls.append((None, name, call_line))
+    return calls
+
+
+def _resolve_import_candidates(
+    src_rel: str,
+    src_family: str,
+    mod_hint: str,
+    file_node_by_rel: dict[str, int],
+) -> list[str]:
+    clean = normalize_repo_relative_path(mod_hint)
+    if not clean:
+        return []
+    src_dir = normalize_repo_relative_path(Path(src_rel).parent.as_posix())
+    if mod_hint.startswith("."):
+        raw_joined = normalize_repo_relative_path((Path(src_rel).parent / mod_hint).as_posix())
+        bases = [raw_joined, clean]
+    else:
+        bases = [clean]
+        if src_dir:
+            bases.append(normalize_repo_relative_path(f"{src_dir}/{clean}"))
+        if src_family == "rust":
+            bases.append(normalize_repo_relative_path(f"src/{clean}"))
+            parts = src_rel.split("/")
+            if "src" in parts:
+                crate_src = "/".join(parts[: parts.index("src") + 1])
+                bases.append(normalize_repo_relative_path(f"{crate_src}/{clean}"))
+
+    suffix_exts = {
+        "python": (".py", "/__init__.py", ".pyi"),
+        "rust": (".rs", "/mod.rs"),
+        "ts_js": (".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js"),
+        "go": (".go",),
+    }.get(src_family, (".py", ".rs", ".ts", ".js", ".go"))
+
+    hits: list[str] = []
+    for base in bases:
+        for ext in suffix_exts:
+            cand = base if base.endswith(ext) else f"{base}{ext}"
+            if cand in file_node_by_rel and cand not in hits:
+                hits.append(cand)
+        if base in file_node_by_rel and base not in hits:
+            hits.append(base)
+    if hits:
+        return hits
+
+    for ext in suffix_exts:
+        cand_suffix = f"/{clean}{ext}" if not clean.endswith(ext) else f"/{clean}"
+        suffix_matches = [
+            rel
+            for rel in file_node_by_rel
+            if rel.endswith(cand_suffix) and _family_for_lang(_language_for_path(rel)) == src_family
+        ]
+        if len(suffix_matches) == 1:
+            return suffix_matches
+    return []
+
+
 def build_workspace_hypergraph(
     workspace_root: Path,
     *,
-    include_globs: tuple[str, ...] = ("aegis_cognition/*.py", "core/python/**/*.py", "core/rust/src/**/*.rs"),
-    max_files: int = 250,
+    include_globs: tuple[str, ...] | None = None,
+    max_files: int = 2000,
+    watcher: Any = None,
+    previous_snapshot: SourceSnapshot | None = None,
 ) -> HypergraphEngine:
-    """Extract a deterministic AST & dependency hypergraph directly from repository sources."""
-    root = workspace_root.resolve()
+    """Extract a SourceMapper-backed, revision-bound polyglot hypergraph from any repository."""
+    mapper = SourceMapper(workspace_root, max_files=max(1, int(max_files)))
+    snapshot = mapper.snapshot(previous_snapshot, watcher=watcher)
+    source_revision = snapshot.revision
+
     engine = HypergraphEngine()
+    engine.source_snapshot = snapshot
+    engine.source_revision = source_revision
     next_node_id = 1
     next_edge_id = 1
     file_node_by_rel: dict[str, int] = {}
-    symbol_nodes_by_name: dict[str, list[int]] = defaultdict(list)
-
-    matched_files: list[Path] = []
-    seen_paths: set[Path] = set()
-    for pattern in include_globs:
-        for path in sorted(root.glob(pattern)):
-            if path.is_file() and path not in seen_paths:
-                seen_paths.add(path)
-                matched_files.append(path)
-                if len(matched_files) >= max_files:
-                    break
-        if len(matched_files) >= max_files:
-            break
-
     file_contents: dict[str, str] = {}
-    for path in matched_files:
-        rel = normalize_repo_relative_path(path.relative_to(root).as_posix())
+
+    skipped_statuses = frozenset({"READ_ERROR", "STAT_ERROR", "UNSAFE_PATH", "SIZE_LIMIT", "BINARY_OR_INVALID_UTF8"})
+    for rec in snapshot.files:
+        rel = normalize_repo_relative_path(rec.relative_path)
+        if include_globs is not None and not _glob_matches(rel, include_globs):
+            continue
+        if rec.content_hash is None or rec.extraction_status in skipped_statuses or rec.error is not None:
+            continue
+        if not _language_for_path(rel):
+            continue
         try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+            _, raw_bytes = read_file_beneath_root(mapper.root, rec.relative_path, max_bytes=mapper.max_file_bytes)
+            text = raw_bytes.decode("utf-8")
+        except SourceFileReadError, OSError, UnicodeDecodeError:
             continue
         file_contents[rel] = text
-        fp = int.from_bytes(hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest(), "little")
+        fp = int.from_bytes(hashlib.blake2b(raw_bytes, digest_size=8).digest(), "little")
+        fid = next_node_id
+        next_node_id += 1
+        file_node_by_rel[rel] = fid
+        engine.upsert_node(
+            HypergraphNodeSpec(
+                node_id=fid,
+                label=rel,
+                kind="file",
+                summary=f"Source file {rel} ({rec.extraction_status})",
+                source_file=rel,
+                ast_fingerprint=fp,
+                lifecycle_rank=2,
+                code_fingerprint=fp,
+            )
+        )
+
+    supplemental_rels = _discover_supplemental_files(
+        mapper.root,
+        already_seen=set(file_contents),
+        use_gitignore=snapshot.identity.vcs == "git",
+        include_globs=include_globs,
+        remaining_budget=max(0, mapper.max_files - len(file_contents)),
+    )
+    for rel in supplemental_rels:
+        try:
+            _, raw_bytes = read_file_beneath_root(mapper.root, rel, max_bytes=mapper.max_file_bytes)
+            text = raw_bytes.decode("utf-8")
+        except SourceFileReadError, OSError, UnicodeDecodeError:
+            continue
+        file_contents[rel] = text
+        fp = int.from_bytes(hashlib.blake2b(raw_bytes, digest_size=8).digest(), "little")
         fid = next_node_id
         next_node_id += 1
         file_node_by_rel[rel] = fid
@@ -1145,174 +2251,986 @@ def build_workspace_hypergraph(
             )
         )
 
-    rust_item_re = re.compile(
-        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)"
-    )
-    rust_use_re = re.compile(r"^\s*use\s+crate::([A-Za-z0-9_:]+)")
+    sym_meta: dict[int, dict[str, Any]] = {}
+    symbols_by_family_name: dict[tuple[str, str], list[int]] = defaultdict(list)
+    symbols_by_file_name: dict[tuple[str, str], list[int]] = defaultdict(list)
+    pyo3_rust_fns: dict[str, list[int]] = defaultdict(list)
+    pyo3_rust_methods: dict[str, list[int]] = defaultdict(list)
+    pymodule_names: set[str] = set()
+    py_native_aliases_by_rel: dict[str, set[str]] = defaultdict(set)
+    pending_py_module_aliases: list[tuple[str, str, str]] = []
+    tauri_rust_cmds: dict[str, list[int]] = defaultdict(list)
+    http_py_routes: dict[str, list[int]] = defaultdict(list)
+    sql_tables: dict[str, list[int]] = defaultdict(list)
 
-    pending_calls: list[tuple[int, str]] = []
-    pending_bases: list[tuple[int, str]] = []
-    pending_imports: list[tuple[int, str]] = []
+    # (src_sid, receiver, callee_name, src_family, src_rel, src_container, is_test, call_line)
+    pending_calls: list[tuple[int, str | None, str, str, str, str | None, bool, int]] = []
+    # (src_sid, base_name, src_family, src_rel, cls_line)
+    pending_bases: list[tuple[int, str, str, str, int]] = []
+    # (src_fid, src_rel, src_family, mod_hint, imp_line)
+    pending_imports: list[tuple[int, str, str, str, int]] = []
+    # (src_sid, name_or_path, call_line, src_rel)
+    pending_tauri_invokes: list[tuple[int, str, int, str]] = []
+    pending_http_fetches: list[tuple[int, str, int, str]] = []
+    pending_sql_refs: list[tuple[int, str, int, str]] = []
+
+    def _register_symbol(
+        *,
+        fid: int,
+        rel: str,
+        lang: str,
+        name: str,
+        summary: str,
+        ast_fp: int,
+        file_fp: int | None,
+        line_no: int = 1,
+        container: str | None = None,
+        parent_sid: int | None = None,
+        is_test: bool = False,
+    ) -> int:
+        nonlocal next_node_id, next_edge_id
+        sid = next_node_id
+        next_node_id += 1
+        family = _family_for_lang(lang)
+        engine.upsert_node(
+            HypergraphNodeSpec(
+                node_id=sid,
+                label=name,
+                kind="symbol",
+                summary=summary[:240],
+                source_file=rel,
+                ast_fingerprint=ast_fp,
+                lifecycle_rank=3,
+                code_fingerprint=file_fp,
+            )
+        )
+        sym_meta[sid] = {
+            "rel": rel,
+            "lang": lang,
+            "family": family,
+            "name": name,
+            "container": container,
+            "is_test": is_test,
+        }
+        symbols_by_family_name[(family, name)].append(sid)
+        symbols_by_file_name[(rel, name)].append(sid)
+        loc = f"{rel}:{max(1, line_no)}"
+        engine.upsert_edge(
+            HypergraphEdgeSpec(
+                hyperedge_id=next_edge_id,
+                relation="defines",
+                sources=(fid,),
+                targets=(sid,),
+                provenance="EXTRACTED",
+                confidence=1.0,
+                weight=1.0,
+                source_location=loc,
+                source_revision=source_revision,
+            )
+        )
+        next_edge_id += 1
+        if parent_sid is not None and parent_sid != sid:
+            engine.upsert_edge(
+                HypergraphEdgeSpec(
+                    hyperedge_id=next_edge_id,
+                    relation="has_method",
+                    sources=(parent_sid,),
+                    targets=(sid,),
+                    provenance="EXTRACTED",
+                    confidence=1.0,
+                    weight=0.95,
+                    source_location=loc,
+                    source_revision=source_revision,
+                )
+            )
+            next_edge_id += 1
+        return sid
 
     for rel, text in sorted(file_contents.items()):
         fid = file_node_by_rel[rel]
         file_fp = engine.nodes[fid].code_fingerprint
-        if rel.endswith(".py"):
+        lang = _language_for_path(rel)
+        family = _family_for_lang(lang)
+        is_test_file = (
+            Path(rel).name.startswith("test_")
+            or Path(rel).name.endswith("_test.py")
+            or Path(rel).name.endswith("_test.go")
+            or ".test." in Path(rel).name
+            or ".spec." in Path(rel).name
+            or "/tests/" in f"/{rel}"
+        )
+
+        if lang == "python":
             try:
                 tree = ast.parse(text, filename=rel)
             except SyntaxError:
                 continue
-            for node in tree.body:
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    sid = next_node_id
-                    next_node_id += 1
-                    doc = ast.get_docstring(node) or ""
-                    ast_fp = int.from_bytes(
-                        hashlib.blake2b(
-                            ast.dump(node, include_attributes=False).encode("utf-8"), digest_size=8
-                        ).digest(),
-                        "little",
+
+            for recv, cname, cline in _extract_py_calls_in_scope(tree, default_line=1):
+                pending_calls.append((fid, recv, cname, family, rel, None, is_test_file, cline))
+
+            py_work: list[tuple[list[ast.stmt], int | None, str | None]] = [(tree.body, None, None)]
+            while py_work:
+                stmts, parent_cls_sid, parent_cls_name = py_work.pop()
+                for node in stmts:
+                    if isinstance(node, ast.Import):
+                        imp_line = int(node.lineno)
+                        for alias in node.names:
+                            pending_imports.append((fid, rel, family, alias.name.replace(".", "/"), imp_line))
+                            local_alias = alias.asname or alias.name.split(".")[0]
+                            pending_py_module_aliases.append((rel, local_alias, alias.name.split(".")[-1]))
+                    elif isinstance(node, ast.ImportFrom):
+                        imp_line = int(node.lineno)
+                        if node.module:
+                            prefix = (
+                                "../" * max(0, node.level - 1) if node.level > 1 else ("./" if node.level == 1 else "")
+                            )
+                            pending_imports.append(
+                                (fid, rel, family, f"{prefix}{node.module.replace('.', '/')}", imp_line)
+                            )
+                            mod_leaf = node.module.split(".")[-1]
+                            for alias in node.names:
+                                local_alias = alias.asname or alias.name
+                                if alias.name != "*":
+                                    pending_py_module_aliases.append((rel, local_alias, alias.name))
+                                    pending_py_module_aliases.append((rel, local_alias, mod_leaf))
+                        elif node.level > 0:
+                            prefix = "../" * max(0, node.level - 1) if node.level > 1 else "./"
+                            for alias in node.names:
+                                if alias.name != "*":
+                                    pending_imports.append((fid, rel, family, f"{prefix}{alias.name}", imp_line))
+                                    pending_py_module_aliases.append((rel, alias.asname or alias.name, alias.name))
+                    elif isinstance(node, ast.ClassDef):
+                        doc = ast.get_docstring(node) or ""
+                        end_l = getattr(node, "end_lineno", node.lineno) or node.lineno
+                        ast_fp = int.from_bytes(
+                            hashlib.blake2b(
+                                ast.dump(node, include_attributes=False).encode("utf-8"), digest_size=8
+                            ).digest(),
+                            "little",
+                        )
+                        summary = f"class {node.name} @L{node.lineno}-L{end_l}" + (f" | {doc}" if doc else "")
+                        cls_sid = _register_symbol(
+                            fid=fid,
+                            rel=rel,
+                            lang="python",
+                            name=node.name,
+                            summary=summary,
+                            ast_fp=ast_fp,
+                            file_fp=file_fp,
+                            line_no=int(node.lineno),
+                            container=parent_cls_name,
+                            parent_sid=parent_cls_sid,
+                        )
+                        pending_bases.extend(
+                            (cls_sid, base.id, "python", rel, int(node.lineno))
+                            for base in node.bases
+                            if isinstance(base, ast.Name)
+                        )
+                        py_work.append((node.body, cls_sid, node.name))
+                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        doc = ast.get_docstring(node) or ""
+                        end_l = getattr(node, "end_lineno", node.lineno) or node.lineno
+                        ast_fp = int.from_bytes(
+                            hashlib.blake2b(
+                                ast.dump(node, include_attributes=False).encode("utf-8"), digest_size=8
+                            ).digest(),
+                            "little",
+                        )
+                        prefix = f"{parent_cls_name}." if parent_cls_name else ""
+                        summary = f"def {prefix}{node.name} @L{node.lineno}-L{end_l}" + (f" | {doc}" if doc else "")
+                        is_test = is_test_file or node.name.startswith("test_")
+                        fn_sid = _register_symbol(
+                            fid=fid,
+                            rel=rel,
+                            lang="python",
+                            name=node.name,
+                            summary=summary,
+                            ast_fp=ast_fp,
+                            file_fp=file_fp,
+                            line_no=int(node.lineno),
+                            container=parent_cls_name,
+                            parent_sid=parent_cls_sid,
+                            is_test=is_test,
+                        )
+                        for dec in node.decorator_list:
+                            if isinstance(dec, ast.Call) and dec.args:
+                                arg0 = dec.args[0]
+                                if (
+                                    isinstance(arg0, ast.Constant)
+                                    and isinstance(arg0.value, str)
+                                    and arg0.value.startswith("/")
+                                ):
+                                    http_py_routes[arg0.value].append(fn_sid)
+                        pending_calls.extend(
+                            (fn_sid, recv, cname, family, rel, parent_cls_name, is_test, cline)
+                            for recv, cname, cline in _extract_py_calls_in_scope(node, default_line=int(node.lineno))
+                        )
+                        fn_text = ast.unparse(node) if hasattr(ast, "unparse") else ""
+                        pending_sql_refs.extend(
+                            (fn_sid, tbl_m.group(1).casefold(), int(node.lineno), rel)
+                            for tbl_m in re.finditer(
+                                r"\b(?:FROM|INTO|JOIN|UPDATE|TABLE)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                                fn_text,
+                                re.IGNORECASE,
+                            )
+                        )
+
+        elif lang == "rust":
+            code = _mask_comments_and_strings(text, language="rust")
+            close_for_open = _find_matching_braces(code)
+
+            type_sids: dict[str, int] = {}
+            for m in re.finditer(r"\b(struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)", code):
+                kind_kw, sym_name = m.group(1), m.group(2)
+                line_no = code.count("\n", 0, m.start()) + 1
+                sym_fp = int.from_bytes(
+                    hashlib.blake2b(f"{rel}::{sym_name}:{line_no}".encode(), digest_size=8).digest(), "little"
+                )
+                tsid = _register_symbol(
+                    fid=fid,
+                    rel=rel,
+                    lang="rust",
+                    name=sym_name,
+                    summary=f"Rust {kind_kw} {sym_name} @L{line_no} in {rel}",
+                    ast_fp=sym_fp,
+                    file_fp=file_fp,
+                    line_no=line_no,
+                )
+                type_sids[sym_name] = tsid
+
+            impl_spans: list[tuple[int, int, str, int | None]] = []
+            pymethods_spans: list[tuple[int, int]] = []
+            for m in re.finditer(
+                r"\bimpl(?:<[^>\n{}]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:]*\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)", code
+            ):
+                impl_owner = m.group(1)
+                open_pos = code.find("{", m.end())
+                if open_pos >= 0 and open_pos in close_for_open:
+                    close_pos = close_for_open[open_pos]
+                    impl_spans.append((open_pos, close_pos, impl_owner, type_sids.get(impl_owner)))
+                    impl_attrs = _extract_rust_preceding_attrs(text, m.start())
+                    if any("pymethods" in a for a in impl_attrs):
+                        pymethods_spans.append((open_pos, close_pos))
+
+            for m in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)", code):
+                sym_name = m.group(1)
+                start_pos = m.start()
+                line_no = code.count("\n", 0, start_pos) + 1
+                fn_attrs = _extract_rust_preceding_attrs(text, start_pos)
+                in_pymethods = any(op < start_pos < cl for op, cl in pymethods_spans)
+                is_pymodule = any("pymodule" in a for a in fn_attrs)
+                if is_pymodule:
+                    pymod_name = sym_name
+                    for attr in fn_attrs:
+                        if "pyo3(" in attr:
+                            nm = re.search(r'\bname\s*=\s*"([A-Za-z_][A-Za-z0-9_]*)"', attr)
+                            if nm:
+                                pymod_name = nm.group(1)
+                                break
+                    pymodule_names.add(pymod_name.casefold())
+                is_pyfunction = any("pyfunction" in a for a in fn_attrs)
+                is_pymethod = in_pymethods or any("pymethods" in a for a in fn_attrs)
+                is_tauri = any("tauri::command" in a for a in fn_attrs)
+                is_test = (
+                    is_test_file
+                    or sym_name.startswith("test_")
+                    or any("#[test]" in a or "::test]" in a for a in fn_attrs)
+                )
+
+                owner_name: str | None = None
+                owner_sid: int | None = None
+                best_len = 1 << 60
+                for op, cl, oname, osid in impl_spans:
+                    if op < start_pos < cl and (cl - op) < best_len:
+                        best_len = cl - op
+                        owner_name = oname
+                        owner_sid = osid
+
+                paren_d = 0
+                bracket_d = 0
+                idx = m.end()
+                body_open: int | None = None
+                while idx < len(code):
+                    ch = code[idx]
+                    if ch == "(":
+                        paren_d += 1
+                    elif ch == ")" and paren_d > 0:
+                        paren_d -= 1
+                    elif ch == "[":
+                        bracket_d += 1
+                    elif ch == "]" and bracket_d > 0:
+                        bracket_d -= 1
+                    elif paren_d == 0 and bracket_d == 0:
+                        if ch == "{":
+                            body_open = idx
+                            break
+                        if ch == ";":
+                            break
+                    idx += 1
+                end_pos = (
+                    close_for_open[body_open] if body_open is not None and body_open in close_for_open else start_pos
+                )
+                end_line = code.count("\n", 0, end_pos) + 1
+                sym_fp = int.from_bytes(
+                    hashlib.blake2b(
+                        f"{rel}::{owner_name or ''}::{sym_name}:{line_no}".encode(), digest_size=8
+                    ).digest(),
+                    "little",
+                )
+                prefix = f"{owner_name}::" if owner_name else ""
+                sid = _register_symbol(
+                    fid=fid,
+                    rel=rel,
+                    lang="rust",
+                    name=sym_name,
+                    summary=f"Rust fn {prefix}{sym_name} @L{line_no}-L{end_line} in {rel}",
+                    ast_fp=sym_fp,
+                    file_fp=file_fp,
+                    line_no=line_no,
+                    container=owner_name,
+                    parent_sid=owner_sid,
+                    is_test=is_test,
+                )
+                if is_pyfunction or is_pymethod:
+                    target_map = pyo3_rust_fns if is_pyfunction else pyo3_rust_methods
+                    target_map[sym_name].append(sid)
+                    for attr in fn_attrs:
+                        if "pyo3(" in attr:
+                            nm = re.search(r'\bname\s*=\s*"([A-Za-z_][A-Za-z0-9_]*)"', attr)
+                            if nm and nm.group(1) != sym_name:
+                                target_map[nm.group(1)].append(sid)
+                if is_tauri:
+                    tauri_rust_cmds[sym_name].append(sid)
+                if body_open is not None and body_open in close_for_open:
+                    body_line = code.count("\n", 0, body_open) + 1
+                    body_code = code[body_open + 1 : close_for_open[body_open]]
+                    pending_calls.extend(
+                        (sid, recv, cname, family, rel, owner_name, is_test, cline)
+                        for recv, cname, cline in _collect_body_calls(body_code, _RUST_CALL_IGNORED, body_line)
                     )
-                    engine.upsert_node(
-                        HypergraphNodeSpec(
-                            node_id=sid,
-                            label=node.name,
-                            kind="symbol",
-                            summary=doc[:240],
-                            source_file=rel,
-                            ast_fingerprint=ast_fp,
-                            lifecycle_rank=3,
-                            code_fingerprint=file_fp,
+
+            for um in re.finditer(r"\buse\s+(?:crate|self|super)::([A-Za-z0-9_:]+)", code):
+                mod_path = "/".join(um.group(1).split("::")[:3])
+                if mod_path:
+                    imp_line = code.count("\n", 0, um.start()) + 1
+                    pending_imports.append((fid, rel, family, mod_path, imp_line))
+            for mm in re.finditer(r"(?:^|[;\n])\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", code):
+                imp_line = code.count("\n", 0, mm.start()) + 1
+                pending_imports.append((fid, rel, family, f"./{mm.group(1)}", imp_line))
+
+        elif lang in {"typescript", "javascript"}:
+            code = _mask_comments_and_strings(text, language=lang)
+            comment_free = _mask_comments_only(text, language=lang)
+            close_for_open = _find_matching_braces(code)
+
+            depth = 0
+            brace_pos: list[int] = []
+            brace_depths: list[int] = []
+            for idx, ch in enumerate(code):
+                if ch == "{":
+                    depth += 1
+                    brace_pos.append(idx)
+                    brace_depths.append(depth)
+                elif ch == "}":
+                    depth = max(0, depth - 1)
+                    brace_pos.append(idx)
+                    brace_depths.append(depth)
+
+            class_spans: list[tuple[int, int, int, str, int]] = []
+            for m in re.finditer(r"\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)", code):
+                cname = m.group(1)
+                line_no = code.count("\n", 0, m.start()) + 1
+                open_pos = code.find("{", m.end())
+                end_line = code.count("\n", 0, close_for_open.get(open_pos, m.end())) + 1 if open_pos >= 0 else line_no
+                sym_fp = int.from_bytes(
+                    hashlib.blake2b(f"{rel}::class::{cname}:{line_no}".encode(), digest_size=8).digest(), "little"
+                )
+                csid = _register_symbol(
+                    fid=fid,
+                    rel=rel,
+                    lang=lang,
+                    name=cname,
+                    summary=f"{lang} class {cname} @L{line_no}-L{end_line}",
+                    ast_fp=sym_fp,
+                    file_fp=file_fp,
+                    line_no=line_no,
+                )
+                if open_pos >= 0 and open_pos in close_for_open:
+                    class_spans.append(
+                        (
+                            open_pos,
+                            close_for_open[open_pos],
+                            _depth_from_brace_list(brace_pos, brace_depths, open_pos) + 1,
+                            cname,
+                            csid,
                         )
                     )
-                    symbol_nodes_by_name[node.name].append(sid)
-                    engine.upsert_edge(
-                        HypergraphEdgeSpec(
-                            hyperedge_id=next_edge_id,
-                            relation="defines",
-                            sources=(fid,),
-                            targets=(sid,),
-                            provenance="EXTRACTED",
-                            confidence=1.0,
-                            weight=1.0,
+
+            ts_body_spans: list[tuple[int, int, int]] = []
+            for m in re.finditer(r"\bfunction\s*\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)", code):
+                fname = m.group(1)
+                line_no = code.count("\n", 0, m.start()) + 1
+                open_pos = code.find("{", m.end())
+                close_pos = close_for_open.get(open_pos, m.end()) if open_pos >= 0 else m.end()
+                end_line = code.count("\n", 0, close_pos) + 1
+                is_test = is_test_file or fname.startswith("test")
+                sym_fp = int.from_bytes(
+                    hashlib.blake2b(f"{rel}::fn::{fname}:{line_no}".encode(), digest_size=8).digest(), "little"
+                )
+                fsid = _register_symbol(
+                    fid=fid,
+                    rel=rel,
+                    lang=lang,
+                    name=fname,
+                    summary=f"{lang} function {fname} @L{line_no}-L{end_line}",
+                    ast_fp=sym_fp,
+                    file_fp=file_fp,
+                    line_no=line_no,
+                    is_test=is_test,
+                )
+                if open_pos >= 0 and open_pos in close_for_open:
+                    ts_body_spans.append((open_pos, close_pos, fsid))
+                    body_line = code.count("\n", 0, open_pos) + 1
+                    pending_calls.extend(
+                        (fsid, recv, cname, family, rel, None, is_test, cline)
+                        for recv, cname, cline in _collect_body_calls(
+                            code[open_pos + 1 : close_pos], _TS_CALL_IGNORED, body_line
                         )
                     )
-                    next_edge_id += 1
-                    if isinstance(node, ast.ClassDef):
-                        pending_bases.extend((sid, base.id) for base in node.bases if isinstance(base, ast.Name))
-                    for sub in ast.walk(node):
-                        if isinstance(sub, ast.Call):
-                            if isinstance(sub.func, ast.Name):
-                                pending_calls.append((sid, sub.func.id))
-                            elif isinstance(sub.func, ast.Attribute):
-                                pending_calls.append((sid, sub.func.attr))
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    pending_imports.append((fid, node.module.replace(".", "/")))
-        elif rel.endswith(".rs"):
-            for line in text.splitlines():
-                m = rust_item_re.match(line)
-                if m:
-                    sym_name = m.group(1)
-                    sid = next_node_id
-                    next_node_id += 1
+
+            method_re = re.compile(
+                r"(?m)^[ \t]*(?:(?:public|private|protected|static|readonly|override|async|get|set)\s+)*"
+                r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>\n]*>)?\s*\([^;\n]*\)\s*(?::\s*[^={\n]+)?\s*\{"
+            )
+            prop_arrow_re = re.compile(r"(?m)^[ \t]*([A-Za-z_$][A-Za-z0-9_$]*)\s*:")
+
+            for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b", code):
+                if _depth_from_brace_list(brace_pos, brace_depths, m.start()) > 0:
+                    continue
+                decl_name = m.group(1)
+                eq_pos = _scan_to_top_level_equals(code, m.end())
+                if eq_pos < 0:
+                    continue
+                arrow_info = _parse_ts_arrow_after_eq(code, eq_pos)
+                if arrow_info is not None:
+                    open_pos, body_start, concise_end = arrow_info
+                    close_pos = (
+                        close_for_open.get(open_pos, open_pos)
+                        if open_pos >= 0 and open_pos in close_for_open
+                        else concise_end
+                    )
+                    line_no = code.count("\n", 0, m.start()) + 1
+                    end_line = code.count("\n", 0, max(m.end(), close_pos)) + 1
                     sym_fp = int.from_bytes(
-                        hashlib.blake2b(f"{rel}::{sym_name}".encode(), digest_size=8).digest(),
+                        hashlib.blake2b(f"{rel}::arrow::{decl_name}:{line_no}".encode(), digest_size=8).digest(),
                         "little",
                     )
-                    engine.upsert_node(
-                        HypergraphNodeSpec(
-                            node_id=sid,
-                            label=sym_name,
-                            kind="symbol",
-                            summary=f"Rust symbol {sym_name} in {rel}",
-                            source_file=rel,
-                            ast_fingerprint=sym_fp,
-                            lifecycle_rank=3,
-                            code_fingerprint=file_fp,
-                        )
+                    fsid = _register_symbol(
+                        fid=fid,
+                        rel=rel,
+                        lang=lang,
+                        name=decl_name,
+                        summary=f"{lang} arrow {decl_name} @L{line_no}-L{end_line}",
+                        ast_fp=sym_fp,
+                        file_fp=file_fp,
+                        line_no=line_no,
+                        is_test=is_test_file,
                     )
-                    symbol_nodes_by_name[sym_name].append(sid)
-                    engine.upsert_edge(
-                        HypergraphEdgeSpec(
-                            hyperedge_id=next_edge_id,
-                            relation="defines",
-                            sources=(fid,),
-                            targets=(sid,),
-                            provenance="EXTRACTED",
-                            confidence=1.0,
-                            weight=1.0,
+                    if close_pos > body_start:
+                        ts_body_spans.append((body_start, close_pos, fsid))
+                        body_line = code.count("\n", 0, body_start) + 1
+                        pending_calls.extend(
+                            (fsid, recv, cname, family, rel, None, is_test_file, cline)
+                            for recv, cname, cline in _collect_body_calls(
+                                code[body_start:close_pos], _TS_CALL_IGNORED, body_line
+                            )
                         )
+                    continue
+
+                # Top-level object literal `const api = { async method() { ... }, arrow: () => ... }`
+                after_eq = eq_pos + 1
+                while after_eq < len(code) and code[after_eq].isspace():
+                    after_eq += 1
+                if after_eq < len(code) and code[after_eq] == "{" and after_eq in close_for_open:
+                    obj_open = after_eq
+                    obj_close = close_for_open[obj_open]
+                    obj_depth = _depth_from_brace_list(brace_pos, brace_depths, obj_open) + 1
+                    seen_prop_lines: set[int] = set()
+                    for mm in method_re.finditer(code, obj_open + 1, obj_close):
+                        mname = mm.group(1)
+                        if (
+                            mname in _TS_CALL_IGNORED
+                            or _depth_from_brace_list(brace_pos, brace_depths, mm.start()) != obj_depth
+                        ):
+                            continue
+                        open_pos = mm.end() - 1
+                        close_pos = close_for_open.get(open_pos, mm.end())
+                        line_no = code.count("\n", 0, mm.start()) + 1
+                        end_line = code.count("\n", 0, close_pos) + 1
+                        seen_prop_lines.add(line_no)
+                        sym_fp = int.from_bytes(
+                            hashlib.blake2b(f"{rel}::{decl_name}.{mname}:{line_no}".encode(), digest_size=8).digest(),
+                            "little",
+                        )
+                        msid = _register_symbol(
+                            fid=fid,
+                            rel=rel,
+                            lang=lang,
+                            name=mname,
+                            summary=f"{lang} method {decl_name}.{mname} @L{line_no}-L{end_line}",
+                            ast_fp=sym_fp,
+                            file_fp=file_fp,
+                            line_no=line_no,
+                            container=decl_name,
+                            is_test=is_test_file,
+                        )
+                        if open_pos in close_for_open:
+                            ts_body_spans.append((open_pos, close_pos, msid))
+                            body_line = code.count("\n", 0, open_pos) + 1
+                            pending_calls.extend(
+                                (msid, recv, cname, family, rel, decl_name, is_test_file, cline)
+                                for recv, cname, cline in _collect_body_calls(
+                                    code[open_pos + 1 : close_pos], _TS_CALL_IGNORED, body_line
+                                )
+                            )
+                    for pm in prop_arrow_re.finditer(code, obj_open + 1, obj_close):
+                        pname = pm.group(1)
+                        if (
+                            pname in _TS_CALL_IGNORED
+                            or _depth_from_brace_list(brace_pos, brace_depths, pm.start()) != obj_depth
+                        ):
+                            continue
+                        line_no = code.count("\n", 0, pm.start()) + 1
+                        if line_no in seen_prop_lines:
+                            continue
+                        arrow_info = _parse_ts_arrow_after_eq(code, pm.end() - 1)
+                        if arrow_info is None:
+                            continue
+                        open_pos, body_start, concise_end = arrow_info
+                        close_pos = (
+                            close_for_open.get(open_pos, open_pos)
+                            if open_pos >= 0 and open_pos in close_for_open
+                            else concise_end
+                        )
+                        end_line = code.count("\n", 0, max(pm.end(), close_pos)) + 1
+                        sym_fp = int.from_bytes(
+                            hashlib.blake2b(f"{rel}::{decl_name}.{pname}:{line_no}".encode(), digest_size=8).digest(),
+                            "little",
+                        )
+                        msid = _register_symbol(
+                            fid=fid,
+                            rel=rel,
+                            lang=lang,
+                            name=pname,
+                            summary=f"{lang} method {decl_name}.{pname} @L{line_no}-L{end_line}",
+                            ast_fp=sym_fp,
+                            file_fp=file_fp,
+                            line_no=line_no,
+                            container=decl_name,
+                            is_test=is_test_file,
+                        )
+                        if close_pos > body_start:
+                            ts_body_spans.append((body_start, close_pos, msid))
+                            body_line = code.count("\n", 0, body_start) + 1
+                            pending_calls.extend(
+                                (msid, recv, cname, family, rel, decl_name, is_test_file, cline)
+                                for recv, cname, cline in _collect_body_calls(
+                                    code[body_start:close_pos], _TS_CALL_IGNORED, body_line
+                                )
+                            )
+
+            for op, cl, bdepth, cls_name, cls_sid in class_spans:
+                for mm in method_re.finditer(code, op + 1, cl):
+                    mname = mm.group(1)
+                    if (
+                        mname in _TS_CALL_IGNORED
+                        or _depth_from_brace_list(brace_pos, brace_depths, mm.start()) != bdepth
+                    ):
+                        continue
+                    open_pos = mm.end() - 1
+                    close_pos = close_for_open.get(open_pos, mm.end())
+                    line_no = code.count("\n", 0, mm.start()) + 1
+                    end_line = code.count("\n", 0, close_pos) + 1
+                    sym_fp = int.from_bytes(
+                        hashlib.blake2b(f"{rel}::{cls_name}.{mname}:{line_no}".encode(), digest_size=8).digest(),
+                        "little",
                     )
-                    next_edge_id += 1
-                um = rust_use_re.match(line)
-                if um:
-                    mod_seg = um.group(1).split("::")[0]
-                    pending_imports.append((fid, f"core/rust/src/{mod_seg}"))
+                    msid = _register_symbol(
+                        fid=fid,
+                        rel=rel,
+                        lang=lang,
+                        name=mname,
+                        summary=f"{lang} method {cls_name}.{mname} @L{line_no}-L{end_line}",
+                        ast_fp=sym_fp,
+                        file_fp=file_fp,
+                        line_no=line_no,
+                        container=cls_name,
+                        parent_sid=cls_sid,
+                        is_test=is_test_file,
+                    )
+                    if open_pos in close_for_open:
+                        ts_body_spans.append((open_pos, close_pos, msid))
+                        body_line = code.count("\n", 0, open_pos) + 1
+                        for recv, cname, cline in _collect_body_calls(
+                            code[open_pos + 1 : close_pos], _TS_CALL_IGNORED, body_line
+                        ):
+                            pending_calls.append((msid, recv, cname, family, rel, cls_name, is_test_file, cline))
+
+            invokes, fetches = _scan_ts_seams(comment_free)
+
+            def _owner_sid_for_pos(
+                pos: int, _spans: list[tuple[int, int, int]] = ts_body_spans, _fid: int = fid
+            ) -> int:
+                best_sid = _fid
+                best_width = 1 << 60
+                for s_pos, e_pos, sym_id in _spans:
+                    if s_pos <= pos <= e_pos and (e_pos - s_pos) < best_width:
+                        best_width = e_pos - s_pos
+                        best_sid = sym_id
+                return best_sid
+
+            for pos, cmd_name, inv_line in invokes:
+                pending_tauri_invokes.append((_owner_sid_for_pos(pos), cmd_name, inv_line, rel))
+            for pos, route_path, fetch_line in fetches:
+                pending_http_fetches.append((_owner_sid_for_pos(pos), route_path, fetch_line, rel))
+
+            for im in re.finditer(r"(?:\bfrom|\brequire\s*\(|\bimport)\s*[\"']([^\"'\n]+)[\"']", comment_free):
+                imp_line = comment_free.count("\n", 0, im.start()) + 1
+                pending_imports.append((fid, rel, family, im.group(1), imp_line))
+
+        elif lang == "go":
+            code = _mask_comments_and_strings(text, language="go")
+            close_for_open = _find_matching_braces(code)
+            go_types: dict[str, int] = {}
+            for m in re.finditer(r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b", code):
+                tname = m.group(1)
+                line_no = code.count("\n", 0, m.start()) + 1
+                sym_fp = int.from_bytes(
+                    hashlib.blake2b(f"{rel}::type::{tname}:{line_no}".encode(), digest_size=8).digest(), "little"
+                )
+                go_types[tname] = _register_symbol(
+                    fid=fid,
+                    rel=rel,
+                    lang="go",
+                    name=tname,
+                    summary=f"Go type {tname} @L{line_no}",
+                    ast_fp=sym_fp,
+                    file_fp=file_fp,
+                    line_no=line_no,
+                )
+            for m in re.finditer(
+                r"\bfunc\s+(?:\([^)]*\*?([A-Za-z_][A-Za-z0-9_]*)\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(", code
+            ):
+                recv_type, fname = m.group(1), m.group(2)
+                line_no = code.count("\n", 0, m.start()) + 1
+                open_pos = code.find("{", m.end())
+                close_pos = close_for_open.get(open_pos, m.end()) if open_pos >= 0 else m.end()
+                end_line = code.count("\n", 0, close_pos) + 1
+                is_test = is_test_file or fname.startswith("Test")
+                sym_fp = int.from_bytes(
+                    hashlib.blake2b(f"{rel}::{recv_type or ''}::{fname}:{line_no}".encode(), digest_size=8).digest(),
+                    "little",
+                )
+                fsid = _register_symbol(
+                    fid=fid,
+                    rel=rel,
+                    lang="go",
+                    name=fname,
+                    summary=f"Go func {fname} @L{line_no}-L{end_line}",
+                    ast_fp=sym_fp,
+                    file_fp=file_fp,
+                    line_no=line_no,
+                    container=recv_type,
+                    parent_sid=go_types.get(recv_type) if recv_type else None,
+                    is_test=is_test,
+                )
+                if open_pos >= 0 and open_pos in close_for_open:
+                    body_line = code.count("\n", 0, open_pos) + 1
+                    for recv, cname, cline in _collect_body_calls(
+                        code[open_pos + 1 : close_pos], _GO_CALL_IGNORED, body_line
+                    ):
+                        pending_calls.append((fsid, recv, cname, family, rel, recv_type, is_test, cline))
+
+        elif lang == "sql":
+            for m in re.finditer(
+                r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)",
+                text,
+                re.IGNORECASE,
+            ):
+                tname = m.group(1)
+                line_no = text.count("\n", 0, m.start()) + 1
+                sym_fp = int.from_bytes(
+                    hashlib.blake2b(f"{rel}::sql::{tname}:{line_no}".encode(), digest_size=8).digest(), "little"
+                )
+                tsid = _register_symbol(
+                    fid=fid,
+                    rel=rel,
+                    lang="sql",
+                    name=tname,
+                    summary=f"SQL table {tname} @L{line_no} in {rel}",
+                    ast_fp=sym_fp,
+                    file_fp=file_fp,
+                    line_no=line_no,
+                )
+                sql_tables[tname.casefold()].append(tsid)
 
     seen_edges: set[tuple[int, int, str]] = set()
-    for src_sid, base_name in pending_bases:
-        for tgt_sid in symbol_nodes_by_name.get(base_name, ())[:4]:
-            if src_sid != tgt_sid and (src_sid, tgt_sid, "inherits") not in seen_edges:
-                seen_edges.add((src_sid, tgt_sid, "inherits"))
-                engine.upsert_edge(
-                    HypergraphEdgeSpec(
-                        hyperedge_id=next_edge_id,
-                        relation="inherits",
-                        sources=(src_sid,),
-                        targets=(tgt_sid,),
+
+    def _emit_edge(
+        src_id: int,
+        tgt_id: int,
+        relation: str,
+        *,
+        provenance: ProvenanceKind = "EXTRACTED",
+        confidence: float = 1.0,
+        weight: float = 0.90,
+        source_location: str | None = None,
+    ) -> None:
+        nonlocal next_edge_id
+        if src_id == tgt_id or (src_id, tgt_id, relation) in seen_edges:
+            return
+        seen_edges.add((src_id, tgt_id, relation))
+        engine.upsert_edge(
+            HypergraphEdgeSpec(
+                hyperedge_id=next_edge_id,
+                relation=relation,
+                sources=(src_id,),
+                targets=(tgt_id,),
+                provenance=provenance,
+                confidence=confidence,
+                weight=weight,
+                source_location=source_location,
+                source_revision=source_revision,
+            )
+        )
+        next_edge_id += 1
+
+    # 1. Resolve file imports first so call resolution uses exact import edges
+    imported_files_by_rel: dict[str, set[str]] = defaultdict(set)
+    for src_fid, src_rel, src_family, mod_hint, imp_line in pending_imports:
+        for tgt_rel in _resolve_import_candidates(src_rel, src_family, mod_hint, file_node_by_rel):
+            tgt_fid = file_node_by_rel[tgt_rel]
+            imported_files_by_rel[src_rel].add(tgt_rel)
+            _emit_edge(
+                src_fid,
+                tgt_fid,
+                "imports",
+                provenance="EXTRACTED",
+                confidence=1.0,
+                weight=0.90,
+                source_location=f"{src_rel}:{imp_line}",
+            )
+
+    # 2. Inheritance edges (same language family)
+    for src_sid, base_name, src_family, src_rel, cls_line in pending_bases:
+        cands = symbols_by_family_name.get((src_family, base_name), ())
+        for tgt_sid in cands[:4]:
+            _emit_edge(
+                src_sid,
+                tgt_sid,
+                "inherits",
+                provenance="EXTRACTED",
+                confidence=1.0,
+                weight=0.95,
+                source_location=f"{src_rel}:{cls_line}",
+            )
+
+    for rel, local_alias, mod_leaf in pending_py_module_aliases:
+        if mod_leaf.casefold() in pymodule_names:
+            py_native_aliases_by_rel[rel].add(local_alias.casefold())
+
+    # 3. Scoped intra-language call resolution + PyO3 seams + tested_by
+    for src_sid, receiver, callee_name, src_family, src_rel, src_container, src_is_test, call_line in pending_calls:
+        call_loc = f"{src_rel}:{call_line}"
+        if src_family == "python" and (callee_name in pyo3_rust_fns or callee_name in pyo3_rust_methods):
+            matched_rust_sids: list[int] | None = None
+            if receiver is None and callee_name in pyo3_rust_fns:
+                matched_rust_sids = pyo3_rust_fns[callee_name]
+            elif receiver is not None and receiver.startswith(("attr:", "getattr:")):
+                recv_kind, recv_chain = receiver.split(":", 1)
+                recv_low = recv_chain.casefold()
+                recv_parts = {p for p in recv_low.split(".") if p and p != "*"}
+                native_aliases = py_native_aliases_by_rel.get(src_rel, set())
+                is_native_recv = (
+                    any(pm in recv_low for pm in pymodule_names)
+                    or bool(recv_parts & native_aliases)
+                    or any(tok in recv_low for tok in ("_native", "native", "rust", "ffi", "pyo3", "nerve"))
+                )
+                if callee_name in pyo3_rust_fns and (
+                    is_native_recv
+                    or callee_name.startswith("aegis_")
+                    or (recv_kind == "getattr" and callee_name not in _PY_GENERIC_ATTR_NAMES)
+                ):
+                    matched_rust_sids = pyo3_rust_fns[callee_name]
+                elif (
+                    callee_name in pyo3_rust_methods
+                    and is_native_recv
+                    and (callee_name.startswith("aegis_") or callee_name not in _PY_GENERIC_ATTR_NAMES)
+                ):
+                    matched_rust_sids = pyo3_rust_methods[callee_name]
+
+            if matched_rust_sids:
+                for rsid in matched_rust_sids:
+                    _emit_edge(
+                        src_sid,
+                        rsid,
+                        "calls_pyo3_seam",
                         provenance="EXTRACTED",
-                        confidence=1.0,
+                        confidence=0.96,
                         weight=0.95,
+                        source_location=call_loc,
                     )
-                )
-                next_edge_id += 1
-
-    for src_sid, callee_name in pending_calls:
-        targets = symbol_nodes_by_name.get(callee_name, ())
-        if not targets or len(targets) > 4:
+                    if src_is_test:
+                        _emit_edge(
+                            rsid,
+                            src_sid,
+                            "tested_by",
+                            provenance="EXTRACTED",
+                            confidence=0.90,
+                            weight=0.85,
+                            source_location=call_loc,
+                        )
+                continue
+        if receiver is not None and receiver.startswith("getattr:"):
             continue
-        prov: ProvenanceKind = "EXTRACTED" if len(targets) == 1 else "INFERRED"
-        conf = 0.95 if len(targets) == 1 else 0.70
-        for tgt_sid in targets:
-            if src_sid != tgt_sid and (src_sid, tgt_sid, "calls") not in seen_edges:
-                seen_edges.add((src_sid, tgt_sid, "calls"))
-                engine.upsert_edge(
-                    HypergraphEdgeSpec(
-                        hyperedge_id=next_edge_id,
-                        relation="calls",
-                        sources=(src_sid,),
-                        targets=(tgt_sid,),
-                        provenance=prov,
-                        confidence=conf,
-                        weight=0.85,
-                    )
-                )
-                next_edge_id += 1
 
-    for src_fid, mod_hint in pending_imports:
-        for cand_suffix in (
-            f"{mod_hint}.py",
-            f"{mod_hint}/__init__.py",
-            f"{mod_hint}.rs",
-            f"{mod_hint}/mod.rs",
-            f"aegis_cognition/{mod_hint}.py",
-        ):
-            tgt_fid = file_node_by_rel.get(cand_suffix)
-            if tgt_fid is not None and tgt_fid != src_fid and (src_fid, tgt_fid, "imports") not in seen_edges:
-                seen_edges.add((src_fid, tgt_fid, "imports"))
-                engine.upsert_edge(
-                    HypergraphEdgeSpec(
-                        hyperedge_id=next_edge_id,
-                        relation="imports",
-                        sources=(src_fid,),
-                        targets=(tgt_fid,),
-                        provenance="EXTRACTED",
-                        confidence=1.0,
-                        weight=0.90,
-                    )
-                )
-                next_edge_id += 1
+        cands = [tid for tid in symbols_by_family_name.get((src_family, callee_name), ()) if tid != src_sid]
+        if not cands:
+            continue
 
+        is_attr_noise = receiver is not None and receiver.startswith("attr:") and callee_name in _COMMON_METHOD_NOISE
+        imported_rels = imported_files_by_rel.get(src_rel, set())
+        src_parts = src_rel.split("/")[:-1]
+
+        scored: list[tuple[int, int, int]] = []
+        for tid in cands:
+            meta = sym_meta[tid]
+            tgt_rel = str(meta["rel"])
+            tgt_container = meta["container"]
+            if receiver == "self" and tgt_rel == src_rel and src_container and tgt_container == src_container:
+                tier = 0
+            elif receiver and receiver.startswith("scoped:") and tgt_container == receiver.split(":", 1)[1]:
+                tier = 1
+            elif tgt_rel == src_rel and not is_attr_noise:
+                tier = 2
+            elif tgt_rel in imported_rels:
+                tier = 3
+            elif not is_attr_noise:
+                tier = 4
+            else:
+                continue
+            tgt_parts = tgt_rel.split("/")[:-1]
+            common_prefix = 0
+            for a, b in zip(src_parts, tgt_parts, strict=False):
+                if a == b:
+                    common_prefix += 1
+                else:
+                    break
+            scored.append((tier, -common_prefix, tid))
+
+        if not scored:
+            continue
+        scored.sort()
+        best_tier = scored[0][0]
+        top_matches = [tid for tier, _, tid in scored if tier == best_tier]
+        if best_tier <= 3 or len(cands) == 1:
+            chosen = top_matches[:4]
+            prov: ProvenanceKind = "EXTRACTED" if best_tier <= 3 or len(chosen) == 1 else "INFERRED"
+            conf = 0.96 if best_tier <= 1 else 0.92 if best_tier <= 3 else 0.88
+        else:
+            chosen = top_matches[:4]
+            prov = "INFERRED"
+            conf = round(max(0.45, 0.75 / len(chosen)), 3)
+
+        for tgt_sid in chosen:
+            _emit_edge(
+                src_sid,
+                tgt_sid,
+                "calls",
+                provenance=prov,
+                confidence=conf,
+                weight=0.85,
+                source_location=call_loc,
+            )
+            if src_is_test and not sym_meta[tgt_sid]["is_test"]:
+                _emit_edge(
+                    tgt_sid,
+                    src_sid,
+                    "tested_by",
+                    provenance=prov,
+                    confidence=conf,
+                    weight=0.85,
+                    source_location=call_loc,
+                )
+
+    # 4. Tauri / HTTP / SQL seams
+    for src_sid, cmd_name, call_line, src_rel in pending_tauri_invokes:
+        for rsid in tauri_rust_cmds.get(cmd_name, ()):
+            _emit_edge(
+                src_sid,
+                rsid,
+                "calls_tauri_seam",
+                provenance="EXTRACTED",
+                confidence=0.95,
+                weight=0.92,
+                source_location=f"{src_rel}:{call_line}",
+            )
+    for src_sid, path, call_line, src_rel in pending_http_fetches:
+        for rsid in http_py_routes.get(path, ()):
+            _emit_edge(
+                src_sid,
+                rsid,
+                "calls_http_seam",
+                provenance="EXTRACTED",
+                confidence=0.90,
+                weight=0.88,
+                source_location=f"{src_rel}:{call_line}",
+            )
+    for src_sid, tbl_name, call_line, src_rel in pending_sql_refs:
+        for tsid in sql_tables.get(tbl_name, ()):
+            _emit_edge(
+                src_sid,
+                tsid,
+                "queries_table",
+                provenance="INFERRED",
+                confidence=0.85,
+                weight=0.80,
+                source_location=f"{src_rel}:{call_line}",
+            )
+
+    return engine
+
+
+def refresh_workspace_hypergraph(
+    engine: HypergraphEngine,
+    workspace_root: Path,
+    *,
+    include_globs: tuple[str, ...] | None = None,
+    max_files: int = 2000,
+    watcher: Any = None,
+) -> HypergraphEngine:
+    """Re-index workspace via SourceMapper and purge deleted/edited/unreadable stale symbols."""
+    prev_keys_by_nid = {nid: (node.kind, node.source_file or "", node.label) for nid, node in engine.nodes.items()}
+    prev_reflects = {prev_keys_by_nid[nid]: rec for nid, rec in engine.reflections.items() if nid in prev_keys_by_nid}
+    fresh = build_workspace_hypergraph(
+        workspace_root,
+        include_globs=include_globs,
+        max_files=max_files,
+        watcher=watcher,
+        previous_snapshot=engine.source_snapshot if isinstance(engine.source_snapshot, SourceSnapshot) else None,
+    )
+    engine.close_native_session()
+    engine.nodes = fresh.nodes
+    engine.hyperedges = fresh.hyperedges
+    engine.source_snapshot = fresh.source_snapshot
+    engine.source_revision = fresh.source_revision
+    engine.reflections = {
+        nid: prev_reflects[(node.kind, node.source_file or "", node.label)]
+        for nid, node in fresh.nodes.items()
+        if (node.kind, node.source_file or "", node.label) in prev_reflects
+    }
+    engine._bump_version()
     return engine
 
 
@@ -1337,6 +3255,7 @@ __all__ = [
     "normalize_entity_label",
     "normalize_repo_relative_path",
     "numeric_tokens_differ",
+    "refresh_workspace_hypergraph",
     "remap_communities_jaccard",
     "shannon_char_entropy",
     "short_label_blocked",

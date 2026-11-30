@@ -1835,109 +1835,552 @@ pub fn aegis_record_memory_reflection(
     })
 }
 
+const MAX_HYPERGRAPH_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_HYPERGRAPH_SESSIONS: usize = 32;
+const MAX_HYPERGRAPH_SESSION_NODES: usize = 250_000;
+const MAX_HYPERGRAPH_SESSION_EDGES: usize = 1_000_000;
+const HYPERGRAPH_NATIVE_CAPABILITIES: &[&str] = &["reflect_records", "session_v2"];
+
+#[derive(Default)]
+struct CachedHypergraphSession {
+    graph: crate::memory::hypergraph::MemoryHypergraph,
+    graph_revision: Option<String>,
+    finalized: bool,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct HypergraphSessionRegistry {
+    seq: u64,
+    sessions: std::collections::BTreeMap<String, CachedHypergraphSession>,
+}
+
+impl HypergraphSessionRegistry {
+    fn touch_or_insert(&mut self, session_id: &str) -> &mut CachedHypergraphSession {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        if !self.sessions.contains_key(session_id)
+            && self.sessions.len() >= MAX_CACHED_HYPERGRAPH_SESSIONS
+        {
+            if let Some(evict_id) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(key, _)| key.clone())
+            {
+                self.sessions.remove(&evict_id);
+            }
+        }
+        let entry = self
+            .sessions
+            .entry(session_id.to_owned())
+            .or_default();
+        entry.last_used_seq = seq;
+        entry
+    }
+}
+
+static HYPERGRAPH_SESSIONS: std::sync::OnceLock<std::sync::Mutex<HypergraphSessionRegistry>> =
+    std::sync::OnceLock::new();
+
+fn hypergraph_sessions() -> &'static std::sync::Mutex<HypergraphSessionRegistry> {
+    HYPERGRAPH_SESSIONS.get_or_init(|| std::sync::Mutex::new(HypergraphSessionRegistry::default()))
+}
+
+fn parse_hypergraph_u128_key(raw: &str) -> Result<u128, String> {
+    let trimmed = raw.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u128::from_str_radix(hex, 16)
+    } else {
+        trimmed.parse::<u128>()
+    }
+    .map_err(|error| format!("invalid hypergraph node key '{trimmed}': {error}"))?;
+    if parsed == 0 {
+        return Err("hypergraph node key must be non-zero".to_owned());
+    }
+    Ok(parsed)
+}
+
+#[derive(serde::Deserialize)]
+struct NodeReflectInput {
+    #[serde(default, alias = "supporting_count")]
+    supporting_outcomes: u32,
+    #[serde(default, alias = "contradicting_count")]
+    contradicting_outcomes: u32,
+    #[serde(default = "default_last_reflected_ms")]
+    last_reflected_at_ms: u64,
+    #[serde(default)]
+    recorded_code_fingerprint: Option<u64>,
+}
+
+fn default_last_reflected_ms() -> u64 {
+    1
+}
+
+#[derive(serde::Deserialize)]
+struct HypergraphAnalyzeInput {
+    #[serde(default)]
+    op: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    graph_revision: Option<String>,
+    #[serde(default)]
+    nodes: Vec<crate::memory::hypergraph::HyperNode>,
+    #[serde(default)]
+    hyperedges: Vec<crate::memory::hypergraph::HyperEdge>,
+    #[serde(default)]
+    reflect_records: std::collections::BTreeMap<String, NodeReflectInput>,
+    #[serde(default)]
+    deduplicate: bool,
+    #[serde(default)]
+    dedup_guards: Option<crate::memory::hypergraph::DedupGuardConfig>,
+    #[serde(default)]
+    cluster_leiden: bool,
+    #[serde(default)]
+    max_community_size: Option<usize>,
+    #[serde(default)]
+    previous_communities: Option<std::collections::BTreeMap<u128, u32>>,
+    #[serde(default)]
+    changed_paths: Vec<String>,
+    #[serde(default)]
+    blast_max_hops: Option<u8>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    at_timestamp_ms: Option<u64>,
+    #[serde(default)]
+    retrieval_ablation: Option<crate::memory::hypergraph::RetrievalAblationConfig>,
+}
+
+fn apply_hypergraph_batch(
+    hg: &mut crate::memory::hypergraph::MemoryHypergraph,
+    nodes: Vec<crate::memory::hypergraph::HyperNode>,
+    hyperedges: Vec<crate::memory::hypergraph::HyperEdge>,
+    reflect_records: std::collections::BTreeMap<String, NodeReflectInput>,
+) -> Result<(), (bool, String)> {
+    if hg.node_count().saturating_add(nodes.len()) > MAX_HYPERGRAPH_SESSION_NODES {
+        return Err((
+            true,
+            format!("hypergraph exceeds max bounded nodes ({MAX_HYPERGRAPH_SESSION_NODES})"),
+        ));
+    }
+    if hg.hyperedge_count().saturating_add(hyperedges.len()) > MAX_HYPERGRAPH_SESSION_EDGES {
+        return Err((
+            true,
+            format!("hypergraph exceeds max bounded edges ({MAX_HYPERGRAPH_SESSION_EDGES})"),
+        ));
+    }
+    for node in nodes {
+        hg.upsert_node(node).map_err(|e| (true, e.to_owned()))?;
+    }
+    for edge in hyperedges {
+        hg.upsert_hyperedge(edge).map_err(|e| (true, e.to_owned()))?;
+    }
+    for (raw_key, rec) in reflect_records {
+        let nid = parse_hypergraph_u128_key(&raw_key).map_err(|e| (true, e))?;
+        hg.set_reflect_record(
+            nid,
+            crate::memory::hypergraph::NodeReflectRecord {
+                supporting_outcomes: rec.supporting_outcomes,
+                contradicting_outcomes: rec.contradicting_outcomes,
+                last_reflected_at_ms: rec.last_reflected_at_ms.max(1),
+                recorded_code_fingerprint: rec.recorded_code_fingerprint,
+            },
+        )
+        .map_err(|e| (true, e.to_owned()))?;
+    }
+    Ok(())
+}
+
+fn run_hypergraph_analysis_on(
+    hg: &mut crate::memory::hypergraph::MemoryHypergraph,
+    input: &HypergraphAnalyzeInput,
+    session_id: Option<&str>,
+) -> Result<String, (bool, String)> {
+    let dedup_report = if input.deduplicate {
+        Some(hg.deduplicate_entities(input.dedup_guards.unwrap_or_default()))
+    } else {
+        None
+    };
+    let communities = if input.cluster_leiden {
+        hg.detect_communities_leiden(
+            input
+                .max_community_size
+                .unwrap_or(crate::memory::hypergraph::DEFAULT_MAX_COMMUNITY_SIZE),
+            input.previous_communities.as_ref(),
+        )
+    } else {
+        Vec::new()
+    };
+    let k = input.top_k.unwrap_or(10).clamp(1, 200);
+    let god_nodes = hg.god_nodes(k);
+    let surprising_connections = hg.surprising_connections(k);
+    let affected_nodes = if input.changed_paths.is_empty() {
+        Vec::new()
+    } else {
+        hg.affected_nodes(
+            &input.changed_paths,
+            input.blast_max_hops.unwrap_or(3),
+            input.at_timestamp_ms,
+        )
+    };
+    let retrieval_hits = if let Some(ref q) = input.query {
+        hg.hybrid_retrieve(
+            q,
+            k,
+            input.at_timestamp_ms,
+            input.retrieval_ablation.unwrap_or_default(),
+        )
+    } else {
+        Vec::new()
+    };
+    let mut payload = serde_json::json!({
+        "schema": "aegis-hypergraph-analysis-v1",
+        "node_count": hg.node_count(),
+        "hyperedge_count": hg.hyperedge_count(),
+        "reflect_count": hg.reflect_records().len(),
+        "dedup_report": dedup_report,
+        "communities": communities,
+        "god_nodes": god_nodes,
+        "surprising_connections": surprising_connections,
+        "affected_nodes": affected_nodes,
+        "retrieval_hits": retrieval_hits,
+        "native_capabilities": HYPERGRAPH_NATIVE_CAPABILITIES,
+    });
+    if let (Some(sid), Some(obj)) = (session_id, payload.as_object_mut()) {
+        obj.insert(
+            "session_id".to_owned(),
+            serde_json::Value::String(sid.to_owned()),
+        );
+    }
+    serde_json::to_string(&payload).map_err(|error| (false, error.to_string()))
+}
+
+fn require_session_id(raw: &Option<String>) -> Result<String, (bool, String)> {
+    let trimmed = raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .ok_or_else(|| (true, "session_id must be a non-empty bounded string".to_owned()))?;
+    Ok(trimmed.to_owned())
+}
+
+/// Inner JSON dispatcher supporting both single-shot `"analyze"` and chunked `"session_*"` operations.
+pub fn hypergraph_analyze_json_inner(payload_json: &str) -> Result<String, (bool, String)> {
+    if payload_json.len() > MAX_HYPERGRAPH_FRAME_BYTES {
+        return Err((true, "hypergraph payload exceeds 16 MiB bound".to_owned()));
+    }
+    let mut input: HypergraphAnalyzeInput = serde_json::from_str(payload_json)
+        .map_err(|error| (true, format!("invalid hypergraph JSON: {error}")))?;
+    let op = input
+        .op
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("analyze")
+        .to_owned();
+
+    match op.as_str() {
+        "analyze" => {
+            let mut hg = crate::memory::hypergraph::MemoryHypergraph::new();
+            let nodes = std::mem::take(&mut input.nodes);
+            let hyperedges = std::mem::take(&mut input.hyperedges);
+            let reflects = std::mem::take(&mut input.reflect_records);
+            apply_hypergraph_batch(&mut hg, nodes, hyperedges, reflects)?;
+            run_hypergraph_analysis_on(&mut hg, &input, None)
+        }
+        "session_begin" => {
+            let session_id = require_session_id(&input.session_id)?;
+            let nodes = std::mem::take(&mut input.nodes);
+            let hyperedges = std::mem::take(&mut input.hyperedges);
+            let reflects = std::mem::take(&mut input.reflect_records);
+            let mut reg = hypergraph_sessions()
+                .lock()
+                .map_err(|_| (false, "hypergraph session registry lock poisoned".to_owned()))?;
+            reg.sessions.remove(&session_id);
+            let session = reg.touch_or_insert(&session_id);
+            session.graph = crate::memory::hypergraph::MemoryHypergraph::new();
+            session.graph_revision = input.graph_revision.clone();
+            session.finalized = false;
+            if let Err(err) = apply_hypergraph_batch(&mut session.graph, nodes, hyperedges, reflects) {
+                reg.sessions.remove(&session_id);
+                return Err(err);
+            }
+            serde_json::to_string(&serde_json::json!({
+                "schema": "aegis-hypergraph-session-v2",
+                "op": "session_begin",
+                "session_id": session_id,
+                "graph_revision": session.graph_revision,
+                "node_count": session.graph.node_count(),
+                "hyperedge_count": session.graph.hyperedge_count(),
+                "reflect_count": session.graph.reflect_records().len(),
+                "native_capabilities": HYPERGRAPH_NATIVE_CAPABILITIES,
+            }))
+            .map_err(|error| (false, error.to_string()))
+        }
+        "session_append" => {
+            let session_id = require_session_id(&input.session_id)?;
+            let nodes = std::mem::take(&mut input.nodes);
+            let hyperedges = std::mem::take(&mut input.hyperedges);
+            let reflects = std::mem::take(&mut input.reflect_records);
+            let mut reg = hypergraph_sessions()
+                .lock()
+                .map_err(|_| (false, "hypergraph session registry lock poisoned".to_owned()))?;
+            let Some(session) = reg.sessions.get_mut(&session_id) else {
+                return Err((true, format!("unknown hypergraph session '{session_id}'")));
+            };
+            session.finalized = false;
+            apply_hypergraph_batch(&mut session.graph, nodes, hyperedges, reflects)?;
+            let node_count = session.graph.node_count();
+            let edge_count = session.graph.hyperedge_count();
+            let reflect_count = session.graph.reflect_records().len();
+            reg.seq = reg.seq.saturating_add(1);
+            let new_seq = reg.seq;
+            if let Some(entry) = reg.sessions.get_mut(&session_id) {
+                entry.last_used_seq = new_seq;
+            }
+            serde_json::to_string(&serde_json::json!({
+                "schema": "aegis-hypergraph-session-v2",
+                "op": "session_append",
+                "session_id": session_id,
+                "node_count": node_count,
+                "hyperedge_count": edge_count,
+                "reflect_count": reflect_count,
+                "native_capabilities": HYPERGRAPH_NATIVE_CAPABILITIES,
+            }))
+            .map_err(|error| (false, error.to_string()))
+        }
+        "session_finalize" => {
+            let session_id = require_session_id(&input.session_id)?;
+            let mut reg = hypergraph_sessions()
+                .lock()
+                .map_err(|_| (false, "hypergraph session registry lock poisoned".to_owned()))?;
+            reg.seq = reg.seq.saturating_add(1);
+            let seq = reg.seq;
+            let Some(session) = reg.sessions.get_mut(&session_id) else {
+                return Err((true, format!("unknown hypergraph session '{session_id}'")));
+            };
+            session.last_used_seq = seq;
+            if input.graph_revision.is_some() {
+                session.graph_revision = input.graph_revision.clone();
+            }
+            session.finalized = true;
+            serde_json::to_string(&serde_json::json!({
+                "schema": "aegis-hypergraph-session-v2",
+                "op": "session_finalize",
+                "session_id": session_id,
+                "graph_revision": session.graph_revision,
+                "finalized": true,
+                "node_count": session.graph.node_count(),
+                "hyperedge_count": session.graph.hyperedge_count(),
+                "reflect_count": session.graph.reflect_records().len(),
+                "native_capabilities": HYPERGRAPH_NATIVE_CAPABILITIES,
+            }))
+            .map_err(|error| (false, error.to_string()))
+        }
+        "session_analyze" => {
+            let session_id = require_session_id(&input.session_id)?;
+            let ephemeral_reflects = std::mem::take(&mut input.reflect_records);
+            let mut working_graph = {
+                let mut reg = hypergraph_sessions()
+                    .lock()
+                    .map_err(|_| (false, "hypergraph session registry lock poisoned".to_owned()))?;
+                reg.seq = reg.seq.saturating_add(1);
+                let seq = reg.seq;
+                let Some(session) = reg.sessions.get_mut(&session_id) else {
+                    return Err((true, format!("unknown hypergraph session '{session_id}'")));
+                };
+                session.last_used_seq = seq;
+                session.graph.clone()
+            };
+            if !ephemeral_reflects.is_empty() {
+                apply_hypergraph_batch(&mut working_graph, Vec::new(), Vec::new(), ephemeral_reflects)?;
+            }
+            run_hypergraph_analysis_on(&mut working_graph, &input, Some(&session_id))
+        }
+        "session_drop" => {
+            let session_id = require_session_id(&input.session_id)?;
+            let mut reg = hypergraph_sessions()
+                .lock()
+                .map_err(|_| (false, "hypergraph session registry lock poisoned".to_owned()))?;
+            let existed = reg.sessions.remove(&session_id).is_some();
+            serde_json::to_string(&serde_json::json!({
+                "schema": "aegis-hypergraph-session-v2",
+                "op": "session_drop",
+                "session_id": session_id,
+                "dropped": existed,
+                "native_capabilities": HYPERGRAPH_NATIVE_CAPABILITIES,
+            }))
+            .map_err(|error| (false, error.to_string()))
+        }
+        other => Err((true, format!("unsupported hypergraph op '{other}'"))),
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (payload_json))]
 pub fn aegis_hypergraph_analyze_json(py: Python<'_>, payload_json: String) -> PyResult<String> {
     py.detach(move || {
         py_safe(move || {
-            if payload_json.len() > 16 * 1024 * 1024 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "hypergraph payload exceeds 16 MiB bound",
-                ));
-            }
-            #[derive(serde::Deserialize)]
-            struct HypergraphAnalyzeInput {
-                #[serde(default)]
-                nodes: Vec<crate::memory::hypergraph::HyperNode>,
-                #[serde(default)]
-                hyperedges: Vec<crate::memory::hypergraph::HyperEdge>,
-                #[serde(default)]
-                deduplicate: bool,
-                #[serde(default)]
-                dedup_guards: Option<crate::memory::hypergraph::DedupGuardConfig>,
-                #[serde(default)]
-                cluster_leiden: bool,
-                #[serde(default)]
-                max_community_size: Option<usize>,
-                #[serde(default)]
-                previous_communities: Option<std::collections::BTreeMap<u128, u32>>,
-                #[serde(default)]
-                changed_paths: Vec<String>,
-                #[serde(default)]
-                blast_max_hops: Option<u8>,
-                #[serde(default)]
-                query: Option<String>,
-                #[serde(default)]
-                top_k: Option<usize>,
-                #[serde(default)]
-                at_timestamp_ms: Option<u64>,
-                #[serde(default)]
-                retrieval_ablation: Option<crate::memory::hypergraph::RetrievalAblationConfig>,
-            }
-            let input: HypergraphAnalyzeInput =
-                serde_json::from_str(&payload_json).map_err(|error| {
-                    pyo3::exceptions::PyValueError::new_err(format!(
-                        "invalid hypergraph JSON: {error}"
-                    ))
-                })?;
-            let mut hg = crate::memory::hypergraph::MemoryHypergraph::new();
-            for node in input.nodes {
-                hg.upsert_node(node)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-            }
-            for edge in input.hyperedges {
-                hg.upsert_hyperedge(edge)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-            }
-            let dedup_report = if input.deduplicate {
-                Some(hg.deduplicate_entities(input.dedup_guards.unwrap_or_default()))
-            } else {
-                None
-            };
-            let communities = if input.cluster_leiden {
-                hg.detect_communities_leiden(
-                    input
-                        .max_community_size
-                        .unwrap_or(crate::memory::hypergraph::DEFAULT_MAX_COMMUNITY_SIZE),
-                    input.previous_communities.as_ref(),
-                )
-            } else {
-                Vec::new()
-            };
-            let k = input.top_k.unwrap_or(10).clamp(1, 200);
-            let god_nodes = hg.god_nodes(k);
-            let surprising_connections = hg.surprising_connections(k);
-            let affected_nodes = if input.changed_paths.is_empty() {
-                Vec::new()
-            } else {
-                hg.affected_nodes(
-                    &input.changed_paths,
-                    input.blast_max_hops.unwrap_or(3),
-                    input.at_timestamp_ms,
-                )
-            };
-            let retrieval_hits = if let Some(ref q) = input.query {
-                hg.hybrid_retrieve(
-                    q,
-                    k,
-                    input.at_timestamp_ms,
-                    input.retrieval_ablation.unwrap_or_default(),
-                )
-            } else {
-                Vec::new()
-            };
-            serde_json::to_string(&serde_json::json!({
-                "schema": "aegis-hypergraph-analysis-v1",
-                "node_count": hg.node_count(),
-                "hyperedge_count": hg.hyperedge_count(),
-                "dedup_report": dedup_report,
-                "communities": communities,
-                "god_nodes": god_nodes,
-                "surprising_connections": surprising_connections,
-                "affected_nodes": affected_nodes,
-                "retrieval_hits": retrieval_hits,
-            }))
-            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))
+            hypergraph_analyze_json_inner(&payload_json).map_err(|(is_value, msg)| {
+                if is_value {
+                    pyo3::exceptions::PyValueError::new_err(msg)
+                } else {
+                    pyo3::exceptions::PyRuntimeError::new_err(msg)
+                }
+            })
         })?
     })
+}
+
+#[cfg(test)]
+mod hypergraph_ffi_tests {
+    use super::hypergraph_analyze_json_inner;
+    use crate::memory::frame::EdgeProvenance;
+    use crate::memory::hypergraph::{HyperEdge, HyperNode, HyperNodeKind};
+
+    #[test]
+    fn single_shot_reflect_records_applies_deprecated_and_corroborated_natively() {
+        let mut n1 = HyperNode::new(101, "legacy_token_validator", HyperNodeKind::Symbol);
+        n1.summary = "validates legacy bearer tokens".to_owned();
+        let mut n2 = HyperNode::new(102, "modern_token_validator", HyperNodeKind::Symbol);
+        n2.summary = "validates modern bearer tokens".to_owned();
+        let payload = serde_json::json!({
+            "nodes": [n1, n2],
+            "hyperedges": [],
+            "reflect_records": {
+                "101": {
+                    "supporting_outcomes": 0,
+                    "contradicting_outcomes": 5,
+                    "last_reflected_at_ms": 1_700_000_000_000u64,
+                    "recorded_code_fingerprint": null
+                },
+                "102": {
+                    "supporting_outcomes": 4,
+                    "contradicting_outcomes": 0,
+                    "last_reflected_at_ms": 1_700_000_000_000u64,
+                    "recorded_code_fingerprint": null
+                }
+            },
+            "query": "bearer token validator",
+            "top_k": 5,
+            "at_timestamp_ms": 1_700_000_001_000u64
+        })
+        .to_string();
+
+        let out: serde_json::Value =
+            serde_json::from_str(&hypergraph_analyze_json_inner(&payload).unwrap()).unwrap();
+        assert_eq!(out["reflect_count"], 2);
+        let hits = out["retrieval_hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["node_id"], 102);
+        assert_eq!(hits[0]["reflect_disposition"], "CORROBORATED");
+        assert_eq!(hits[1]["node_id"], 101);
+        assert_eq!(hits[1]["reflect_disposition"], "DEPRECATED");
+        assert!(
+            hits[0]["fused_score"].as_f64().unwrap() > hits[1]["fused_score"].as_f64().unwrap()
+        );
+    }
+
+    #[test]
+    fn chunked_session_handles_50k_nodes_under_16mib_per_frame() {
+        let sid = "bench-50k-test";
+        let begin_json = serde_json::json!({
+            "op": "session_begin",
+            "session_id": sid,
+            "graph_revision": "rev-50k",
+        })
+        .to_string();
+        let begin_res: serde_json::Value =
+            serde_json::from_str(&hypergraph_analyze_json_inner(&begin_json).unwrap()).unwrap();
+        assert_eq!(begin_res["op"], "session_begin");
+
+        let total_nodes = 50_000usize;
+        let chunk_size = 5_000usize;
+        for start in (0..total_nodes).step_by(chunk_size) {
+            let end = (start + chunk_size).min(total_nodes);
+            let mut nodes = Vec::with_capacity(end - start);
+            let mut edges = Vec::with_capacity(end - start);
+            for idx in start..end {
+                let nid = (idx + 1) as u128;
+                let mut node = HyperNode::new(
+                    nid,
+                    format!("component_{idx:05}_handler"),
+                    HyperNodeKind::Symbol,
+                );
+                node.source_file = Some(format!("src/pkg_{}/mod_{idx:05}.rs", idx % 20));
+                if idx == 42 {
+                    node.label = "quantum_consensus_authority_handler".to_owned();
+                }
+                nodes.push(node);
+                if idx > start {
+                    edges.push(HyperEdge::binary(
+                        1_000_000 + nid,
+                        nid - 1,
+                        nid,
+                        "calls",
+                        EdgeProvenance::Extracted,
+                        1.0,
+                        1.0,
+                        1,
+                    ));
+                }
+            }
+            let append_json = serde_json::json!({
+                "op": "session_append",
+                "session_id": sid,
+                "nodes": nodes,
+                "hyperedges": edges,
+            })
+            .to_string();
+            assert!(
+                append_json.len() < 16 * 1024 * 1024,
+                "chunk exceeded 16 MiB: {}",
+                append_json.len()
+            );
+            let _ = hypergraph_analyze_json_inner(&append_json).unwrap();
+        }
+
+        let fin_json = serde_json::json!({
+            "op": "session_finalize",
+            "session_id": sid,
+            "graph_revision": "rev-50k",
+        })
+        .to_string();
+        let fin_res: serde_json::Value =
+            serde_json::from_str(&hypergraph_analyze_json_inner(&fin_json).unwrap()).unwrap();
+        assert_eq!(fin_res["node_count"], total_nodes);
+        assert_eq!(fin_res["finalized"], true);
+
+        let query_json = serde_json::json!({
+            "op": "session_analyze",
+            "session_id": sid,
+            "deduplicate": false,
+            "cluster_leiden": false,
+            "query": "quantum consensus authority",
+            "top_k": 5,
+        })
+        .to_string();
+        let query_res: serde_json::Value =
+            serde_json::from_str(&hypergraph_analyze_json_inner(&query_json).unwrap()).unwrap();
+        assert_eq!(query_res["node_count"], total_nodes);
+        let hits = query_res["retrieval_hits"].as_array().unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0]["node_id"], 43);
+
+        let drop_json = serde_json::json!({
+            "op": "session_drop",
+            "session_id": sid,
+        })
+        .to_string();
+        let drop_res: serde_json::Value =
+            serde_json::from_str(&hypergraph_analyze_json_inner(&drop_json).unwrap()).unwrap();
+        assert_eq!(drop_res["dropped"], true);
+    }
 }
