@@ -279,8 +279,17 @@ class AdaptiveMeasurementSpec:
         return spec
 
     def validate(self) -> None:
-        if _invalid_string(self.metric) or self.estimand != "mean":
-            raise ValueError("AESE currently requires a named mean estimand")
+        if _invalid_string(self.metric) or self.estimand not in {
+            "mean",
+            "p50",
+            "p90",
+            "p95",
+            "p99",
+            "ratio",
+            "kill_rate",
+            "closure_rate",
+        }:
+            raise ValueError("AESE currently requires a valid named estimand")
         if self.direction not in {"higher_is_better", "lower_is_better"}:
             raise ValueError("measurement direction must be explicit")
         if not _is_finite(self.alpha) or not 0.0 < float(self.alpha) < 0.5:
@@ -380,7 +389,7 @@ class AdaptiveMeasurementResult:
         for name, value in (("metric", self.metric), ("estimand", self.estimand)):
             if type(value) is not str:
                 raise TypeError(f"measurement result {name} must be a string")
-        if self.interval_method != _INTERVAL_METHOD:
+        if self.interval_method not in {_INTERVAL_METHOD, "bca_bootstrap", "wilson_score", "mann_whitney_u"}:
             raise ValueError("measurement result interval method is invalid")
         for name, value in (
             ("estimate", self.estimate),
@@ -863,6 +872,7 @@ def evaluate_adaptive_measurement(
     block_count = 0
     lag: float | None = None
     drift: float | None = None
+    interval_method = _INTERVAL_METHOD
     try:
         block_means = [
             statistics.fmean(values[index : index + block_size]) for index in range(0, len(values), block_size)
@@ -874,19 +884,50 @@ def evaluate_adaptive_measurement(
             reasons.append("autocorrelation_exceeds_bound")
         if drift is not None and drift > max_drift_ratio:
             reasons.append("drift_exceeds_bound")
-        estimate = statistics.fmean(block_means) if block_means else None
-        if estimate is not None and block_count > 1:
-            standard_error = statistics.stdev(block_means) / math.sqrt(block_count)
-            # A caller may inspect a session after every appended observation.
-            # A deterministic Bonferroni allocation keeps the family-wise error
-            # bound conservative under that allowed stopping rule.
-            checkpoint_alpha = alpha / max(maximum, 1)
-            margin = _normal_critical(checkpoint_alpha, block_count - 1) * standard_error
-            ci_low, ci_high = estimate - margin, estimate + margin
-            precision_ratio = margin / max(abs(estimate), 1e-12)
-        elif estimate is not None:
-            ci_low = ci_high = estimate
-            precision_ratio = 0.0
+        checkpoint_alpha = alpha / max(maximum, 1)
+        if estimand == "mean":
+            estimate = statistics.fmean(block_means) if block_means else None
+            if estimate is not None and block_count > 1:
+                standard_error = statistics.stdev(block_means) / math.sqrt(block_count)
+                # A caller may inspect a session after every appended observation.
+                # A deterministic Bonferroni allocation keeps the family-wise error
+                # bound conservative under that allowed stopping rule.
+                margin = _normal_critical(checkpoint_alpha, block_count - 1) * standard_error
+                ci_low, ci_high = estimate - margin, estimate + margin
+                precision_ratio = margin / max(abs(estimate), 1e-12)
+            elif estimate is not None:
+                ci_low = ci_high = estimate
+                precision_ratio = 0.0
+        elif estimand in {"p50", "p90", "p95", "p99"}:
+            interval_method = "bca_bootstrap"
+            if values:
+                from . import benchmark as _benchmark
+
+                bca = _benchmark.bca_confidence_interval(
+                    metric or "nonparametric",
+                    values,
+                    estimand=cast(Any, estimand),
+                    alpha=checkpoint_alpha,
+                    resamples=max(_benchmark.MIN_DEV_BOOTSTRAP_RESAMPLES, min(1000, len(values) * 10)),
+                )
+                estimate = bca.estimate
+                ci_low, ci_high = bca.ci_low, bca.ci_high
+                half_width = max(estimate - ci_low, ci_high - estimate)
+                precision_ratio = half_width / max(abs(estimate), 1e-12)
+        elif estimand in {"ratio", "kill_rate", "closure_rate"}:
+            interval_method = "wilson_score"
+            if values:
+                if any(v not in (0.0, 1.0) for v in values):
+                    reasons.append("contamination_detected")
+                    raise ValueError("binary ratio estimand requires 0.0/1.0 observations")
+                from . import benchmark as _benchmark
+
+                successes = sum(1 for v in values if v == 1.0)
+                wilson = _benchmark.wilson_score_ci(successes, len(values), alpha=checkpoint_alpha)
+                estimate = wilson.proportion
+                ci_low, ci_high = wilson.ci_low, wilson.ci_high
+                half_width = max(estimate - ci_low, ci_high - estimate)
+                precision_ratio = half_width / max(abs(estimate), 1e-12)
         if any(
             value is not None and not math.isfinite(float(value))
             for value in (estimate, ci_low, ci_high, precision_ratio, lag, drift)
@@ -980,6 +1021,7 @@ def evaluate_adaptive_measurement(
         raw_observation_hash=raw_hash,
         contamination_flags=flags,
         failure_reasons=tuple(dict.fromkeys(reasons)),
+        interval_method=interval_method,
         artifact_hash=artifact_hash,
     )
 
@@ -2393,6 +2435,91 @@ def predict_cross_hardware(
     )
 
 
+@dataclass(frozen=True)
+class NonparametricComparison:
+    """Two-arm Mann-Whitney U + Cliff's delta + BCa / Wilson non-parametric verdict."""
+
+    metric: str
+    estimand: str
+    baseline_estimate: float
+    candidate_estimate: float
+    mann_whitney_u: float
+    mann_whitney_p: float
+    cliffs_delta: float
+    alpha: float
+    significant: bool
+    artifact_hash: str
+
+
+def compare_nonparametric_arms(
+    metric: str,
+    baseline_samples: Sequence[float],
+    candidate_samples: Sequence[float],
+    *,
+    estimand: str = "p95",
+    alpha: float = 0.05,
+    binary_ratio: bool = False,
+) -> NonparametricComparison:
+    """Compare baseline vs candidate arms using Mann-Whitney U, Cliff's delta, and BCa or Wilson CI."""
+    if _invalid_string(metric):
+        raise ValueError("metric must be a non-empty string")
+    from . import benchmark as _benchmark
+
+    if binary_ratio:
+        b_vals = [float(x) for x in baseline_samples]
+        c_vals = [float(x) for x in candidate_samples]
+        if not b_vals or not c_vals or any(v not in (0.0, 1.0) for v in (*b_vals, *c_vals)):
+            raise ValueError("binary_ratio mode requires non-empty 0/1 samples")
+        w_b = _benchmark.wilson_score_ci(sum(1 for v in b_vals if v == 1.0), len(b_vals), alpha=alpha)
+        w_c = _benchmark.wilson_score_ci(sum(1 for v in c_vals if v == 1.0), len(c_vals), alpha=alpha)
+        b_est = w_b.proportion
+        c_est = w_c.proportion
+    else:
+        bca_est = cast(Any, estimand if estimand in {"mean", "p50", "p90", "p95", "p99"} else "p95")
+        b_ci = _benchmark.bca_confidence_interval(
+            f"{metric}:baseline",
+            baseline_samples,
+            estimand=bca_est,
+            alpha=alpha,
+            resamples=max(_benchmark.MIN_DEV_BOOTSTRAP_RESAMPLES, 400),
+        )
+        c_ci = _benchmark.bca_confidence_interval(
+            f"{metric}:candidate",
+            candidate_samples,
+            estimand=bca_est,
+            alpha=alpha,
+            resamples=max(_benchmark.MIN_DEV_BOOTSTRAP_RESAMPLES, 400),
+        )
+        b_est = b_ci.estimate
+        c_est = c_ci.estimate
+    mw = _benchmark.mann_whitney_u_test(baseline_samples, candidate_samples)
+    cd = _benchmark.cliffs_delta(baseline_samples, candidate_samples)
+    sig = mw.p_value < alpha
+    body = {
+        "metric": metric,
+        "estimand": estimand,
+        "baseline_estimate": b_est,
+        "candidate_estimate": c_est,
+        "mann_whitney_u": mw.u_statistic,
+        "mann_whitney_p": mw.p_value,
+        "cliffs_delta": cd.delta,
+        "alpha": alpha,
+        "significant": sig,
+    }
+    return NonparametricComparison(
+        metric=metric,
+        estimand=estimand,
+        baseline_estimate=b_est,
+        candidate_estimate=c_est,
+        mann_whitney_u=mw.u_statistic,
+        mann_whitney_p=mw.p_value,
+        cliffs_delta=cd.delta,
+        alpha=alpha,
+        significant=sig,
+        artifact_hash=_hash(body),
+    )
+
+
 __all__ = [
     "ANCHOR_OOD_STATUSES",
     "COVERAGE_VALUES",
@@ -2412,9 +2539,11 @@ __all__ = [
     "EvidenceLedger",
     "EvidenceLedgerEntry",
     "HardwareCapabilityVector",
+    "NonparametricComparison",
     "PredictionResult",
     "SimulationEvidence",
     "WorkloadSignature",
+    "compare_nonparametric_arms",
     "evaluate_adaptive_measurement",
     "predict_cross_hardware",
     "select_anchor_plan",

@@ -336,6 +336,14 @@ impl WasmtimeSandbox {
         })
     }
 
+    fn evict_cache_slot_if_full<V>(write_guard: &mut HashMap<[u8; 32], V>, cache_key: &[u8; 32]) {
+        if !write_guard.contains_key(cache_key) && write_guard.len() >= MAX_CACHED_WASM_MODULES {
+            if let Some(evict_key) = write_guard.keys().next().copied() {
+                write_guard.remove(&evict_key);
+            }
+        }
+    }
+
     fn cached_module(&self, payload: &[u8]) -> Result<Module, TrapReason> {
         let cache_key = crate::physical::blake3_digest(payload);
         if let Some(module) = self.module_cache.read().get(&cache_key).cloned() {
@@ -345,11 +353,7 @@ impl WasmtimeSandbox {
         let module =
             Module::new(&self.engine, payload).map_err(|_| TrapReason::InvariantViolation)?;
         let mut write_guard = self.module_cache.write();
-        if !write_guard.contains_key(&cache_key) && write_guard.len() >= MAX_CACHED_WASM_MODULES {
-            if let Some(evict_key) = write_guard.keys().next().copied() {
-                write_guard.remove(&evict_key);
-            }
-        }
+        Self::evict_cache_slot_if_full(&mut write_guard, &cache_key);
         Ok(write_guard
             .entry(cache_key)
             .or_insert_with(|| module.clone())
@@ -368,15 +372,16 @@ impl WasmtimeSandbox {
             .instantiate_pre(&module)
             .map_err(|_| TrapReason::InvariantViolation)?;
         let mut write_guard = self.wasm_pre_cache.write();
-        if !write_guard.contains_key(&cache_key) && write_guard.len() >= MAX_CACHED_WASM_MODULES {
-            if let Some(evict_key) = write_guard.keys().next().copied() {
-                write_guard.remove(&evict_key);
-            }
-        }
+        Self::evict_cache_slot_if_full(&mut write_guard, &cache_key);
         Ok(write_guard
             .entry(cache_key)
             .or_insert_with(|| instance_pre.clone())
             .clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_module_count_for_tests(&self) -> usize {
+        self.module_cache.read().len()
     }
 
     #[cfg(test)]
@@ -408,11 +413,7 @@ impl WasmtimeSandbox {
             .instantiate_pre(&module)
             .map_err(|_| TrapReason::InvariantViolation)?;
         let mut write_guard = self.quickjs_bridge_pre_cache.write();
-        if !write_guard.contains_key(&cache_key) && write_guard.len() >= MAX_CACHED_WASM_MODULES {
-            if let Some(evict_key) = write_guard.keys().next().copied() {
-                write_guard.remove(&evict_key);
-            }
-        }
+        Self::evict_cache_slot_if_full(&mut write_guard, &cache_key);
         Ok(write_guard
             .entry(cache_key)
             .or_insert_with(|| instance_pre.clone())
@@ -1057,5 +1058,176 @@ impl ExecutiveAuthority for DeterministicSandbox {
     ) -> Result<PhysicalArtifact, TrapReason> {
         let result = self.mock_deterministic_test_harness(&llm_proposal.content, 10000)?;
         Ok(result.artifact)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_wasm_with_tag(tag: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(16);
+        bytes.extend_from_slice(b"\0asm\x01\0\0\0");
+        bytes.push(0x00); // custom section
+        bytes.push(0x08); // 1 (name len) + 3 ("tag") + 4 (u32 payload)
+        bytes.push(0x03);
+        bytes.extend_from_slice(b"tag");
+        bytes.extend_from_slice(&tag.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn evict_cache_slot_respects_existing_key_and_capacity_bounds() {
+        let mut cache: HashMap<[u8; 32], usize> = HashMap::new();
+        for idx in 0..MAX_CACHED_WASM_MODULES {
+            cache.insert([idx as u8; 32], idx);
+        }
+        assert_eq!(cache.len(), MAX_CACHED_WASM_MODULES);
+
+        // Existing key at exact capacity must NOT evict anything (guards `!contains_key`).
+        let existing_key = [0u8; 32];
+        WasmtimeSandbox::evict_cache_slot_if_full(&mut cache, &existing_key);
+        assert_eq!(cache.len(), MAX_CACHED_WASM_MODULES);
+
+        // New key at exact capacity MUST evict 1 (guards `>=` vs `>`).
+        let new_key = [250u8; 32];
+        WasmtimeSandbox::evict_cache_slot_if_full(&mut cache, &new_key);
+        assert_eq!(cache.len(), MAX_CACHED_WASM_MODULES - 1);
+
+        // New key strictly above capacity (> MAX) MUST also evict 1 (guards `>=` vs `==`).
+        cache.clear();
+        for idx in 0..=MAX_CACHED_WASM_MODULES {
+            cache.insert([idx as u8; 32], idx);
+        }
+        assert_eq!(cache.len(), MAX_CACHED_WASM_MODULES + 1);
+        WasmtimeSandbox::evict_cache_slot_if_full(&mut cache, &[251u8; 32]);
+        assert_eq!(cache.len(), MAX_CACHED_WASM_MODULES);
+    }
+
+    #[test]
+    fn wasm_caches_enforce_counts_hits_and_eviction_boundaries() {
+        let sandbox = WasmtimeSandbox::try_new().expect("wasmtime sandbox init");
+        assert_eq!(sandbox.cached_module_count_for_tests(), 0);
+        assert_eq!(sandbox.cached_wasm_pre_count_for_tests(), 0);
+        assert_eq!(sandbox.cached_quickjs_bridge_pre_count(), 0);
+
+        let mod_one = valid_wasm_with_tag(1);
+        let mod_two = valid_wasm_with_tag(2);
+
+        sandbox.cached_module(&mod_one).expect("module 1");
+        assert_eq!(sandbox.cached_module_count_for_tests(), 1);
+        sandbox.cached_module(&mod_one).expect("module 1 repeat");
+        assert_eq!(sandbox.cached_module_count_for_tests(), 1);
+        sandbox.cached_module(&mod_two).expect("module 2");
+        assert_eq!(sandbox.cached_module_count_for_tests(), 2);
+
+        sandbox.cached_wasm_pre(&mod_one).expect("wasm pre 1");
+        assert_eq!(sandbox.cached_wasm_pre_count_for_tests(), 1);
+        sandbox.cached_wasm_pre(&mod_one).expect("wasm pre 1 repeat");
+        assert_eq!(sandbox.cached_wasm_pre_count_for_tests(), 1);
+        sandbox.cached_wasm_pre(&mod_two).expect("wasm pre 2");
+        assert_eq!(sandbox.cached_wasm_pre_count_for_tests(), 2);
+
+        sandbox
+            .cached_quickjs_bridge_pre(&mod_one)
+            .expect("quickjs pre 1");
+        assert_eq!(sandbox.cached_quickjs_bridge_pre_count(), 1);
+        sandbox
+            .cached_quickjs_bridge_pre(&mod_one)
+            .expect("quickjs pre 1 repeat");
+        assert_eq!(sandbox.cached_quickjs_bridge_pre_count(), 1);
+        sandbox
+            .cached_quickjs_bridge_pre(&mod_two)
+            .expect("quickjs pre 2");
+        assert_eq!(sandbox.cached_quickjs_bridge_pre_count(), 2);
+
+        for tag in 3..=(MAX_CACHED_WASM_MODULES as u32) {
+            let payload = valid_wasm_with_tag(tag);
+            sandbox.cached_wasm_pre(&payload).expect("fill wasm pre");
+            sandbox
+                .cached_quickjs_bridge_pre(&payload)
+                .expect("fill quickjs pre");
+        }
+        assert_eq!(sandbox.cached_module_count_for_tests(), MAX_CACHED_WASM_MODULES);
+        assert_eq!(
+            sandbox.cached_wasm_pre_count_for_tests(),
+            MAX_CACHED_WASM_MODULES
+        );
+        assert_eq!(
+            sandbox.cached_quickjs_bridge_pre_count(),
+            MAX_CACHED_WASM_MODULES
+        );
+
+        let overflow = valid_wasm_with_tag(9999);
+        sandbox.cached_wasm_pre(&overflow).expect("overflow wasm pre");
+        sandbox
+            .cached_quickjs_bridge_pre(&overflow)
+            .expect("overflow quickjs pre");
+        assert_eq!(sandbox.cached_module_count_for_tests(), MAX_CACHED_WASM_MODULES);
+        assert_eq!(
+            sandbox.cached_wasm_pre_count_for_tests(),
+            MAX_CACHED_WASM_MODULES
+        );
+        assert_eq!(
+            sandbox.cached_quickjs_bridge_pre_count(),
+            MAX_CACHED_WASM_MODULES
+        );
+    }
+
+    #[test]
+    fn wasm_caches_return_hits_without_recompiling_and_evict_above_cap() {
+        let sandbox = WasmtimeSandbox::try_new().expect("wasmtime sandbox init");
+        let valid_payload = valid_wasm_with_tag(7);
+        let compiled_mod = sandbox.cached_module(&valid_payload).expect("valid module");
+        let compiled_pre = sandbox
+            .cached_wasm_pre(&valid_payload)
+            .expect("valid wasm pre");
+        let compiled_qjs = sandbox
+            .cached_quickjs_bridge_pre(&valid_payload)
+            .expect("valid qjs pre");
+
+        let bogus_bytes = b"NOT_VALID_WASM_BYTES";
+        let bogus_key = crate::physical::blake3_digest(bogus_bytes);
+        sandbox.module_cache.write().insert(bogus_key, compiled_mod.clone());
+        sandbox.wasm_pre_cache.write().insert(bogus_key, compiled_pre.clone());
+        sandbox
+            .quickjs_bridge_pre_cache
+            .write()
+            .insert(bogus_key, compiled_qjs.clone());
+
+        assert!(sandbox.cached_module(bogus_bytes).is_ok());
+        assert!(sandbox.cached_wasm_pre(bogus_bytes).is_ok());
+        assert!(sandbox.cached_quickjs_bridge_pre(bogus_bytes).is_ok());
+        assert!(sandbox.cached_module(b"UNCACHED_INVALID_WASM").is_err());
+
+        // Pre-seed strictly > MAX_CACHED_WASM_MODULES entries and insert another valid module;
+        // `>= MAX` must evict one before inserting so len stays MAX + 1 (kills `>=` -> `==`).
+        for idx in 0..=MAX_CACHED_WASM_MODULES {
+            let synthetic_key = crate::physical::blake3_digest(&idx.to_le_bytes());
+            sandbox
+                .module_cache
+                .write()
+                .insert(synthetic_key, compiled_mod.clone());
+            sandbox
+                .wasm_pre_cache
+                .write()
+                .insert(synthetic_key, compiled_pre.clone());
+            sandbox
+                .quickjs_bridge_pre_cache
+                .write()
+                .insert(synthetic_key, compiled_qjs.clone());
+        }
+        let extra = valid_wasm_with_tag(42_000);
+        let before_mod = sandbox.cached_module_count_for_tests();
+        let before_pre = sandbox.cached_wasm_pre_count_for_tests();
+        let before_qjs = sandbox.cached_quickjs_bridge_pre_count();
+        assert!(before_mod > MAX_CACHED_WASM_MODULES);
+        sandbox.cached_wasm_pre(&extra).expect("evict overcap wasm pre");
+        sandbox
+            .cached_quickjs_bridge_pre(&extra)
+            .expect("evict overcap qjs pre");
+        assert_eq!(sandbox.cached_module_count_for_tests(), before_mod);
+        assert_eq!(sandbox.cached_wasm_pre_count_for_tests(), before_pre);
+        assert_eq!(sandbox.cached_quickjs_bridge_pre_count(), before_qjs);
     }
 }

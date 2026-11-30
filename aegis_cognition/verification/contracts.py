@@ -260,17 +260,68 @@ class VerificationPlan(ContractMetadata):
         "widening_reasons",
     )
 
-    def validate(self) -> None:
+    def validate(self, *, oracle_bundle: OracleGateBundle | None = None) -> None:
         self._validate_common()
         _non_empty(self.plan_id, "plan_id")
         for name in ("requirement_ids", "test_ids", "required_test_classes", "widening_reasons"):
             _tuple_strings(getattr(self, name), name)
-        if self.selection_mode != "SHADOW_ONLY":
+        if self.selection_mode == "AUTHORIZED":
+            if oracle_bundle is None:
+                raise ContractValidationError(
+                    "selection authority is disabled without verified Gate 1-5 oracle receipts"
+                )
+            oracle_bundle.validate()
+            if (
+                oracle_bundle.source_revision != self.source_revision
+                or oracle_bundle.plan_hash != self.plan_hash
+                or oracle_bundle.policy_hash != self.policy_hash
+            ):
+                raise ContractValidationError("selection authority gate bundle does not match plan binding")
+        elif self.selection_mode != "SHADOW_ONLY":
             raise ContractValidationError("selection authority is disabled in the initial AESE slice")
         if type(self.widened) is not bool:
             raise ContractValidationError("widened must be a boolean")
         _non_empty(self.risk_level, "risk_level")
         _non_empty(self.execution_policy, "execution_policy")
+
+
+@dataclass(frozen=True, kw_only=True)
+class OracleGateBundle(ContractMetadata):
+    """Cryptographically bound Gate 1-5 receipt bundle unlocking non-shadow selection/promotion."""
+
+    gate1_receipt_hash: str = ""
+    gate2_receipt_hash: str = ""
+    gate3_receipt_hash: str = ""
+    gate4_ledger_hash: str = ""
+    gate5_receipt_hash: str = ""
+    receipts_digest: str = ""
+    all_gates_passed: bool = False
+
+    def validate(self) -> None:
+        self._validate_common()
+        for name in (
+            "gate1_receipt_hash",
+            "gate2_receipt_hash",
+            "gate3_receipt_hash",
+            "gate4_ledger_hash",
+            "gate5_receipt_hash",
+            "receipts_digest",
+        ):
+            _non_empty(getattr(self, name), name)
+        expected = canonical_hash(
+            sorted(
+                [
+                    self.gate1_receipt_hash,
+                    self.gate2_receipt_hash,
+                    self.gate3_receipt_hash,
+                    self.gate4_ledger_hash,
+                ]
+            )
+        )
+        if self.receipts_digest != expected:
+            raise ContractValidationError("oracle gate bundle receipts_digest mismatch")
+        if self.all_gates_passed is not True:
+            raise ContractValidationError("oracle gate bundle has failing gate(s)")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -500,6 +551,7 @@ __all__ = [
     "ContractValidationError",
     "DevelopmentVerificationSession",
     "ExecutionReceipt",
+    "OracleGateBundle",
     "ProjectProfile",
     "TestChangeProposal",
     "TestDescriptor",

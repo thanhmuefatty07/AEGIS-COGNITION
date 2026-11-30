@@ -23,6 +23,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+import tomllib
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -32,10 +33,61 @@ from pathlib import Path
 from typing import Any, cast
 from xml.etree import ElementTree
 
+from .. import runtime as runtime_module
 from ..agent_efficiency import managed_scratch_dir
+from .adapters import AdapterRegistry, PythonAdapter
+from .adapters._common import ManifestDrivenAdapter
 from .contracts import ProjectProfile
 
 _PROCESS_EXECUTION_CELL_ACTIVE: ContextVar[bool] = ContextVar("aegis_process_execution_cell_active", default=False)
+_EXECUTION_LANE_LOCK = threading.Lock()
+_EXECUTION_LANE_SEMAPHORES: dict[int, threading.Semaphore] = {}
+
+
+def _rust_execution_lanes_snapshot() -> dict[str, object]:
+    """Query the Rust ExecutionLanes runtime bridge (or fail-closed conservative limits)."""
+    raw: dict[str, object]
+    try:
+        raw = cast(dict[str, object], runtime_module.execution_lanes())
+    except Exception:
+        raw = {"schema": "aegis.resource.v1", "authoritative": False, "lanes": dict[str, object]()}
+    lanes_val = raw.get("lanes")
+    concurrency = max(1, min(4, os.cpu_count() or 1))
+    clean_lanes: dict[str, object] = {}
+    if isinstance(lanes_val, dict):
+        lanes_map = cast(dict[str, object], lanes_val)
+        clean_lanes = dict(lanes_map)
+        for candidate_key in ("local_verification", "local_cpu", "cpu", "foreground"):
+            lane_val = lanes_map.get(candidate_key)
+            if isinstance(lane_val, dict):
+                lane_cfg = cast(dict[str, object], lane_val)
+                cap = lane_cfg.get("max_concurrency") or lane_cfg.get("concurrency") or lane_cfg.get("slots")
+                if type(cap) is int and cap > 0:
+                    concurrency = cap
+                    break
+    return {
+        "schema": str(raw.get("schema", "aegis.resource.v1")),
+        "authoritative": bool(raw.get("authoritative", False)),
+        "concurrency_limit": concurrency,
+        "lanes": clean_lanes,
+    }
+
+
+@contextmanager
+def _verification_lane_slot() -> Generator[dict[str, object]]:
+    """Bind local verification execution to the Rust ExecutionLanes concurrency budget."""
+    snapshot = _rust_execution_lanes_snapshot()
+    limit = max(1, int(cast(int, snapshot.get("concurrency_limit", 1))))
+    with _EXECUTION_LANE_LOCK:
+        semaphore = _EXECUTION_LANE_SEMAPHORES.get(limit)
+        if semaphore is None:
+            semaphore = threading.Semaphore(limit)
+            _EXECUTION_LANE_SEMAPHORES[limit] = semaphore
+    semaphore.acquire()
+    try:
+        yield snapshot
+    finally:
+        semaphore.release()
 
 
 @contextmanager
@@ -182,6 +234,7 @@ class _PytestJUnitSummary:
     test_ids: tuple[str, ...]
     report_sha256: str
     report_size: int
+    collection_errors: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +424,7 @@ def _parse_pytest_junit_report(report_path: Path) -> _PytestJUnitSummary:
 
     test_ids: list[str] = []
     outcomes = {"failure": 0, "error": 0, "skipped": 0}
+    collection_errors = 0
     allowed_case_children = {
         "failure",
         "error",
@@ -386,19 +440,22 @@ def _parse_pytest_junit_report(report_path: Path) -> _PytestJUnitSummary:
     for test_case in (node for node in root.iter() if _xml_local_name(node.tag) == "testcase"):
         classname = test_case.attrib.get("classname", "")
         name = test_case.attrib.get("name", "")
-        if not classname.strip() or not name.strip():
-            raise ValueError("JUnit test case identity is incomplete")
-        test_id = f"{classname}::{name}"
-        if test_id in seen_test_ids:
-            raise ValueError("JUnit test case identities are not unique")
-        seen_test_ids.add(test_id)
-        test_ids.append(test_id)
         child_tags = [_xml_local_name(child.tag) for child in test_case]
         if any(tag not in allowed_case_children for tag in child_tags):
             raise ValueError("JUnit test case contains an unknown result element")
         case_outcomes = [tag for tag in child_tags if tag in outcomes or tag in failure_tags]
         if len(case_outcomes) > 1:
             raise ValueError("JUnit test case has conflicting outcomes")
+        is_collection_error = not classname.strip() and bool(name.strip()) and "error" in case_outcomes
+        if not is_collection_error and (not classname.strip() or not name.strip()):
+            raise ValueError("JUnit test case identity is incomplete")
+        test_id = f"<collection>::{name}" if is_collection_error else f"{classname}::{name}"
+        if test_id in seen_test_ids:
+            raise ValueError("JUnit test case identities are not unique")
+        seen_test_ids.add(test_id)
+        test_ids.append(test_id)
+        if is_collection_error:
+            collection_errors += 1
         if case_outcomes:
             outcome = case_outcomes[0]
             if outcome in failure_tags:
@@ -427,6 +484,7 @@ def _parse_pytest_junit_report(report_path: Path) -> _PytestJUnitSummary:
         test_ids=tuple(sorted(test_ids)),
         report_sha256=hashlib.sha256(payload).hexdigest(),
         report_size=report_size,
+        collection_errors=collection_errors,
     )
 
 
@@ -648,19 +706,133 @@ class LocalVerificationCommand:
         return command
 
 
-def _python_test_paths(root: Path, *, deep: bool) -> tuple[str, ...]:
-    tests_root = root / "tests"
-    if not tests_root.is_dir():
-        return ()
+def _pytest_manifest_testpaths(root: Path) -> tuple[str, ...]:
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        data: dict[str, object]
+        try:
+            data = cast(dict[str, object], tomllib.loads(pyproject.read_text(encoding="utf-8", errors="replace")))
+        except OSError, tomllib.TOMLDecodeError:
+            data = {}
+        tool_obj = data.get("tool")
+        tool = cast(dict[str, object], tool_obj) if isinstance(tool_obj, dict) else None
+        pytest_obj = tool.get("pytest") if tool is not None else None
+        pytest_cfg = cast(dict[str, object], pytest_obj) if isinstance(pytest_obj, dict) else None
+        ini_obj = pytest_cfg.get("ini_options") if pytest_cfg is not None else None
+        ini_opts = cast(dict[str, object], ini_obj) if isinstance(ini_obj, dict) else None
+        raw_testpaths = ini_opts.get("testpaths") if ini_opts is not None else None
+        if isinstance(raw_testpaths, list):
+            candidates = [
+                root / item for item in cast(list[object], raw_testpaths) if isinstance(item, str) and item.strip()
+            ]
+            resolved = _relative_existing_paths(root, candidates)
+            if resolved:
+                return resolved
+    for ini_name in ("pytest.ini", "setup.cfg"):
+        ini_path = root / ini_name
+        if not ini_path.is_file():
+            continue
+        import configparser
+
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(ini_path, encoding="utf-8")
+        except configparser.Error, OSError:
+            continue
+        for section in ("pytest", "tool:pytest"):
+            if parser.has_option(section, "testpaths"):
+                raw = parser.get(section, "testpaths")
+                items = [root / token for token in raw.split() if token.strip()]
+                resolved = _relative_existing_paths(root, items)
+                if resolved:
+                    return resolved
+    return ()
+
+
+def _python_test_paths(
+    root: Path,
+    *,
+    deep: bool,
+    changed_paths: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    configured = _pytest_manifest_testpaths(root)
     if deep:
-        candidates = [tests_root]
-        core_tests = root / "core" / "python" / "tests.py"
-        if core_tests.is_file():
-            candidates.append(core_tests)
-        return _relative_existing_paths(root, candidates)
-    focused = sorted(tests_root.glob("test_verification_*.py"))
-    focused.extend(sorted(tests_root.glob("test_aese_primitives.py")))
-    return _relative_existing_paths(root, focused)
+        if configured:
+            return configured
+        tests_root = root / "tests"
+        if tests_root.is_dir():
+            return _relative_existing_paths(root, [tests_root])
+        return PythonAdapter().discover_from_root(root, changed_paths=changed_paths)
+
+    discovered = PythonAdapter().discover_from_root(root, changed_paths=changed_paths)
+    if changed_paths and discovered:
+        changed_stems = {Path(p).stem for p in changed_paths}
+        matched = tuple(
+            path
+            for path in discovered
+            if path in changed_paths or any(stem in path for stem in changed_stems if len(stem) >= 3)
+        )
+        if matched:
+            return matched[:32]
+    if configured:
+        return configured
+    tests_root = root / "tests"
+    if tests_root.is_dir():
+        return _relative_existing_paths(root, [tests_root])
+    return discovered[:32]
+
+
+def _discover_rust_primary_crate(root: Path) -> str | None:
+    manifest = root / "Cargo.toml"
+    if not manifest.is_file():
+        return None
+    data: dict[str, object]
+    try:
+        data = cast(dict[str, object], tomllib.loads(manifest.read_text(encoding="utf-8", errors="replace")))
+    except OSError, tomllib.TOMLDecodeError:
+        return None
+    pkg_obj = data.get("package")
+    if isinstance(pkg_obj, dict):
+        pkg_name = cast(dict[str, object], pkg_obj).get("name")
+        if isinstance(pkg_name, str) and pkg_name.strip():
+            return pkg_name.strip()
+    ws_obj = data.get("workspace")
+    members = cast(dict[str, object], ws_obj).get("members") if isinstance(ws_obj, dict) else None
+    if isinstance(members, list):
+        for member in cast(list[object], members):
+            if not isinstance(member, str) or not member.strip():
+                continue
+            member_toml = root / member / "Cargo.toml"
+            if member_toml.is_file():
+                sub: dict[str, object]
+                try:
+                    sub = cast(
+                        dict[str, object], tomllib.loads(member_toml.read_text(encoding="utf-8", errors="replace"))
+                    )
+                except OSError, tomllib.TOMLDecodeError:
+                    continue
+                sub_pkg = sub.get("package")
+                if isinstance(sub_pkg, dict):
+                    sub_name = cast(dict[str, object], sub_pkg).get("name")
+                    if isinstance(sub_name, str) and sub_name.strip():
+                        return sub_name.strip()
+    return None
+
+
+def _resolve_tool_executable(
+    executable_name: str,
+    *,
+    root: Path,
+    tool_overrides: Mapping[str, str] | None = None,
+) -> str | None:
+    if tool_overrides and executable_name in tool_overrides:
+        override = Path(tool_overrides[executable_name]).expanduser().resolve()
+        return str(override) if override.is_file() else None
+    local_candidate = root / executable_name
+    if local_candidate.is_file():
+        return str(local_candidate.resolve())
+    resolved = shutil.which(executable_name)
+    return str(Path(resolved).resolve()) if resolved else None
 
 
 def build_local_verification_commands(
@@ -668,28 +840,29 @@ def build_local_verification_commands(
     *,
     deep: bool = False,
     include_rust: bool = False,
+    include_ecosystems: bool = True,
+    changed_paths: tuple[str, ...] = (),
+    tool_overrides: Mapping[str, str] | None = None,
 ) -> tuple[LocalVerificationCommand, ...]:
-    """Build the conservative local lane for a discovered project.
-
-    Python/pytest is the first active conformance lane because it is the
-    current AEGIS implementation language.  Rust can be explicitly included
-    for a deeper run.  Other detected ecosystems remain discovery-only until
-    their adapter fixtures prove a safe command/result contract.
-    """
+    """Build manifest-driven, shell-free verification commands for any project."""
 
     profile.validate()
     root = Path(profile.root_path).expanduser().resolve()
     commands: list[LocalVerificationCommand] = []
-    if "python" in profile.languages and "pytest" in profile.frameworks:
-        test_paths = _python_test_paths(root, deep=deep)
-        executable = Path(sys.executable).resolve()
+    if "python" in profile.languages and ("pytest" in profile.frameworks or "unittest" in profile.frameworks):
+        test_paths = _python_test_paths(root, deep=deep, changed_paths=changed_paths)
+        executable = Path(
+            tool_overrides["python"] if tool_overrides and "python" in tool_overrides else sys.executable
+        ).resolve()
         if test_paths and executable.is_file():
+            use_pytest = "pytest" in profile.frameworks
+            argv = ("-m", "pytest", "-q", *test_paths) if use_pytest else ("-m", "unittest", "discover")
             command = LocalVerificationCommand(
-                command_id="python-pytest-deep" if deep else "python-pytest-aese-fast",
+                command_id=f"python-{'pytest' if use_pytest else 'unittest'}-{'deep' if deep else 'fast'}",
                 adapter="python-pytest",
-                framework="pytest",
+                framework="pytest" if use_pytest else "unittest",
                 executable=str(executable),
-                argv=("-m", "pytest", "-q", *test_paths),
+                argv=argv,
                 working_directory=str(root),
                 timeout_seconds=900.0 if deep else 300.0,
                 source_revision=profile.source_revision,
@@ -699,18 +872,19 @@ def build_local_verification_commands(
             commands.append(command)
 
     if include_rust and "rust" in profile.languages and "cargo" in profile.frameworks:
-        cargo = _resolve_cargo_executable(cwd=root)
+        cargo = (
+            str(Path(tool_overrides["cargo"]).resolve())
+            if tool_overrides and "cargo" in tool_overrides and Path(tool_overrides["cargo"]).is_file()
+            else _resolve_cargo_executable(cwd=root)
+        )
         if cargo is not None:
-            argv = (
+            primary_crate = None if deep else _discover_rust_primary_crate(root)
+            argv: tuple[str, ...] = (
                 ("test", "--workspace", "--no-default-features")
                 if deep
-                else (
-                    "test",
-                    "-p",
-                    "aegis-nerve",
-                    "--lib",
-                    "--no-default-features",
-                )
+                else ("test", "-p", primary_crate, "--lib", "--no-default-features")
+                if primary_crate
+                else ("test", "--lib", "--no-default-features")
             )
             rust_environment: dict[str, str] = {}
             rustc = _resolve_rustup_tool("rustc", cwd=root)
@@ -720,7 +894,7 @@ def build_local_verification_commands(
             if rustdoc is not None:
                 rust_environment["RUSTDOC"] = rustdoc
             command = LocalVerificationCommand(
-                command_id="rust-cargo-deep" if deep else "rust-cargo-aese-fast",
+                command_id="rust-cargo-deep" if deep else "rust-cargo-fast",
                 adapter="rust-cargo",
                 framework="cargo",
                 executable=cargo,
@@ -732,6 +906,40 @@ def build_local_verification_commands(
             )
             command.validate()
             commands.append(command)
+
+    if include_ecosystems:
+        registry = AdapterRegistry()
+        for descriptor in registry.detect(languages=profile.languages, frameworks=profile.frameworks):
+            if descriptor.name in {"python-pytest", "rust-cargo", "custom"}:
+                continue
+            adapter = registry.adapter(descriptor)
+            if not isinstance(adapter, ManifestDrivenAdapter):
+                continue
+            if not adapter.discover_from_root(root, changed_paths=changed_paths):
+                continue
+            try:
+                planned_list = adapter.plan_commands(root, changed_paths=changed_paths)
+            except Exception:
+                continue
+            for idx, planned in enumerate(planned_list):
+                resolved_exec = _resolve_tool_executable(planned.executable, root=root, tool_overrides=tool_overrides)
+                if resolved_exec is None:
+                    continue
+                framework = descriptor.frameworks[0] if descriptor.frameworks else adapter.ecosystem
+                command = LocalVerificationCommand(
+                    command_id=f"{descriptor.name}-{idx}-{'deep' if deep else 'fast'}",
+                    adapter=descriptor.name,
+                    framework=framework,
+                    executable=resolved_exec,
+                    argv=planned.argv,
+                    working_directory=planned.working_directory,
+                    timeout_seconds=float(planned.timeout_seconds),
+                    source_revision=profile.source_revision,
+                    environment=dict(planned.environment),
+                )
+                command.validate()
+                commands.append(command)
+
     return tuple(commands)
 
 
@@ -791,14 +999,77 @@ _SCRUBBED_VERIFICATION_ENV_KEYS: frozenset[str] = frozenset(
         "cargo_build_rustc_wrapper",
     }
 )
+_BASELINE_ALLOWLIST_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "TERM",
+        "CI",
+        "NUMBER_OF_PROCESSORS",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "GOPATH",
+        "GOCACHE",
+        "DOTNET_CLI_HOME",
+        *(
+            (
+                "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
+                "PATHEXT",
+                "OS",
+                "PROCESSOR_ARCHITECTURE",
+                "PROGRAMFILES",
+                "PROGRAMFILES(X86)",
+                "PROGRAMW6432",
+                "COMMONPROGRAMFILES",
+                "COMMONPROGRAMFILES(X86)",
+                "PROGRAMDATA",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "USERPROFILE",
+                "HOMEDRIVE",
+                "HOMEPATH",
+            )
+            if os.name == "nt"
+            else ()
+        ),
+    }
+)
+_SECRET_ENV_PATTERNS: tuple[str, ...] = (
+    "api_key",
+    "secret",
+    "token",
+    "password",
+    "credential",
+    "private_key",
+    "access_key",
+    "auth_header",
+)
+
+
+def _is_secret_env_key(key: str) -> bool:
+    folded = key.casefold()
+    return any(pattern in folded for pattern in _SECRET_ENV_PATTERNS)
 
 
 def _verification_environment(command: LocalVerificationCommand, *, is_pytest: bool) -> dict[str, str]:
-    environment = os.environ.copy()
-    environment.update(dict(command.environment))
-    for key in tuple(environment):
-        if key.casefold() in _SCRUBBED_VERIFICATION_ENV_KEYS:
-            environment.pop(key, None)
+    """Build an explicit allowlisted child environment with zero ambient secret inheritance."""
+    environment: dict[str, str] = {}
+    for key in _BASELINE_ALLOWLIST_ENV_KEYS:
+        value = os.environ.get(key)
+        if isinstance(value, str) and not _is_secret_env_key(key):
+            environment[key] = value
+    for key, value in command.environment.items():
+        if key.casefold() in _SCRUBBED_VERIFICATION_ENV_KEYS or _is_secret_env_key(key):
+            continue
+        environment[key] = value
     if is_pytest:
         # Test selection belongs in the validated command argv, not ambient environment.
         for key in tuple(environment):
@@ -827,6 +1098,17 @@ def _resolve_working_directory(path: str) -> Path:
     return Path(path).expanduser().resolve()
 
 
+def _requires_vitest_json_report(command: LocalVerificationCommand) -> bool:
+    return (
+        command.adapter == "typescript-node"
+        and any(
+            Path(arg).name.casefold() in {"vitest", "vitest.mjs", "vitest.js", "vitest.cjs"} for arg in command.argv[:3]
+        )
+        and "--reporter=json" in command.argv
+        and not any(arg == "--outputFile" or arg.startswith("--outputFile=") for arg in command.argv)
+    )
+
+
 def _verification_argv(
     command: LocalVerificationCommand,
     *,
@@ -834,22 +1116,25 @@ def _verification_argv(
     report_directory: str | None,
 ) -> tuple[tuple[str, ...], Path | None]:
     execution_argv = tuple(command.argv)
-    if not is_pytest:
-        return execution_argv, None
-    if report_directory is None:
-        return (*execution_argv, "-o", "addopts="), None
-    report_path = Path(report_directory) / "junit.xml"
-    return (
-        (
-            *execution_argv,
-            "-o",
-            "addopts=",
-            "-o",
-            "junit_family=xunit2",
-            f"--junitxml={report_path}",
-        ),
-        report_path,
-    )
+    if is_pytest:
+        if report_directory is None:
+            return (*execution_argv, "-o", "addopts="), None
+        report_path = Path(report_directory) / "junit.xml"
+        return (
+            (
+                *execution_argv,
+                "-o",
+                "addopts=",
+                "-o",
+                "junit_family=xunit2",
+                f"--junitxml={report_path}",
+            ),
+            report_path,
+        )
+    if report_directory is not None and _requires_vitest_json_report(command):
+        report_path = Path(report_directory) / "vitest.json"
+        return (*execution_argv, f"--outputFile={report_path}"), report_path
+    return execution_argv, None
 
 
 def _build_local_verification_result(
@@ -868,12 +1153,14 @@ def _build_local_verification_result(
     stdout_file: Any,
     stderr_file: Any,
     report_path: Path | None,
+    execution_lanes: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     stdout_hash, stdout_size, stdout_text = _read_artifact(stdout_file)
     stderr_hash, stderr_size, stderr_text = _read_artifact(stderr_file)
     is_cargo = command.adapter == "rust-cargo" and command.framework == "cargo"
     report_summary: _PytestJUnitSummary | _CargoTestSummary | None = None
     report_error: str | None = None
+    ecosystem_parsed: Any = None
     if is_pytest and not timed_out and report_path is not None:
         try:
             report_summary = _parse_pytest_junit_report(report_path)
@@ -884,14 +1171,94 @@ def _build_local_verification_result(
             report_summary = _parse_cargo_test_report(stdout_file)
         except ValueError as error:
             report_error = str(error)
+    elif command.adapter != "custom":
+        try:
+            adapter = AdapterRegistry().adapter_for_name(command.adapter)
+        except KeyError:
+            adapter = None
+        if isinstance(adapter, ManifestDrivenAdapter):
+            xml_text: str | None = None
+            report_json_text: str | None = None
+            if report_path is not None and report_path.is_file():
+                if report_path.suffix == ".json":
+                    report_json_text = report_path.read_text(encoding="utf-8", errors="replace")
+                else:
+                    xml_text = report_path.read_text(encoding="utf-8", errors="replace")
+            else:
+                for candidate_name in (
+                    "ctest-results.xml",
+                    "test-results.trx",
+                    "phpunit-junit.xml",
+                    "swift-results.xml",
+                ):
+                    candidate = root / candidate_name
+                    if candidate.is_file():
+                        xml_text = candidate.read_text(encoding="utf-8", errors="replace")
+                        break
+            raw_stream = (
+                report_json_text
+                if report_json_text is not None and report_json_text.strip()
+                else stdout_text
+                if stdout_text.strip()
+                else f"{stdout_text}\n{stderr_text}"
+            )
+            ecosystem_parsed = adapter.parse_command_output(
+                raw_stream,
+                exit_code=return_code,
+                timed_out=timed_out,
+                junit_xml=xml_text,
+            )
 
     combined = f"{stdout_text}\n{stderr_text}"
-    discovered = report_summary.discovered if report_summary is not None else 0
-    passed = report_summary.passed if report_summary is not None else 0
-    failed = report_summary.failed if report_summary is not None else 0
-    skipped = report_summary.skipped if isinstance(report_summary, _PytestJUnitSummary) else 0
-    filtered = report_summary.filtered if isinstance(report_summary, _CargoTestSummary) else 0
-    ignored = report_summary.ignored if isinstance(report_summary, _CargoTestSummary) else 0
+    discovered = (
+        ecosystem_parsed.discovered
+        if ecosystem_parsed is not None
+        else report_summary.discovered
+        if report_summary is not None
+        else 0
+    )
+    passed = (
+        ecosystem_parsed.passed
+        if ecosystem_parsed is not None
+        else report_summary.passed
+        if report_summary is not None
+        else 0
+    )
+    failed = (
+        ecosystem_parsed.failed
+        if ecosystem_parsed is not None
+        else report_summary.failed
+        if report_summary is not None
+        else 0
+    )
+    skipped = (
+        ecosystem_parsed.skipped
+        if ecosystem_parsed is not None
+        else report_summary.skipped
+        if isinstance(report_summary, _PytestJUnitSummary)
+        else 0
+    )
+    filtered = (
+        ecosystem_parsed.filtered
+        if ecosystem_parsed is not None
+        else report_summary.filtered
+        if isinstance(report_summary, _CargoTestSummary)
+        else 0
+    )
+    ignored = (
+        ecosystem_parsed.ignored
+        if ecosystem_parsed is not None
+        else report_summary.ignored
+        if isinstance(report_summary, _CargoTestSummary)
+        else 0
+    )
+    collection_errors = (
+        report_summary.collection_errors
+        if isinstance(report_summary, _PytestJUnitSummary)
+        else (
+            1 if ecosystem_parsed is not None and ecosystem_parsed.failure_class == "COLLECTION_OR_BUILD_ERROR" else 0
+        )
+    )
     if timed_out:
         status = "TIMEOUT"
         failure_class = "TIMEOUT"
@@ -908,6 +1275,10 @@ def _build_local_verification_result(
         status = "ERROR"
         failure_class = "PROCESS_TREE_REMAINS"
         detail = "verification command left background processes running"
+    elif ecosystem_parsed is not None:
+        status = ecosystem_parsed.status
+        failure_class = ecosystem_parsed.failure_class
+        detail = ecosystem_parsed.detail
     elif not (is_pytest or is_cargo):
         status = "ERROR"
         failure_class = "UNSUPPORTED_RESULT_FORMAT"
@@ -920,6 +1291,16 @@ def _build_local_verification_result(
         failure_class = "MALFORMED_RESULT"
         detail = report_error or (
             "JUnit report was not produced" if is_pytest else "Cargo test output was not produced"
+        )
+    elif isinstance(report_summary, _PytestJUnitSummary) and (
+        report_summary.collection_errors > 0 or (discovered == 0 and return_code in (2, 3, 4, 5))
+    ):
+        status = "ERROR"
+        failure_class = "COLLECTION_OR_BUILD_ERROR"
+        collection_errors = max(report_summary.collection_errors, 1)
+        detail = next(
+            (line.strip() for line in reversed(combined.splitlines()) if line.strip()),
+            f"pytest collection error ({collection_errors})",
         )
     elif discovered == 0 or (passed == 0 and failed == 0):
         status = "ZERO_TESTS"
@@ -947,6 +1328,7 @@ def _build_local_verification_result(
         status = "ERROR"
         failure_class = "RESULT_CONTRADICTS_PROCESS_EXIT"
         detail = "JUnit outcomes and process exit code disagree"
+    lanes_info = dict(execution_lanes) if execution_lanes is not None else _rust_execution_lanes_snapshot()
     return {
         "command_id": command.command_id,
         "source_revision": command.source_revision,
@@ -969,6 +1351,7 @@ def _build_local_verification_result(
             "RUSTC": environment.get("RUSTC", ""),
             "RUSTDOC": environment.get("RUSTDOC", ""),
         },
+        "execution_lanes": lanes_info,
         "resource_class": "LOCAL_PROCESS_CELL_BOUNDED_WALL_TIME",
         "timeout_seconds": float(command.timeout_seconds),
         "cancellation_requested": False,
@@ -983,7 +1366,16 @@ def _build_local_verification_result(
         "skipped": skipped,
         "filtered": filtered,
         "ignored": ignored,
-        "collector": "pytest-junitxml-xunit2" if is_pytest else "cargo-libtest-summary" if is_cargo else "unsupported",
+        "collection_errors": collection_errors,
+        "collector": (
+            f"{command.adapter}-structured"
+            if ecosystem_parsed is not None
+            else "pytest-junitxml-xunit2"
+            if is_pytest
+            else "cargo-libtest-summary"
+            if is_cargo
+            else "unsupported"
+        ),
         "collected_test_ids": report_summary.test_ids if report_summary is not None else (),
         "collection_report_sha256": report_summary.report_sha256 if report_summary is not None else "",
         "collection_report_size": report_summary.report_size if report_summary is not None else 0,
@@ -1343,6 +1735,7 @@ async def _build_local_verification_result_async(
     stdout_file: Any,
     stderr_file: Any,
     report_path: Path | None,
+    execution_lanes: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     build = asyncio.create_task(
         asyncio.to_thread(
@@ -1361,6 +1754,7 @@ async def _build_local_verification_result_async(
             stdout_file=stdout_file,
             stderr_file=stderr_file,
             report_path=report_path,
+            execution_lanes=execution_lanes,
         )
     )
     try:
@@ -1376,11 +1770,15 @@ async def run_local_verification_command_async(payload: object) -> dict[str, obj
     command = LocalVerificationCommand.from_mapping(payload)
     root = await asyncio.to_thread(_resolve_working_directory, command.working_directory)
     await asyncio.to_thread(_require_active_cargo_executable, command, cwd=root)
+    lane_snapshot = await asyncio.to_thread(_rust_execution_lanes_snapshot)
     is_pytest = command.adapter == "python-pytest" and command.framework == "pytest"
     environment = _verification_environment(command, is_pytest=is_pytest)
     started_at = _utc_now()
+    needs_report = is_pytest or _requires_vitest_json_report(command)
     report_context = (
-        managed_scratch_dir("verification", prefix="aese-pytest-report-") if is_pytest else contextlib.nullcontext(None)
+        managed_scratch_dir("verification", prefix="aese-pytest-report-" if is_pytest else "aese-node-report-")
+        if needs_report
+        else contextlib.nullcontext(None)
     )
     with report_context as report_directory:
         execution_argv, report_path = _verification_argv(
@@ -1497,6 +1895,7 @@ async def run_local_verification_command_async(payload: object) -> dict[str, obj
                         stdout_file=stdout_file,
                         stderr_file=stderr_file,
                         report_path=report_path,
+                        execution_lanes=lane_snapshot,
                     )
                 except asyncio.CancelledError:
                     await _terminate_async_child_resilient(process)
@@ -1529,10 +1928,13 @@ def run_local_verification_command(payload: object) -> dict[str, object]:
     timed_out = False
     process_tree_remains = False
     return_code: int | None = None
+    needs_report = is_pytest or _requires_vitest_json_report(command)
     report_context = (
-        managed_scratch_dir("verification", prefix="aese-pytest-report-") if is_pytest else contextlib.nullcontext(None)
+        managed_scratch_dir("verification", prefix="aese-pytest-report-" if is_pytest else "aese-node-report-")
+        if needs_report
+        else contextlib.nullcontext(None)
     )
-    with report_context as report_directory:
+    with _verification_lane_slot() as lane_snapshot, report_context as report_directory:
         execution_argv, report_path = _verification_argv(
             command,
             is_pytest=is_pytest,
@@ -1623,6 +2025,7 @@ def run_local_verification_command(payload: object) -> dict[str, object]:
                     stdout_file=stdout_file,
                     stderr_file=stderr_file,
                     report_path=report_path,
+                    execution_lanes=lane_snapshot,
                 )
             finally:
                 win_job.close()
