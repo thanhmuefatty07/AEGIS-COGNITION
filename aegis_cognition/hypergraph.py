@@ -14,10 +14,13 @@ import math
 import os
 import re
 import subprocess
+import sys
+import time
 import unicodedata
-from collections import defaultdict
-from collections.abc import Callable
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
@@ -41,6 +44,8 @@ except ImportError:  # pragma: no cover
     )
 
 HYPERGRAPH_SCHEMA_V1 = "aegis-hypergraph-analysis-v1"
+AGW2_MAGIC = "@agw2"
+type Agw2Mode = Literal["compact", "full"]
 LSH_THRESHOLD = 0.7
 ENTROPY_THRESHOLD = 2.5
 SHORT_LABEL_MIN_CHARS = 6
@@ -429,6 +434,686 @@ def remap_communities_jaccard(
     return remapped
 
 
+_BASE36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def encode_base36(value: int) -> str:
+    if value < 0:
+        raise ValueError("base36 value must be non-negative")
+    if value == 0:
+        return "0"
+    digits: list[str] = []
+    cur = value
+    while cur > 0:
+        cur, rem = divmod(cur, 36)
+        digits.append(_BASE36_DIGITS[rem])
+    return "".join(reversed(digits))
+
+
+def decode_base36(raw: str) -> int:
+    if not raw or len(raw) > 13 or any(ch not in _BASE36_DIGITS for ch in raw):
+        raise ValueError(f"invalid base36 token: {raw!r}")
+    acc = 0
+    for ch in raw:
+        acc = acc * 36 + _BASE36_DIGITS.index(ch)
+    return acc
+
+
+def escape_agw2(text: str) -> str:
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\0":
+            out.append("\\0")
+        elif ch == "\x1b":
+            out.append("\\e")
+        elif ch == ",":
+            out.append("\\x2c")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def unescape_agw2(raw: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    ascii_hex = "0123456789abcdefABCDEF"
+    while i < n:
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            raise ValueError("dangling escape in @agw2")
+        esc = raw[i + 1]
+        if esc == "\\":
+            out.append("\\")
+            i += 2
+        elif esc == "t":
+            out.append("\t")
+            i += 2
+        elif esc == "n":
+            out.append("\n")
+            i += 2
+        elif esc == "r":
+            out.append("\r")
+            i += 2
+        elif esc == "0":
+            out.append("\0")
+            i += 2
+        elif esc == "e":
+            out.append("\x1b")
+            i += 2
+        elif esc == "x":
+            if i + 3 >= n:
+                raise ValueError("truncated \\x escape in @agw2")
+            h1, h2 = raw[i + 2], raw[i + 3]
+            if h1 not in ascii_hex or h2 not in ascii_hex:
+                raise ValueError("non-ASCII hex digit in @agw2 escape")
+            out.append(chr(int(h1 + h2, 16)))
+            i += 4
+        else:
+            raise ValueError(f"unknown @agw2 escape: \\{esc}")
+    return "".join(out)
+
+
+def utf8_byte_ceiling_tokens(text: str) -> int:
+    """Mathematically sound upper bound for byte-level BPE tokenizers (`bpe(s) <= len(utf8(s))`)."""
+    return len(text.encode("utf-8"))
+
+
+@lru_cache(maxsize=4)
+def make_tiktoken_counter(encoding_name: str = "cl100k_base") -> Callable[[str], int]:
+    """Return a cached exact tiktoken token counter if installed, else the zero-overshoot UTF-8 byte ceiling."""
+    try:
+        import importlib
+
+        tiktoken_mod = cast(Any, importlib.import_module("tiktoken"))
+        enc: Any = tiktoken_mod.get_encoding(encoding_name)
+
+        def _count(text: str) -> int:
+            tokens: Sequence[int] = enc.encode(text, disallowed_special=())
+            return len(tokens)
+
+        return _count
+    except Exception:
+        return utf8_byte_ceiling_tokens
+
+
+@lru_cache(maxsize=1)
+def _default_bpe_token_counter() -> Callable[[str], int] | None:
+    """Return a cached real `tiktoken` counter when installed, else `None` (standalone Rust ceiling fallback)."""
+    counter = make_tiktoken_counter("cl100k_base")
+    return None if counter is utf8_byte_ceiling_tokens else counter
+
+
+def _format_compact_float(val: float) -> str:
+    if not math.isfinite(val):
+        return "0"
+    rounded = round(val, 3)
+    s = f"{rounded:.3f}".rstrip("0").rstrip(".")
+    return "0" if not s or s == "-0" else s
+
+
+def _prov_to_code(prov: str) -> str:
+    if prov == "EXTRACTED":
+        return "E"
+    if prov == "INFERRED":
+        return "I"
+    if prov == "AMBIGUOUS":
+        return "A"
+    raise ValueError(f"invalid provenance: {prov!r}")
+
+
+def _code_to_prov(code: str) -> ProvenanceKind:
+    if code == "E":
+        return "EXTRACTED"
+    if code == "I":
+        return "INFERRED"
+    if code == "A":
+        return "AMBIGUOUS"
+    raise ValueError(f"invalid @agw2 provenance code: {code!r}")
+
+
+def _render_agw2_raw(
+    nodes: Sequence[Mapping[str, Any]],
+    edges: Sequence[Mapping[str, Any]],
+    hyperedges: Sequence[Mapping[str, Any]],
+    *,
+    mode: Agw2Mode,
+    dropped_nodes: int = 0,
+    dropped_edges: int = 0,
+    dropped_hyperedges: int = 0,
+) -> str:
+    file_counts: dict[str, int] = defaultdict(int)
+    for node in nodes:
+        sf = str(node.get("source_file") or "")
+        if sf:
+            file_counts[sf] += 1
+    file_table = sorted(p for p, c in file_counts.items() if c >= 2)
+    file_idx = {p: i for i, p in enumerate(file_table)}
+
+    rel_counts: dict[str, int] = defaultdict(int)
+    for edge in edges:
+        rel_counts[str(edge["relation"])] += 1
+    for he in hyperedges:
+        rel_counts[str(he["relation"])] += 1
+    rel_table = sorted(r for r, c in rel_counts.items() if c >= 2)
+    rel_idx = {r: i for i, r in enumerate(rel_table)}
+
+    m_code = "c" if mode == "compact" else "f"
+    hdr = f"{AGW2_MAGIC}|m={m_code}|{len(nodes)}|{len(edges)}|{len(hyperedges)}"
+    if dropped_nodes or dropped_edges or dropped_hyperedges:
+        hdr += f"|clip:{dropped_nodes},{dropped_edges},{dropped_hyperedges}"
+    lines = [hdr]
+    if file_table:
+        lines.append("@F")
+        lines.extend(escape_agw2(p) for p in file_table)
+    if rel_table:
+        lines.append("@R")
+        lines.extend(escape_agw2(r) for r in rel_table)
+    if nodes:
+        lines.append("@N")
+        for node in nodes:
+            sf = str(node.get("source_file") or "")
+            if not sf:
+                src_ref = ""
+            elif sf in file_idx:
+                src_ref = f"@{encode_base36(file_idx[sf])}"
+            else:
+                src_ref = f"={escape_agw2(sf)}"
+            comm = "" if node.get("community") is None else str(node["community"])
+            loc = escape_agw2(str(node.get("loc") or ""))
+            lbl = escape_agw2(str(node.get("label") or ""))
+            knd = escape_agw2(str(node.get("kind") or "concept"))
+            if mode == "compact":
+                lines.append(f"{lbl}\t{knd}\t{src_ref}\t{loc}\t{comm}")
+            else:
+                nid = escape_agw2(str(node.get("id") or ""))
+                lines.append(f"{nid}\t{lbl}\t{knd}\t{src_ref}\t{loc}\t{comm}")
+    if edges:
+        lines.append("@E")
+        for edge in edges:
+            rel = str(edge["relation"])
+            r_ref = f"@{encode_base36(rel_idx[rel])}" if rel in rel_idx else f"={escape_agw2(rel)}"
+            src_b36 = encode_base36(int(edge["src_idx"]))
+            tgt_b36 = encode_base36(int(edge["tgt_idx"]))
+            p_code = _prov_to_code(str(edge.get("provenance", "EXTRACTED")))
+            loc = escape_agw2(str(edge.get("loc") or ""))
+            if mode == "compact":
+                lines.append(f"{src_b36}\t{r_ref}\t{tgt_b36}\t{p_code}\t{loc}")
+            else:
+                conf = _format_compact_float(float(edge.get("confidence", 1.0)))
+                wt = _format_compact_float(float(edge.get("weight", 1.0)))
+                lines.append(f"{src_b36}\t{r_ref}\t{tgt_b36}\t{p_code}\t{conf}\t{wt}\t{loc}")
+    if hyperedges:
+        lines.append("@H")
+        for he in hyperedges:
+            rel = str(he["relation"])
+            r_ref = f"@{encode_base36(rel_idx[rel])}" if rel in rel_idx else f"={escape_agw2(rel)}"
+            srcs = ",".join(encode_base36(int(i)) for i in he["sources"])
+            tgts = ",".join(encode_base36(int(i)) for i in he["targets"])
+            p_code = _prov_to_code(str(he.get("provenance", "EXTRACTED")))
+            conf = _format_compact_float(float(he.get("confidence", 1.0)))
+            wt = _format_compact_float(float(he.get("weight", 1.0)))
+            lines.append(f"{escape_agw2(str(he['id']))}\t{srcs}\t{r_ref}\t{tgts}\t{p_code}\t{conf}\t{wt}")
+    return "\n".join(lines)
+
+
+def encode_agw2(
+    nodes: Sequence[Mapping[str, Any]],
+    edges: Sequence[Mapping[str, Any]],
+    hyperedges: Sequence[Mapping[str, Any]] = (),
+    *,
+    mode: Agw2Mode = "compact",
+    max_tokens: int | None = None,
+    token_counter: Callable[[str], int] | None = None,
+) -> tuple[str, dict[str, int]]:
+    """Encode a subgraph into `@agw2` with interleaved node+edge zero-overshoot token clipping."""
+    nerve = _load_native_nerve()
+    native_encode = getattr(nerve, "aegis_agw2_encode_json", None) if nerve is not None else None
+    if callable(native_encode):
+        payload = json.dumps(
+            {
+                "nodes": [
+                    {
+                        "id": str(n.get("id") or ""),
+                        "label": str(n.get("label") or ""),
+                        "kind": str(n.get("kind") or "concept"),
+                        "source_file": str(n.get("source_file") or ""),
+                        "loc": str(n.get("loc") or ""),
+                        "community": int(n["community"]) if n.get("community") is not None else None,
+                        "priority": float(n.get("priority", 0.0)),
+                    }
+                    for n in nodes
+                ],
+                "edges": [
+                    {
+                        "src_idx": int(e["src_idx"]),
+                        "tgt_idx": int(e["tgt_idx"]),
+                        "relation": str(e["relation"]),
+                        "provenance": str(e.get("provenance", "EXTRACTED")),
+                        "confidence": float(e.get("confidence", 1.0)),
+                        "weight": float(e.get("weight", 1.0)),
+                        "loc": str(e.get("loc") or ""),
+                    }
+                    for e in edges
+                ],
+                "hyperedges": [
+                    {
+                        "id": str(h["id"]),
+                        "sources": [int(i) for i in h["sources"]],
+                        "relation": str(h["relation"]),
+                        "targets": [int(i) for i in h["targets"]],
+                        "provenance": str(h.get("provenance", "EXTRACTED")),
+                        "confidence": float(h.get("confidence", 1.0)),
+                        "weight": float(h.get("weight", 1.0)),
+                    }
+                    for h in hyperedges
+                ],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        raw_res = native_encode(
+            payload,
+            "f" if mode == "full" else "c",
+            int(max_tokens) if max_tokens is not None else None,
+            token_counter,
+        )
+        if isinstance(raw_res, (str, bytes, bytearray)):
+            parsed_res = cast(dict[str, Any], json.loads(raw_res))
+            clip_raw = cast(Mapping[str, Any], parsed_res.get("clipped", {}))
+            return (
+                str(parsed_res["wire"]),
+                {
+                    "dropped_nodes": int(clip_raw.get("dropped_nodes", 0)),
+                    "dropped_edges": int(clip_raw.get("dropped_edges", 0)),
+                    "dropped_hyperedges": int(clip_raw.get("dropped_hyperedges", 0)),
+                },
+            )
+
+    raw_counter: Callable[[str], Any] = token_counter or utf8_byte_ceiling_tokens
+
+    def counter(text: str) -> int:
+        val = raw_counter(text)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise TypeError(f"token_counter must return a non-negative int, got {type(val).__name__}: {val!r}")
+        return val
+
+    full = _render_agw2_raw(nodes, edges, hyperedges, mode=mode)
+    if max_tokens is None or counter(full) <= max_tokens:
+        return full, {"dropped_nodes": 0, "dropped_edges": 0, "dropped_hyperedges": 0}
+
+    def _edge_priority(e: Mapping[str, Any]) -> float:
+        return float(e.get("weight", 1.0)) * float(e.get("confidence", 1.0))
+
+    order = sorted(range(len(nodes)), key=lambda i: (-float(nodes[i].get("priority", 0.0)), i))
+    node_rank = {orig_idx: pos for pos, orig_idx in enumerate(order)}
+
+    incident_edges: list[list[int]] = [[] for _ in range(len(nodes))]
+    for ei, edge in enumerate(edges):
+        s_i = int(edge["src_idx"])
+        t_i = int(edge["tgt_idx"])
+        if 0 <= s_i < len(nodes) and 0 <= t_i < len(nodes):
+            incident_edges[s_i].append(ei)
+            if t_i != s_i:
+                incident_edges[t_i].append(ei)
+    for lst in incident_edges:
+        lst.sort(key=lambda ei: (-_edge_priority(edges[ei]), ei))
+
+    incident_he: list[list[int]] = [[] for _ in range(len(nodes))]
+    for hi, he in enumerate(hyperedges):
+        seen_ep: set[int] = set()
+        for ep in (*he["sources"], *he["targets"]):
+            ep_i = int(ep)
+            if 0 <= ep_i < len(nodes) and ep_i not in seen_ep:
+                seen_ep.add(ep_i)
+                incident_he[ep_i].append(hi)
+
+    kept_nodes: list[Mapping[str, Any]] = []
+    kept_edges: list[Mapping[str, Any]] = []
+    kept_he: list[Mapping[str, Any]] = []
+    orig_to_new: dict[int, int] = {}
+    used_edges: set[int] = set()
+    used_he: set[int] = set()
+
+    best_clip = {
+        "dropped_nodes": len(nodes),
+        "dropped_edges": len(edges),
+        "dropped_hyperedges": len(hyperedges),
+    }
+    best_wire = _render_agw2_raw((), (), (), mode=mode, **best_clip)
+    best_tokens = counter(best_wire)
+    if best_tokens > max_tokens:
+        minimal = f"{AGW2_MAGIC}|m={'c' if mode == 'compact' else 'f'}|0|0|0"
+        min_toks = counter(minimal)
+        if min_toks <= max_tokens:
+            return minimal, best_clip
+        return "", best_clip
+
+    def _collect_newly_closed(
+        cand_map: dict[int, int],
+        touched_orig: Sequence[int],
+    ) -> tuple[list[int], list[int]]:
+        e_ids: list[int] = []
+        seen_e: set[int] = set()
+        for orig in touched_orig:
+            for ei in incident_edges[orig]:
+                if ei in used_edges or ei in seen_e:
+                    continue
+                edge = edges[ei]
+                if int(edge["src_idx"]) in cand_map and int(edge["tgt_idx"]) in cand_map:
+                    seen_e.add(ei)
+                    e_ids.append(ei)
+        e_ids.sort(key=lambda ei: (-_edge_priority(edges[ei]), ei))
+
+        h_ids: list[int] = []
+        seen_h: set[int] = set()
+        for orig in touched_orig:
+            for hi in incident_he[orig]:
+                if hi in used_he or hi in seen_h:
+                    continue
+                he = hyperedges[hi]
+                if all(int(i) in cand_map for i in he["sources"]) and all(int(i) in cand_map for i in he["targets"]):
+                    seen_h.add(hi)
+                    h_ids.append(hi)
+        h_ids.sort()
+        return e_ids, h_ids
+
+    def _remap_edge(ei: int, cmap: dict[int, int]) -> dict[str, Any]:
+        edge = edges[ei]
+        return {**edge, "src_idx": cmap[int(edge["src_idx"])], "tgt_idx": cmap[int(edge["tgt_idx"])]}
+
+    def _remap_he(hi: int, cmap: dict[int, int]) -> dict[str, Any]:
+        he = hyperedges[hi]
+        return {
+            **he,
+            "sources": [cmap[int(i)] for i in he["sources"]],
+            "targets": [cmap[int(i)] for i in he["targets"]],
+        }
+
+    def _try_render(
+        c_nodes: list[Mapping[str, Any]],
+        c_edges: list[Mapping[str, Any]],
+        c_he: list[Mapping[str, Any]],
+    ) -> tuple[str, dict[str, int], int] | None:
+        clip = {
+            "dropped_nodes": len(nodes) - len(c_nodes),
+            "dropped_edges": len(edges) - len(c_edges),
+            "dropped_hyperedges": len(hyperedges) - len(c_he),
+        }
+        wire = _render_agw2_raw(c_nodes, c_edges, c_he, mode=mode, **clip)
+        toks = counter(wire)
+        if toks <= max_tokens:
+            return wire, clip, toks
+        return None
+
+    consecutive_rejects = 0
+    for orig_idx in order:
+        if orig_idx in orig_to_new:
+            continue
+        if best_tokens + 4 >= max_tokens or consecutive_rejects >= 8:
+            break
+
+        cand_nodes = [*kept_nodes, nodes[orig_idx]]
+        cand_map = {**orig_to_new, orig_idx: len(kept_nodes)}
+        new_e_ids, new_h_ids = _collect_newly_closed(cand_map, (orig_idx,))
+        cand_edges = [*kept_edges, *(_remap_edge(ei, cand_map) for ei in new_e_ids)]
+        cand_he = [*kept_he, *(_remap_he(hi, cand_map) for hi in new_h_ids)]
+
+        res = _try_render(cand_nodes, cand_edges, cand_he)
+        if res is not None:
+            best_wire, best_clip, best_tokens = res
+            kept_nodes = cand_nodes
+            kept_edges = cand_edges
+            kept_he = cand_he
+            orig_to_new = cand_map
+            used_edges.update(new_e_ids)
+            used_he.update(new_h_ids)
+            consecutive_rejects = 0
+        else:
+            node_only = _try_render(cand_nodes, kept_edges, kept_he)
+            if node_only is None:
+                consecutive_rejects += 1
+                continue
+            best_wire, best_clip, best_tokens = node_only
+            kept_nodes = cand_nodes
+            orig_to_new = cand_map
+            consecutive_rejects = 0
+            # Fit newly closed edges one-by-one by priority so edges are never starved
+            for ei in new_e_ids:
+                if best_tokens + 4 >= max_tokens:
+                    break
+                trial_edges = [*kept_edges, _remap_edge(ei, orig_to_new)]
+                er = _try_render(kept_nodes, trial_edges, kept_he)
+                if er is not None:
+                    best_wire, best_clip, best_tokens = er
+                    kept_edges = trial_edges
+                    used_edges.add(ei)
+            for hi in new_h_ids:
+                if best_tokens + 4 >= max_tokens:
+                    break
+                trial_he = [*kept_he, _remap_he(hi, orig_to_new)]
+                hr = _try_render(kept_nodes, kept_edges, trial_he)
+                if hr is not None:
+                    best_wire, best_clip, best_tokens = hr
+                    kept_he = trial_he
+                    used_he.add(hi)
+
+        # Interleave: pull top-1 unvisited neighbor + its connecting edge together
+        if best_tokens + 4 >= max_tokens:
+            break
+        best_nbr: tuple[int, int] | None = None
+        for ei in incident_edges[orig_idx]:
+            if ei in used_edges:
+                continue
+            edge = edges[ei]
+            s_i, t_i = int(edge["src_idx"]), int(edge["tgt_idx"])
+            nbr = t_i if s_i == orig_idx else s_i
+            if (
+                nbr != orig_idx
+                and nbr not in orig_to_new
+                and (best_nbr is None or node_rank.get(nbr, len(nodes)) < node_rank.get(best_nbr[0], len(nodes)))
+            ):
+                best_nbr = (nbr, ei)
+        if best_nbr is not None:
+            nbr_idx, _bridge_ei = best_nbr
+            nbr_nodes = [*kept_nodes, nodes[nbr_idx]]
+            nbr_map = {**orig_to_new, nbr_idx: len(kept_nodes)}
+            nbr_e_ids, nbr_h_ids = _collect_newly_closed(nbr_map, (nbr_idx,))
+            nbr_edges = [*kept_edges, *(_remap_edge(ei, nbr_map) for ei in nbr_e_ids)]
+            nbr_he = [*kept_he, *(_remap_he(hi, nbr_map) for hi in nbr_h_ids)]
+            nr = _try_render(nbr_nodes, nbr_edges, nbr_he)
+            if nr is not None:
+                best_wire, best_clip, best_tokens = nr
+                kept_nodes = nbr_nodes
+                kept_edges = nbr_edges
+                kept_he = nbr_he
+                orig_to_new = nbr_map
+                used_edges.update(nbr_e_ids)
+                used_he.update(nbr_h_ids)
+
+    return best_wire, best_clip
+
+
+def decode_agw2(wire: str) -> dict[str, Any]:
+    """Decode `@agw2` wire text back into structured nodes/edges/hyperedges/clip metadata."""
+    if not wire:
+        raise ValueError("empty @agw2 wire payload")
+    raw_trimmed = wire[:-1] if wire.endswith("\n") else wire
+    lines = raw_trimmed.split("\n")
+    if not lines or not lines[0]:
+        raise ValueError("empty @agw2 wire payload")
+    parts = lines[0].split("|")
+    if len(parts) < 5 or parts[0] != AGW2_MAGIC or not parts[1].startswith("m="):
+        raise ValueError("invalid @agw2 header")
+    mode_code = parts[1][2:]
+    if mode_code not in {"c", "f"}:
+        raise ValueError(f"invalid @agw2 mode: {mode_code!r}")
+    mode: Agw2Mode = "compact" if mode_code == "c" else "full"
+    expected_n, expected_e, expected_h = int(parts[2]), int(parts[3]), int(parts[4])
+    clip = {"dropped_nodes": 0, "dropped_edges": 0, "dropped_hyperedges": 0}
+    if len(parts) >= 6 and parts[5].startswith("clip:"):
+        c_parts = parts[5][5:].split(",")
+        if len(c_parts) != 3:
+            raise ValueError("invalid @agw2 clip metadata")
+        clip = {
+            "dropped_nodes": int(c_parts[0]),
+            "dropped_edges": int(c_parts[1]),
+            "dropped_hyperedges": int(c_parts[2]),
+        }
+
+    section: str | None = None
+    files: list[str] = []
+    rels: list[str] = []
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    hyperedges: list[dict[str, Any]] = []
+
+    def _resolve_ref(token: str, table: list[str], kind_name: str) -> str:
+        if not token:
+            return ""
+        if token.startswith("@"):
+            idx = decode_base36(token[1:])
+            if idx >= len(table):
+                raise ValueError(f"@agw2 {kind_name} reference out of bounds: {token}")
+            return table[idx]
+        if token.startswith("="):
+            return unescape_agw2(token[1:])
+        raise ValueError(f"@agw2 {kind_name} reference missing @ or = prefix: {token!r}")
+
+    for line in lines[1:]:
+        if line in {"@F", "@R", "@N", "@E", "@H"}:
+            section = line
+            continue
+        if section == "@F":
+            files.append(unescape_agw2(line))
+        elif section == "@R":
+            rels.append(unescape_agw2(line))
+        elif section == "@N":
+            cols = line.split("\t")
+            if mode == "compact":
+                if len(cols) != 5:
+                    raise ValueError("compact @N row requires 5 columns")
+                nodes.append(
+                    {
+                        "id": encode_base36(len(nodes)),
+                        "label": unescape_agw2(cols[0]),
+                        "kind": unescape_agw2(cols[1]),
+                        "source_file": _resolve_ref(cols[2], files, "file"),
+                        "loc": unescape_agw2(cols[3]),
+                        "community": int(cols[4]) if cols[4] else None,
+                    }
+                )
+            else:
+                if len(cols) != 6:
+                    raise ValueError("full @N row requires 6 columns")
+                nodes.append(
+                    {
+                        "id": unescape_agw2(cols[0]),
+                        "label": unescape_agw2(cols[1]),
+                        "kind": unescape_agw2(cols[2]),
+                        "source_file": _resolve_ref(cols[3], files, "file"),
+                        "loc": unescape_agw2(cols[4]),
+                        "community": int(cols[5]) if cols[5] else None,
+                    }
+                )
+        elif section == "@E":
+            cols = line.split("\t")
+            if mode == "compact":
+                if len(cols) != 5:
+                    raise ValueError("compact @E row requires 5 columns")
+                src_i, tgt_i = decode_base36(cols[0]), decode_base36(cols[2])
+                if src_i >= len(nodes) or tgt_i >= len(nodes):
+                    raise ValueError("@E endpoint out of range")
+                edges.append(
+                    {
+                        "src_idx": src_i,
+                        "relation": _resolve_ref(cols[1], rels, "relation"),
+                        "tgt_idx": tgt_i,
+                        "provenance": _code_to_prov(cols[3]),
+                        "confidence": 1.0,
+                        "weight": 1.0,
+                        "loc": unescape_agw2(cols[4]),
+                    }
+                )
+            else:
+                if len(cols) != 7:
+                    raise ValueError("full @E row requires 7 columns")
+                src_i, tgt_i = decode_base36(cols[0]), decode_base36(cols[2])
+                if src_i >= len(nodes) or tgt_i >= len(nodes):
+                    raise ValueError("@E endpoint out of range")
+                edges.append(
+                    {
+                        "src_idx": src_i,
+                        "relation": _resolve_ref(cols[1], rels, "relation"),
+                        "tgt_idx": tgt_i,
+                        "provenance": _code_to_prov(cols[3]),
+                        "confidence": float(cols[4]),
+                        "weight": float(cols[5]),
+                        "loc": unescape_agw2(cols[6]),
+                    }
+                )
+        elif section == "@H":
+            cols = line.split("\t")
+            if len(cols) != 7:
+                raise ValueError("@H row requires 7 columns")
+            srcs = [decode_base36(t) for t in cols[1].split(",") if t]
+            tgts = [decode_base36(t) for t in cols[3].split(",") if t]
+            if any(i >= len(nodes) for i in (*srcs, *tgts)):
+                raise ValueError("@H endpoint out of range")
+            hyperedges.append(
+                {
+                    "id": unescape_agw2(cols[0]),
+                    "sources": srcs,
+                    "relation": _resolve_ref(cols[2], rels, "relation"),
+                    "targets": tgts,
+                    "provenance": _code_to_prov(cols[4]),
+                    "confidence": float(cols[5]),
+                    "weight": float(cols[6]),
+                }
+            )
+        else:
+            raise ValueError(f"unexpected @agw2 line outside section: {line!r}")
+
+    if len(nodes) != expected_n or len(edges) != expected_e or len(hyperedges) != expected_h:
+        raise ValueError("@agw2 header counts do not match decoded records")
+    return {"mode": mode, "nodes": nodes, "edges": edges, "hyperedges": hyperedges, "clipped": clip}
+
+
+def _load_native_nerve() -> object | None:
+    top = sys.modules.get("aegis_nerve")
+    if top is not None:
+        return cast(object, top)
+    pkg = sys.modules.get("aegis_cognition.aegis_nerve")
+    if pkg is not None:
+        return cast(object, pkg)
+    try:
+        from . import aegis_nerve  # type: ignore[attr-defined]
+
+        return cast(object, aegis_nerve)
+    except ImportError:
+        try:
+            import aegis_nerve  # type: ignore[import-not-found]
+
+            return cast(object, aegis_nerve)
+        except ImportError:
+            return None
+
+
 @dataclass
 class HypergraphEngine:
     """Authoritative Python facade over the Rust MemoryHypergraph with pure-Python fallback."""
@@ -447,6 +1132,8 @@ class HypergraphEngine:
     _native_synced_state: tuple[int, int, int, int] | None = field(default=None, init=False, repr=False, compare=False)
     source_revision: str | None = field(default=None, init=False, repr=False, compare=False)
     source_snapshot: Any = field(default=None, init=False, repr=False, compare=False)
+    dead_ends: dict[tuple[str, int], int] = field(default_factory=cast(Callable[[], dict[tuple[str, int], int]], dict))
+    _native_handle_id: int | None = field(default=None, repr=False, compare=False)
 
     def _bump_version(self) -> None:
         self._mutation_version += 1
@@ -491,6 +1178,11 @@ class HypergraphEngine:
                     edge.invalidated_at_ms = max(edge.valid_from_ms, int(observed_at_ms))
         self._bump_version()
         return len(affected_ids)
+
+
+    @property
+    def has_native_handle(self) -> bool:
+        return self._native_handle_id is not None
 
     def upsert_node(self, spec: HypergraphNodeSpec) -> None:
         if spec.node_id <= 0 or not spec.label.strip():
@@ -713,6 +1405,790 @@ class HypergraphEngine:
             return None
         return None
 
+    def record_dead_end(self, query: str, node_id: int, *, observed_at_ms: int | None = None) -> None:
+        if node_id not in self.nodes:
+            raise KeyError(f"node {node_id} not found")
+        q_norm = normalize_entity_label(query)
+        if not q_norm:
+            raise ValueError("query must be non-empty")
+        ts = observed_at_ms if observed_at_ms is not None else int(time.time() * 1000)
+        self.dead_ends[(q_norm, node_id)] = max(1, int(ts))
+
+    def is_dead_end_for_query(self, query: str, node_id: int, *, now_ms: int | None = None) -> bool:
+        q_norm = normalize_entity_label(query)
+        recorded = self.dead_ends.get((q_norm, node_id))
+        if recorded is None:
+            return False
+        now_val = now_ms if now_ms is not None else int(time.time() * 1000)
+        elapsed_days = max(0.0, (now_val - recorded) / 86_400_000.0)
+        return elapsed_days <= HALF_LIFE_DEFAULT_DAYS * 2.0
+
+    def shortest_path(
+        self,
+        source_id: int,
+        target_id: int,
+        *,
+        max_hops: int = 6,
+        at_timestamp_ms: int | None = None,
+    ) -> tuple[list[int], list[int]] | None:
+        if source_id not in self.nodes or target_id not in self.nodes:
+            return None
+        if source_id == target_id:
+            return ([source_id], [])
+        hop_cap = max(1, min(12, int(max_hops)))
+        adj: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for e in self.hyperedges.values():
+            active = (
+                e.invalidated_at_ms is None
+                if at_timestamp_ms is None
+                else (
+                    e.valid_from_ms <= at_timestamp_ms
+                    and (e.invalidated_at_ms is None or at_timestamp_ms < e.invalidated_at_ms)
+                )
+            )
+            if not active:
+                continue
+            for s in e.sources:
+                for t in e.targets:
+                    if s != t:
+                        adj[s].append((t, e.hyperedge_id))
+                        adj[t].append((s, e.hyperedge_id))
+        for lst in adj.values():
+            lst.sort()
+        queue: deque[tuple[int, int]] = deque([(source_id, 0)])
+        parent: dict[int, tuple[int, int]] = {}
+        visited: set[int] = {source_id}
+        found = False
+        while queue:
+            curr, depth = queue.popleft()
+            if depth >= hop_cap:
+                continue
+            for nxt, eid in adj.get(curr, ()):
+                if nxt in visited:
+                    continue
+                visited.add(nxt)
+                parent[nxt] = (curr, eid)
+                if nxt == target_id:
+                    found = True
+                    break
+                queue.append((nxt, depth + 1))
+            if found:
+                break
+        if not found:
+            return None
+        path_nodes: list[int] = []
+        path_edges: list[int] = []
+        cur = target_id
+        while cur != source_id:
+            path_nodes.append(cur)
+            prev, eid = parent[cur]
+            path_edges.append(eid)
+            cur = prev
+        path_nodes.append(source_id)
+        path_nodes.reverse()
+        path_edges.reverse()
+        return (path_nodes, path_edges)
+
+    def open_native_handle(
+        self,
+        *,
+        db_path: Path | str | None = None,
+        csr_path: Path | str | None = None,
+    ) -> int | None:
+        """Open a stateful Rust hypergraph handle avoiding stateless 16 MiB JSON re-serialization."""
+        nerve = _load_native_nerve()
+        fn = getattr(nerve, "aegis_hypergraph_open", None) if nerve is not None else None
+        if not callable(fn):
+            return None
+        resolved_db = str(Path(db_path).resolve()) if db_path is not None else None
+        if csr_path is not None:
+            resolved_csr: str | None = str(Path(csr_path).resolve())
+        elif resolved_db is not None:
+            resolved_csr = f"{resolved_db}.aegcsr2"
+        else:
+            resolved_csr = None
+        raw = fn(resolved_db, resolved_csr)
+        if type(raw) is int and raw > 0:
+            self._native_handle_id = raw
+            if self.nodes or self.hyperedges:
+                self.upsert_delta_native(
+                    nodes=list(self.nodes.values()),
+                    edges=list(self.hyperedges.values()),
+                )
+            return raw
+        return None
+
+    def close_native_handle(self) -> bool:
+        if self._native_handle_id is None:
+            return False
+        hid = self._native_handle_id
+        self._native_handle_id = None
+        nerve = _load_native_nerve()
+        fn = getattr(nerve, "aegis_hypergraph_close", None) if nerve is not None else None
+        if not callable(fn):
+            return False
+        return bool(fn(hid))
+
+    def upsert_delta_native(
+        self,
+        *,
+        nodes: Sequence[HypergraphNodeSpec] = (),
+        edges: Sequence[HypergraphEdgeSpec] = (),
+        remove_node_ids: Iterable[int] = (),
+        remove_edge_ids: Iterable[int] = (),
+        deduplicate: bool = False,
+        recluster: bool = False,
+        db_path: Path | str | None = None,
+    ) -> dict[str, Any]:
+        for n in nodes:
+            self.upsert_node(n)
+        for e in edges:
+            self.upsert_edge(e)
+        rm_n = [int(i) for i in remove_node_ids]
+        rm_e = [int(i) for i in remove_edge_ids]
+        for nid in rm_n:
+            self.nodes.pop(nid, None)
+        for eid in rm_e:
+            self.hyperedges.pop(eid, None)
+        if self._native_handle_id is not None:
+            nerve = _load_native_nerve()
+            fn = getattr(nerve, "aegis_hypergraph_upsert_delta", None) if nerve is not None else None
+            if callable(fn):
+                payload = json.dumps(
+                    {
+                        "nodes": [n.to_rust_dict() for n in nodes],
+                        "hyperedges": [e.to_rust_dict() for e in edges],
+                        "remove_node_ids": rm_n,
+                        "remove_edge_ids": rm_e,
+                        "deduplicate": bool(deduplicate),
+                        "recluster": bool(recluster),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                raw = fn(
+                    self._native_handle_id,
+                    payload,
+                    str(Path(db_path).resolve()) if db_path is not None else None,
+                )
+                if isinstance(raw, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw))
+                    res["authority"] = "rust_stateful"
+                    return res
+        return {
+            "authority": "python_fallback",
+            "node_count": len(self.nodes),
+            "hyperedge_count": len(self.hyperedges),
+        }
+
+    def sync_workspace_native(
+        self,
+        workspace_root: Path | str,
+        *,
+        exclude_globs: Sequence[str] = (),
+        max_files: int = 2_000,
+        db_path: Path | str | None = None,
+        changed_paths: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(changed_paths, (str, bytes)):
+            raise TypeError("changed_paths must be a sequence of path strings, not str or bytes")
+        root = Path(workspace_root).resolve()
+        if self._native_handle_id is None:
+            self.open_native_handle(db_path=db_path)
+        if self._native_handle_id is not None:
+            nerve = _load_native_nerve()
+            fn = getattr(nerve, "aegis_hypergraph_sync_workspace", None) if nerve is not None else None
+            if callable(fn):
+                changed_arg = [str(p) for p in changed_paths] if changed_paths is not None else None
+                raw = (
+                    fn(
+                        self._native_handle_id,
+                        str(root),
+                        list(exclude_globs) if exclude_globs else None,
+                        str(Path(db_path).resolve()) if db_path is not None else None,
+                        changed_arg,
+                    )
+                    if changed_arg is not None
+                    else fn(
+                        self._native_handle_id,
+                        str(root),
+                        list(exclude_globs) if exclude_globs else None,
+                        str(Path(db_path).resolve()) if db_path is not None else None,
+                    )
+                )
+                if isinstance(raw, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw))
+                    res["authority"] = "rust_stateful"
+                    rep_raw = res.get("report")
+                    if isinstance(rep_raw, Mapping):
+                        rep = cast(Mapping[str, Any], rep_raw)
+                        for key in ("files_scanned", "files_reindexed", "files_cached", "files_unchanged", "files_removed"):
+                            if key in rep:
+                                res.setdefault(key, rep[key])
+                    return res
+        extracted = build_workspace_hypergraph(root, exclude_globs=exclude_globs, max_files=max_files)
+        self.nodes = extracted.nodes
+        self.hyperedges = extracted.hyperedges
+        file_count = sum(1 for n in self.nodes.values() if n.kind == "file")
+        return {
+            "authority": "python_fallback",
+            "files_scanned": file_count,
+            "files_reindexed": file_count,
+            "files_unchanged": 0,
+            "files_removed": 0,
+            "node_count": len(self.nodes),
+            "hyperedge_count": len(self.hyperedges),
+        }
+
+    def record_reflect_native(
+        self,
+        node_id: int,
+        *,
+        supporting: bool,
+        observed_at_ms: int | None = None,
+        code_fingerprint: int | None = None,
+        query: str | None = None,
+        dead_end: bool = False,
+        db_path: Path | str | None = None,
+    ) -> dict[str, Any]:
+        ts = observed_at_ms if observed_at_ms is not None else int(time.time() * 1000)
+        if self._native_handle_id is not None:
+            nerve = _load_native_nerve()
+            fn = getattr(nerve, "aegis_hypergraph_record_reflect", None) if nerve is not None else None
+            if callable(fn):
+                raw = fn(
+                    self._native_handle_id,
+                    int(node_id),
+                    bool(supporting),
+                    int(ts),
+                    int(code_fingerprint) if code_fingerprint is not None else None,
+                    query if dead_end else None,
+                    str(Path(db_path).resolve()) if db_path is not None else None,
+                )
+                if isinstance(raw, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw))
+                    res["authority"] = "rust_stateful"
+                    res["dead_end_recorded"] = bool(dead_end and query)
+                    verdict_raw = res.get("verdict")
+                    if isinstance(verdict_raw, Mapping):
+                        verdict = cast(Mapping[str, Any], verdict_raw)
+                        for key in (
+                            "disposition",
+                            "effective_score",
+                            "decayed_boost",
+                            "corroboration_count",
+                            "contradiction_count",
+                        ):
+                            if key in verdict:
+                                res.setdefault(key, verdict[key])
+                    return res
+        dead_end_recorded = False
+        if dead_end and query:
+            self.record_dead_end(query, node_id, observed_at_ms=ts)
+            dead_end_recorded = True
+        ev = self.record_reflect(
+            node_id,
+            supporting=supporting,
+            observed_at_ms=ts,
+            code_fingerprint=code_fingerprint,
+        )
+        out: dict[str, Any] = {
+            "authority": "python_fallback",
+            "node_id": node_id,
+            "disposition": ev.disposition,
+            "effective_score": ev.effective_score,
+            "decayed_boost": ev.decayed_boost,
+            "corroboration_count": ev.corroboration_count,
+            "contradiction_count": ev.contradiction_count,
+            "dead_end_recorded": dead_end_recorded,
+        }
+        if dead_end_recorded and query:
+            out["query"] = query
+        return out
+
+    def node_native(self, node_id: int) -> dict[str, Any] | None:
+        if self._native_handle_id is not None:
+            nerve = _load_native_nerve()
+            fn = getattr(nerve, "aegis_hypergraph_node_json", None) if nerve is not None else None
+            if callable(fn):
+                try:
+                    raw = fn(self._native_handle_id, int(node_id))
+                except KeyError:
+                    return None
+                if isinstance(raw, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw))
+                    res["authority"] = "rust_stateful"
+                    return res
+        node = self.nodes.get(int(node_id))
+        if node is None:
+            return None
+        return {
+            "authority": "python_fallback",
+            "node_id": str(node.node_id),
+            "label": node.label,
+            "kind": node.kind,
+            "source_file": node.source_file,
+            "summary": node.summary,
+            "community_id": node.community_id,
+            "lifecycle_rank": node.lifecycle_rank,
+        }
+
+    def neighbors_agw2_native(
+        self,
+        node_id: int,
+        *,
+        depth: int = 1,
+        mode: Agw2Mode = "compact",
+        max_tokens: int | None = None,
+        token_counter: Callable[[str], int] | None = None,
+    ) -> dict[str, Any]:
+        effective_counter = token_counter if token_counter is not None else _default_bpe_token_counter()
+        if self._native_handle_id is not None:
+            nerve = _load_native_nerve()
+            fn = getattr(nerve, "aegis_hypergraph_neighbors_agw2", None) if nerve is not None else None
+            supports_counter = callable(getattr(nerve, "aegis_agw2_encode_json", None)) if nerve is not None else False
+            if callable(fn) and (effective_counter is None or supports_counter):
+                raw = (
+                    fn(
+                        self._native_handle_id,
+                        int(node_id),
+                        int(depth),
+                        int(max_tokens) if max_tokens is not None else None,
+                        "f" if mode == "full" else "c",
+                        effective_counter,
+                    )
+                    if supports_counter
+                    else fn(
+                        self._native_handle_id,
+                        int(node_id),
+                        int(depth),
+                        int(max_tokens) if max_tokens is not None else None,
+                        "f" if mode == "full" else "c",
+                    )
+                )
+                if isinstance(raw, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw))
+                    res["authority"] = "rust_stateful"
+                    res.setdefault("format", "agw2")
+                    res.setdefault("mode", mode)
+                    return res
+        if int(node_id) not in self.nodes:
+            raise KeyError(f"unknown graph node_id: {node_id}")
+        nodes, edges, he = self._build_agw2_subgraph({int(node_id): 1.0}, depth=depth, at_timestamp_ms=None)
+        wire, clipped = encode_agw2(
+            nodes,
+            edges,
+            he,
+            mode=mode,
+            max_tokens=max_tokens,
+            token_counter=effective_counter,
+        )
+        return {
+            "authority": "python_fallback",
+            "format": "agw2",
+            "mode": mode,
+            "wire": wire,
+            "clipped": clipped,
+        }
+
+    def community_agw2_native(
+        self,
+        community_id: int,
+        *,
+        mode: Agw2Mode = "compact",
+        max_tokens: int | None = None,
+        token_counter: Callable[[str], int] | None = None,
+    ) -> dict[str, Any]:
+        effective_counter = token_counter if token_counter is not None else _default_bpe_token_counter()
+        if self._native_handle_id is not None:
+            nerve = _load_native_nerve()
+            fn = getattr(nerve, "aegis_hypergraph_community_agw2", None) if nerve is not None else None
+            supports_counter = callable(getattr(nerve, "aegis_agw2_encode_json", None)) if nerve is not None else False
+            if callable(fn) and (effective_counter is None or supports_counter):
+                raw = (
+                    fn(
+                        self._native_handle_id,
+                        int(community_id),
+                        int(max_tokens) if max_tokens is not None else None,
+                        "f" if mode == "full" else "c",
+                        effective_counter,
+                    )
+                    if supports_counter
+                    else fn(
+                        self._native_handle_id,
+                        int(community_id),
+                        int(max_tokens) if max_tokens is not None else None,
+                        "f" if mode == "full" else "c",
+                    )
+                )
+                if isinstance(raw, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw))
+                    res["authority"] = "rust_stateful"
+                    res.setdefault("format", "agw2")
+                    res.setdefault("mode", mode)
+                    return res
+        seeds = {nid: 1.0 for nid, n in self.nodes.items() if n.community_id == int(community_id)}
+        nodes, edges, he = self._build_agw2_subgraph(seeds, depth=0, at_timestamp_ms=None)
+        wire, clipped = encode_agw2(
+            nodes,
+            edges,
+            he,
+            mode=mode,
+            max_tokens=max_tokens,
+            token_counter=effective_counter,
+        )
+        return {
+            "authority": "python_fallback",
+            "format": "agw2",
+            "mode": mode,
+            "community_id": int(community_id),
+            "member_count": len(seeds),
+            "wire": wire,
+            "clipped": clipped,
+        }
+
+    def _build_agw2_subgraph(
+        self,
+        seed_priorities: Mapping[int, float],
+        *,
+        depth: int,
+        at_timestamp_ms: int | None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        priorities: dict[int, float] = {nid: float(sc) for nid, sc in seed_priorities.items() if nid in self.nodes}
+        frontier = set(priorities.keys())
+        for _ in range(max(0, min(4, int(depth)))):
+            nxt: set[int] = set()
+            for e in self.hyperedges.values():
+                active = (
+                    e.invalidated_at_ms is None
+                    if at_timestamp_ms is None
+                    else (
+                        e.valid_from_ms <= at_timestamp_ms
+                        and (e.invalidated_at_ms is None or at_timestamp_ms < e.invalidated_at_ms)
+                    )
+                )
+                if not active:
+                    continue
+                endpoints = (*e.sources, *e.targets)
+                if any(ep in frontier for ep in endpoints):
+                    best_parent = max((priorities.get(ep, 0.0) for ep in endpoints if ep in frontier), default=0.0)
+                    for ep in endpoints:
+                        if ep in self.nodes and ep not in priorities:
+                            priorities[ep] = best_parent * 0.65
+                            nxt.add(ep)
+            if not nxt:
+                break
+            frontier = nxt
+
+        ordered_ids = sorted(priorities.keys(), key=lambda nid: (-priorities[nid], nid))
+        id_to_idx = {nid: idx for idx, nid in enumerate(ordered_ids)}
+        agw_nodes = [
+            {
+                "id": str(nid),
+                "label": self.nodes[nid].label,
+                "kind": self.nodes[nid].kind,
+                "source_file": self.nodes[nid].source_file or "",
+                "loc": "",
+                "community": self.nodes[nid].community_id,
+                "priority": priorities[nid],
+            }
+            for nid in ordered_ids
+        ]
+        agw_edges: list[dict[str, Any]] = []
+        agw_he: list[dict[str, Any]] = []
+        for e in sorted(self.hyperedges.values(), key=lambda x: x.hyperedge_id):
+            active = (
+                e.invalidated_at_ms is None
+                if at_timestamp_ms is None
+                else (
+                    e.valid_from_ms <= at_timestamp_ms
+                    and (e.invalidated_at_ms is None or at_timestamp_ms < e.invalidated_at_ms)
+                )
+            )
+            if not active:
+                continue
+            if len(e.sources) == 1 and len(e.targets) == 1:
+                s_i = id_to_idx.get(e.sources[0])
+                t_i = id_to_idx.get(e.targets[0])
+                if s_i is not None and t_i is not None:
+                    agw_edges.append(
+                        {
+                            "src_idx": s_i,
+                            "tgt_idx": t_i,
+                            "relation": e.relation,
+                            "provenance": e.provenance,
+                            "confidence": e.confidence,
+                            "weight": e.weight,
+                            "loc": "",
+                        }
+                    )
+            elif all(s in id_to_idx for s in e.sources) and all(t in id_to_idx for t in e.targets):
+                agw_he.append(
+                    {
+                        "id": str(e.hyperedge_id),
+                        "sources": [id_to_idx[s] for s in e.sources],
+                        "relation": e.relation,
+                        "targets": [id_to_idx[t] for t in e.targets],
+                        "provenance": e.provenance,
+                        "confidence": e.confidence,
+                        "weight": e.weight,
+                    }
+                )
+        return agw_nodes, agw_edges, agw_he
+
+    def query_agw2(
+        self,
+        query: str,
+        *,
+        top_k: int = 8,
+        depth: int = 1,
+        mode: Agw2Mode = "compact",
+        max_tokens: int | None = None,
+        at_timestamp_ms: int | None = None,
+        token_counter: Callable[[str], int] | None = None,
+    ) -> dict[str, Any]:
+        effective_counter = token_counter if token_counter is not None else _default_bpe_token_counter()
+        if self._native_handle_id is not None:
+            nerve = _load_native_nerve()
+            fn = getattr(nerve, "aegis_hypergraph_query_agw2", None) if nerve is not None else None
+            supports_counter = callable(getattr(nerve, "aegis_agw2_encode_json", None)) if nerve is not None else False
+            if callable(fn) and (effective_counter is None or supports_counter):
+                raw = (
+                    fn(
+                        self._native_handle_id,
+                        query,
+                        int(top_k),
+                        int(depth),
+                        int(max_tokens) if max_tokens is not None else None,
+                        "f" if mode == "full" else "c",
+                        int(at_timestamp_ms) if at_timestamp_ms is not None else None,
+                        effective_counter,
+                    )
+                    if supports_counter
+                    else fn(
+                        self._native_handle_id,
+                        query,
+                        int(top_k),
+                        int(depth),
+                        int(max_tokens) if max_tokens is not None else None,
+                        "f" if mode == "full" else "c",
+                        int(at_timestamp_ms) if at_timestamp_ms is not None else None,
+                    )
+                )
+                if isinstance(raw, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw))
+                    res["authority"] = "rust_stateful"
+                    res.setdefault("format", "agw2")
+                    res.setdefault("mode", mode)
+                    res.setdefault("hit_count", len(res.get("hits", [])))
+                    return res
+        report = self.analyze(
+            deduplicate=False,
+            cluster_leiden=False,
+            query=query,
+            top_k=top_k,
+            at_timestamp_ms=at_timestamp_ms,
+        )
+        hits = report.get("retrieval_hits", [])
+        seeds = {int(h["node_id"]): float(h.get("fused_score", 0.5)) for h in hits}
+        nodes, edges, he = self._build_agw2_subgraph(seeds, depth=depth, at_timestamp_ms=at_timestamp_ms)
+        wire, clipped = encode_agw2(
+            nodes,
+            edges,
+            he,
+            mode=mode,
+            max_tokens=max_tokens,
+            token_counter=effective_counter,
+        )
+        return {
+            "authority": report.get("authority", "python_fallback"),
+            "format": "agw2",
+            "mode": mode,
+            "wire": wire,
+            "clipped": clipped,
+            "hit_count": len(hits),
+        }
+
+    def impact_agw2(
+        self,
+        changed_paths: Sequence[str],
+        *,
+        max_hops: int = 3,
+        mode: Agw2Mode = "compact",
+        max_tokens: int | None = None,
+        at_timestamp_ms: int | None = None,
+        token_counter: Callable[[str], int] | None = None,
+    ) -> dict[str, Any]:
+        norm_paths = [normalize_repo_relative_path(p) for p in changed_paths if p.strip()]
+        effective_counter = token_counter if token_counter is not None else _default_bpe_token_counter()
+        if self._native_handle_id is not None:
+            nerve = _load_native_nerve()
+            fn = getattr(nerve, "aegis_hypergraph_impact_agw2", None) if nerve is not None else None
+            supports_counter = callable(getattr(nerve, "aegis_agw2_encode_json", None)) if nerve is not None else False
+            if callable(fn) and (effective_counter is None or supports_counter):
+                raw = (
+                    fn(
+                        self._native_handle_id,
+                        norm_paths,
+                        int(max_hops),
+                        int(max_tokens) if max_tokens is not None else None,
+                        "f" if mode == "full" else "c",
+                        int(at_timestamp_ms) if at_timestamp_ms is not None else None,
+                        effective_counter,
+                    )
+                    if supports_counter
+                    else fn(
+                        self._native_handle_id,
+                        norm_paths,
+                        int(max_hops),
+                        int(max_tokens) if max_tokens is not None else None,
+                        "f" if mode == "full" else "c",
+                        int(at_timestamp_ms) if at_timestamp_ms is not None else None,
+                    )
+                )
+                if isinstance(raw, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw))
+                    res["authority"] = "rust_stateful"
+                    res.setdefault("format", "agw2")
+                    res.setdefault("mode", mode)
+                    res.setdefault("affected_count", len(res.get("affected_nodes", [])))
+                    return res
+        report = self.analyze(
+            deduplicate=False,
+            cluster_leiden=False,
+            changed_paths=norm_paths,
+            blast_max_hops=max_hops,
+            at_timestamp_ms=at_timestamp_ms,
+        )
+        affected = report.get("affected_nodes", [])
+        seeds = {int(a["node_id"]): float(a.get("impact_score", 0.5)) for a in affected}
+        nodes, edges, he = self._build_agw2_subgraph(seeds, depth=0, at_timestamp_ms=at_timestamp_ms)
+        wire, clipped = encode_agw2(
+            nodes,
+            edges,
+            he,
+            mode=mode,
+            max_tokens=max_tokens,
+            token_counter=effective_counter,
+        )
+        return {
+            "authority": report.get("authority", "python_fallback"),
+            "format": "agw2",
+            "mode": mode,
+            "wire": wire,
+            "clipped": clipped,
+            "affected_count": len(affected),
+        }
+
+    def path_agw2(
+        self,
+        source_id: int,
+        target_id: int,
+        *,
+        max_hops: int = 6,
+        mode: Agw2Mode = "compact",
+        max_tokens: int | None = None,
+        at_timestamp_ms: int | None = None,
+        token_counter: Callable[[str], int] | None = None,
+    ) -> dict[str, Any]:
+        effective_counter = token_counter if token_counter is not None else _default_bpe_token_counter()
+        if self._native_handle_id is not None:
+            nerve = _load_native_nerve()
+            fn = getattr(nerve, "aegis_hypergraph_path_agw2", None) if nerve is not None else None
+            supports_counter = callable(getattr(nerve, "aegis_agw2_encode_json", None)) if nerve is not None else False
+            if callable(fn) and (effective_counter is None or supports_counter):
+                raw = (
+                    fn(
+                        self._native_handle_id,
+                        int(source_id),
+                        int(target_id),
+                        int(max_hops),
+                        int(max_tokens) if max_tokens is not None else None,
+                        "f" if mode == "full" else "c",
+                        int(at_timestamp_ms) if at_timestamp_ms is not None else None,
+                        effective_counter,
+                    )
+                    if supports_counter
+                    else fn(
+                        self._native_handle_id,
+                        int(source_id),
+                        int(target_id),
+                        int(max_hops),
+                        int(max_tokens) if max_tokens is not None else None,
+                        "f" if mode == "full" else "c",
+                        int(at_timestamp_ms) if at_timestamp_ms is not None else None,
+                    )
+                )
+                if isinstance(raw, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw))
+                    res["authority"] = "rust_stateful"
+                    res.setdefault("format", "agw2")
+                    res.setdefault("mode", mode)
+                    res.setdefault(
+                        "hop_count",
+                        max(0, len(res.get("path_node_ids", [])) - 1) if res.get("found") else 0,
+                    )
+                    return res
+        found = self.shortest_path(source_id, target_id, max_hops=max_hops, at_timestamp_ms=at_timestamp_ms)
+        if found is None:
+            wire, clipped = encode_agw2(
+                (),
+                (),
+                (),
+                mode=mode,
+                max_tokens=max_tokens,
+                token_counter=effective_counter,
+            )
+            return {
+                "authority": "python_fallback",
+                "format": "agw2",
+                "mode": mode,
+                "found": False,
+                "hop_count": 0,
+                "wire": wire,
+                "clipped": clipped,
+            }
+        path_nodes, path_edges = found
+        seeds = {nid: 1.0 - idx * 0.05 for idx, nid in enumerate(path_nodes)}
+        nodes, edges, he = self._build_agw2_subgraph(seeds, depth=0, at_timestamp_ms=at_timestamp_ms)
+        wire, clipped = encode_agw2(
+            nodes,
+            edges,
+            he,
+            mode=mode,
+            max_tokens=max_tokens,
+            token_counter=effective_counter,
+        )
+        return {
+            "authority": "python_fallback",
+            "format": "agw2",
+            "mode": mode,
+            "found": True,
+            "hop_count": len(path_edges),
+            "wire": wire,
+            "clipped": clipped,
+        }
+
+    def stats_native(self) -> dict[str, Any]:
+        if self._native_handle_id is not None:
+            nerve = _load_native_nerve()
+            fn = getattr(nerve, "aegis_hypergraph_stats", None) if nerve is not None else None
+            if callable(fn):
+                raw = fn(self._native_handle_id)
+                if isinstance(raw, (str, bytes, bytearray)):
+                    res = cast(dict[str, Any], json.loads(raw))
+                    res["authority"] = "rust_stateful"
+                    return res
+        communities = {n.community_id for n in self.nodes.values() if n.community_id is not None}
+        return {
+            "authority": "python_fallback",
+            "node_count": len(self.nodes),
+            "hyperedge_count": len(self.hyperedges),
+            "community_count": len(communities),
+            "reflect_count": len(self.reflections),
+            "dead_end_count": len(self.dead_ends),
+        }
+
     def evaluate_reflect(self, node_id: int, *, now_ms: int) -> ReflectEvaluation:
         node = self.nodes[node_id]
         base = 0.80 if node.lifecycle_rank >= 3 else 0.70 if node.lifecycle_rank == 2 else 0.55
@@ -821,21 +2297,36 @@ class HypergraphEngine:
             "top_k": int(top_k),
             "at_timestamp_ms": at_timestamp_ms,
             "retrieval_ablation": merged_retrieval_ablation,
+            "reflections": (
+                {
+                    str(nid): {
+                        "supporting_outcomes": int(sup),
+                        "contradicting_outcomes": int(con),
+                        "last_reflected_at_ms": int(last_ms),
+                        "recorded_code_fingerprint": (int(fp) & 0xFFFF_FFFF_FFFF_FFFF if fp is not None else None),
+                    }
+                    for nid, (sup, con, last_ms, fp) in self.reflections.items()
+                }
+                if self.reflections
+                else {}
+            ),
+            "dead_ends": (
+                [[q, int(nid), int(ts)] for (q, nid), ts in self.dead_ends.items()] if self.dead_ends else []
+            ),
         }
         if prefer_native:
-            try:
-                try:
-                    import aegis_nerve  # type: ignore[import-not-found]
-                except ImportError:
-                    from . import aegis_nerve  # type: ignore[attr-defined]
-
-                fn = getattr(cast(object, aegis_nerve), "aegis_hypergraph_analyze_json", None)
+            nerve = _load_native_nerve()
+            if nerve is not None:
+                fn = getattr(nerve, "aegis_hypergraph_analyze_json", None)
                 if callable(fn):
+                    if self.dead_ends:
+                        analysis_opts["dead_ends"] = [
+                            [q, int(nid), int(ts)]
+                            for (q, nid), ts in sorted(self.dead_ends.items())
+                        ]
                     native_res = self._analyze_via_native_json(fn, analysis_opts)
                     if native_res is not None:
                         return native_res
-            except ImportError:
-                pass
         return self._analyze_python_fallback(
             deduplicate=deduplicate,
             dedup_guards=dedup_guards,
@@ -1071,8 +2562,8 @@ class HypergraphEngine:
             max_cap = max(2, max_community_size)
             for _, members in sorted(raw_groups.items(), key=lambda kv: min(kv[1])):
                 ordered_m = sorted(members)
-                coh, _ = _cohesion_and_conductance(ordered_m)
-                if len(ordered_m) > max_cap or (len(ordered_m) > 2 and coh < MIN_COMMUNITY_COHESION):
+                coh, cond = _cohesion_and_conductance(ordered_m)
+                if len(ordered_m) > max_cap or (len(ordered_m) >= 12 and coh < MIN_COMMUNITY_COHESION and cond > 0.5):
                     chunk_sz = min(max_cap, max(2, len(ordered_m) // 2))
                     split_groups.extend(
                         ordered_m[start_i : start_i + chunk_sz] for start_i in range(0, len(ordered_m), chunk_sz)
@@ -1109,18 +2600,42 @@ class HypergraphEngine:
                     best_imp[nid] = (0, 1.0, "direct_file_anchor", "EXTRACTED")
                     frontier.append((nid, 1.0))
             imp_adj: dict[int, list[tuple[int, float, str, str]]] = defaultdict(list)
+            member_children: dict[int, list[int]] = defaultdict(list)
+            supertype_links: dict[int, list[int]] = defaultdict(list)
             for e in working_edges.values():
                 if not edge_active(e):
                     continue
                 ew = edge_eff_weight(e)
+                rel_lower = e.relation.lower()
                 for s in e.sources:
                     for t in e.targets:
                         if s != t:
                             imp_adj[t].append((s, ew * 0.85, e.relation, e.provenance))
                             imp_adj[s].append((t, ew * 0.65, e.relation, e.provenance))
+                            if rel_lower in {"has_method", "method", "contains", "defines"}:
+                                member_children[s].append(t)
+                            elif rel_lower in {"inherits", "extends", "implements"}:
+                                supertype_links[s].append(t)
+                                supertype_links[t].append(s)
+            for seed_id, _ in list(frontier):
+                for child_id in member_children.get(seed_id, ()):
+                    if child_id not in best_imp:
+                        best_imp[child_id] = (0, 0.95, "member_seed", "EXTRACTED")
+                        frontier.append((child_id, 0.95))
+            stepping_stones: set[int] = set()
             for hop in range(1, max(1, min(6, blast_max_hops)) + 1):
-                nxt: dict[int, float] = {}
+                expanded = list(frontier)
                 for curr_id, curr_score in frontier:
+                    for sup_id in supertype_links.get(curr_id, ()):
+                        if sup_id not in best_imp and sup_id not in stepping_stones:
+                            stepping_stones.add(sup_id)
+                            expanded.append((sup_id, curr_score * 0.90))
+                            for sm in member_children.get(sup_id, ()):
+                                if sm not in best_imp and sm not in stepping_stones:
+                                    stepping_stones.add(sm)
+                                    expanded.append((sm, curr_score * 0.85))
+                nxt: dict[int, float] = {}
+                for curr_id, curr_score in expanded:
                     for nbr, mult, rel, prov in imp_adj.get(curr_id, ()):
                         sc = curr_score * mult
                         if sc < 0.05:
@@ -1237,7 +2752,7 @@ class HypergraphEngine:
                     max_p = max(rank.values(), default=0.0) or 1.0
                     ppr = {nid: val / max_p for nid, val in rank.items()}
 
-            now_val = at_timestamp_ms if at_timestamp_ms is not None else 1_700_000_000_000
+            now_val = at_timestamp_ms if at_timestamp_ms is not None else int(time.time() * 1000)
             for nid, node in working_nodes.items():
                 if node.is_synthetic:
                     continue
@@ -1276,6 +2791,8 @@ class HypergraphEngine:
                         fused *= max(0.15, min(0.65, ref_eval.effective_score))
                     elif ref_eval.disposition == "STALE_CODE_FINGERPRINT":
                         fused *= 0.25
+                    if self.is_dead_end_for_query(query, nid, now_ms=now_val):
+                        fused *= 0.20
                 retrieval_hits.append(
                     {
                         "node_id": nid,
@@ -2016,6 +3533,19 @@ def _glob_matches(rel: str, include_globs: tuple[str, ...]) -> bool:
             if full_match(pat):
                 return True
         elif posix.match(pat) or fnmatch.fnmatch(rel, pat):
+                return True
+    return False
+
+
+def _path_matches_excludes(rel: str, exclude_globs: Sequence[str]) -> bool:
+    if not exclude_globs:
+        return False
+    segs = rel.split("/")
+    for raw_pat in exclude_globs:
+        pat = raw_pat.strip().replace("\\", "/")
+        if not pat:
+            continue
+        if fnmatch.fnmatch(rel, pat) or any(fnmatch.fnmatch(seg, pat) for seg in segs):
             return True
     return False
 
@@ -2174,6 +3704,7 @@ def build_workspace_hypergraph(
     max_files: int = 2000,
     watcher: Any = None,
     previous_snapshot: SourceSnapshot | None = None,
+    exclude_globs: Sequence[str] = (),
 ) -> HypergraphEngine:
     """Extract a SourceMapper-backed, revision-bound polyglot hypergraph from any repository."""
     mapper = SourceMapper(workspace_root, max_files=max(1, int(max_files)))
@@ -2192,6 +3723,8 @@ def build_workspace_hypergraph(
     for rec in snapshot.files:
         rel = normalize_repo_relative_path(rec.relative_path)
         if include_globs is not None and not _glob_matches(rel, include_globs):
+            continue
+        if exclude_globs and _path_matches_excludes(rel, exclude_globs):
             continue
         if rec.content_hash is None or rec.extraction_status in skipped_statuses or rec.error is not None:
             continue
@@ -2228,6 +3761,8 @@ def build_workspace_hypergraph(
         remaining_budget=max(0, mapper.max_files - len(file_contents)),
     )
     for rel in supplemental_rels:
+        if exclude_globs and _path_matches_excludes(rel, exclude_globs):
+            continue
         try:
             _, raw_bytes = read_file_beneath_root(mapper.root, rel, max_bytes=mapper.max_file_bytes)
             text = raw_bytes.decode("utf-8")
@@ -3292,6 +4827,7 @@ def native_graph_core_query(
 
 
 __all__ = [
+    "AGW2_MAGIC",
     "COMMUNITY_BOOST",
     "ENTROPY_THRESHOLD",
     "HALF_LIFE_DEFAULT_DAYS",
@@ -3300,15 +4836,22 @@ __all__ = [
     "MERGE_THRESHOLD",
     "MIN_COMMUNITY_COHESION",
     "MIN_REFLECT_CORROBORATION",
+    "Agw2Mode",
     "HypergraphEdgeSpec",
     "HypergraphEngine",
     "HypergraphNodeSpec",
     "ReflectEvaluation",
     "build_workspace_hypergraph",
     "content_token_swap",
+    "decode_agw2",
+    "decode_base36",
+    "encode_agw2",
+    "encode_base36",
+    "escape_agw2",
     "evaluate_experiential_reflect",
     "is_variant_pair",
     "jaro_winkler_score_100",
+    "make_tiktoken_counter",
     "native_graph_core_query",
     "normalize_entity_label",
     "normalize_repo_relative_path",
@@ -3317,4 +4860,6 @@ __all__ = [
     "remap_communities_jaccard",
     "shannon_char_entropy",
     "short_label_blocked",
+    "unescape_agw2",
+    "utf8_byte_ceiling_tokens",
 ]

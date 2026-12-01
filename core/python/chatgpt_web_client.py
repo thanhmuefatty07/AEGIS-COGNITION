@@ -13,8 +13,21 @@ from dataclasses import dataclass
 from collections.abc import Mapping
 from typing import Any
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from urllib.parse import urlsplit
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        raise ChatGPTWebUnavailableError(f"Bridge capability discovery rejected redirect ({code})")
 
 
 CHATGPT_WEB_BASE_URL = "http://127.0.0.1:17841/v1"
@@ -140,7 +153,8 @@ class ChatGPTWebClient:
 
         request = Request(f"{self._config.base_url[:-3]}/healthz", method="GET")
         try:
-            with urlopen(request, timeout=min(self._config.timeout, 10.0)) as response:
+            opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+            with opener.open(request, timeout=min(self._config.timeout, 10.0)) as response:
                 import json
 
                 payload = json.loads(response.read().decode("utf-8"))
@@ -151,6 +165,46 @@ class ChatGPTWebClient:
         if not isinstance(payload, dict) or payload.get("status") != "ok":
             raise ChatGPTWebUnavailableError("ChatGPT Web bridge returned an invalid health document")
         return payload
+
+    def discover_capabilities(self, *, timeout: float = 4.0) -> dict[str, Any]:
+        """Optional non-redirecting loopback capability discovery (zero cookies, integer microusd budget)."""
+
+        import json
+
+        bounded_timeout = max(0.5, min(float(timeout), 4.0))
+        opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+        root = self._config.base_url.removesuffix("/v1")
+        last_error: Exception | None = None
+        for suffix in ("/v1/aegis/connection", "/v1/connection"):
+            req = Request(f"{root}{suffix}", method="GET", headers={"Accept": "application/json"})
+            try:
+                with opener.open(req, timeout=bounded_timeout) as response:
+                    raw = response.read(65_537)
+                    if len(raw) > 65_536:
+                        raise ChatGPTWebUnavailableError("Bridge capability document exceeds 64 KiB cap")
+                    payload = json.loads(raw.decode("utf-8"))
+            except ChatGPTWebUnavailableError:
+                raise
+            except (OSError, URLError, ValueError) as exc:
+                last_error = exc
+                continue
+            if not isinstance(payload, dict):
+                raise ChatGPTWebUnavailableError("Bridge capability document must be a JSON object")
+            models_raw = payload.get("modelCatalog", [])
+            if not isinstance(models_raw, list):
+                raise ChatGPTWebUnavailableError("Bridge capability modelCatalog must be a list")
+            budget_raw = payload.get("budgetMicroUsd")
+            if budget_raw is not None and (type(budget_raw) is not int or budget_raw < 0):
+                raise ChatGPTWebUnavailableError("Bridge capability budgetMicroUsd must be a non-negative integer")
+            return {
+                "endpoint": f"{root}{suffix}",
+                "modelCatalog": list(models_raw),
+                "budgetMicroUsd": budget_raw,
+                "protocol": str(payload.get("protocol", "openai-responses")),
+            }
+        raise ChatGPTWebUnavailableError(
+            "ChatGPT Web bridge capability discovery endpoint unavailable"
+        ) from last_error
 
     def invoke(self, prompt: str, **kwargs: Any) -> str:
         """Run one text turn through the selected account-eligible Web model."""

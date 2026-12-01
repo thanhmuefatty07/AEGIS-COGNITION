@@ -13,7 +13,30 @@ from typing import Literal
 
 CatalogStrategy = Literal["compatible", "anthropic", "google", "openrouter"]
 DiscoveryAuth = Literal["bearer", "anthropic-key", "google-key"]
+AuthFlowMode = Literal[
+    "api_key",
+    "oauth2_pkce_loopback",
+    "oauth2_device_code",
+    "cloud_adc_iam",
+    "cli_delegated",
+    "loopback_bridge",
+]
 CUSTOM_PROVIDER_KIND = "openai-compatible"
+
+
+@dataclass(frozen=True)
+class AuthFlowSpec:
+    """Declarative clean-room authentication flow metadata (zero embedded secrets)."""
+
+    mode: AuthFlowMode
+    label: str
+    authorization_endpoint: str | None = None
+    token_endpoint: str | None = None
+    device_authorization_endpoint: str | None = None
+    default_scopes: tuple[str, ...] = ()
+    env_var_hint: str | None = None
+    cli_binary: str | None = None
+    requires_user_client_id: bool = False
 
 
 @dataclass(frozen=True)
@@ -30,6 +53,7 @@ class ProviderSpec:
     catalog_strategy: CatalogStrategy
     discovery_auth: DiscoveryAuth
     models_resource: str = "models"
+    auth_flows: tuple[AuthFlowSpec, ...] = ()
 
 
 PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
@@ -45,6 +69,10 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         ("api.anthropic.com",),
         "anthropic",
         "anthropic-key",
+        auth_flows=(
+            AuthFlowSpec("api_key", "Anthropic API Key", env_var_hint="ANTHROPIC_API_KEY"),
+            AuthFlowSpec("cli_delegated", "Claude CLI Delegated Auth", cli_binary="claude"),
+        ),
     ),
     ProviderSpec(
         "openrouter",
@@ -58,6 +86,15 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         ("openrouter.ai", "eu.openrouter.ai"),
         "openrouter",
         "bearer",
+        auth_flows=(
+            AuthFlowSpec("api_key", "OpenRouter API Key", env_var_hint="OPENROUTER_API_KEY"),
+            AuthFlowSpec(
+                "oauth2_pkce_loopback",
+                "OpenRouter OAuth PKCE",
+                authorization_endpoint="https://openrouter.ai/auth",
+                token_endpoint="https://openrouter.ai/api/v1/auth/keys",
+            ),
+        ),
     ),
     ProviderSpec(
         "google-gemini",
@@ -74,6 +111,23 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         ("generativelanguage.googleapis.com",),
         "google",
         "google-key",
+        auth_flows=(
+            AuthFlowSpec("api_key", "Gemini API Key", env_var_hint="GEMINI_API_KEY"),
+            AuthFlowSpec(
+                "oauth2_pkce_loopback",
+                "Google OAuth 2.0 PKCE (User Client ID)",
+                authorization_endpoint="https://accounts.google.com/o/oauth2/v2/auth",
+                token_endpoint="https://oauth2.googleapis.com/token",
+                default_scopes=("openid", "https://www.googleapis.com/auth/generative-language.retriever"),
+                requires_user_client_id=True,
+            ),
+            AuthFlowSpec(
+                "cloud_adc_iam",
+                "Google Cloud ADC / Workload Identity",
+                env_var_hint="GOOGLE_APPLICATION_CREDENTIALS",
+                cli_binary="gcloud",
+            ),
+        ),
     ),
     ProviderSpec(
         "groq",
@@ -87,6 +141,7 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         ("api.groq.com",),
         "compatible",
         "bearer",
+        auth_flows=(AuthFlowSpec("api_key", "Groq API Key", env_var_hint="GROQ_API_KEY"),),
     ),
     ProviderSpec(
         "xai",
@@ -101,6 +156,7 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         "compatible",
         "bearer",
         "language-models",
+        auth_flows=(AuthFlowSpec("api_key", "xAI API Key", env_var_hint="XAI_API_KEY"),),
     ),
     ProviderSpec(
         "perplexity",
@@ -114,6 +170,7 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         ("api.perplexity.ai",),
         "compatible",
         "bearer",
+        auth_flows=(AuthFlowSpec("api_key", "Perplexity API Key", env_var_hint="PERPLEXITY_API_KEY"),),
     ),
     ProviderSpec(
         "nvidia-nim",
@@ -127,6 +184,7 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         ("integrate.api.nvidia.com",),
         "compatible",
         "bearer",
+        auth_flows=(AuthFlowSpec("api_key", "NVIDIA NIM API Key", env_var_hint="NVIDIA_API_KEY"),),
     ),
     ProviderSpec(
         "deepseek",
@@ -143,6 +201,7 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         ("api.deepseek.com",),
         "compatible",
         "bearer",
+        auth_flows=(AuthFlowSpec("api_key", "DeepSeek API Key", env_var_hint="DEEPSEEK_API_KEY"),),
     ),
     ProviderSpec(
         "openai",
@@ -159,6 +218,18 @@ PROVIDER_SPECS: tuple[ProviderSpec, ...] = (
         ("api.openai.com",),
         "compatible",
         "bearer",
+        auth_flows=(
+            AuthFlowSpec("api_key", "OpenAI API Key", env_var_hint="OPENAI_API_KEY"),
+            AuthFlowSpec(
+                "oauth2_device_code",
+                "OpenAI OAuth Device Flow (User Client ID)",
+                device_authorization_endpoint="https://auth.openai.com/oauth/device/code",
+                token_endpoint="https://auth.openai.com/oauth/token",
+                requires_user_client_id=True,
+            ),
+            AuthFlowSpec("cli_delegated", "Codex CLI Delegated Auth", cli_binary="codex"),
+            AuthFlowSpec("loopback_bridge", "Local Loopback Responses Bridge"),
+        ),
     ),
 )
 
@@ -221,13 +292,23 @@ def key_prefix_specs() -> tuple[tuple[str, ProviderSpec], ...]:
     return tuple(sorted(entries, key=lambda entry: len(entry[0]), reverse=True))
 
 
+def provider_auth_flows(provider_kind: str) -> tuple[AuthFlowSpec, ...]:
+    """Return the clean-room authentication flows supported by `provider_kind`."""
+
+    spec = provider_spec(provider_kind)
+    return spec.auth_flows if spec is not None else ()
+
+
 __all__ = [
     "CUSTOM_PROVIDER_KIND",
     "PROVIDER_SPECS",
+    "AuthFlowMode",
+    "AuthFlowSpec",
     "CatalogStrategy",
     "DiscoveryAuth",
     "ProviderSpec",
     "key_prefix_specs",
+    "provider_auth_flows",
     "provider_choices",
     "provider_spec",
     "provider_spec_for_endpoint",

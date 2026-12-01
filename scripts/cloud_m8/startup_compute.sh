@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # AEGIS Remote Cloud Compute Runner (startup_compute.sh v2)
 # Executes NV-001, NV-005, NV-007, NV-008-L, NV-013, NV-014, NV-017, NV-020 on
-# pinned CPython 3.14.7 (via uv) and pinned Rust from rust-toolchain.toml (1.99.1).
+# pinned CPython 3.14.7 (via uv) and pinned Rust from rust-toolchain.toml (1.100.1).
 set -euo pipefail
 
 export HOME="/root"
@@ -35,6 +35,7 @@ FUZZ_MAX_TOTAL_TIME=$(get_metadata "fuzz_max_total_time" "300")
 FUZZ_RUNS=$(get_metadata "fuzz_runs" "0")
 SCCACHE_PREFIX=$(get_metadata "sccache_prefix" "")
 SECRET_NAMES=$(get_metadata "secret_names" "")
+MAX_RUNTIME_SEC=$(get_metadata "max_runtime_sec" "3600")
 
 VM_NAME=$(curl -s -f -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/name" 2>/dev/null || hostname)
 ZONE=$(curl -s -f -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/zone" 2>/dev/null | awk -F/ '{print $NF}' || echo "us-central1-a")
@@ -66,6 +67,7 @@ mkdir -p "${WORKSPACE}" "${EVIDENCE_DIR}"
 # Guarantees diagnostics upload to run-scoped GCS URI and immediate VM deletion.
 # ------------------------------------------------------------------------------
 TEARDOWN_DONE=0
+WATCHDOG_PID=""
 teardown_self() {
     local exit_code=$?
     if [ "${TEARDOWN_DONE}" -ne 0 ]; then
@@ -73,6 +75,9 @@ teardown_self() {
     fi
     TEARDOWN_DONE=1
     trap - EXIT ERR SIGTERM SIGINT
+    if [ -n "${WATCHDOG_PID}" ]; then
+        kill "${WATCHDOG_PID}" 2>/dev/null || true
+    fi
 
     echo "================================================================================"
     echo "  AEGIS Cloud VM Teardown Handler (Exit code: ${exit_code})"
@@ -101,6 +106,17 @@ teardown_self() {
 }
 
 trap 'teardown_self' EXIT ERR SIGTERM SIGINT
+
+if [[ "${MAX_RUNTIME_SEC}" =~ ^[0-9]+$ ]] && [ "${MAX_RUNTIME_SEC}" -ge 60 ]; then
+    (
+        sleep "${MAX_RUNTIME_SEC}"
+        echo "[!] Hard max_runtime_sec (${MAX_RUNTIME_SEC}s) reached; forcing immediate VM teardown."
+        kill -TERM $$ 2>/dev/null || true
+        sleep 15
+        shutdown -h now || true
+    ) &
+    WATCHDOG_PID=$!
+fi
 
 # 1. System packages & Artifact Registry Docker auth
 echo "[+] Step 1: Installing minimal base system dependencies..."
@@ -162,7 +178,7 @@ export RUSTUP_HOME="/root/.rustup"
 export CARGO_HOME="/root/.cargo"
 export PATH="${CARGO_HOME}/bin:/root/.local/bin:${PATH}"
 
-RUST_CHANNEL="1.99.1"
+RUST_CHANNEL="1.100.1"
 if [ -f "${WORKSPACE}/rust-toolchain.toml" ]; then
     PARSED_CHANNEL=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${WORKSPACE}/rust-toolchain.toml" | head -n 1)
     if [ -n "${PARSED_CHANNEL}" ]; then

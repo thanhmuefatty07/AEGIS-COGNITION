@@ -1,5 +1,5 @@
 {
-  "artifact_hash": "e8cc90ab915ee88aebce9e8d068240aed860a06151cda8b1605e70b5449c83a1",
+  "artifact_hash": "d37725544c86ed441ff9233f8bf2949354e290d2302660b35edb51d256362af4",
   "layer_hierarchy": [
     "L0_core_rust",
     "L1_ffi_bridge",
@@ -753,6 +753,21 @@
       "performance_budget": "Deterministic execution; zero unbounded allocation on hot path"
     },
     {
+      "canonical_owner": "core/rust/src/auth_keeper.rs",
+      "capability_id": "CAP-RS-AUTH-KEEPER",
+      "consumers": [
+        "core/rust/src/ffi/connections.rs",
+        "core/python/aegis/oauth_keeper.py"
+      ],
+      "domain": "Pure-Rust Clean-Room OAuth/Device-Flow Keeper, Single-Flight Locks & Hardened SSH Projection",
+      "layer": "L0_core_rust",
+      "module": "auth_keeper",
+      "owning_tests": [
+        "core/rust/src/tests.rs"
+      ],
+      "performance_budget": "Deterministic execution; zero unbounded allocation on hot path"
+    },
+    {
       "canonical_owner": "core/rust/src/bridge_mmap.rs",
       "capability_id": "CAP-RS-BRIDGE-MMAP",
       "consumers": [
@@ -1368,6 +1383,21 @@
       "performance_budget": "Deterministic execution; zero unbounded allocation on hot path"
     },
     {
+      "canonical_owner": "core/rust/src/security/mod.rs",
+      "capability_id": "CAP-RS-SECURITY",
+      "consumers": [
+        "core/rust/src/ffi/security.rs",
+        "core/python/aegis/code_intelligence.py"
+      ],
+      "domain": "OS-Native TOCTOU-Safe Confined File Reading (`scan_read` openat2 / Win32 reparse guard)",
+      "layer": "L0_core_rust",
+      "module": "security",
+      "owning_tests": [
+        "core/rust/src/tests.rs"
+      ],
+      "performance_budget": "Deterministic execution; zero unbounded allocation on hot path"
+    },
+    {
       "canonical_owner": "core/rust/src/shm.rs",
       "capability_id": "CAP-RS-SHM",
       "consumers": [
@@ -1478,7 +1508,7 @@
     "duplicate_canonical_owner_count": 0,
     "python_owner_module_count": 20,
     "python_public_export_count": 268,
-    "rust_public_module_count": 50,
+    "rust_public_module_count": 52,
     "surface_capability_count": 4,
     "unmapped_export_count": 0,
     "workspace_plugin_crate_count": 6

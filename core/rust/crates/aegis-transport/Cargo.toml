@@ -2,7 +2,7 @@
 name = "aegis-transport"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 publish = false
 license = "MIT OR Apache-2.0"
 description = "AEGIS-COGNITION multi-transport convergence runtime: BLE GATT/L2CAP, RFCOMM, LoRa KISS, Reticulum mesh, BPv7 DTN, Cellular SMS/NB-IoT, Iridium SBD, RX-first SoapySDR IPC, and air-gap optical/RS-232"

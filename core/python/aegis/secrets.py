@@ -12,12 +12,77 @@ import os
 import sys
 import threading
 from collections.abc import Mapping
+from dataclasses import dataclass
+import re
 from typing import Any, ClassVar, Protocol
 
 
 _OS_KEYRING_SERVICE = "aegis-cognition"
 _MAX_OS_KEYRING_ACCOUNT_CHARS = 255
 _MAX_SECRET_CHARS = 64 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class MacosKeychainDiagnostic:
+    """Typed, secret-free diagnostic for macOS Security.framework error codes."""
+
+    osstatus: int
+    symbol: str
+    summary: str
+    remediation: str
+
+
+_MACOS_KEYCHAIN_ERRORS: dict[int, tuple[str, str, str]] = {
+    -25308: (
+        "errSecInteractionNotAllowed",
+        "macOS login keychain is locked in a non-interactive/SSH session",
+        "Run `security unlock-keychain ~/Library/Keychains/login.keychain-db` in this session or use an explicit `env:`/`session:` secret reference.",
+    ),
+    -34018: (
+        "errSecMissingEntitlement",
+        "Process lacks macOS Data Protection keychain entitlement",
+        "Sign the executable with a valid keychain-access-groups entitlement or use the file-based login keychain.",
+    ),
+    -25293: (
+        "errSecAuthFailed",
+        "macOS keychain authentication failed",
+        "Verify the keychain password or re-authorize the AEGIS application in Keychain Access.",
+    ),
+    -128: (
+        "errSecUserCanceled",
+        "macOS keychain access prompt was cancelled by the user",
+        "Retry the operation and approve keychain access when prompted.",
+    ),
+}
+
+
+def classify_macos_keychain_error(error: BaseException | int | str) -> MacosKeychainDiagnostic | None:
+    """Classify a macOS Keychain OSStatus error into an actionable, secret-free remediation hint."""
+
+    code: int | None = None
+    if isinstance(error, int) and not isinstance(error, bool):
+        code = error
+    else:
+        raw_text = str(error)
+        for known_code in _MACOS_KEYCHAIN_ERRORS:
+            if str(known_code) in raw_text:
+                code = known_code
+                break
+        if code is None:
+            match = re.search(r"(-\d{3,6})", raw_text)
+            if match:
+                cand = int(match.group(1))
+                if cand in _MACOS_KEYCHAIN_ERRORS:
+                    code = cand
+    if code is None or code not in _MACOS_KEYCHAIN_ERRORS:
+        return None
+    symbol, summary, remediation = _MACOS_KEYCHAIN_ERRORS[code]
+    return MacosKeychainDiagnostic(
+        osstatus=code,
+        symbol=symbol,
+        summary=summary,
+        remediation=remediation,
+    )
 
 
 class _CredentialBackend(Protocol):
@@ -30,6 +95,15 @@ class _CredentialBackend(Protocol):
 
 class SecretStoreError(RuntimeError):
     """A secret reference cannot be resolved safely."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        diagnostic: MacosKeychainDiagnostic | None = None,
+    ) -> None:
+        self.diagnostic = diagnostic
+        super().__init__(message)
 
 
 class PlatformSecretStore:
@@ -75,7 +149,13 @@ class PlatformSecretStore:
         account = self._parse_keyring_reference(secret_ref)
         try:
             secret = self._keyring_backend().get_password(_OS_KEYRING_SERVICE, account)
-        except Exception:
+        except Exception as exc:
+            diag = classify_macos_keychain_error(exc)
+            if diag is not None:
+                raise SecretStoreError(
+                    f"OS secure credential store could not be read ({diag.symbol} {diag.osstatus}): {diag.remediation}",
+                    diagnostic=diag,
+                ) from None
             raise SecretStoreError("OS secure credential store could not be read") from None
         if secret is not None and (type(secret) is not str or not secret or len(secret) > _MAX_SECRET_CHARS):
             raise SecretStoreError("OS secure credential store returned an invalid value")
@@ -89,7 +169,13 @@ class PlatformSecretStore:
             raise SecretStoreError("secret value is invalid")
         try:
             self._keyring_backend().set_password(_OS_KEYRING_SERVICE, account, secret)
-        except Exception:
+        except Exception as exc:
+            diag = classify_macos_keychain_error(exc)
+            if diag is not None:
+                raise SecretStoreError(
+                    f"OS secure credential store could not be written ({diag.symbol} {diag.osstatus}): {diag.remediation}",
+                    diagnostic=diag,
+                ) from None
             raise SecretStoreError("OS secure credential store could not be written") from None
 
     def delete(self, secret_ref: str) -> None:
@@ -100,7 +186,13 @@ class PlatformSecretStore:
             backend = self._keyring_backend()
             if backend.get_password(_OS_KEYRING_SERVICE, account) is not None:
                 backend.delete_password(_OS_KEYRING_SERVICE, account)
-        except Exception:
+        except Exception as exc:
+            diag = classify_macos_keychain_error(exc)
+            if diag is not None:
+                raise SecretStoreError(
+                    f"OS secure credential store could not be updated ({diag.symbol} {diag.osstatus}): {diag.remediation}",
+                    diagnostic=diag,
+                ) from None
             raise SecretStoreError("OS secure credential store could not be updated") from None
 
     @staticmethod
@@ -213,4 +305,9 @@ def _load_os_keyring_backend() -> _CredentialBackend:
     raise SecretStoreError("native OS secure credential store is unsupported on this platform")
 
 
-__all__ = ["PlatformSecretStore", "SecretStoreError"]
+__all__ = [
+    "MacosKeychainDiagnostic",
+    "PlatformSecretStore",
+    "SecretStoreError",
+    "classify_macos_keychain_error",
+]

@@ -1101,12 +1101,179 @@ def _hardware_frequency_khz() -> tuple[tuple[str, int], ...]:
         return ()
     try:
         policies = sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy[0-9]*"))
-        readings = tuple(
-            (policy.name, int((policy / "cpuinfo_cur_freq").read_text(encoding="ascii").strip())) for policy in policies
-        )
+        readings_list: list[tuple[str, int]] = []
+        for policy in policies:
+            freq_khz: int | None = None
+            for candidate in (policy / "cpuinfo_cur_freq", policy / "scaling_cur_freq"):
+                try:
+                    raw = candidate.read_text(encoding="ascii").strip()
+                    val = int(raw)
+                except OSError, ValueError:
+                    continue
+                if val > 0:
+                    freq_khz = val
+                    break
+            if freq_khz is not None:
+                readings_list.append((policy.name, freq_khz))
+        readings = tuple(readings_list)
     except OSError, ValueError:
         return ()
-    return readings if all(frequency > 0 for _, frequency in readings) else ()
+    return readings if readings and all(frequency > 0 for _, frequency in readings) else ()
+
+
+def _parse_darwin_pmset_therm(output: str) -> str | None:
+    lowered = output.casefold()
+    for line in lowered.splitlines():
+        if "cpu_speed_limit" in line:
+            tail = line.split("cpu_speed_limit", 1)[1]
+            digits = "".join(ch if ch.isdigit() else " " for ch in tail).split()
+            if digits:
+                speed = int(digits[0])
+                if speed >= 100:
+                    return "nominal"
+                if speed >= 80:
+                    return "fair"
+                if speed >= 50:
+                    return "serious"
+                return "critical"
+    if "no thermal warning" in lowered:
+        return "nominal"
+    if "thermal" in lowered and "warning" in lowered:
+        return "serious"
+    return None
+
+
+def _darwin_thermal_state() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        proc = subprocess.run(
+            ["pmset", "-g", "therm"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = _parse_darwin_pmset_therm(proc.stdout)
+            if parsed is not None:
+                return parsed
+    except OSError, subprocess.SubprocessError:
+        pass
+    try:
+        proc = subprocess.run(
+            ["sysctl", "-n", "machdep.xcpm.cpu_thermal_level"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip().isdigit():
+            level = int(proc.stdout.strip())
+            if level == 0:
+                return "nominal"
+            if level <= 30:
+                return "fair"
+            if level <= 70:
+                return "serious"
+            return "critical"
+    except OSError, subprocess.SubprocessError, ValueError:
+        pass
+    return None
+
+
+def _darwin_cpu_topology() -> tuple[str | None, int | None, int | None]:
+    if sys.platform != "darwin":
+        return None, None, None
+    brand: str | None = None
+    physical: int | None = None
+    ram_bytes: int | None = None
+    try:
+        out = subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string", "hw.physicalcpu", "hw.memsize"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if out.returncode == 0:
+            lines = [line.strip() for line in out.stdout.splitlines() if line.strip()]
+            if len(lines) >= 1:
+                brand = lines[0]
+            if len(lines) >= 2 and lines[1].isdigit():
+                physical = int(lines[1])
+            if len(lines) >= 3 and lines[2].isdigit():
+                ram_bytes = int(lines[2])
+    except OSError, subprocess.SubprocessError, ValueError:
+        pass
+    return brand, physical, ram_bytes
+
+
+def _parse_proc_stat_steal(proc_stat_text: str) -> tuple[int, int] | None:
+    for line in proc_stat_text.splitlines():
+        if line.startswith("cpu "):
+            parts = line.split()[1:]
+            if len(parts) < 8:
+                return None
+            try:
+                values = [int(tok) for tok in parts]
+            except ValueError:
+                return None
+            return values[7], sum(values)
+    return None
+
+
+def _linux_cpu_steal_sample() -> tuple[int, int] | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        return _parse_proc_stat_steal(Path("/proc/stat").read_text(encoding="ascii"))
+    except OSError:
+        return None
+
+
+def _detect_virtualization() -> str | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        product = Path("/sys/class/dmi/id/product_name").read_text(encoding="ascii", errors="ignore").strip().casefold()
+        if "google compute engine" in product:
+            return "gce"
+        if "kvm" in product or "qemu" in product:
+            return "kvm"
+    except OSError:
+        pass
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="ascii", errors="ignore")
+        if "hypervisor" in cpuinfo:
+            return "hypervisor"
+    except OSError:
+        pass
+    return None
+
+
+def _worst_thermal_state(before: str | None, after: str | None) -> str | None:
+    ranks = {"nominal": 0, "fair": 1, "serious": 2, "critical": 3}
+    if before is None:
+        return after.casefold() if after is not None else None
+    if after is None:
+        return before.casefold()
+    b_norm, a_norm = before.casefold(), after.casefold()
+    if b_norm in ranks and a_norm in ranks:
+        return a_norm if ranks[a_norm] >= ranks[b_norm] else b_norm
+    return a_norm
+
+
+def _compute_steal_ratio(before: tuple[int, int] | None, after: tuple[int, int] | None) -> float | None:
+    if before is None or after is None:
+        return None
+    dt = after[1] - before[1]
+    if dt < 0:
+        return None
+    if dt == 0:
+        return 0.0
+    ds = max(0, min(dt, after[0] - before[0]))
+    return ds / dt
 
 
 @dataclass(frozen=True)
@@ -1114,13 +1281,26 @@ class BenchmarkHostSample:
     load_avg: float | None
     hardware_frequency_khz: tuple[tuple[str, int], ...]
     probe_duration_ns: int
+    thermal_state: str | None = None
+    cpu_steal_jiffies: tuple[int, int] | None = None
+    virtualization: str | None = None
 
     @classmethod
     def capture(cls) -> BenchmarkHostSample:
         start_ns = time.perf_counter_ns()
         load_avg = _best_effort_load_avg()
         frequency_khz = _hardware_frequency_khz()
-        return cls(load_avg, frequency_khz, time.perf_counter_ns() - start_ns)
+        thermal_state = _darwin_thermal_state()
+        steal_jiffies = _linux_cpu_steal_sample()
+        virtualization = _detect_virtualization()
+        return cls(
+            load_avg,
+            frequency_khz,
+            time.perf_counter_ns() - start_ns,
+            thermal_state=thermal_state,
+            cpu_steal_jiffies=steal_jiffies,
+            virtualization=virtualization,
+        )
 
 
 @dataclass(frozen=True)
@@ -1146,6 +1326,9 @@ class EnvironmentFingerprintV3:
     fs_leak_detected: bool = False
     sandbox_leak_detected: bool = False
     host_samples: tuple[BenchmarkHostSample, ...] = ()
+    thermal_state: str | None = None
+    cpu_steal_ratio: float | None = None
+    virtualization: str | None = None
 
     @classmethod
     def capture(
@@ -1163,17 +1346,25 @@ class EnvironmentFingerprintV3:
         fs_leak_detected: bool = False,
         sandbox_leak_detected: bool = False,
         workspace_root: Path | None = None,
+        thermal_state: str | None = None,
+        cpu_steal_ratio: float | None = None,
+        virtualization: str | None = None,
     ) -> EnvironmentFingerprintV3:
         git_sha, worktree_clean = _best_effort_git_state(workspace_root)
+        darwin_brand, darwin_physical, darwin_ram = _darwin_cpu_topology()
+        resolved_model = darwin_brand or platform.processor() or platform.machine() or "unknown"
+        resolved_ram = darwin_ram if darwin_ram is not None and darwin_ram > 0 else _detect_ram_bytes()
+        resolved_governor = "apple-pmu" if (cpu_governor == "unknown" and sys.platform == "darwin") else cpu_governor
+        resolved_virt = virtualization if virtualization is not None else _detect_virtualization()
         return cls(
             git_sha=git_sha,
             worktree_clean=worktree_clean,
-            cpu_model=platform.processor() or platform.machine() or "unknown",
-            cpu_governor=cpu_governor,
+            cpu_model=resolved_model,
+            cpu_governor=resolved_governor,
             pinned_cores=pinned_cores,
             logical_cpus=os.cpu_count() or 0,
-            physical_cpus=None,
-            ram_bytes=_detect_ram_bytes(),
+            physical_cpus=darwin_physical,
+            ram_bytes=resolved_ram,
             os_kernel=f"{platform.system() or 'unknown'}-{platform.release() or 'unknown'}",
             rustc_version=rustc_version,
             python_version=platform.python_version(),
@@ -1186,6 +1377,9 @@ class EnvironmentFingerprintV3:
             measured_cpu_mhz=measured_cpu_mhz,
             fs_leak_detected=fs_leak_detected,
             sandbox_leak_detected=sandbox_leak_detected,
+            thermal_state=thermal_state,
+            cpu_steal_ratio=cpu_steal_ratio,
+            virtualization=resolved_virt,
         )
 
     @classmethod
@@ -1210,6 +1404,9 @@ class EnvironmentFingerprintV3:
             baseline_cpu_mhz=statistics.median(prior_frequency.values()) / 1_000 if comparable else None,
             measured_cpu_mhz=statistics.median(final_frequency.values()) / 1_000 if comparable else None,
             workspace_root=workspace_root,
+            thermal_state=_worst_thermal_state(before.thermal_state, after.thermal_state),
+            cpu_steal_ratio=_compute_steal_ratio(before.cpu_steal_jiffies, after.cpu_steal_jiffies),
+            virtualization=after.virtualization or before.virtualization,
         )
         return replace(environment, host_samples=(before, after))
 
@@ -1242,14 +1439,45 @@ class EnvironmentFingerprintV3:
             elif load > load_limit:
                 reasons.append(f"{label}_run_load_avg_exceeded")
 
+        thermal_satisfied = False
         baseline, measured = self.baseline_cpu_mhz, self.measured_cpu_mhz
         if any(value is not None and (not _is_finite_real(value) or value < 0.0) for value in (baseline, measured)):
             reasons.append("cpu_mhz_invalid")
-        elif baseline in (None, 0.0) or measured in (None, 0.0):
-            if "thermal" in required_checks:
-                unavailable.append("cpu_frequency_unavailable")
-        elif (baseline - measured) / baseline > 0.10:
-            reasons.append("cpu_frequency_drop_gt_10pct")
+        elif baseline not in (None, 0.0) and measured not in (None, 0.0):
+            assert baseline is not None and measured is not None
+            thermal_satisfied = True
+            if (baseline - measured) / baseline > 0.10:
+                reasons.append("cpu_frequency_drop_gt_10pct")
+
+        if self.thermal_state is not None:
+            if type(self.thermal_state) is not str:
+                reasons.append("thermal_state_invalid")
+            else:
+                norm_thermal = self.thermal_state.strip().casefold()
+                if norm_thermal == "nominal":
+                    thermal_satisfied = True
+                elif norm_thermal in {"fair", "serious", "critical"}:
+                    thermal_satisfied = True
+                    reasons.append(f"thermal_pressure_elevated:{norm_thermal}")
+                else:
+                    reasons.append("thermal_state_invalid")
+
+        if self.cpu_steal_ratio is not None:
+            if not _is_finite_real(self.cpu_steal_ratio) or not 0.0 <= self.cpu_steal_ratio <= 1.0:
+                reasons.append("cpu_steal_ratio_invalid")
+            else:
+                if self.cpu_steal_ratio > 0.01:
+                    reasons.append("kvm_cpu_steal_gt_1pct")
+                if isinstance(self.virtualization, str) and self.virtualization.strip().casefold() in {
+                    "kvm",
+                    "gce",
+                    "qemu",
+                    "hypervisor",
+                }:
+                    thermal_satisfied = True
+
+        if "thermal" in required_checks and not thermal_satisfied and "cpu_mhz_invalid" not in reasons:
+            unavailable.append("cpu_frequency_unavailable")
 
         if self.fs_leak_detected is True:
             reasons.append("fs_leak_detected")

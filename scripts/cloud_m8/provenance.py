@@ -28,7 +28,7 @@ IAP_TCP_CIDR = "35.235.240.0/20"
 VPC_INTERNAL_CIDR = "10.128.0.0/9"
 LABEL_ATTRIBUTION = "owner=aegis,task=verification,phase=m8,tier=spot"
 DEFAULT_PYTHON_VERSION = "3.14.7"
-DEFAULT_RUST_TOOLCHAIN = "1.99.1"
+DEFAULT_RUST_TOOLCHAIN = "1.100.1"
 
 PROVENANCE_SCHEMA = "aegis-research-provenance-v1"
 

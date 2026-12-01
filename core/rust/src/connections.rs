@@ -19,6 +19,13 @@ const MAX_CAPABILITIES: usize = 64;
 const MAX_GRANT_ID_BYTES: usize = 128;
 const MAX_DATA_CLASS_BYTES: usize = 128;
 const MAX_OPERATION_BYTES: usize = 128;
+const MAX_POOL_GROUP_BYTES: usize = 128;
+const MAX_SESSION_ID_BYTES: usize = 128;
+pub const MAX_CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_TOTAL_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CHECKPOINT_COUNT: usize = 128;
+pub const BACKOFF_GENERIC_MS: u64 = 15 * 60 * 1000;
+pub const BACKOFF_ROTATED_TOKEN_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Debug)]
 pub enum ConnectionRepositoryError {
@@ -29,6 +36,7 @@ pub enum ConnectionRepositoryError {
     PermissionDenied,
     RegulatoryBlocked(&'static str),
     BudgetExceeded(&'static str),
+    AccountBindingUnavailable(&'static str),
 }
 
 impl From<rusqlite::Error> for ConnectionRepositoryError {
@@ -147,6 +155,30 @@ pub struct TransportLinkPolicyRecord {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConnectionPoolMetadata {
+    pub connection_id: String,
+    pub auth_mode: String,
+    pub pool_group: String,
+    pub priority: i64,
+    pub token_generation: u64,
+    pub health_state: String,
+    pub expires_at_ms: Option<u64>,
+    pub cooldown_until_ms: Option<u64>,
+    pub failure_tier: Option<String>,
+    pub egress_proxy_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionAffinityRecord {
+    pub session_id: String,
+    pub pool_group: String,
+    pub connection_id: String,
+    pub token_generation: u64,
+    pub checkpoint_bytes: usize,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransportTxRequest {
     pub workspace_id: String,
     pub owner_id: String,
@@ -175,6 +207,24 @@ pub struct TransportTxReceipt {
     pub subband_key: String,
     pub remaining_airtime_ms: Option<u64>,
     pub remaining_tariff_minor_units: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionAffinityResolution {
+    Bound {
+        connection_id: String,
+        token_generation: u64,
+    },
+    PortableFailover {
+        previous_connection_id: String,
+        connection_id: String,
+        token_generation: u64,
+        checkpoint_bytes: usize,
+    },
+    AccountBindingUnavailable {
+        status_code: u16,
+        reason: &'static str,
+    },
 }
 
 type EgressCheckRow = (i64, i64, Option<i64>, Option<i64>, i64, String);
@@ -288,6 +338,23 @@ impl ConnectionRepository {
             )?;
         }
         ensure_transport_policy_schema(&connection)?;
+        ensure_provider_connection_pool_columns(&connection)?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_affinity (
+                 session_id TEXT PRIMARY KEY NOT NULL,
+                 pool_group TEXT NOT NULL,
+                 connection_id TEXT NOT NULL,
+                 token_generation INTEGER NOT NULL,
+                 continuation_checkpoint BLOB,
+                 checkpoint_bytes INTEGER NOT NULL DEFAULT 0,
+                 updated_at_ms INTEGER NOT NULL,
+                 FOREIGN KEY (connection_id) REFERENCES provider_connections(connection_id)
+             );
+             CREATE INDEX IF NOT EXISTS session_affinity_pool_idx
+                 ON session_affinity(pool_group, connection_id);
+             CREATE INDEX IF NOT EXISTS provider_connections_pool_idx
+                 ON provider_connections(pool_group, enabled, priority, connection_id);",
+        )?;
         Ok(Self { connection })
     }
 
@@ -869,6 +936,453 @@ impl ConnectionRepository {
             }
         }
         Ok(true)
+    }
+
+    pub fn update_connection_pool_meta(
+        &mut self,
+        connection_id: &str,
+        auth_mode: &str,
+        pool_group: &str,
+        priority: i64,
+        health_state: &str,
+        egress_proxy_url: Option<&str>,
+        updated_at_ms: u64,
+    ) -> Result<ConnectionPoolMetadata, ConnectionRepositoryError> {
+        if connection_id.trim().is_empty()
+            || connection_id.len() > MAX_CONNECTION_ID_BYTES
+            || pool_group.trim().is_empty()
+            || pool_group.len() > MAX_POOL_GROUP_BYTES
+            || updated_at_ms == 0
+        {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "invalid pool metadata parameters",
+            ));
+        }
+        if !matches!(
+            auth_mode,
+            "api_key"
+                | "oauth2_pkce_loopback"
+                | "oauth2_device_code"
+                | "cloud_adc_iam"
+                | "cli_delegated"
+                | "loopback_bridge"
+        ) {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "unsupported auth_mode",
+            ));
+        }
+        if !matches!(
+            health_state,
+            "active"
+                | "degraded"
+                | "rate_limited"
+                | "cooldown"
+                | "reauth_required"
+                | "paused"
+                | "revoked"
+        ) {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "unsupported health_state",
+            ));
+        }
+        if let Some(proxy_url) = egress_proxy_url {
+            validate_egress_proxy_url(proxy_url)?;
+        }
+        let changed = self.connection.execute(
+            "UPDATE provider_connections
+             SET auth_mode = ?1,
+                 pool_group = ?2,
+                 priority = ?3,
+                 health_state = ?4,
+                 egress_proxy_url = ?5,
+                 updated_at_ms = ?6
+             WHERE connection_id = ?7",
+            params![
+                auth_mode,
+                pool_group,
+                priority,
+                health_state,
+                egress_proxy_url,
+                i64::try_from(updated_at_ms).map_err(|_| {
+                    ConnectionRepositoryError::InvalidInput("timestamp out of range")
+                })?,
+                connection_id,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(ConnectionRepositoryError::NotFound);
+        }
+        self.get_connection_pool_meta(connection_id)?
+            .ok_or(ConnectionRepositoryError::NotFound)
+    }
+
+    pub fn get_connection_pool_meta(
+        &self,
+        connection_id: &str,
+    ) -> Result<Option<ConnectionPoolMetadata>, ConnectionRepositoryError> {
+        self.connection
+            .query_row(
+                "SELECT connection_id, auth_mode, pool_group, priority, token_generation,
+                        health_state, expires_at_ms, cooldown_until_ms, failure_tier, egress_proxy_url
+                 FROM provider_connections
+                 WHERE connection_id = ?1",
+                params![connection_id],
+                row_to_pool_meta,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Monotonic CAS supersession fence for rotating OAuth refresh tokens.
+    /// Rejects stale writers with `Conflict` so callers absorb the newer persisted token.
+    pub fn advance_token_generation(
+        &mut self,
+        connection_id: &str,
+        expected_generation: u64,
+        new_expires_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<u64, ConnectionRepositoryError> {
+        if connection_id.trim().is_empty() || now_ms == 0 {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "invalid token generation update",
+            ));
+        }
+        let tx = self.connection.transaction()?;
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT token_generation FROM provider_connections WHERE connection_id = ?1",
+                params![connection_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(cur_raw) = current else {
+            return Err(ConnectionRepositoryError::NotFound);
+        };
+        let cur_gen = parse_u64(cur_raw)?;
+        if cur_gen != expected_generation {
+            return Err(ConnectionRepositoryError::Conflict(
+                "stale token_generation; absorb newer token before rotating",
+            ));
+        }
+        let next_gen = cur_gen
+            .checked_add(1)
+            .ok_or(ConnectionRepositoryError::Conflict(
+                "token_generation overflow",
+            ))?;
+        let exp_sql = new_expires_at_ms
+            .map(|v| {
+                i64::try_from(v).map_err(|_| {
+                    ConnectionRepositoryError::InvalidInput("expires_at_ms out of range")
+                })
+            })
+            .transpose()?;
+        let now_sql = i64::try_from(now_ms)
+            .map_err(|_| ConnectionRepositoryError::InvalidInput("now_ms out of range"))?;
+        let next_sql = i64::try_from(next_gen)
+            .map_err(|_| ConnectionRepositoryError::Conflict("token_generation out of range"))?;
+        let updated = tx.execute(
+            "UPDATE provider_connections
+             SET token_generation = ?1,
+                 expires_at_ms = ?2,
+                 health_state = 'active',
+                 cooldown_until_ms = NULL,
+                 failure_tier = NULL,
+                 updated_at_ms = ?3
+             WHERE connection_id = ?4 AND token_generation = ?5",
+            params![next_sql, exp_sql, now_sql, connection_id, cur_raw],
+        )?;
+        if updated != 1 {
+            return Err(ConnectionRepositoryError::Conflict(
+                "concurrent token_generation update",
+            ));
+        }
+        tx.commit()?;
+        Ok(next_gen)
+    }
+
+    /// Persist cross-process refresh backoff (`>=15m` generic, `>=60m` rotated/invalid_grant).
+    pub fn record_refresh_backoff(
+        &mut self,
+        connection_id: &str,
+        failure_tier: &str,
+        now_ms: u64,
+        override_cooldown_ms: Option<u64>,
+    ) -> Result<u64, ConnectionRepositoryError> {
+        if connection_id.trim().is_empty() || now_ms == 0 {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "invalid backoff update",
+            ));
+        }
+        let min_window = match failure_tier {
+            "rotated_token" | "invalid_grant" => BACKOFF_ROTATED_TOKEN_MS,
+            "generic" | "rate_limited" | "transient" => BACKOFF_GENERIC_MS,
+            _ => {
+                return Err(ConnectionRepositoryError::InvalidInput(
+                    "unsupported failure_tier",
+                ));
+            }
+        };
+        let window_ms = override_cooldown_ms.unwrap_or(min_window).max(min_window);
+        let cooldown_until_ms = now_ms.saturating_add(window_ms);
+        let changed = self.connection.execute(
+            "UPDATE provider_connections
+             SET health_state = 'cooldown',
+                 cooldown_until_ms = ?1,
+                 failure_tier = ?2,
+                 updated_at_ms = ?3
+             WHERE connection_id = ?4",
+            params![
+                i64::try_from(cooldown_until_ms).map_err(|_| {
+                    ConnectionRepositoryError::InvalidInput("cooldown out of range")
+                })?,
+                failure_tier,
+                i64::try_from(now_ms).map_err(|_| ConnectionRepositoryError::InvalidInput(
+                    "timestamp out of range"
+                ))?,
+                connection_id,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(ConnectionRepositoryError::NotFound);
+        }
+        Ok(cooldown_until_ms)
+    }
+
+    /// Select highest-priority eligible connection in `pool_group` (lowest `priority` wins).
+    pub fn select_pool_connection(
+        &self,
+        pool_group: &str,
+        now_ms: u64,
+    ) -> Result<Option<ConnectionPoolMetadata>, ConnectionRepositoryError> {
+        if pool_group.trim().is_empty() || now_ms == 0 {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "invalid pool selection query",
+            ));
+        }
+        let now_sql = i64::try_from(now_ms)
+            .map_err(|_| ConnectionRepositoryError::InvalidInput("timestamp out of range"))?;
+        self.connection
+            .query_row(
+                "SELECT connection_id, auth_mode, pool_group, priority, token_generation,
+                        health_state, expires_at_ms, cooldown_until_ms, failure_tier, egress_proxy_url
+                 FROM provider_connections
+                 WHERE pool_group = ?1
+                   AND enabled = 1
+                   AND (
+                       health_state IN ('active', 'degraded')
+                       OR (health_state IN ('cooldown', 'rate_limited')
+                           AND cooldown_until_ms IS NOT NULL
+                           AND cooldown_until_ms <= ?2)
+                   )
+                   AND (cooldown_until_ms IS NULL OR cooldown_until_ms <= ?2)
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+                 ORDER BY priority ASC, connection_id ASC
+                 LIMIT 1",
+                params![pool_group, now_sql],
+                row_to_pool_meta,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_session_checkpoint(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<Vec<u8>>, ConnectionRepositoryError> {
+        if session_id.trim().is_empty() {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "invalid session_id",
+            ));
+        }
+        self.connection
+            .query_row(
+                "SELECT continuation_checkpoint FROM session_affinity WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .map(|opt| opt.flatten())
+            .map_err(Into::into)
+    }
+
+    /// Pin a session to an upstream connection with optional bounded portable continuation checkpoint.
+    pub fn bind_session_affinity(
+        &mut self,
+        session_id: &str,
+        pool_group: &str,
+        connection_id: &str,
+        continuation_checkpoint: Option<&[u8]>,
+        now_ms: u64,
+    ) -> Result<SessionAffinityRecord, ConnectionRepositoryError> {
+        if session_id.trim().is_empty()
+            || session_id.len() > MAX_SESSION_ID_BYTES
+            || pool_group.trim().is_empty()
+            || pool_group.len() > MAX_POOL_GROUP_BYTES
+            || connection_id.trim().is_empty()
+            || now_ms == 0
+        {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "invalid session affinity parameters",
+            ));
+        }
+        let cp_bytes = continuation_checkpoint.map_or(0, <[u8]>::len);
+        if cp_bytes > MAX_CHECKPOINT_BYTES {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "continuation checkpoint exceeds 8 MiB per-checkpoint cap",
+            ));
+        }
+        let tx = self.connection.transaction()?;
+        let conn_info: Option<(i64, i64, String)> = tx
+            .query_row(
+                "SELECT enabled, token_generation, pool_group
+                 FROM provider_connections
+                 WHERE connection_id = ?1",
+                params![connection_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((enabled, token_gen_raw, conn_pool)) = conn_info else {
+            return Err(ConnectionRepositoryError::NotFound);
+        };
+        if enabled != 1 || conn_pool != pool_group {
+            return Err(ConnectionRepositoryError::Conflict(
+                "connection is disabled or does not belong to pool_group",
+            ));
+        }
+        if cp_bytes > 0 {
+            let (other_count, other_bytes): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(checkpoint_bytes), 0)
+                 FROM session_affinity
+                 WHERE checkpoint_bytes > 0 AND session_id != ?1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if (other_count as usize) >= MAX_CHECKPOINT_COUNT {
+                return Err(ConnectionRepositoryError::Conflict(
+                    "session checkpoint count exceeds 128 cap",
+                ));
+            }
+            if (other_bytes as usize).saturating_add(cp_bytes) > MAX_TOTAL_CHECKPOINT_BYTES {
+                return Err(ConnectionRepositoryError::Conflict(
+                    "total session checkpoint bytes exceed 64 MiB cap",
+                ));
+            }
+        }
+        let token_generation = parse_u64(token_gen_raw)?;
+        let now_sql = i64::try_from(now_ms)
+            .map_err(|_| ConnectionRepositoryError::InvalidInput("timestamp out of range"))?;
+        tx.execute(
+            "INSERT INTO session_affinity
+                 (session_id, pool_group, connection_id, token_generation,
+                  continuation_checkpoint, checkpoint_bytes, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(session_id) DO UPDATE SET
+                 pool_group = excluded.pool_group,
+                 connection_id = excluded.connection_id,
+                 token_generation = excluded.token_generation,
+                 continuation_checkpoint = excluded.continuation_checkpoint,
+                 checkpoint_bytes = excluded.checkpoint_bytes,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                session_id,
+                pool_group,
+                connection_id,
+                token_gen_raw,
+                continuation_checkpoint,
+                cp_bytes as i64,
+                now_sql,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(SessionAffinityRecord {
+            session_id: session_id.to_string(),
+            pool_group: pool_group.to_string(),
+            connection_id: connection_id.to_string(),
+            token_generation,
+            checkpoint_bytes: cp_bytes,
+            updated_at_ms: now_ms,
+        })
+    }
+
+    /// Resolve a session's upstream account binding. Fails closed (`409 AccountBindingUnavailable`)
+    /// whenever the pinned upstream account is cooling/disabled/revoked without a portable checkpoint.
+    pub fn resolve_session_affinity(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<SessionAffinityResolution, ConnectionRepositoryError> {
+        if session_id.trim().is_empty() || now_ms == 0 {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "invalid session affinity resolution query",
+            ));
+        }
+        let row: Option<(String, String, i64, i64)> = self
+            .connection
+            .query_row(
+                "SELECT pool_group, connection_id, token_generation, checkpoint_bytes
+                 FROM session_affinity
+                 WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((pool_group, pinned_conn_id, _pinned_gen, cp_bytes_raw)) = row else {
+            return Err(ConnectionRepositoryError::NotFound);
+        };
+        let cp_bytes = usize::try_from(cp_bytes_raw).unwrap_or(0);
+        let pinned = self
+            .connection
+            .query_row(
+                "SELECT enabled, health_state, cooldown_until_ms, expires_at_ms, token_generation
+                 FROM provider_connections
+                 WHERE connection_id = ?1",
+                params![pinned_conn_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((enabled, health_state, cooldown_until, expires_at, current_gen_raw)) = pinned {
+            let current_gen = parse_u64(current_gen_raw)?;
+            let cooling =
+                cooldown_until.is_some_and(|c| u64::try_from(c).ok().is_some_and(|v| v > now_ms));
+            let expired =
+                expires_at.is_some_and(|e| u64::try_from(e).ok().is_some_and(|v| v <= now_ms));
+            let healthy_state = matches!(health_state.as_str(), "active" | "degraded")
+                || (matches!(health_state.as_str(), "cooldown" | "rate_limited")
+                    && cooldown_until
+                        .is_some_and(|c| u64::try_from(c).ok().is_some_and(|v| v <= now_ms)));
+            if enabled == 1 && healthy_state && !cooling && !expired {
+                return Ok(SessionAffinityResolution::Bound {
+                    connection_id: pinned_conn_id,
+                    token_generation: current_gen,
+                });
+            }
+        }
+        if cp_bytes == 0 {
+            return Ok(SessionAffinityResolution::AccountBindingUnavailable {
+                status_code: 409,
+                reason: "pinned upstream account unavailable without portable continuation checkpoint",
+            });
+        }
+        if let Some(replacement) = self.select_pool_connection(&pool_group, now_ms)? {
+            return Ok(SessionAffinityResolution::PortableFailover {
+                previous_connection_id: pinned_conn_id,
+                connection_id: replacement.connection_id,
+                token_generation: replacement.token_generation,
+                checkpoint_bytes: cp_bytes,
+            });
+        }
+        Ok(SessionAffinityResolution::AccountBindingUnavailable {
+            status_code: 409,
+            reason: "no healthy replacement account available in pool_group",
+        })
     }
 
     pub fn enroll_pairing_xx_connection(
@@ -2418,6 +2932,162 @@ fn resolve_regulatory_airtime_window(
     }
 }
 
+fn ensure_provider_connection_pool_columns(
+    connection: &Connection,
+) -> Result<(), ConnectionRepositoryError> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = connection.prepare("PRAGMA table_info(provider_connections)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            existing.insert(name);
+        }
+    }
+    let migrations: [(&str, &str); 9] = [
+        (
+            "auth_mode",
+            "ALTER TABLE provider_connections ADD COLUMN auth_mode TEXT NOT NULL DEFAULT 'api_key'",
+        ),
+        (
+            "pool_group",
+            "ALTER TABLE provider_connections ADD COLUMN pool_group TEXT NOT NULL DEFAULT 'default'",
+        ),
+        (
+            "priority",
+            "ALTER TABLE provider_connections ADD COLUMN priority INTEGER NOT NULL DEFAULT 100",
+        ),
+        (
+            "token_generation",
+            "ALTER TABLE provider_connections ADD COLUMN token_generation INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "health_state",
+            "ALTER TABLE provider_connections ADD COLUMN health_state TEXT NOT NULL DEFAULT 'active'",
+        ),
+        (
+            "expires_at_ms",
+            "ALTER TABLE provider_connections ADD COLUMN expires_at_ms INTEGER",
+        ),
+        (
+            "cooldown_until_ms",
+            "ALTER TABLE provider_connections ADD COLUMN cooldown_until_ms INTEGER",
+        ),
+        (
+            "failure_tier",
+            "ALTER TABLE provider_connections ADD COLUMN failure_tier TEXT",
+        ),
+        (
+            "egress_proxy_url",
+            "ALTER TABLE provider_connections ADD COLUMN egress_proxy_url TEXT",
+        ),
+    ];
+    for (col, ddl) in migrations {
+        if !existing.contains(col) {
+            connection.execute_batch(ddl)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_egress_proxy_url(proxy_url: &str) -> Result<(), ConnectionRepositoryError> {
+    if proxy_url.is_empty()
+        || proxy_url.len() > MAX_ENDPOINT_BYTES
+        || proxy_url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || proxy_url.contains('?')
+        || proxy_url.contains('#')
+    {
+        return Err(ConnectionRepositoryError::InvalidInput(
+            "invalid egress_proxy_url",
+        ));
+    }
+    let Some((scheme, authority)) = proxy_url.split_once("://") else {
+        return Err(ConnectionRepositoryError::InvalidInput(
+            "egress_proxy_url requires scheme",
+        ));
+    };
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h")
+        || authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('/')
+        || authority.contains('\\')
+    {
+        return Err(ConnectionRepositoryError::InvalidInput(
+            "egress_proxy_url scheme, path, or credentials not allowed",
+        ));
+    }
+    let (host, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "egress_proxy_url malformed IPv6 literal",
+            ));
+        };
+        if ipv6.is_empty() {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "egress_proxy_url empty IPv6 host",
+            ));
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "egress_proxy_url malformed IPv6 port",
+            ));
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "egress_proxy_url unbracketed IPv6 literal",
+            ));
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return Err(ConnectionRepositoryError::InvalidInput(
+            "egress_proxy_url host missing",
+        ));
+    }
+    if let Some(port_str) = port_opt {
+        let port: u16 = port_str.parse().map_err(|_| {
+            ConnectionRepositoryError::InvalidInput("egress_proxy_url invalid port")
+        })?;
+        if port == 0 {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "egress_proxy_url port must be non-zero",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn row_to_pool_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionPoolMetadata> {
+    Ok(ConnectionPoolMetadata {
+        connection_id: row.get(0)?,
+        auth_mode: row.get(1)?,
+        pool_group: row.get(2)?,
+        priority: row.get(3)?,
+        token_generation: parse_sql_u64(row.get(4)?, 4)?,
+        health_state: row.get(5)?,
+        expires_at_ms: row
+            .get::<_, Option<i64>>(6)?
+            .map(|v| parse_sql_u64(v, 6))
+            .transpose()?,
+        cooldown_until_ms: row
+            .get::<_, Option<i64>>(7)?
+            .map(|v| parse_sql_u64(v, 7))
+            .transpose()?,
+        failure_tier: row.get(8)?,
+        egress_proxy_url: row.get(9)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3838,5 +4508,197 @@ mod tests {
             resolve_regulatory_airtime_window(&synthetic_q, 868_100, 7, 125, 27, 50),
             Err(ConnectionRepositoryError::RegulatoryBlocked(_))
         ));
+    }
+
+    #[test]
+    fn pool_selection_cas_token_generation_backoff_and_session_affinity_fail_closed() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("pool.db");
+        let mut repo = ConnectionRepository::open(&db_path).unwrap();
+        let t0 = 1_750_000_000_000u64;
+
+        repo.upsert_connection(
+            "acct-primary",
+            "openai",
+            "https://api.openai.com/v1",
+            "openai-responses",
+            Some("os-keyring:openai:primary"),
+            true,
+            None,
+            t0,
+        )
+        .unwrap();
+        repo.upsert_connection(
+            "acct-backup",
+            "openai",
+            "https://api.openai.com/v1",
+            "openai-responses",
+            Some("os-keyring:openai:backup"),
+            true,
+            None,
+            t0,
+        )
+        .unwrap();
+
+        let primary_meta = repo
+            .update_connection_pool_meta(
+                "acct-primary",
+                "oauth2_pkce_loopback",
+                "openai-prod",
+                10,
+                "active",
+                Some("socks5h://127.0.0.1:1080"),
+                t0 + 1,
+            )
+            .unwrap();
+        assert_eq!(primary_meta.priority, 10);
+        assert_eq!(primary_meta.token_generation, 0);
+
+        repo.update_connection_pool_meta(
+            "acct-backup",
+            "oauth2_device_code",
+            "openai-prod",
+            20,
+            "active",
+            None,
+            t0 + 2,
+        )
+        .unwrap();
+
+        // Proxy URL with credentials must fail closed
+        assert!(validate_egress_proxy_url("http://user:pass@127.0.0.1:8080").is_err());
+        assert!(validate_egress_proxy_url("ftp://127.0.0.1:21").is_err());
+
+        // Monotonic CAS token_generation fence
+        let g1 = repo
+            .advance_token_generation("acct-primary", 0, Some(t0 + 3_600_000), t0 + 10)
+            .unwrap();
+        assert_eq!(g1, 1);
+        assert!(matches!(
+            repo.advance_token_generation("acct-primary", 0, Some(t0 + 7_200_000), t0 + 11),
+            Err(ConnectionRepositoryError::Conflict(_))
+        ));
+
+        // Highest priority (lowest int) wins
+        let chosen = repo
+            .select_pool_connection("openai-prod", t0 + 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.connection_id, "acct-primary");
+
+        // Pin two sessions: one without checkpoint, one with portable checkpoint
+        repo.bind_session_affinity("sess-no-cp", "openai-prod", "acct-primary", None, t0 + 30)
+            .unwrap();
+        repo.bind_session_affinity(
+            "sess-with-cp",
+            "openai-prod",
+            "acct-primary",
+            Some(b"portable-state-v1"),
+            t0 + 31,
+        )
+        .unwrap();
+
+        // Oversized checkpoint (> 8 MiB) rejected fail-closed
+        let oversized = vec![0u8; MAX_CHECKPOINT_BYTES + 1];
+        assert!(
+            repo.bind_session_affinity(
+                "sess-huge",
+                "openai-prod",
+                "acct-primary",
+                Some(&oversized),
+                t0 + 32
+            )
+            .is_err()
+        );
+
+        // Trigger persistent 60m rotated-token backoff on acct-primary
+        let until = repo
+            .record_refresh_backoff("acct-primary", "rotated_token", t0 + 40, None)
+            .unwrap();
+        assert_eq!(until, t0 + 40 + BACKOFF_ROTATED_TOKEN_MS);
+
+        // Reopen DB to prove backoff persists across process restart
+        drop(repo);
+        let reopened = ConnectionRepository::open(&db_path).unwrap();
+        let next_chosen = reopened
+            .select_pool_connection("openai-prod", t0 + 50)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_chosen.connection_id, "acct-backup");
+
+        // Session without portable checkpoint MUST fail closed (409), never silently mix accounts
+        assert_eq!(
+            reopened
+                .resolve_session_affinity("sess-no-cp", t0 + 50)
+                .unwrap(),
+            SessionAffinityResolution::AccountBindingUnavailable {
+                status_code: 409,
+                reason: "pinned upstream account unavailable without portable continuation checkpoint",
+            }
+        );
+
+        // Session WITH portable checkpoint fails over cleanly to acct-backup
+        assert_eq!(
+            reopened
+                .resolve_session_affinity("sess-with-cp", t0 + 50)
+                .unwrap(),
+            SessionAffinityResolution::PortableFailover {
+                previous_connection_id: "acct-primary".to_string(),
+                connection_id: "acct-backup".to_string(),
+                token_generation: 0,
+                checkpoint_bytes: b"portable-state-v1".len(),
+            }
+        );
+
+        // Portable checkpoint payload is retrievable verbatim
+        assert_eq!(
+            reopened.get_session_checkpoint("sess-with-cp").unwrap(),
+            Some(b"portable-state-v1".to_vec())
+        );
+
+        // Hardened egress proxy URL validation rejects malformed ports, empty hosts, paths, and control chars
+        assert!(validate_egress_proxy_url("http://:8080").is_err());
+        assert!(validate_egress_proxy_url("http://127.0.0.1:0").is_err());
+        assert!(validate_egress_proxy_url("http://127.0.0.1:99999").is_err());
+        assert!(validate_egress_proxy_url("http://127.0.0.1:8080/leak").is_err());
+        assert!(validate_egress_proxy_url("http://127.0.0.1\n:8080").is_err());
+        assert!(validate_egress_proxy_url("socks5h://[::1]:1080").is_ok());
+
+        // `cooldown` (even with NULL cooldown_until_ms), `paused`, and `reauth_required` MUST NOT be selected
+        let mut reopened_mut = ConnectionRepository::open(&db_path).unwrap();
+        reopened_mut
+            .update_connection_pool_meta(
+                "acct-backup",
+                "oauth2_device_code",
+                "openai-prod",
+                20,
+                "cooldown",
+                None,
+                t0 + 60,
+            )
+            .unwrap();
+        assert!(
+            reopened_mut
+                .select_pool_connection("openai-prod", t0 + 70)
+                .unwrap()
+                .is_none()
+        );
+        reopened_mut
+            .update_connection_pool_meta(
+                "acct-backup",
+                "oauth2_device_code",
+                "openai-prod",
+                20,
+                "reauth_required",
+                None,
+                t0 + 80,
+            )
+            .unwrap();
+        assert!(
+            reopened_mut
+                .select_pool_connection("openai-prod", t0 + 90)
+                .unwrap()
+                .is_none()
+        );
     }
 }

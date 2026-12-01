@@ -2,7 +2,10 @@ pub mod environment;
 pub mod open_loop;
 pub mod stats;
 
-pub use environment::{ContaminationVerdict, EnvironmentCheckReport, EnvironmentFingerprintV3};
+pub use environment::{
+    ContaminationVerdict, EnvironmentCheckReport, EnvironmentFingerprintV3, HostSampleV3,
+    compute_steal_ratio, parse_darwin_pmset_therm, parse_proc_stat_steal,
+};
 pub use open_loop::{
     HDR_MAX_VALUE_NS, HdrHistogramLog, LatencyPercentiles, OpenLoopCalibration, OpenLoopConfig,
     OpenLoopHarness, OpenLoopQueueSimulation, OpenLoopReport, OpenLoopUtilizationPoint,
@@ -470,6 +473,12 @@ mod tests {
     #[test]
     fn environment_contamination_gate_and_canary_self_test() {
         let mut env = EnvironmentFingerprintV3::capture_local_best_effort("offline");
+        env.pre_run_load_avg = None;
+        env.post_run_load_avg = None;
+        env.baseline_cpu_mhz = None;
+        env.measured_cpu_mhz = None;
+        env.thermal_state = None;
+        env.cpu_steal_ratio = None;
         let incomplete = env.evaluate_contamination(false);
         assert_eq!(incomplete.verdict, ContaminationVerdict::Unknown);
         assert!(incomplete.cpu_frequency_drop_ratio.is_none());
@@ -499,5 +508,29 @@ mod tests {
         assert!(sensitivity.passed);
         assert!(sensitivity.adjusted_p_value <= 0.05);
         assert!(sensitivity.cliffs_delta >= 0.33);
+    }
+
+    #[test]
+    fn darwin_thermal_and_kvm_steal_fail_closed_parsing() {
+        assert_eq!(
+            parse_darwin_pmset_therm(
+                "Note: No thermal warning level has been recorded\nCPU_Speed_Limit = 100"
+            ),
+            Some("nominal".to_string())
+        );
+        assert_eq!(
+            parse_darwin_pmset_therm("No thermal warning\nCPU_Speed_Limit = 70"),
+            Some("serious".to_string())
+        );
+        assert_eq!(
+            parse_darwin_pmset_therm("unrecognized garbage output"),
+            None
+        );
+        assert_eq!(
+            parse_proc_stat_steal("cpu  100 0 50 800 10 0 20 20 0 0"),
+            Some((20, 1000))
+        );
+        let ratio = compute_steal_ratio(Some((20, 1000)), Some((25, 2000))).unwrap();
+        assert!((ratio - 0.005).abs() < 1e-9);
     }
 }

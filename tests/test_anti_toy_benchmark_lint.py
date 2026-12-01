@@ -126,3 +126,18 @@ def test_python_linter_rejects_toy_theater_tracemalloc_and_criterion_cache() -> 
 def test_repo_benchmarks_pass_anti_toy_lint() -> None:
     report = run_lint(ROOT)
     assert report.ok, "\n".join(f"[{f.rule_id}] {f.path}:{f.line}: {f.message}" for f in report.findings)
+
+
+def test_python_fabricated_host_telemetry_rejected() -> None:
+    bad_src = '''
+from aegis_cognition.benchmark import EnvironmentFingerprintV3
+env = EnvironmentFingerprintV3.capture(
+    network_policy="offline",
+    baseline_cpu_mhz=3600.0,
+    measured_cpu_mhz=3550.0,
+    thermal_state="nominal",
+)
+'''
+    findings = lint_python_benchmark_source(bad_src, path="scripts/fake_bench.py")
+    rules = [f.rule_id for f in findings]
+    assert rules.count("PYTHON_FABRICATED_HOST_TELEMETRY") == 3

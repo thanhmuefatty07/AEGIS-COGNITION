@@ -523,6 +523,55 @@ def lint_python_benchmark_source(
                     )
                 )
 
+
+    # 4. Ban fabricated hardcoded host telemetry fields in benchmark/comparator scripts.
+    _fabricated_numeric_keys = frozenset(
+        {"baseline_cpu_mhz", "measured_cpu_mhz", "pre_run_load_avg", "post_run_load_avg", "cpu_steal_ratio"}
+    )
+    _fabricated_string_keys = frozenset({"thermal_state"})
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        _, call_name = _call_attr_and_module(node)
+        if call_name == "BenchmarkHostSample":
+            findings.extend(
+                LintFinding(
+                    rule_id="PYTHON_FABRICATED_HOST_TELEMETRY",
+                    language="python",
+                    path=path,
+                    line=pos_arg.lineno,
+                    message="Hardcoded positional value in `BenchmarkHostSample(...)` fabricates host telemetry; use BenchmarkHostSample.capture().",
+                )
+                for pos_arg in node.args
+                if isinstance(pos_arg, ast.Constant)
+                and (
+                    (isinstance(pos_arg.value, (int, float)) and not isinstance(pos_arg.value, bool))
+                    or (isinstance(pos_arg.value, str) and pos_arg.value.casefold() in {"nominal", "cool", "normal", "ok"})
+                )
+            )
+        findings.extend(
+            LintFinding(
+                rule_id="PYTHON_FABRICATED_HOST_TELEMETRY",
+                language="python",
+                path=path,
+                line=kw.lineno,
+                message=f"Hardcoded literal `{kw.arg}` fabricates host telemetry; use BenchmarkHostSample.capture().",
+            )
+            for kw in node.keywords
+            if (
+                kw.arg in _fabricated_numeric_keys
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, (int, float))
+                and not isinstance(kw.value.value, bool)
+            )
+            or (
+                kw.arg in _fabricated_string_keys
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+                and kw.value.value.casefold() in {"nominal", "cool", "normal", "ok"}
+            )
+        )
+
     return findings
 
 

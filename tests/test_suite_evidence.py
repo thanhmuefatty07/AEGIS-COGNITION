@@ -513,7 +513,7 @@ def test_configured_cargo_target_runner_cannot_attest_test_execution(
 
     output = tmp_path / "suite.json"
     monkeypatch.setattr(suite, "run_command", lambda _command, _timeout: (child_output, "", 0, False))
-    monkeypatch.setattr(suite, "toolchain", lambda _command: "rustc 1.99.1")
+    monkeypatch.setattr(suite, "toolchain", lambda _command: "rustc 1.100.1")
     monkeypatch.setattr(suite, "_git_worktree_fingerprint", lambda: ("0" * 64, "CLEAN"))
     monkeypatch.setattr(suite, "_git_remote_observation", lambda _revision: {})
     monkeypatch.setattr(suite.subprocess, "check_output", lambda *_args, **_kwargs: "0" * 40)
@@ -554,7 +554,7 @@ def test_nextest_cross_target_checks_host_runner(monkeypatch, tmp_path: Path) ->
         "run_command",
         lambda _command, _timeout: ("Summary [1s] 1 test run: 1 passed, 0 skipped\n", "", 0, False),
     )
-    monkeypatch.setattr(suite, "toolchain", lambda _command: "rustc 1.99.1")
+    monkeypatch.setattr(suite, "toolchain", lambda _command: "rustc 1.100.1")
     monkeypatch.setattr(suite, "_git_worktree_fingerprint", lambda: ("0" * 64, "CLEAN"))
     monkeypatch.setattr(suite, "_git_remote_observation", lambda _revision: {})
     monkeypatch.setattr(suite.subprocess, "check_output", lambda *_args, **_kwargs: "0" * 40)
@@ -617,7 +617,7 @@ def test_custom_cargo_test_harness_cannot_attest_test_execution(monkeypatch, tmp
             False,
         ),
     )
-    monkeypatch.setattr(suite, "toolchain", lambda _command: "rustc 1.99.1")
+    monkeypatch.setattr(suite, "toolchain", lambda _command: "rustc 1.100.1")
     monkeypatch.setattr(suite, "_git_worktree_fingerprint", lambda: ("0" * 64, "CLEAN"))
     monkeypatch.setattr(suite, "_git_remote_observation", lambda _revision: {})
     monkeypatch.setattr(suite.subprocess, "check_output", lambda *_args, **_kwargs: "0" * 40)
@@ -674,7 +674,7 @@ def test_unrelated_cargo_target_runner_does_not_block_selected_target(monkeypatc
             False,
         ),
     )
-    monkeypatch.setattr(suite, "toolchain", lambda _command: "rustc 1.99.1")
+    monkeypatch.setattr(suite, "toolchain", lambda _command: "rustc 1.100.1")
     monkeypatch.setattr(suite, "_git_worktree_fingerprint", lambda: ("0" * 64, "CLEAN"))
     monkeypatch.setattr(suite, "_git_remote_observation", lambda _revision: {})
     monkeypatch.setattr(suite.subprocess, "check_output", lambda *_args, **_kwargs: "0" * 40)

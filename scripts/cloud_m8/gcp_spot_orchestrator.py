@@ -78,6 +78,7 @@ class SpotVMConfig:
     fuzz_runs: int = 0
     secret_names: tuple[str, ...] = ()
     sccache_enabled: bool = True
+    max_runtime_seconds: int = 3600
 
     def __post_init__(self) -> None:
         if not self.gcs_bucket:
@@ -89,6 +90,14 @@ class SpotVMConfig:
         if normalized_model not in {"SPOT", "STANDARD"}:
             raise ValueError(f"Unsupported provisioning_model: {self.provisioning_model}")
         object.__setattr__(self, "provisioning_model", normalized_model)
+        if not 60 <= int(self.max_runtime_seconds) <= 14_400:
+            raise ValueError("max_runtime_seconds must be between 60 and 14400")
+        object.__setattr__(self, "max_runtime_seconds", int(self.max_runtime_seconds))
+
+    @property
+    def region(self) -> str:
+        parts = self.zone.rsplit("-", 1)
+        return parts[0] if len(parts) == 2 else self.zone
 
     @property
     def resolved_vm_name(self) -> str:
@@ -160,6 +169,52 @@ class GCPSpotOrchestrator:
             return True, str(active[0].get("account", "unknown"))
         except Exception as exc:
             return False, f"Auth verification exception: {exc}"
+
+    def check_regional_quota(self, config: SpotVMConfig) -> tuple[bool, str]:
+        """Fail fast when regional PREEMPTIBLE_CPUS quota blocks SPOT provisioning."""
+        try:
+            res = self._run_cmd(
+                [
+                    "gcloud",
+                    "compute",
+                    "regions",
+                    "describe",
+                    config.region,
+                    f"--project={config.project_id}",
+                    "--format=json",
+                    "--quiet",
+                ],
+                check=False,
+            )
+            if res.returncode != 0:
+                return False, f"regional quota describe failed for {config.region}: {res.stderr.strip()}"
+            raw_obj: object = json.loads(res.stdout) if res.stdout.strip() else {}
+            raw = cast(dict[str, Any], raw_obj) if isinstance(raw_obj, dict) else {}
+            quotas_raw: object = raw.get("quotas", [])
+            quotas = cast(list[object], quotas_raw) if isinstance(quotas_raw, list) else []
+            by_metric: dict[str, tuple[float, float]] = {}
+            for item_obj in quotas:
+                if isinstance(item_obj, dict):
+                    item = cast(dict[str, Any], item_obj)
+                    by_metric[str(item.get("metric", ""))] = (
+                        float(item.get("limit", 0.0)),
+                        float(item.get("usage", 0.0)),
+                    )
+            if config.provisioning_model == "SPOT":
+                limit, usage = by_metric.get("PREEMPTIBLE_CPUS", (0.0, 0.0))
+                if limit <= 0.0 or (limit - usage) <= 0.0:
+                    return (
+                        False,
+                        f"PREEMPTIBLE_CPUS exhausted in {config.region} (limit={limit}, usage={usage}); "
+                        "request a Spot quota increase or authorize --provisioning-model STANDARD with hard TTL",
+                    )
+            else:
+                limit, usage = by_metric.get("CPUS", (0.0, 0.0))
+                if limit <= 0.0 or (limit - usage) <= 0.0:
+                    return False, f"CPUS exhausted in {config.region} (limit={limit}, usage={usage})"
+            return True, f"quota_ok:{config.region}:{config.provisioning_model}"
+        except Exception as exc:
+            return False, f"Quota verification exception: {exc}"
 
     @staticmethod
     def repo_gcs_uri(config: SpotVMConfig) -> str:
@@ -271,6 +326,7 @@ class GCPSpotOrchestrator:
             f"artifact_registry={config.artifact_registry}",
             f"fuzz_max_total_time={max(1, int(config.fuzz_seconds))}",
             f"fuzz_runs={max(0, int(config.fuzz_runs))}",
+            f"max_runtime_sec={int(config.max_runtime_seconds)}",
         ]
         if config.sccache_enabled and config.gcs_bucket:
             metadata.append(f"sccache_prefix=gs://{config.gcs_bucket}/sccache")
@@ -470,6 +526,10 @@ class GCPSpotOrchestrator:
         ok, auth_detail = self.verify_auth()
         if not ok and not dry_run:
             raise RuntimeError(f"GCP Authentication check failed: {auth_detail}")
+        if not dry_run:
+            quota_ok, quota_detail = self.check_regional_quota(config)
+            if not quota_ok:
+                raise RuntimeError(f"GCP regional quota guard blocked launch: {quota_detail}")
 
         archive_path = self._local_dir / f"repo-{config.run_id}.tar.gz"
         if not dry_run:
@@ -525,6 +585,7 @@ def main() -> int:
     parser.add_argument("--teardown-only", action="store_true", help="Teardown an existing instance by name")
     parser.add_argument("--vm-name", default="")
     parser.add_argument("--timeout", type=int, default=2700)
+    parser.add_argument("--max-runtime-seconds", type=int, default=3600)
     parser.add_argument("--artifacts-dir", default=None, help="Directory to store verification receipts")
     args = parser.parse_args()
 
@@ -542,6 +603,7 @@ def main() -> int:
         fuzz_seconds=args.fuzz_seconds,
         fuzz_runs=args.fuzz_runs,
         secret_names=tuple(args.secret_name),
+        max_runtime_seconds=args.max_runtime_seconds,
     )
     orch = GCPSpotOrchestrator(artifacts_dir=args.artifacts_dir)
 

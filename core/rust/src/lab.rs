@@ -685,13 +685,9 @@ fn is_valid_target_network_entry(value: &str) -> bool {
     let boundary = authority.find(['/', '?', '#']).unwrap_or(authority.len());
     let host = &authority[..boundary];
     let suffix = &authority[boundary..];
-    if host.is_empty()
+    !(host.is_empty()
         || host.contains([':', '@', '[', ']', '*'])
-        || !suffix.is_empty() && suffix != "/"
-    {
-        return false;
-    }
-    true
+        || (!suffix.is_empty() && suffix != "/"))
 }
 
 fn goal_optional_nonnegative_u64(

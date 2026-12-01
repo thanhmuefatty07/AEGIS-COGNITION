@@ -1,3 +1,5 @@
+pub mod ast_extract;
+pub mod csr_lsm;
 pub mod fidelity;
 pub mod fold;
 pub mod frame;
@@ -7,6 +9,7 @@ pub mod pool;
 pub mod repository;
 pub mod session_search;
 pub mod user_model;
+pub mod wire_agw2;
 
 pub use fold::{
     CogniFoldEngine, CogniFoldStore, CognitiveFolding, FoldingConfig, MemoryCrystallization,

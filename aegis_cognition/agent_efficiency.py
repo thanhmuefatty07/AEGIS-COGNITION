@@ -292,9 +292,91 @@ class EvidencePreservingReducer:
         return EvidenceReduction(source, reduced, receipt, True, "verified_exact_quote_reduction")
 
 
+@dataclass(frozen=True, slots=True)
+class SecretDetectionHit:
+    """Secret-free detection hit reporting only rule_id and 1-based line number."""
+
+    rule_id: str
+    line: int
+
+
+SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("aws_access_key_id", re.compile(r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b")),
+    ("aws_secret_assignment", re.compile(r"(?i)aws_secret_access_key\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{32,}")),
+    ("aws_session_token", re.compile(r"(?i)aws_session_token\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{40,}")),
+    ("gcp_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("gcp_oauth_access_token", re.compile(r"\bya29\.[0-9A-Za-z_-]{20,}\b")),
+    ("gcp_service_account_key", re.compile(r'"type"\s*:\s*"service_account"')),
+    ("github_pat_classic", re.compile(r"\bghp_[A-Za-z0-9]{36}\b")),
+    ("github_oauth_token", re.compile(r"\bgho_[A-Za-z0-9]{36}\b")),
+    ("github_user_to_server", re.compile(r"\bghu_[A-Za-z0-9]{36}\b")),
+    ("github_server_to_server", re.compile(r"\bghs_[A-Za-z0-9]{36}\b")),
+    ("github_refresh_token", re.compile(r"\bghr_[A-Za-z0-9]{36}\b")),
+    ("github_fine_grained_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
+    ("gitlab_pat", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
+    ("openai_project_key", re.compile(r"\bsk-proj-[A-Za-z0-9_-]{20,}\b")),
+    ("openai_service_account_key", re.compile(r"\bsk-svcacct-[A-Za-z0-9_-]{20,}\b")),
+    ("openai_admin_key", re.compile(r"\bsk-admin-[A-Za-z0-9_-]{20,}\b")),
+    ("anthropic_api_key", re.compile(r"\bsk-ant-(?:api03|admin01)-[A-Za-z0-9_-]{20,}\b")),
+    ("openrouter_api_key", re.compile(r"\bsk-or-v1-[0-9a-fA-F]{32,}\b")),
+    ("groq_api_key", re.compile(r"\bgsk_[A-Za-z0-9]{24,}\b")),
+    ("xai_api_key", re.compile(r"\bxai-[A-Za-z0-9_-]{24,}\b")),
+    ("perplexity_api_key", re.compile(r"\bpplx-[A-Za-z0-9]{24,}\b")),
+    ("nvidia_nim_api_key", re.compile(r"\bnvapi-[A-Za-z0-9_-]{24,}\b")),
+    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{24,}\b")),
+    ("slack_bot_token", re.compile(r"\bxoxb-[0-9]{8,}-[0-9]{8,}-[A-Za-z0-9]{16,}\b")),
+    ("slack_user_token", re.compile(r"\bxoxp-[0-9]{8,}-[0-9]{8,}-[A-Za-z0-9-]{16,}\b")),
+    ("slack_app_token", re.compile(r"\bxapp-\d+-[A-Z0-9]+-\d+-[a-z0-9]+\b")),
+    ("slack_webhook_url", re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+")),
+    ("stripe_live_secret", re.compile(r"\bsk_live_[0-9a-zA-Z]{24,}\b")),
+    ("stripe_restricted_key", re.compile(r"\brk_live_[0-9a-zA-Z]{24,}\b")),
+    ("twilio_api_key", re.compile(r"\bSK[0-9a-fA-F]{32}\b")),
+    ("sendgrid_api_key", re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{24,}\b")),
+    ("mailgun_api_key", re.compile(r"\bkey-[0-9a-fA-F]{32}\b")),
+    ("npm_access_token", re.compile(r"\bnpm_[A-Za-z0-9]{30,}\b")),
+    ("pypi_api_token", re.compile(r"\bpypi-[A-Za-z0-9_-]{32,}\b")),
+    ("telegram_bot_token", re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b")),
+    ("discord_bot_token", re.compile(r"\b[MN][A-Za-z\d]{23,25}\.[\w-]{6}\.[\w-]{27,38}\b")),
+    ("cloudflare_api_token", re.compile(r"(?i)cloudflare_api_token\s*[:=]\s*['\"]?[A-Za-z0-9_-]{32,}")),
+    ("digitalocean_pat", re.compile(r"\bdop_v1_[0-9a-f]{64}\b")),
+    ("jwt_compact_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("pem_private_key_block", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
+    ("generic_private_key_marker", re.compile(r"(?i)\bprivate\s+key\b")),
+    ("authorization_bearer_header", re.compile(r"(?i)\bauthorization\s*:\s*bearer\b")),
+    ("authorization_basic_header", re.compile(r"(?i)\bauthorization\s*:\s*basic\s+[A-Za-z0-9+/=]{12,}")),
+    (
+        "database_url_credentials",
+        re.compile(r"\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]+:[^/\s@]+@"),
+    ),
+    ("generic_api_key_assignment", re.compile(r"(?i)\bapi_key\s*=")),
+    ("generic_secret_assignment", re.compile(r"(?i)\bsecret\s*=")),
+    (
+        "generic_password_assignment",
+        re.compile(r"(?i)\b(?:db_password|client_secret|access_token|refresh_token)\s*[:=]\s*['\"]?[^\s'\"]{8,}"),
+    ),
+    ("azure_sas_signature", re.compile(r"(?i)[?&]sig=[A-Za-z0-9%+/=]{32,}")),
+)
+
+
+def detect_secrets(source: str) -> tuple[SecretDetectionHit, ...]:
+    """Scan `source` with the 48-pattern structured secret detector without echoing raw secrets."""
+
+    if not source:
+        return ()
+    hits: list[SecretDetectionHit] = []
+    seen: set[tuple[str, int]] = set()
+    for line_no, line in enumerate(source.splitlines(), start=1):
+        for rule_id, pattern in SECRET_PATTERNS:
+            if pattern.search(line):
+                key = (rule_id, line_no)
+                if key not in seen:
+                    seen.add(key)
+                    hits.append(SecretDetectionHit(rule_id=rule_id, line=line_no))
+    return tuple(hits)
+
+
 def _contains_likely_secret(source: str) -> bool:
-    lowered = source.casefold()
-    return any(marker in lowered for marker in ("api_key=", "authorization: bearer", "private key", "secret="))
+    return bool(detect_secrets(source))
 
 
 def _diagnostic_line(line: str) -> bool:
@@ -569,8 +651,26 @@ class DisposableWorktree:
             raise RuntimeError("a requested Git ref requires the repository root to be a Git checkout")
 
         scratch_root = self._owned_scratch_root(create=True)
+        if sys.platform == "darwin":
+            root_raw = scratch_root.as_posix().rstrip("/")
+            root_resolved = scratch_root.resolve(strict=False).as_posix().rstrip("/")
+            if (
+                root_raw in {"/tmp", "/private/tmp"}
+                or root_raw.startswith(("/tmp/", "/private/tmp/"))
+                or root_resolved in {"/tmp", "/private/tmp"}
+                or root_resolved.startswith(("/tmp/", "/private/tmp/"))
+            ):
+                raise ValueError("macOS Seatbelt forbids disposable sandbox worktrees under /tmp or /private/tmp")
         temporary = Path(tempfile.mkdtemp(prefix="aegis-worktree-", dir=scratch_root))
         self._assert_owned_temporary(temporary, scratch_root)
+        if sys.platform == "darwin":
+            raw_posix = temporary.as_posix()
+            resolved_posix = temporary.resolve(strict=False).as_posix()
+            if raw_posix.startswith(("/tmp/", "/private/tmp/")) or resolved_posix.startswith(
+                ("/tmp/", "/private/tmp/")
+            ):
+                self._remove_temporary_directory(temporary, scratch_root)
+                raise ValueError("macOS Seatbelt forbids disposable sandbox worktrees under /tmp or /private/tmp")
         if git_root == self.repository:
             try:
                 result = subprocess.run(
@@ -1223,6 +1323,7 @@ __all__ = [
     "CAPABILITY_EVALUATION_SCHEMA_V1",
     "EVIDENCE_RECEIPT_SCHEMA_V1",
     "OBSERVATION_PACK_SCHEMA_V1",
+    "SECRET_PATTERNS",
     "ActionFusion",
     "ActionFusionResult",
     "CapabilityEvaluation",
@@ -1235,7 +1336,9 @@ __all__ = [
     "FastWorktreeStats",
     "ObservationPack",
     "ObservationProjection",
+    "SecretDetectionHit",
     "cow_clone_file",
+    "detect_secrets",
     "evaluate_capability_floor",
     "is_worktree_path_allowed",
     "managed_scratch_dir",

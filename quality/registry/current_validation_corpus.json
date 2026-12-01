@@ -1,5 +1,5 @@
 {
-  "artifact_hash": "4dd6fe7d835dff934af514f1055017340440c3763521e4c5819a4df83eca7d6f",
+  "artifact_hash": "1c860353a69a246af582af9a76444b27adfe479d677c82bdebf32918ddbfb82e",
   "development_corpus": [
     {
       "case_id": "DEV-GT96-GOOD",
@@ -12,8 +12,8 @@
       "decision_state_counts": {
         "WIDENED_UNKNOWN": 0,
         "WOULD_REUSE": 0,
-        "WOULD_RUN": 18,
-        "WOULD_SKIP": 269
+        "WOULD_RUN": 22,
+        "WOULD_SKIP": 273
       },
       "label": "KNOWN_GOOD",
       "mutation": "NONE",
@@ -41,7 +41,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 287,
+        "WIDENED_UNKNOWN": 295,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -72,7 +72,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 287,
+        "WIDENED_UNKNOWN": 295,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -103,7 +103,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": false,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 287,
+        "WIDENED_UNKNOWN": 295,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -134,8 +134,8 @@
       "decision_state_counts": {
         "WIDENED_UNKNOWN": 0,
         "WOULD_REUSE": 0,
-        "WOULD_RUN": 18,
-        "WOULD_SKIP": 269
+        "WOULD_RUN": 22,
+        "WOULD_SKIP": 273
       },
       "label": "KNOWN_BAD",
       "mutation": "SERIALIZATION_SCHEMA_MUTATION",
@@ -163,7 +163,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 287,
+        "WIDENED_UNKNOWN": 295,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -196,7 +196,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 287,
+        "WIDENED_UNKNOWN": 295,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -227,7 +227,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": false,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 287,
+        "WIDENED_UNKNOWN": 295,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -256,7 +256,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 287,
+        "WIDENED_UNKNOWN": 295,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -289,7 +289,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 287,
+        "WIDENED_UNKNOWN": 295,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -332,20 +332,20 @@
   },
   "mode": "SHADOW",
   "provenance": {
-    "artifact_source_sha": "4477193fe5d10f6fe8874d7a7b0ab851718846b4",
-    "current_head": "4477193fe5d10f6fe8874d7a7b0ab851718846b4",
+    "artifact_source_sha": "b1e40bec2287c2b340d2bbe3e86bc87fa7a06c8f",
+    "current_head": "b1e40bec2287c2b340d2bbe3e86bc87fa7a06c8f",
     "environment": {
       "requires_python": ">=3.14,<3.16"
     },
     "environment_hash": "05077000fe0503d836a6c1e1cdf4d4eb6eb9b2063b998ec6439ce069abd9b1fb",
     "host_observation": {
-      "executable": "python",
-      "machine": "arm64",
-      "os": "Darwin",
-      "release": "27.0.0"
+      "executable": "python.exe",
+      "machine": "AMD64",
+      "os": "Windows",
+      "release": "11"
     },
     "protocol_hash": "NOT_APPLICABLE",
-    "relevant_subject_digest": "705effe20419bcdd54398538bf27585f8b8be81bb2d358391d0300eb56fbfa26",
+    "relevant_subject_digest": "3a3e69e731184c852bfa5d042c7d8de35499ee50052d5fe1053598b63909d35f",
     "reuse_status": "NOT_REUSED",
     "validator_hash": "d272c4f6cc62c766b4778eb804ac71d32cde01ec4f629e48e03f17a0f478496f"
   },

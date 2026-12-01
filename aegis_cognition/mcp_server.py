@@ -39,15 +39,17 @@ from .extensions import (
     validate_mcp_tool_schema_budget,
 )
 from .hypergraph import (
+    Agw2Mode,
     HypergraphEdgeSpec,
     HypergraphEngine,
     HypergraphNodeSpec,
     NodeKindLiteral,
     ProvenanceKind,
 )
+from .subagents import AgentCoordinationError
 from .team_protocol import (
     AdversarialAuditGate,
-    AgentCoordinationError,
+    AuditCoverageLedger,
     AuditVote,
     BlindedAuditPacket,
     ChallengeFinding,
@@ -73,6 +75,9 @@ _HOT_TOOL_NAMES: frozenset[str] = frozenset(
         "aegis_team_delta_sync",
         "aegis_goal_round_status",
         CODE_MODE_TOOL_NAME,
+        "graph_query",
+        "graph_impact",
+        "graph_path",
     }
 )
 
@@ -170,6 +175,7 @@ class HubToolDefinition:
     hot: bool
     read_only: bool
     handler: Callable[[Mapping[str, Any], _McpSessionState], dict[str, Any]]
+    untrusted: bool = False
 
     def mcp_descriptor(self) -> dict[str, Any]:
         return {
@@ -212,6 +218,7 @@ class ProgressiveToolCatalog:
         handler: Callable[[Mapping[str, Any], _McpSessionState], dict[str, Any]],
         hot: bool = False,
         read_only: bool = True,
+        untrusted: bool = False,
     ) -> None:
         compacted = compact_mcp_tool_schema(
             input_schema,
@@ -230,6 +237,7 @@ class ProgressiveToolCatalog:
             hot=hot or (name in _HOT_TOOL_NAMES),
             read_only=read_only,
             handler=handler,
+            untrusted=untrusted,
         )
 
     @property
@@ -890,6 +898,7 @@ class AegisMcpServer:
         task_board: SharedTaskDeltaBoard | None = None,
         goal_driver: GoalRoundDriver | None = None,
         audit_ledger: ReconstructionObligationLedger | None = None,
+        audit_coverage: AuditCoverageLedger | None = None,
         delegation_adapter: HarnessDelegationAdapter | None = None,
         catalog_mode: Literal["full", "hot-cold"] = "hot-cold",
     ) -> None:
@@ -901,11 +910,13 @@ class AegisMcpServer:
             "Maintain coherent multi-agent verification and hypergraph memory invariants.",
         )
         self.audit_ledger = audit_ledger or ReconstructionObligationLedger()
+        self.audit_coverage = audit_coverage or AuditCoverageLedger()
         self.delegation_adapter = delegation_adapter or HarnessDelegationAdapter(self.workspace_root)
         self.catalog = ProgressiveToolCatalog(mode=catalog_mode)
         self.slim = SlimMcpResponse()
         self._sessions: dict[str, _McpSessionState] = {}
         self._audit_packets: dict[str, tuple[BlindedAuditPacket, dict[str, AuditVote], int]] = {}
+        self._audit_submissions: dict[str, dict[str, Any]] = {}
         self._external_to_int_id: dict[str, int] = {}
         self._int_to_external_id: dict[int, str] = {}
         self._next_node_id = max(self.hypergraph.nodes.keys(), default=0) + 1
@@ -1011,6 +1022,7 @@ class AegisMcpServer:
             },
             hot=True,
             read_only=True,
+            untrusted=True,
             handler=self._tool_hypergraph_query,
         )
         self.catalog.register(
@@ -1027,7 +1039,169 @@ class AegisMcpServer:
             },
             hot=False,
             read_only=True,
+            untrusted=True,
             handler=self._tool_hypergraph_blast_radius,
+        )
+        # Hot-3 agent-only @agw2 graph tools (< 1.8 KiB total schema)
+        self.catalog.register(
+            name="graph_query",
+            description="Query memory graph and return compact zero-visualization @agw2 subgraph.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "depth": {"type": "integer", "minimum": 0, "maximum": 4},
+                    "mode": {"type": "string", "enum": ["compact", "full"]},
+                    "max_tokens": {"type": "integer", "minimum": 64, "maximum": 32768},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            hot=True,
+            read_only=True,
+            untrusted=True,
+            handler=self._tool_graph_query,
+        )
+        self.catalog.register(
+            name="graph_impact",
+            description="Compute blast radius for changed files as @agw2 subgraph.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "changed_files": {"type": "array", "items": {"type": "string"}},
+                    "max_hops": {"type": "integer", "minimum": 1, "maximum": 6},
+                    "mode": {"type": "string", "enum": ["compact", "full"]},
+                    "max_tokens": {"type": "integer", "minimum": 64, "maximum": 32768},
+                },
+                "required": ["changed_files"],
+                "additionalProperties": False,
+            },
+            hot=True,
+            read_only=True,
+            untrusted=True,
+            handler=self._tool_graph_impact,
+        )
+        self.catalog.register(
+            name="graph_path",
+            description="Find shortest provenance-valid path between two graph nodes as @agw2.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "source_id": {"type": "string"},
+                    "target_id": {"type": "string"},
+                    "max_hops": {"type": "integer", "minimum": 1, "maximum": 12},
+                    "mode": {"type": "string", "enum": ["compact", "full"]},
+                    "max_tokens": {"type": "integer", "minimum": 64, "maximum": 32768},
+                },
+                "required": ["source_id", "target_id"],
+                "additionalProperties": False,
+            },
+            hot=True,
+            read_only=True,
+            untrusted=True,
+            handler=self._tool_graph_path,
+        )
+        # Cold-6 agent-only @agw2 graph tools (activated on demand via aegis_discover_tools)
+        self.catalog.register(
+            name="graph_node",
+            description="Inspect a single graph node metadata record by ID.",
+            input_schema={
+                "type": "object",
+                "properties": {"node_id": {"type": "string"}},
+                "required": ["node_id"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            untrusted=True,
+            handler=self._tool_graph_node,
+        )
+        self.catalog.register(
+            name="graph_neighbors",
+            description="Return k-hop neighborhood around a graph node in @agw2 wire format.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 4},
+                    "mode": {"type": "string", "enum": ["compact", "full"]},
+                    "max_tokens": {"type": "integer", "minimum": 64, "maximum": 32768},
+                },
+                "required": ["node_id"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            untrusted=True,
+            handler=self._tool_graph_neighbors,
+        )
+        self.catalog.register(
+            name="graph_community",
+            description="Return a Leiden community subgraph in @agw2 wire format.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "community_id": {"type": "integer", "minimum": 1},
+                    "mode": {"type": "string", "enum": ["compact", "full"]},
+                    "max_tokens": {"type": "integer", "minimum": 64, "maximum": 32768},
+                },
+                "required": ["community_id"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            untrusted=True,
+            handler=self._tool_graph_community,
+        )
+        self.catalog.register(
+            name="graph_sync",
+            description="Incrementally sync workspace AST files into the stateful memory graph.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "exclude_globs": {"type": "array", "items": {"type": "string"}},
+                    "max_files": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "changed_paths": {"type": "array", "items": {"type": "string"}},
+                },
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=False,
+            untrusted=True,
+            handler=self._tool_graph_sync,
+        )
+        self.catalog.register(
+            name="graph_reflect",
+            description="Record corroborating, contradicting, or query-scoped dead_end reflection on a graph node.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "supporting": {"type": "boolean"},
+                    "query": {"type": "string"},
+                    "dead_end": {"type": "boolean"},
+                },
+                "required": ["node_id", "supporting"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=False,
+            untrusted=True,
+            handler=self._tool_graph_reflect,
+        )
+        self.catalog.register(
+            name="graph_stats",
+            description="Return compact graph node, edge, community, and reflection counts.",
+            input_schema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            untrusted=True,
+            handler=self._tool_graph_stats,
         )
         self.catalog.register(
             name="aegis_team_task_upsert",
@@ -1219,6 +1393,8 @@ class AegisMcpServer:
                     "evidence_handles": {"type": "array", "items": {"type": "string"}},
                     "raw_claims": {"type": "array", "items": {"type": "string"}},
                     "author_agent_id": {"type": "string"},
+                    "coverage_scopes": {"type": "array", "items": {"type": "string"}},
+                    "promotion_mode": {"type": "boolean"},
                     "total_auditors": {"type": "integer", "minimum": 1},
                     "votes": {
                         "type": "array",
@@ -1227,14 +1403,34 @@ class AegisMcpServer:
                             "properties": {
                                 "auditor_id": {"type": "string"},
                                 "approved": {"type": "boolean"},
+                                "scope_id": {"type": "string"},
                                 "verified_receipt_ids": {"type": "array", "items": {"type": "string"}},
-                                "verified_receipt_digests": {"type": "object"},
+                                "verified_receipt_digests": {
+                                    "type": "object",
+                                    "additionalProperties": {"type": "string"},
+                                },
                                 "auditor_pubkey_hex": {"type": "string"},
                                 "signature_hex": {"type": "string"},
                                 "fatal_counterexample": {"type": "string"},
                                 "reproducible_check": {"type": "string"},
                                 "exit_code": {"type": "integer"},
                                 "output_digest": {"type": "string"},
+                                "findings": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "severity": {"type": "string"},
+                                            "description": {"type": "string"},
+                                            "reproducible_check": {"type": "string"},
+                                            "verdict": {"type": "string"},
+                                            "fingerprint": {"type": "string"},
+                                            "scope_id": {"type": "string"},
+                                            "trace": {"type": "array", "items": {"type": "string"}},
+                                            "conditions": {"type": "array", "items": {"type": "string"}},
+                                        },
+                                    },
+                                },
                             },
                             "required": ["auditor_id", "approved"],
                         },
@@ -1246,6 +1442,50 @@ class AegisMcpServer:
             hot=False,
             read_only=True,
             handler=self._tool_audit_evaluate,
+        )
+        self.catalog.register(
+            name="aegis_audit_submit",
+            description="Register a blinded submission bound to the author session for independent auditor voting.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "spec_text": {"type": "string"},
+                    "diff_hunks": {"type": "array", "items": {"type": "string"}},
+                    "evidence_handles": {"type": "array", "items": {"type": "string"}},
+                    "raw_claims": {"type": "array", "items": {"type": "string"}},
+                    "author_agent_id": {"type": "string"},
+                    "total_auditors": {"type": "integer", "minimum": 2},
+                },
+                "required": ["spec_text", "author_agent_id", "total_auditors"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=False,
+            handler=self._tool_audit_submit,
+        )
+        self.catalog.register(
+            name="aegis_audit_vote",
+            description="Record an independent auditor vote (auditor_session_id != author_session_id) on a submission.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "submission_id": {"type": "string"},
+                    "auditor_id": {"type": "string"},
+                    "approved": {"type": "boolean"},
+                    "verified_receipt_ids": {"type": "array", "items": {"type": "string"}},
+                    "verified_receipt_digests": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "fatal_counterexample": {"type": "string"},
+                    "reproducible_check": {"type": "string"},
+                },
+                "required": ["submission_id", "auditor_id", "approved"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=False,
+            handler=self._tool_audit_vote,
         )
         self.catalog.register(
             name="aegis_harness_config_snippet",
@@ -1286,6 +1526,7 @@ class AegisMcpServer:
             read_only=False,
             handler=self._tool_delegate_harness,
         )
+        # 5 AESE Mechanical Enforcement Gateway Tools (ENFORCED by default, compact schemas <= 13 KiB)
 
     def _tool_discover(self, args: Mapping[str, Any], session: _McpSessionState) -> dict[str, Any]:
         query = str(args.get("query", ""))
@@ -1304,6 +1545,8 @@ class AegisMcpServer:
         valid_kinds = {"symbol", "file", "module", "concept", "memory", "session", "task", "evidence"}
         with self._lock:
             ingested_nodes = 0
+            added_nodes: list[HypergraphNodeSpec] = []
+            reflect_steps: list[tuple[int, int, int]] = []
             for item_raw in raw_nodes:
                 if not isinstance(item_raw, Mapping) or "node_id" not in item_raw or "label" not in item_raw:
                     continue
@@ -1312,21 +1555,26 @@ class AegisMcpServer:
                 raw_kind = str(item.get("kind", "concept")).strip().casefold()
                 kind = cast(NodeKindLiteral, raw_kind if raw_kind in valid_kinds else "concept")
                 src_file = str(item.get("source_file", "")).strip() or None
-                self.hypergraph.upsert_node(
-                    HypergraphNodeSpec(
-                        node_id=nid,
-                        label=str(item["label"]),
-                        kind=kind,
-                        summary=str(item.get("content", item["label"])),
-                        source_file=src_file,
-                    )
+                spec = HypergraphNodeSpec(
+                    node_id=nid,
+                    label=str(item["label"]),
+                    kind=kind,
+                    summary=str(item.get("content", item["label"])),
+                    source_file=src_file,
                 )
+                self.hypergraph.upsert_node(spec)
+                added_nodes.append(spec)
                 corr = int(cast(int | float | str, item.get("corroboration_count", 0)))
-                for step in range(max(0, min(corr, 8))):
-                    self.hypergraph.record_reflect(nid, supporting=True, observed_at_ms=1_700_000_000_000 + step)
+                now_ms = int(time.time() * 1000)
+                capped_corr = max(0, min(corr, 8))
+                for step in range(capped_corr):
+                    self.hypergraph.record_reflect(nid, supporting=True, observed_at_ms=now_ms + step)
+                if capped_corr > 0:
+                    reflect_steps.append((nid, capped_corr, now_ms))
                 ingested_nodes += 1
 
             ingested_edges = 0
+            added_edges: list[HypergraphEdgeSpec] = []
             for edge_raw in raw_edges:
                 if (
                     not isinstance(edge_raw, Mapping)
@@ -1346,18 +1594,36 @@ class AegisMcpServer:
                 )
                 eid = self._next_edge_id
                 self._next_edge_id += 1
-                self.hypergraph.upsert_edge(
-                    HypergraphEdgeSpec(
-                        hyperedge_id=eid,
-                        relation=str(edge["relation"]),
-                        sources=(src_id,),
-                        targets=(tgt_id,),
-                        provenance=prov,
-                    )
+                edge_spec = HypergraphEdgeSpec(
+                    hyperedge_id=eid,
+                    relation=str(edge["relation"]),
+                    sources=(src_id,),
+                    targets=(tgt_id,),
+                    provenance=prov,
                 )
+                self.hypergraph.upsert_edge(edge_spec)
+                added_edges.append(edge_spec)
                 ingested_edges += 1
 
+            if self.hypergraph.has_native_handle and (added_nodes or added_edges):
+                self.hypergraph.upsert_delta_native(
+                    nodes=added_nodes,
+                    edges=added_edges,
+                    deduplicate=True,
+                    recluster=True,
+                )
+                for nid, count, base_ms in reflect_steps:
+                    for step in range(count):
+                        self.hypergraph.record_reflect_native(nid, supporting=True, observed_at_ms=base_ms + step)
+
+            # Persist canonical dedup + Leiden cluster state ONCE on ingest
             report = self.hypergraph.analyze(deduplicate=True, cluster_leiden=True)
+            for comm in report.get("communities", []):
+                cid = int(comm["community_id"])
+                for member_id in comm.get("node_ids", []):
+                    node_obj = self.hypergraph.nodes.get(int(member_id))
+                    if node_obj is not None:
+                        node_obj.community_id = cid
             return {
                 "ingested": True,
                 "ingested_nodes": ingested_nodes,
@@ -1372,8 +1638,8 @@ class AegisMcpServer:
         top_k = int(args.get("top_k", 8))
         with self._lock:
             report = self.hypergraph.analyze(
-                deduplicate=True,
-                cluster_leiden=True,
+                deduplicate=False,
+                cluster_leiden=False,
                 query=query,
                 top_k=top_k,
             )
@@ -1397,8 +1663,8 @@ class AegisMcpServer:
         max_hops = int(args.get("max_hops", 2))
         with self._lock:
             report = self.hypergraph.analyze(
-                deduplicate=True,
-                cluster_leiden=True,
+                deduplicate=False,
+                cluster_leiden=False,
                 changed_paths=changed,
                 blast_max_hops=max_hops,
                 top_k=5,
@@ -1414,6 +1680,144 @@ class AegisMcpServer:
                 ],
                 "surprising_count": len(report.get("surprising_connections", [])),
             }
+
+    def _parse_agw2_mode(self, raw: object) -> Agw2Mode:
+        return "full" if str(raw or "compact").strip().lower() in {"f", "full"} else "compact"
+
+    def _resolve_existing_node_id(self, raw_id: str) -> int:
+        key = raw_id.strip()
+        if key in self._external_to_int_id:
+            return self._external_to_int_id[key]
+        if key.isdigit():
+            cand = int(key)
+            if cand in self.hypergraph.nodes:
+                return cand
+            if self.hypergraph.has_native_handle and self.hypergraph.node_native(cand) is not None:
+                return cand
+        raise ExtensionError(f"unknown graph node_id: {raw_id!r}")
+
+    def _tool_graph_query(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        query = str(args["query"])
+        top_k = int(args.get("top_k", 8))
+        depth = int(args.get("depth", 1))
+        mode = self._parse_agw2_mode(args.get("mode", "compact"))
+        max_tokens_raw = args.get("max_tokens")
+        max_tokens = int(max_tokens_raw) if max_tokens_raw is not None else None
+        with self._lock:
+            return self.hypergraph.query_agw2(
+                query,
+                top_k=top_k,
+                depth=depth,
+                mode=mode,
+                max_tokens=max_tokens,
+            )
+
+    def _tool_graph_impact(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        changed = [str(p) for p in args.get("changed_files", [])]
+        max_hops = int(args.get("max_hops", 3))
+        mode = self._parse_agw2_mode(args.get("mode", "compact"))
+        max_tokens_raw = args.get("max_tokens")
+        max_tokens = int(max_tokens_raw) if max_tokens_raw is not None else None
+        with self._lock:
+            return self.hypergraph.impact_agw2(
+                changed,
+                max_hops=max_hops,
+                mode=mode,
+                max_tokens=max_tokens,
+            )
+
+    def _tool_graph_path(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        max_hops = int(args.get("max_hops", 6))
+        mode = self._parse_agw2_mode(args.get("mode", "compact"))
+        max_tokens_raw = args.get("max_tokens")
+        max_tokens = int(max_tokens_raw) if max_tokens_raw is not None else None
+        with self._lock:
+            src = self._resolve_existing_node_id(str(args["source_id"]))
+            dst = self._resolve_existing_node_id(str(args["target_id"]))
+            return self.hypergraph.path_agw2(
+                src,
+                dst,
+                max_hops=max_hops,
+                mode=mode,
+                max_tokens=max_tokens,
+            )
+
+    def _tool_graph_node(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        with self._lock:
+            nid = self._resolve_existing_node_id(str(args["node_id"]))
+            info = self.hypergraph.node_native(nid)
+            if info is None:
+                raise ExtensionError(f"unknown graph node_id: {args['node_id']!r}")
+            return {
+                "node_id": self._int_to_external_id.get(nid, str(nid)),
+                "label": info["label"],
+                "kind": info["kind"],
+                "source_file": info.get("source_file"),
+                "summary": info.get("summary", ""),
+                "community_id": info.get("community_id"),
+                "lifecycle_rank": info.get("lifecycle_rank", 1),
+                "authority": info.get("authority", "python_fallback"),
+            }
+
+    def _tool_graph_neighbors(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        depth = int(args.get("depth", 1))
+        mode = self._parse_agw2_mode(args.get("mode", "compact"))
+        max_tokens_raw = args.get("max_tokens")
+        max_tokens = int(max_tokens_raw) if max_tokens_raw is not None else None
+        with self._lock:
+            nid = self._resolve_existing_node_id(str(args["node_id"]))
+            return self.hypergraph.neighbors_agw2_native(
+                nid,
+                depth=depth,
+                mode=mode,
+                max_tokens=max_tokens,
+            )
+
+    def _tool_graph_community(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        cid = int(args["community_id"])
+        mode = self._parse_agw2_mode(args.get("mode", "compact"))
+        max_tokens_raw = args.get("max_tokens")
+        max_tokens = int(max_tokens_raw) if max_tokens_raw is not None else None
+        with self._lock:
+            return self.hypergraph.community_agw2_native(
+                cid,
+                mode=mode,
+                max_tokens=max_tokens,
+            )
+
+    def _tool_graph_sync(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        excludes = [str(g) for g in cast(Sequence[object], args.get("exclude_globs", []))]
+        max_files = int(args.get("max_files", 2_000))
+        changed_raw = args.get("changed_paths")
+        changed_paths = (
+            [str(p) for p in cast(Sequence[object], changed_raw)]
+            if isinstance(changed_raw, Sequence) and not isinstance(changed_raw, (str, bytes))
+            else None
+        )
+        with self._lock:
+            return self.hypergraph.sync_workspace_native(
+                self.workspace_root,
+                exclude_globs=excludes,
+                max_files=max_files,
+                changed_paths=changed_paths,
+            )
+
+    def _tool_graph_reflect(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        with self._lock:
+            nid = self._resolve_existing_node_id(str(args["node_id"]))
+            supporting = bool(args["supporting"])
+            query = cast(str | None, args.get("query"))
+            dead_end = bool(args.get("dead_end", False))
+            return self.hypergraph.record_reflect_native(
+                nid,
+                supporting=supporting,
+                query=query,
+                dead_end=dead_end,
+            )
+
+    def _tool_graph_stats(self, _args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        with self._lock:
+            return self.hypergraph.stats_native()
 
     def _tool_team_task_upsert(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
         rec = self.task_board.upsert_task(
@@ -1772,25 +2176,111 @@ class AegisMcpServer:
             "ledger_digest": verdict.ledger_digest,
         }
 
-    def _tool_audit_evaluate(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+    @staticmethod
+    def _parse_receipt_digests(raw: object) -> tuple[tuple[str, str], ...]:
+        if raw is None:
+            return ()
+        if isinstance(raw, Mapping):
+            typed_map = cast(Mapping[object, object], raw)
+            return tuple((str(k), str(v)) for k, v in sorted(typed_map.items(), key=lambda kv: str(kv[0])))
+        if isinstance(raw, (list, tuple)):
+            pairs: list[tuple[str, str]] = []
+            for item in cast(Sequence[object], raw):
+                if not isinstance(item, (list, tuple)) or len(cast(Sequence[object], item)) != 2:
+                    raise AgentCoordinationError("verified_receipt_digests entries must be [receipt_id, digest] pairs")
+                seq = cast(Sequence[object], item)
+                pairs.append((str(seq[0]), str(seq[1])))
+            return tuple(pairs)
+        raise AgentCoordinationError("verified_receipt_digests must be an object or list of pairs")
+
+    def _tool_audit_submit(self, args: Mapping[str, Any], session: _McpSessionState) -> dict[str, Any]:
+        author_agent_id = str(args["author_agent_id"]).strip()
+        if not author_agent_id:
+            raise AgentCoordinationError("author_agent_id must be non-empty")
+        total_auditors = int(args["total_auditors"])
+        if total_auditors < 2:
+            raise AgentCoordinationError("independent audit submission requires total_auditors >= 2")
         packet = AdversarialAuditGate.blind_submission(
             spec_text=str(args["spec_text"]),
             diff_hunks=[str(x) for x in cast(Sequence[object], args.get("diff_hunks", []))],
             evidence_handles=[str(x) for x in cast(Sequence[object], args.get("evidence_handles", []))],
             raw_claims=[str(x) for x in cast(Sequence[object], args.get("raw_claims", []))],
-            author_agent_id=cast(str | None, args.get("author_agent_id")),
+            author_agent_id=author_agent_id,
         )
-        votes: list[AuditVote] = []
-        for raw_vote in cast(Sequence[object], args.get("votes", [])):
-            if not isinstance(raw_vote, Mapping):
-                continue
-            votes.append(self._parse_audit_vote_payload(cast(Mapping[str, Any], raw_vote), packet.submission_digest))
-        verdict = self.audit_ledger.evaluate_consensus(
-            packet=packet,
-            votes=votes,
-            total_auditors=int(args["total_auditors"]),
-        )
+        submission_id = f"sub-{packet.submission_digest[:16]}-{uuid.uuid4().hex[:8]}"
+        with self._lock:
+            self._audit_submissions[submission_id] = {
+                "submission_id": submission_id,
+                "packet": packet,
+                "author_agent_id": author_agent_id,
+                "author_session_id": session.session_id,
+                "total_auditors": total_auditors,
+                "votes": [],
+                "voter_sessions": set(),
+            }
         return {
+            "submission_id": submission_id,
+            "submission_digest": packet.submission_digest,
+            "spec_digest": packet.spec_digest,
+            "total_auditors": total_auditors,
+            "status": "AWAITING_INDEPENDENT_AUDITORS",
+        }
+
+    def _tool_audit_vote(self, args: Mapping[str, Any], session: _McpSessionState) -> dict[str, Any]:
+        submission_id = str(args["submission_id"]).strip()
+        auditor_id = str(args["auditor_id"]).strip()
+        if not auditor_id:
+            raise AgentCoordinationError("auditor_id must be non-empty")
+        with self._lock:
+            sub = self._audit_submissions.get(submission_id)
+            if sub is None:
+                raise AgentCoordinationError(f"unknown audit submission: {submission_id}")
+            if session.session_id == sub["author_session_id"]:
+                raise AgentCoordinationError("auditor session must be independent from author session")
+            if auditor_id.casefold() == str(sub["author_agent_id"]).casefold():
+                raise AgentCoordinationError("author cannot self-vote on their own submission")
+            if session.session_id in sub["voter_sessions"]:
+                raise AgentCoordinationError("duplicate vote from the same auditor session")
+            findings: list[ChallengeFinding] = []
+            fatal_ce = str(args.get("fatal_counterexample", "")).strip()
+            if fatal_ce:
+                findings.append(
+                    ChallengeFinding(
+                        severity="FATAL_COUNTEREXAMPLE",
+                        description=fatal_ce,
+                        reproducible_check=str(args.get("reproducible_check", "pytest")),
+                    )
+                )
+            packet = sub["packet"]
+            vote = AuditVote(
+                auditor_id=auditor_id,
+                submission_digest=packet.submission_digest,
+                approved=bool(args["approved"]),
+                verified_receipt_ids=tuple(
+                    str(r) for r in cast(Sequence[object], args.get("verified_receipt_ids", []))
+                ),
+                findings=tuple(findings),
+                verified_receipt_digests=self._parse_receipt_digests(args.get("verified_receipt_digests")),
+            )
+            vote.validate()
+            for rid, digest in vote.verified_receipt_digests:
+                if not self.audit_ledger.verify_receipt_digest(rid, digest):
+                    raise AgentCoordinationError(f"forged or unverified receipt digest for {rid}")
+            votes_list = cast(list[AuditVote], sub["votes"])
+            if any(existing.auditor_id == auditor_id for existing in votes_list):
+                raise AgentCoordinationError("duplicate vote from the same auditor_id")
+            candidate_votes = [*votes_list, vote]
+            verdict = self.audit_ledger.evaluate_consensus(
+                packet=packet,
+                votes=candidate_votes,
+                total_auditors=int(sub["total_auditors"]),
+                promotion_mode=True,
+            )
+            votes_list.append(vote)
+            cast(set[str], sub["voter_sessions"]).add(session.session_id)
+        return {
+            "submission_id": submission_id,
+
             "status": verdict.status,
             "admitted": verdict.admitted,
             "required_quorum": verdict.required_quorum,
@@ -1798,6 +2288,157 @@ class AegisMcpServer:
             "missing_obligations": list(verdict.missing_obligation_ids),
             "ledger_digest": verdict.ledger_digest,
         }
+
+    def _tool_audit_evaluate(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        author_agent_id = cast(str | None, args.get("author_agent_id"))
+        author_clean = (author_agent_id or "").strip()
+        packet = AdversarialAuditGate.blind_submission(
+            spec_text=str(args["spec_text"]),
+            diff_hunks=[str(x) for x in cast(Sequence[object], args.get("diff_hunks", []))],
+            evidence_handles=[str(x) for x in cast(Sequence[object], args.get("evidence_handles", []))],
+            raw_claims=[str(x) for x in cast(Sequence[object], args.get("raw_claims", []))],
+            author_agent_id=author_agent_id,
+        )
+        raw_scopes = [str(s).strip() for s in cast(Sequence[object], args.get("coverage_scopes", [])) if str(s).strip()]
+        votes: list[AuditVote] = []
+        vote_scope_findings: list[tuple[str, str | None, list[tuple[str | None, ChallengeFinding]], bool]] = []
+        valid_severities = {"FATAL_COUNTEREXAMPLE", "UNPROVEN_CLAIM", "MINOR_RISK"}
+        valid_verdicts = {"confirmed", "needs_validation", "rejected"}
+        for raw_vote in cast(Sequence[object], args.get("votes", [])):
+            if not isinstance(raw_vote, Mapping):
+                raise AgentCoordinationError("each vote entry must be a JSON object")
+            vote_map = cast(Mapping[str, Any], raw_vote)
+            vote_scope_raw = vote_map.get("scope_id")
+            vote_scope = str(vote_scope_raw).strip() if vote_scope_raw is not None and str(vote_scope_raw).strip() else None
+            findings: list[ChallengeFinding] = []
+            scoped_findings: list[tuple[str | None, ChallengeFinding]] = []
+            fatal_ce = str(vote_map.get("fatal_counterexample", "")).strip()
+            if fatal_ce:
+                ce_finding = ChallengeFinding(
+                    severity="FATAL_COUNTEREXAMPLE",
+                    description=fatal_ce,
+                    reproducible_check=str(vote_map.get("reproducible_check", "pytest")),
+                    exit_code=int(vote_map["exit_code"]) if vote_map.get("exit_code") is not None else None,
+                    output_digest=str(vote_map.get("output_digest", "")),
+                )
+                findings.append(ce_finding)
+                scoped_findings.append((vote_scope, ce_finding))
+            for raw_finding in cast(Sequence[object], vote_map.get("findings", [])):
+                if not isinstance(raw_finding, Mapping):
+                    raise AgentCoordinationError("each finding entry must be a JSON object")
+                fmap = cast(Mapping[str, Any], raw_finding)
+                raw_sev = fmap.get("severity", "MINOR_RISK")
+                if not isinstance(raw_sev, str) or raw_sev not in valid_severities:
+                    raise AgentCoordinationError(f"invalid finding severity: {raw_sev!r}")
+                sev = cast(Literal["FATAL_COUNTEREXAMPLE", "UNPROVEN_CLAIM", "MINOR_RISK"], raw_sev)
+                raw_verdict = fmap.get("verdict")
+                if raw_verdict is not None:
+                    if not isinstance(raw_verdict, str) or raw_verdict not in valid_verdicts:
+                        raise AgentCoordinationError(f"invalid structured verdict: {raw_verdict!r}")
+                    verdict_val: Literal["confirmed", "needs_validation", "rejected"] | None = cast(
+                        Literal["confirmed", "needs_validation", "rejected"],
+                        raw_verdict,
+                    )
+                else:
+                    verdict_val = None
+                f_scope_raw = fmap.get("scope_id")
+                f_scope = (
+                    str(f_scope_raw).strip()
+                    if f_scope_raw is not None and str(f_scope_raw).strip()
+                    else vote_scope
+                )
+                finding_obj = ChallengeFinding(
+                    severity=sev,
+                    description=str(fmap.get("description", "")),
+                    reproducible_check=str(fmap.get("reproducible_check", "")),
+                    verdict=verdict_val,
+                    fingerprint=str(fmap.get("fingerprint", "")),
+                    trace=tuple(str(step) for step in cast(Sequence[object], fmap.get("trace", []))),
+                    conditions=tuple(str(c) for c in cast(Sequence[object], fmap.get("conditions", []))),
+                )
+                findings.append(finding_obj)
+                scoped_findings.append((f_scope, finding_obj))
+            auditor_id = str(vote_map["auditor_id"]).strip()
+            if author_clean and auditor_id.casefold() == author_clean.casefold():
+                raise AgentCoordinationError("author cannot self-vote on their own submission")
+            approved_flag = bool(vote_map["approved"])
+            votes.append(
+                AuditVote(
+                    auditor_id=auditor_id,
+                    submission_digest=packet.submission_digest,
+                    approved=approved_flag,
+                    verified_receipt_ids=tuple(
+                        str(r) for r in cast(Sequence[object], vote_map.get("verified_receipt_ids", []))
+                    ),
+                    findings=tuple(findings),
+                    verified_receipt_digests=self._parse_receipt_digests(vote_map.get("verified_receipt_digests")),
+                    auditor_pubkey_hex=str(vote_map.get("auditor_pubkey_hex", "")),
+                    signature_hex=str(vote_map.get("signature_hex", "")),
+                )
+            )
+            vote_scope_findings.append((auditor_id, vote_scope, scoped_findings, approved_flag))
+        # Server-authoritative policy: never allow client-supplied promotion_mode=False to weaken consensus.
+        promotion_mode = (not bool(raw_scopes)) or bool(args.get("promotion_mode", False))
+        verdict = self.audit_ledger.evaluate_consensus(
+            packet=packet,
+            votes=votes,
+            total_auditors=int(args["total_auditors"]),
+            promotion_mode=promotion_mode,
+        )
+        status: str = verdict.status
+        admitted: bool = verdict.admitted
+        coverage_summary: dict[str, Any] | None = None
+        if raw_scopes:
+            finder_id = (author_agent_id or "").strip()
+            if not finder_id:
+                raise AgentCoordinationError(
+                    "coverage_scopes requires author_agent_id to enforce finder != verifier separation"
+                )
+            eval_ledger = AuditCoverageLedger()
+            for sid in raw_scopes:
+                eval_ledger.record_scope(sid, finder_agent_id=finder_id)
+            default_scope = raw_scopes[0] if len(raw_scopes) == 1 else None
+            # Pass 1: record all findings (enforces finder != verifier; rejected findings don't mark scopes)
+            for auditor_id, _vote_scope, scoped_findings, _approved in vote_scope_findings:
+                for f_scope, finding_obj in scoped_findings:
+                    target_scope = f_scope or default_scope
+                    if target_scope is None:
+                        raise AgentCoordinationError(
+                            "multi-scope coverage evaluation requires explicit scope_id on findings or votes"
+                        )
+                    eval_ledger.mark_finding(target_scope, verifier_agent_id=auditor_id, finding=finding_obj)
+            # Pass 2: close_clean un-marked scopes for approving independent verifiers
+            marked_set = set(eval_ledger.summary()["marked_scopes"])
+            for auditor_id, vote_scope, _scoped_findings, approved_flag in vote_scope_findings:
+                if not approved_flag:
+                    continue
+                target_scopes = [vote_scope] if vote_scope is not None else list(raw_scopes)
+                for sid in target_scopes:
+                    if sid in marked_set:
+                        # Still enforce finder != verifier even if already marked
+                        if auditor_id == finder_id:
+                            raise AgentCoordinationError(
+                                "adversarial verifier must be independent from finder_agent_id"
+                            )
+                        continue
+                    eval_ledger.close_clean(sid, verifier_agent_id=auditor_id)
+            coverage_summary = eval_ledger.summary()
+            with self._lock:
+                self.audit_coverage = eval_ledger
+            if admitted and not eval_ledger.can_close():
+                admitted = False
+                status = "COVERAGE_INCOMPLETE"
+        result: dict[str, Any] = {
+            "status": status,
+            "admitted": admitted,
+            "required_quorum": verdict.required_quorum,
+            "approved_votes": verdict.approved_votes,
+            "missing_obligations": list(verdict.missing_obligation_ids),
+            "ledger_digest": verdict.ledger_digest,
+        }
+        if coverage_summary is not None:
+            result["coverage_ledger"] = coverage_summary
+        return result
 
     def _tool_harness_snippet(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
         harness = str(args["harness"])
@@ -1814,6 +2455,7 @@ class AegisMcpServer:
             timeout_seconds=float(args.get("timeout_seconds", 60.0)),
         )
         return outcome.as_dict()
+
 
     def handle_jsonrpc_message(
         self,
@@ -1914,7 +2556,7 @@ class AegisMcpServer:
                     if session.client_name and "claude" in session.client_name.casefold()
                     else None
                 )
-                formatted = self.slim.format(output, max_total_bytes=cap_override)
+                formatted = self.slim.format(output, untrusted=tool_def.untrusted, max_total_bytes=cap_override)
             except Exception as error:
                 formatted = {
                     "content": [{"type": "text", "text": f"{type(error).__name__}: {error}"}],

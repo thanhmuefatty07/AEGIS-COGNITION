@@ -402,3 +402,182 @@ def test_harness_delegation_adapter_isolates_and_cleans_disposable_worktree(tmp_
     # Primary working tree MUST remain 100% untouched and sandbox directories removed!
     assert primary_file.read_text(encoding="utf-8") == "print('untouched primary tree')\n"
     assert all(not p.exists() for p in seen_sandbox)
+
+
+def test_agent_only_agw2_hot3_cold6_graph_tools_schema_budget_and_untrusted_provenance(tmp_path: Path) -> None:
+    hub = AegisMcpServer(workspace_root=tmp_path, catalog_mode="hot-cold")
+    list_resp, _ = hub.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert list_resp is not None
+    hot_tools = {t["name"]: t for t in list_resp["result"]["tools"]}
+    # Hot-3 @agw2 graph tools are visible immediately and total <= 1.8 KiB schema bytes
+    assert {"graph_query", "graph_impact", "graph_path"}.issubset(hot_tools.keys())
+    hot_graph_schema_bytes = sum(
+        len(json.dumps(hot_tools[name], separators=(",", ":")).encode("utf-8"))
+        for name in ("graph_query", "graph_impact", "graph_path")
+    )
+    assert hot_graph_schema_bytes <= 1_843
+
+    # Cold-6 graph tools are hidden until discovered
+    cold_graph_names = {
+        "graph_node",
+        "graph_neighbors",
+        "graph_community",
+        "graph_sync",
+        "graph_reflect",
+        "graph_stats",
+    }
+    assert cold_graph_names.isdisjoint(hot_tools.keys())
+    disc_resp, notes = hub.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "aegis_discover_tools", "arguments": {"query": "graph"}},
+        }
+    )
+    assert disc_resp is not None
+    assert any(n.get("method") == "notifications/tools/list_changed" for n in notes)
+    list_after, _ = hub.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+    assert list_after is not None
+    assert cold_graph_names.issubset({t["name"] for t in list_after["result"]["tools"]})
+
+    # Ingest sample graph and call hot-3 graph_query / graph_impact / graph_path
+    hub.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "aegis_hypergraph_ingest",
+                "arguments": {
+                    "nodes": [
+                        {"node_id": "sym:a", "label": "AuthGateway", "kind": "symbol", "source_file": "src/auth.py"},
+                        {"node_id": "sym:b", "label": "TokenKeeper", "kind": "symbol", "source_file": "src/keeper.py"},
+                    ],
+                    "edges": [{"source": "sym:a", "target": "sym:b", "relation": "calls", "provenance": "EXTRACTED"}],
+                },
+            },
+        }
+    )
+    q_resp, _ = hub.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "graph_query", "arguments": {"query": "AuthGateway", "max_tokens": 512}},
+        }
+    )
+    assert q_resp is not None
+    q_struct = q_resp["result"]["structuredContent"]
+    assert q_struct["wire"].startswith("@agw2|m=c|")
+    # Every graph tool payload MUST be marked untrusted via _meta.provenance!
+    assert q_struct["_meta"]["provenance"]["untrusted_content"] is True
+
+    p_resp, _ = hub.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "graph_path", "arguments": {"source_id": "sym:a", "target_id": "sym:b"}},
+        }
+    )
+    assert p_resp is not None
+    p_struct = p_resp["result"]["structuredContent"]
+    assert p_struct["found"] is True
+    assert p_struct["hop_count"] == 1
+    assert p_struct["_meta"]["provenance"]["untrusted_content"] is True
+
+    # End-to-end graph_sync -> graph_query(full) -> graph_node -> graph_neighbors -> graph_reflect
+    sync_ws = tmp_path / "sync_repo"
+    (sync_ws / "aegis_cognition").mkdir(parents=True)
+    (sync_ws / "aegis_cognition" / "alpha.py").write_text(
+        "def verify_alpha_token() -> bool:\n    return True\n", encoding="utf-8"
+    )
+    (sync_ws / "aegis_cognition" / "beta.py").write_text(
+        "from aegis_cognition.alpha import verify_alpha_token\ndef run_beta() -> bool:\n    return verify_alpha_token()\n",
+        encoding="utf-8",
+    )
+    sync_hub = AegisMcpServer(workspace_root=sync_ws, catalog_mode="full")
+    s_resp, _ = sync_hub.handle_jsonrpc_message(
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "graph_sync", "arguments": {}}}
+    )
+    assert s_resp is not None and s_resp["result"]["isError"] is False
+    assert s_resp["result"]["structuredContent"]["node_count"] >= 4
+
+    sq_resp, _ = sync_hub.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {"name": "graph_query", "arguments": {"query": "verify_alpha_token", "mode": "full", "max_tokens": 1024}},
+        }
+    )
+    assert sq_resp is not None and sq_resp["result"]["isError"] is False
+    from aegis_cognition.hypergraph import decode_agw2
+
+    decoded_sync = decode_agw2(sq_resp["result"]["structuredContent"]["wire"])
+    assert len(decoded_sync["nodes"]) >= 1
+    first_nid = decoded_sync["nodes"][0]["id"]
+
+    node_resp, _ = sync_hub.handle_jsonrpc_message(
+        {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "graph_node", "arguments": {"node_id": first_nid}}}
+    )
+    assert node_resp is not None and node_resp["result"]["isError"] is False
+    assert node_resp["result"]["structuredContent"]["label"] == decoded_sync["nodes"][0]["label"]
+
+    nbr_resp, _ = sync_hub.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "graph_neighbors", "arguments": {"node_id": first_nid, "depth": 1}},
+        }
+    )
+    assert nbr_resp is not None and nbr_resp["result"]["isError"] is False
+    assert nbr_resp["result"]["structuredContent"]["wire"].startswith("@agw2|m=c|")
+
+    refl_resp, _ = sync_hub.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "graph_reflect",
+                "arguments": {"node_id": first_nid, "supporting": False, "query": "verify_alpha_token", "dead_end": True},
+            },
+        }
+    )
+    assert refl_resp is not None and refl_resp["result"]["isError"] is False
+    assert refl_resp["result"]["structuredContent"]["dead_end_recorded"] is True
+
+    # Targeted graph_sync(changed_paths=[...]) reindexes only the specified file
+    (sync_ws / "aegis_cognition" / "alpha.py").write_text(
+        "def verify_alpha_token() -> bool:\n    return True\ndef rotate_alpha_token() -> bool:\n    return True\n",
+        encoding="utf-8",
+    )
+    targeted_resp, _ = sync_hub.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "graph_sync",
+                "arguments": {"changed_paths": ["aegis_cognition/alpha.py", "../forbidden.py"]},
+            },
+        }
+    )
+    assert targeted_resp is not None and targeted_resp["result"]["isError"] is False
+    targeted_sc = targeted_resp["result"]["structuredContent"]
+    if targeted_sc.get("authority") == "rust_stateful":
+        assert targeted_sc["files_scanned"] == 1
+        assert targeted_sc["files_reindexed"] == 1
+    rot_q, _ = sync_hub.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {"name": "graph_query", "arguments": {"query": "rotate_alpha_token", "max_tokens": 512}},
+        }
+    )
+    assert rot_q is not None and rot_q["result"]["isError"] is False
+    assert "rotate_alpha_token" in rot_q["result"]["structuredContent"]["wire"]

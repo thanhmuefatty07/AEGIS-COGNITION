@@ -43,7 +43,7 @@ from aegis_cognition.benchmark import (
 def _clean_env() -> EnvironmentFingerprintV3:
     return EnvironmentFingerprintV3.capture(
         network_policy="offline",
-        rustc_version="1.99.1",
+        rustc_version="1.100.1",
         cpu_governor="performance",
         pinned_cores="0-3",
         pre_run_load_avg=0.05,
@@ -239,7 +239,7 @@ def test_v3_rejects_implicit_warmups_contamination_and_low_ci_resamples() -> Non
     # Thermal drop > 10% marks CONTAMINATED fail-closed
     throttled_env = EnvironmentFingerprintV3.capture(
         network_policy="offline",
-        rustc_version="1.99.1",
+        rustc_version="1.100.1",
         pre_run_load_avg=0.05,
         post_run_load_avg=0.05,
         baseline_cpu_mhz=4000.0,
@@ -512,3 +512,33 @@ def test_open_loop_hdrhistogram_and_coordinated_omission_detection() -> None:
 
     mu_max = OpenLoopHarness.calibrate_capacity(64, _work)
     assert mu_max > 0.0 and calls >= 80
+
+
+def test_darwin_thermal_and_kvm_steal_contamination_v3() -> None:
+    from aegis_cognition.benchmark import _parse_darwin_pmset_therm, _parse_proc_stat_steal, _compute_steal_ratio
+
+    assert _parse_darwin_pmset_therm("Note: No thermal warning\nCPU_Speed_Limit = 100") == "nominal"
+    assert _parse_darwin_pmset_therm("No thermal warning\nCPU_Speed_Limit = 70") == "serious"
+    assert _parse_darwin_pmset_therm("unrecognized output") is None
+    assert _parse_proc_stat_steal("cpu  100 0 50 800 10 0 20 20 0 0") == (20, 1000)
+    assert _compute_steal_ratio((20, 1000), (25, 2000)) == 0.005
+
+    kvm_env = EnvironmentFingerprintV3.capture(
+        network_policy="offline",
+        pre_run_load_avg=0.2,
+        post_run_load_avg=0.3,
+        cpu_steal_ratio=0.002,
+        virtualization="gce",
+    )
+    verdict, reasons = kvm_env.evaluate_contamination(enforce_clean_worktree=False)
+    assert verdict == "CLEAN", reasons
+
+    darwin_hot = EnvironmentFingerprintV3.capture(
+        network_policy="offline",
+        pre_run_load_avg=0.2,
+        post_run_load_avg=0.3,
+        thermal_state="serious",
+    )
+    verdict2, reasons2 = darwin_hot.evaluate_contamination(enforce_clean_worktree=False)
+    assert verdict2 == "CONTAMINATED"
+    assert "thermal_pressure_elevated:serious" in reasons2

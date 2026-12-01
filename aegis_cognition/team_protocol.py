@@ -1213,6 +1213,16 @@ class BlindedAuditPacket:
         return hmac.compare_digest(self.author_commitment, candidate)
 
 
+def _scrub_persuasive_preserve_indent(text: str, *, author_agent_id: str | None = None) -> str:
+    """Scrub CoT blocks, subjective self-scores, and author identity without altering leading diff indentation."""
+
+    cleaned = _COT_BLOCK_RE.sub("", text)
+    cleaned = _SUBJECTIVE_SCORE_RE.sub("[REDACTED_SELF_SCORE]", cleaned)
+    if author_agent_id and author_agent_id.strip():
+        cleaned = re.sub(re.escape(author_agent_id.strip()), "[BLINDED_AUTHOR]", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
 class AdversarialAuditGate:
     """Blinds author submissions before dispatching to independent challenger agents."""
 
@@ -1230,15 +1240,23 @@ class AdversarialAuditGate:
         raw_claims: Sequence[str],
         author_agent_id: str | None = None,
     ) -> BlindedAuditPacket:
-        spec_clean = _bounded_text(spec_text, "spec_text", max_len=32_768)
-        hunks = tuple(_bounded_text(h, "diff_hunk", max_len=32_768) for h in diff_hunks)
+        raw_spec = _bounded_text(spec_text, "spec_text", max_len=32_768)
+        spec_clean = _scrub_persuasive_preserve_indent(raw_spec, author_agent_id=author_agent_id).strip()
+        hunks = tuple(
+            _scrub_persuasive_preserve_indent(
+                _bounded_text(h, "diff_hunk", max_len=32_768),
+                author_agent_id=author_agent_id,
+            )
+            for h in diff_hunks
+        )
         handles = tuple(validate_compact_handle(h) for h in evidence_handles)
         sanitized: list[str] = []
         clean_author = author_agent_id.strip() if author_agent_id and author_agent_id.strip() else ""
         for claim in raw_claims:
-            scrubbed = strip_persuasive_cot(_bounded_text(claim, "raw_claim", max_len=4_096))
-            if clean_author:
-                scrubbed = scrubbed.replace(clean_author, "[BLINDED_AUTHOR]")
+            scrubbed = _scrub_persuasive_preserve_indent(
+                _bounded_text(claim, "raw_claim", max_len=4_096),
+                author_agent_id=author_agent_id,
+            ).strip()
             if scrubbed:
                 sanitized.append(scrubbed)
         spec_digest = _sha256_hex(spec_clean)
@@ -1263,7 +1281,7 @@ class AdversarialAuditGate:
 
 @dataclass(frozen=True, slots=True)
 class ChallengeFinding:
-    """Structured finding raised by an adversarial challenger."""
+    """Structured finding raised by an adversarial challenger (supports Cloudflare 3-verdict model)."""
 
     severity: Literal["FATAL_COUNTEREXAMPLE", "UNPROVEN_CLAIM", "MINOR_RISK"]
     description: str
@@ -1271,6 +1289,10 @@ class ChallengeFinding:
     exit_code: int | None = None
     output_digest: str = ""
     stdout_excerpt: str = ""
+    verdict: Literal["confirmed", "needs_validation", "rejected"] | None = None
+    fingerprint: str = ""
+    trace: tuple[str, ...] = ()
+    conditions: tuple[str, ...] = ()
 
     def has_structured_command_proof(self) -> bool:
         return (
@@ -1325,6 +1347,118 @@ class ChallengeFinding:
             raise AgentCoordinationError("FATAL_COUNTEREXAMPLE proof cannot have exit_code == 0")
         if len(self.stdout_excerpt) > 1_024 or "\x00" in self.stdout_excerpt:
             raise AgentCoordinationError("finding stdout_excerpt must be bounded text")
+        if self.verdict is not None:
+            if self.verdict not in {"confirmed", "needs_validation", "rejected"}:
+                raise AgentCoordinationError(f"invalid structured verdict: {self.verdict}")
+            if self.verdict in {"needs_validation", "rejected"} and self.severity == "FATAL_COUNTEREXAMPLE":
+                raise AgentCoordinationError(
+                    f"{self.verdict} findings must not assign confirmed FATAL_COUNTEREXAMPLE severity"
+                )
+            if self.verdict == "confirmed" and not self.trace:
+                raise AgentCoordinationError(
+                    "confirmed structured finding requires a non-empty trace (entrypoint -> propagation -> sink)"
+                )
+            for step in self.trace:
+                _bounded_text(step, "finding trace step", max_len=512)
+            for cond in self.conditions:
+                _bounded_text(cond, "finding condition", max_len=512)
+
+
+@dataclass(frozen=True, slots=True)
+class AuditCoverageEntry:
+    """One audited target scope tracked in the deterministic coverage ledger."""
+
+    scope_id: str
+    finder_agent_id: str
+    verifier_agent_id: str | None
+    status: Literal["OPEN", "MARKED", "CLOSE_CLEAN"]
+    finding_fingerprints: tuple[str, ...] = ()
+
+
+class AuditCoverageLedger:
+    """Deterministic `CLOSE_CLEAN` vs `MARKED` audit closure gate enforcing finder != verifier."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, AuditCoverageEntry] = {}
+
+    def record_scope(self, scope_id: str, *, finder_agent_id: str) -> AuditCoverageEntry:
+        sid = _bounded_id(scope_id, "scope_id")
+        fid = _bounded_id(finder_agent_id, "finder_agent_id")
+        entry = AuditCoverageEntry(scope_id=sid, finder_agent_id=fid, verifier_agent_id=None, status="OPEN")
+        self._entries[sid] = entry
+        return entry
+
+    def mark_finding(
+        self,
+        scope_id: str,
+        *,
+        verifier_agent_id: str,
+        finding: ChallengeFinding,
+    ) -> AuditCoverageEntry:
+        finding.validate()
+        sid = _bounded_id(scope_id, "scope_id")
+        vid = _bounded_id(verifier_agent_id, "verifier_agent_id")
+        prev = self._entries.get(sid)
+        if prev is None:
+            raise AgentCoordinationError(f"unknown audit scope: {sid}")
+        if prev.finder_agent_id == vid:
+            raise AgentCoordinationError("adversarial verifier must be independent from finder_agent_id")
+        if finding.verdict == "rejected":
+            updated = AuditCoverageEntry(
+                scope_id=sid,
+                finder_agent_id=prev.finder_agent_id,
+                verifier_agent_id=vid,
+                status=prev.status,
+                finding_fingerprints=prev.finding_fingerprints,
+            )
+            self._entries[sid] = updated
+            return updated
+        fp = (
+            finding.fingerprint.strip()
+            or _sha256_hex({"scope": sid, "severity": finding.severity, "description": finding.description})[:16]
+        )
+        fps = tuple(dict.fromkeys((*prev.finding_fingerprints, fp)))
+        updated = AuditCoverageEntry(
+            scope_id=sid,
+            finder_agent_id=prev.finder_agent_id,
+            verifier_agent_id=vid,
+            status="MARKED",
+            finding_fingerprints=fps,
+        )
+        self._entries[sid] = updated
+        return updated
+
+    def close_clean(self, scope_id: str, *, verifier_agent_id: str) -> AuditCoverageEntry:
+        sid = _bounded_id(scope_id, "scope_id")
+        vid = _bounded_id(verifier_agent_id, "verifier_agent_id")
+        prev = self._entries.get(sid)
+        if prev is None:
+            raise AgentCoordinationError(f"unknown audit scope: {sid}")
+        if prev.finder_agent_id == vid:
+            raise AgentCoordinationError("adversarial verifier must be independent from finder_agent_id")
+        if prev.status == "MARKED":
+            raise AgentCoordinationError(f"cannot CLOSE_CLEAN scope {sid} with unresolved MARKED findings")
+        updated = AuditCoverageEntry(
+            scope_id=sid,
+            finder_agent_id=prev.finder_agent_id,
+            verifier_agent_id=vid,
+            status="CLOSE_CLEAN",
+            finding_fingerprints=(),
+        )
+        self._entries[sid] = updated
+        return updated
+
+    def can_close(self) -> bool:
+        return bool(self._entries) and all(e.status == "CLOSE_CLEAN" for e in self._entries.values())
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "total_scopes": len(self._entries),
+            "open_scopes": sorted(k for k, v in self._entries.items() if v.status == "OPEN"),
+            "marked_scopes": sorted(k for k, v in self._entries.items() if v.status == "MARKED"),
+            "clean_scopes": sorted(k for k, v in self._entries.items() if v.status == "CLOSE_CLEAN"),
+            "can_close": self.can_close(),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1500,13 +1634,24 @@ class ReconstructionObligationLedger:
         with self._lock:
             self._verified_receipts[rid] = output_digest
 
+    def verify_receipt_digest(self, receipt_id: str, output_digest: str) -> bool:
+        """Return True iff `receipt_id` is recorded and matches `output_digest` exactly."""
+
+        rid = _bounded_id(receipt_id, "receipt_id")
+        if len(output_digest) != 64 or any(c not in "0123456789abcdef" for c in output_digest):
+            return False
+        with self._lock:
+            expected = self._verified_receipts.get(rid)
+            return expected is not None and hmac.compare_digest(expected, output_digest)
+
     def evaluate_consensus(
         self,
         *,
         packet: BlindedAuditPacket,
         votes: Sequence[AuditVote],
         total_auditors: int,
-        require_receipt_digests: bool = False,
+        promotion_mode: bool = False,
+        require_receipt_digests: bool | None = None,
         require_structured_counterexample: bool = False,
         require_signed_votes: bool = False,
         require_distinct_author: bool = True,
@@ -1514,6 +1659,8 @@ class ReconstructionObligationLedger:
         required = byzantine_quorum_threshold(total_auditors)
         if len(votes) > total_auditors:
             raise AgentCoordinationError("vote count exceeds total_auditors")
+        enforce_digests = promotion_mode if require_receipt_digests is None else require_receipt_digests
+
         with self._lock:
             obligations = dict(self._obligations)
             verified_receipts = dict(self._verified_receipts)
@@ -1534,9 +1681,10 @@ class ReconstructionObligationLedger:
             if vote.auditor_id in seen_auditors:
                 raise AgentCoordinationError(f"duplicate vote from auditor {vote.auditor_id}")
             seen_auditors.add(vote.auditor_id)
-
             digest_map: dict[str, str] = {}
             for rid, claimed_digest in vote.verified_receipt_digests:
+                if rid in digest_map and digest_map[rid] != claimed_digest:
+                    raise AgentCoordinationError(f"conflicting duplicate receipt digest for {rid}")
                 expected_digest = verified_receipts.get(rid)
                 if expected_digest is None or not hmac.compare_digest(claimed_digest, expected_digest):
                     raise AgentCoordinationError(
@@ -1544,8 +1692,9 @@ class ReconstructionObligationLedger:
                     )
                 digest_map[rid] = claimed_digest
 
+            active_fatal = False
             for finding in vote.findings:
-                if finding.severity == "FATAL_COUNTEREXAMPLE":
+                if finding.severity == "FATAL_COUNTEREXAMPLE" and finding.verdict != "rejected":
                     if (require_structured_counterexample or finding.exit_code is not None) and (
                         not finding.has_structured_command_proof()
                     ):
@@ -1553,15 +1702,21 @@ class ReconstructionObligationLedger:
                             "FATAL_COUNTEREXAMPLE requires non-zero command exit_code, reproducible_check, and 64-hex output_digest"
                         )
                     vetoes.append(finding)
+                    active_fatal = True
 
-            if vote.approved and not any(f.severity == "FATAL_COUNTEREXAMPLE" for f in vote.findings):
+            if vote.approved and not active_fatal:
                 approved_count += 1
-            for rid in set(vote.verified_receipt_ids):
-                if require_receipt_digests and rid not in digest_map:
+            attested_rids = set(vote.verified_receipt_ids) | set(digest_map)
+            for rid in attested_rids:
+                if rid not in verified_receipts:
+                    continue
+                if rid not in digest_map and (enforce_digests or bool(digest_map)):
                     continue
                 receipt_attestations[rid] = receipt_attestations.get(rid, 0) + 1
 
         missing_obligations: list[str] = []
+        if promotion_mode and not obligations:
+            missing_obligations.append("no_registered_obligations")
         for oid, obl in sorted(obligations.items()):
             satisfied = all(
                 rid in verified_receipts and receipt_attestations.get(rid, 0) >= required
@@ -1579,6 +1734,7 @@ class ReconstructionObligationLedger:
                 "approved_votes": approved_count,
                 "veto_count": len(vetoes),
                 "missing_obligations": missing_obligations,
+                "promotion_mode": promotion_mode,
             }
         )
 
@@ -1604,7 +1760,7 @@ class ReconstructionObligationLedger:
                 missing_obligation_ids=tuple(missing_obligations),
                 ledger_digest=ledger_digest,
             )
-        if approved_count < required:
+        if (promotion_mode and total_auditors < 2) or approved_count < required:
             return AuditConsensusVerdict(
                 status="QUORUM_REJECTED",
                 admitted=False,
@@ -1633,6 +1789,8 @@ __all__ = [
     "GOAL_ROUND_SCHEMA_V1",
     "AdversarialAuditGate",
     "AuditConsensusVerdict",
+    "AuditCoverageEntry",
+    "AuditCoverageLedger",
     "AuditVote",
     "BlindedAuditPacket",
     "ChallengeFinding",

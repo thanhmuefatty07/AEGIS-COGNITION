@@ -1932,6 +1932,11 @@ struct HypergraphAnalyzeInput {
     #[serde(default)]
     reflect_records: std::collections::BTreeMap<String, NodeReflectInput>,
     #[serde(default)]
+    reflections:
+        Option<std::collections::BTreeMap<u128, crate::memory::hypergraph::NodeReflectRecord>>,
+    #[serde(default)]
+    dead_ends: Option<Vec<(String, u128, u64)>>,
+    #[serde(default)]
     deduplicate: bool,
     #[serde(default)]
     dedup_guards: Option<crate::memory::hypergraph::DedupGuardConfig>,
@@ -2001,6 +2006,16 @@ fn run_hypergraph_analysis_on(
     input: &HypergraphAnalyzeInput,
     session_id: Option<&str>,
 ) -> Result<String, (bool, String)> {
+    if let Some(ref refl) = input.reflections {
+        for (&nid, rec) in refl {
+            let _ = hg.set_reflect_record(nid, rec.clone());
+        }
+    }
+    if let Some(ref des) = input.dead_ends {
+        for (q, nid, ts) in des {
+            let _ = hg.record_dead_end(q, *nid, *ts);
+        }
+    }
     let dedup_report = if input.deduplicate {
         Some(hg.deduplicate_entities(input.dedup_guards.unwrap_or_default()))
     } else {
@@ -2345,6 +2360,1026 @@ pub fn aegis_graph_core_query_json(
                 Err((false, msg)) => Err(pyo3::exceptions::PyRuntimeError::new_err(msg)),
             },
         )?
+    })
+}
+
+static STATEFUL_HYPERGRAPHS: std::sync::OnceLock<
+    parking_lot::Mutex<
+        std::collections::HashMap<
+            u64,
+            std::sync::Arc<parking_lot::Mutex<crate::memory::hypergraph::StatefulHypergraphEngine>>,
+        >,
+    >,
+> = std::sync::OnceLock::new();
+static NEXT_HYPERGRAPH_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn lookup_hypergraph_handle(
+    handle_id: u64,
+) -> PyResult<std::sync::Arc<parking_lot::Mutex<crate::memory::hypergraph::StatefulHypergraphEngine>>>
+{
+    let map = STATEFUL_HYPERGRAPHS
+        .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+    map.lock().get(&handle_id).cloned().ok_or_else(|| {
+        pyo3::exceptions::PyKeyError::new_err(format!("unknown hypergraph handle {handle_id}"))
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (db_path=None, csr_path=None))]
+pub fn aegis_hypergraph_open(
+    py: Python<'_>,
+    db_path: Option<String>,
+    csr_path: Option<String>,
+) -> PyResult<u64> {
+    py.detach(move || {
+        py_safe(move || {
+            let csr = csr_path.map(std::path::PathBuf::from);
+            let mut engine = crate::memory::hypergraph::StatefulHypergraphEngine::new(csr);
+            if let Some(ref db) = db_path {
+                let (graph, manifest) = {
+                    let repo = engine
+                        .ensure_db_repo(std::path::Path::new(db))
+                        .map_err(|e| {
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "open db failed: {e:?}"
+                            ))
+                        })?;
+                    repo.load_hypergraph_state().map_err(|e| {
+                        pyo3::exceptions::PyRuntimeError::new_err(format!(
+                            "load graph failed: {e:?}"
+                        ))
+                    })?
+                };
+                engine.graph = graph;
+                engine.file_manifest = manifest;
+                if let Some(path) = engine.csr_path.clone()
+                    && engine.graph.node_count() > 0
+                {
+                    let expected_digest = engine.manifest_digest();
+                    let manifest_stale = !engine.file_manifest.is_empty()
+                        && engine.csr_lsm.sidecar_manifest_digest() != Some(expected_digest);
+                    if engine.csr_lsm.live_node_count() != engine.graph.node_count()
+                        || manifest_stale
+                    {
+                        let _ = engine.compact_csr_to(&path);
+                    }
+                }
+            }
+            let handle_id =
+                NEXT_HYPERGRAPH_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let map = STATEFUL_HYPERGRAPHS
+                .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+            map.lock().insert(
+                handle_id,
+                std::sync::Arc::new(parking_lot::Mutex::new(engine)),
+            );
+            Ok(handle_id)
+        })?
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle_id, delta_json, db_path=None))]
+pub fn aegis_hypergraph_upsert_delta(
+    py: Python<'_>,
+    handle_id: u64,
+    delta_json: String,
+    db_path: Option<String>,
+) -> PyResult<String> {
+    py.detach(move || {
+        py_safe(move || {
+            #[derive(serde::Deserialize)]
+            struct DeltaInput {
+                #[serde(default)]
+                nodes: Vec<crate::memory::hypergraph::HyperNode>,
+                #[serde(default)]
+                hyperedges: Vec<crate::memory::hypergraph::HyperEdge>,
+                #[serde(default)]
+                remove_node_ids: Vec<u128>,
+                #[serde(default)]
+                remove_edge_ids: Vec<u128>,
+                #[serde(default = "default_true")]
+                deduplicate: bool,
+                #[serde(default = "default_true")]
+                recluster: bool,
+            }
+            fn default_true() -> bool {
+                true
+            }
+            let input: DeltaInput = serde_json::from_str(&delta_json).map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("invalid delta JSON: {e}"))
+            })?;
+            let arc = lookup_hypergraph_handle(handle_id)?;
+            let mut engine = arc.lock();
+            let (n_up, e_up) = engine
+                .upsert_delta_with_removals(
+                    input.nodes,
+                    input.hyperedges,
+                    &input.remove_node_ids,
+                    &input.remove_edge_ids,
+                    input.deduplicate,
+                    input.recluster,
+                )
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            if let Some(ref db) = db_path {
+                let db_p = std::path::PathBuf::from(db);
+                let mut repo_opt = engine.db_repo.take();
+                let needs_open = repo_opt
+                    .as_ref()
+                    .is_none_or(|(cached_path, _)| cached_path != &db_p);
+                if needs_open {
+                    let repo =
+                        crate::memory::repository::MemoryRepository::open(&db_p).map_err(|e| {
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "open db failed: {e:?}"
+                            ))
+                        })?;
+                    repo_opt = Some((db_p, repo));
+                }
+                let save_res = repo_opt
+                    .as_mut()
+                    .expect("db_repo initialized")
+                    .1
+                    .save_hypergraph_state(&engine.graph, &engine.file_manifest);
+                engine.db_repo = repo_opt;
+                save_res.map_err(|e| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!("save failed: {e:?}"))
+                })?;
+            }
+            serde_json::to_string(&serde_json::json!({
+                "schema": "aegis-hypergraph-delta-v2",
+                "upserted_nodes": n_up,
+                "upserted_edges": e_up,
+                "node_count": engine.graph.node_count(),
+                "hyperedge_count": engine.graph.hyperedge_count(),
+                "revision": engine.revision,
+            }))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        })?
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle_id, workspace_root, exclude_patterns=None, db_path=None, changed_paths=None))]
+pub fn aegis_hypergraph_sync_workspace(
+    py: Python<'_>,
+    handle_id: u64,
+    workspace_root: String,
+    exclude_patterns: Option<Vec<String>>,
+    db_path: Option<String>,
+    changed_paths: Option<Vec<String>>,
+) -> PyResult<String> {
+    py.detach(move || {
+        py_safe(move || {
+            let arc = lookup_hypergraph_handle(handle_id)?;
+            let mut engine = arc.lock();
+            let excludes = exclude_patterns.unwrap_or_default();
+            let (report, changed_files, removed_files, full_compacted) = engine
+                .sync_workspace_detailed(
+                    std::path::Path::new(&workspace_root),
+                    &excludes,
+                    changed_paths.as_deref(),
+                    None,
+                )
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            if let Some(ref db) = db_path
+                && (report.files_reindexed > 0 || report.files_removed > 0)
+            {
+                let db_p = std::path::PathBuf::from(db);
+                let mut repo_opt = engine.db_repo.take();
+                let needs_open = repo_opt
+                    .as_ref()
+                    .is_none_or(|(cached_path, _)| cached_path != &db_p);
+                if needs_open {
+                    let repo =
+                        crate::memory::repository::MemoryRepository::open(&db_p).map_err(|e| {
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "open db failed: {e:?}"
+                            ))
+                        })?;
+                    repo_opt = Some((db_p, repo));
+                }
+                let save_res = if !full_compacted && changed_files.len() + removed_files.len() <= 16
+                {
+                    repo_opt
+                        .as_mut()
+                        .expect("db_repo initialized")
+                        .1
+                        .save_hypergraph_incremental(
+                            &changed_files,
+                            &removed_files,
+                            &engine.graph,
+                            &engine.file_manifest,
+                        )
+                } else {
+                    repo_opt
+                        .as_mut()
+                        .expect("db_repo initialized")
+                        .1
+                        .save_hypergraph_state(&engine.graph, &engine.file_manifest)
+                };
+                engine.db_repo = repo_opt;
+                save_res.map_err(|e| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "hypergraph save failed: {e:?}"
+                    ))
+                })?;
+            }
+            serde_json::to_string(&serde_json::json!({
+                "schema": "aegis-hypergraph-sync-v2",
+                "report": report,
+                "node_count": engine.graph.node_count(),
+                "hyperedge_count": engine.graph.hyperedge_count(),
+                "revision": engine.revision,
+            }))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        })?
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle_id, node_id, supporting, observed_at_ms=None, code_fingerprint=None, dead_end_query=None, db_path=None))]
+pub fn aegis_hypergraph_record_reflect(
+    py: Python<'_>,
+    handle_id: u64,
+    node_id: u128,
+    supporting: bool,
+    observed_at_ms: Option<u64>,
+    code_fingerprint: Option<u64>,
+    dead_end_query: Option<String>,
+    db_path: Option<String>,
+) -> PyResult<String> {
+    py.detach(move || {
+        py_safe(move || {
+            let arc = lookup_hypergraph_handle(handle_id)?;
+            let mut engine = arc.lock();
+            let ts = observed_at_ms.unwrap_or_else(crate::memory::hypergraph::utc_now_ms);
+            if let Some(ref q) = dead_end_query {
+                engine
+                    .graph
+                    .record_dead_end(q, node_id, ts)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            }
+            let verdict = engine
+                .graph
+                .record_reflect_outcome(node_id, supporting, ts, code_fingerprint)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            if let Some(ref db) = db_path {
+                let db_p = std::path::PathBuf::from(db);
+                let mut repo_opt = engine.db_repo.take();
+                let needs_open = repo_opt
+                    .as_ref()
+                    .is_none_or(|(cached_path, _)| cached_path != &db_p);
+                if needs_open {
+                    let repo =
+                        crate::memory::repository::MemoryRepository::open(&db_p).map_err(|e| {
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "open db failed: {e:?}"
+                            ))
+                        })?;
+                    repo_opt = Some((db_p, repo));
+                }
+                let save_res = repo_opt
+                    .as_mut()
+                    .expect("db_repo initialized")
+                    .1
+                    .save_hypergraph_reflections(&engine.graph);
+                engine.db_repo = repo_opt;
+                save_res.map_err(|e| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "save reflections failed: {e:?}"
+                    ))
+                })?;
+            }
+            #[derive(serde::Serialize)]
+            struct ReflectResponse {
+                schema: &'static str,
+                node_id: u128,
+                observed_at_ms: u64,
+                verdict: crate::memory::fidelity::ExperientialReflectVerdict,
+            }
+            serde_json::to_string(&ReflectResponse {
+                schema: "aegis-hypergraph-reflect-v2",
+                node_id,
+                observed_at_ms: ts,
+                verdict,
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        })?
+    })
+}
+
+#[derive(serde::Serialize)]
+struct Agw2ClipJson {
+    dropped_nodes: usize,
+    dropped_edges: usize,
+    dropped_hyperedges: usize,
+}
+
+fn parse_agw2_mode_arg(raw: &str) -> PyResult<crate::memory::wire_agw2::Agw2Mode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "c" | "compact" => Ok(crate::memory::wire_agw2::Agw2Mode::Compact),
+        "f" | "full" => Ok(crate::memory::wire_agw2::Agw2Mode::Full),
+        _ => crate::memory::wire_agw2::Agw2Mode::from_code(raw)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string())),
+    }
+}
+
+/// Encode an owned `Agw2Graph` AFTER releasing any hypergraph mutex so invoking a
+/// Python `token_counter` (e.g. `tiktoken`) can never trigger a GIL <-> mutex deadlock.
+fn encode_agw2_with_optional_py_counter(
+    py: Python<'_>,
+    graph: &crate::memory::wire_agw2::Agw2Graph,
+    mode: crate::memory::wire_agw2::Agw2Mode,
+    max_tokens: Option<usize>,
+    token_counter: Option<Py<PyAny>>,
+) -> PyResult<(String, crate::memory::wire_agw2::Agw2ClipStats)> {
+    if let Some(counter_obj) = token_counter {
+        let cb = counter_obj.bind(py);
+        if !cb.is_callable() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "token_counter must be callable",
+            ));
+        }
+        let err_cell: std::cell::RefCell<Option<PyErr>> = std::cell::RefCell::new(None);
+        let py_counter = crate::memory::wire_agw2::FnTokenCounter(|text: &str| {
+            if err_cell.borrow().is_some() {
+                return usize::MAX;
+            }
+            match cb.call1((text,)) {
+                Ok(res) => {
+                    if res.is_instance_of::<pyo3::types::PyBool>() {
+                        *err_cell.borrow_mut() = Some(pyo3::exceptions::PyTypeError::new_err(
+                            "token_counter must return an integer, not bool",
+                        ));
+                        return usize::MAX;
+                    }
+                    match res.extract::<isize>() {
+                        Ok(n) if n >= 0 => n as usize,
+                        Ok(_) => {
+                            *err_cell.borrow_mut() = Some(pyo3::exceptions::PyValueError::new_err(
+                                "token_counter must return a non-negative integer",
+                            ));
+                            usize::MAX
+                        }
+                        Err(err) => {
+                            *err_cell.borrow_mut() = Some(err);
+                            usize::MAX
+                        }
+                    }
+                }
+                Err(err) => {
+                    *err_cell.borrow_mut() = Some(err);
+                    usize::MAX
+                }
+            }
+        });
+        let result = crate::memory::wire_agw2::encode_agw2_with_counter(
+            graph,
+            mode,
+            max_tokens,
+            &py_counter,
+        );
+        if let Some(err) = err_cell.into_inner() {
+            return Err(err);
+        }
+        Ok(result)
+    } else {
+        Ok(py.detach(move || {
+            crate::memory::wire_agw2::encode_agw2_with_counter(
+                graph,
+                mode,
+                max_tokens,
+                &crate::memory::wire_agw2::Utf8ByteCeilingCounter,
+            )
+        }))
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle_id, query, top_k=10, depth=2, max_tokens=Some(1024), wire_mode="c".to_string(), at_timestamp_ms=None, token_counter=None))]
+pub fn aegis_hypergraph_query_agw2(
+    py: Python<'_>,
+    handle_id: u64,
+    query: String,
+    top_k: usize,
+    depth: u8,
+    max_tokens: Option<usize>,
+    wire_mode: String,
+    at_timestamp_ms: Option<u64>,
+    token_counter: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    #[derive(serde::Serialize)]
+    struct QueryResponse {
+        schema: &'static str,
+        authority: &'static str,
+        wire: String,
+        clipped: Agw2ClipJson,
+        hits: Vec<crate::memory::hypergraph::HybridRetrievalHit>,
+    }
+    let mode = parse_agw2_mode_arg(&wire_mode)?;
+    if token_counter.is_none() {
+        return py.detach(move || {
+            py_safe(move || {
+                let (sub, hits) = {
+                    let arc = lookup_hypergraph_handle(handle_id)?;
+                    let engine = arc.lock();
+                    engine.query_agw2_subgraph(&query, top_k, depth, at_timestamp_ms)
+                };
+                let (wire, clip) = crate::memory::wire_agw2::encode_agw2_with_counter(
+                    &sub,
+                    mode,
+                    max_tokens,
+                    &crate::memory::wire_agw2::Utf8ByteCeilingCounter,
+                );
+                serde_json::to_string(&QueryResponse {
+                    schema: "aegis-graph-wire-v2",
+                    authority: "rust_native_stateful",
+                    wire,
+                    clipped: Agw2ClipJson {
+                        dropped_nodes: clip.dropped_nodes,
+                        dropped_edges: clip.dropped_edges,
+                        dropped_hyperedges: clip.dropped_hyperedges,
+                    },
+                    hits,
+                })
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            })?
+        });
+    }
+    let (sub, hits) = py.detach(move || {
+        py_safe(move || {
+            let arc = lookup_hypergraph_handle(handle_id)?;
+            let engine = arc.lock();
+            Ok::<_, PyErr>(engine.query_agw2_subgraph(&query, top_k, depth, at_timestamp_ms))
+        })?
+    })?;
+    let (wire, clip) =
+        encode_agw2_with_optional_py_counter(py, &sub, mode, max_tokens, token_counter)?;
+    serde_json::to_string(&QueryResponse {
+        schema: "aegis-graph-wire-v2",
+        authority: "rust_native_stateful",
+        wire,
+        clipped: Agw2ClipJson {
+            dropped_nodes: clip.dropped_nodes,
+            dropped_edges: clip.dropped_edges,
+            dropped_hyperedges: clip.dropped_hyperedges,
+        },
+        hits,
+    })
+    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle_id, changed_paths, max_hops=2, max_tokens=Some(1024), wire_mode="c".to_string(), at_timestamp_ms=None, token_counter=None))]
+pub fn aegis_hypergraph_impact_agw2(
+    py: Python<'_>,
+    handle_id: u64,
+    changed_paths: Vec<String>,
+    max_hops: u8,
+    max_tokens: Option<usize>,
+    wire_mode: String,
+    at_timestamp_ms: Option<u64>,
+    token_counter: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    let mode = parse_agw2_mode_arg(&wire_mode)?;
+    let (sub, affected) = py.detach(move || {
+        py_safe(move || {
+            let arc = lookup_hypergraph_handle(handle_id)?;
+            let engine = arc.lock();
+            Ok::<_, PyErr>(engine.graph.impact_agw2_subgraph(
+                &changed_paths,
+                max_hops,
+                at_timestamp_ms,
+            ))
+        })?
+    })?;
+    let (wire, clip) =
+        encode_agw2_with_optional_py_counter(py, &sub, mode, max_tokens, token_counter)?;
+    #[derive(serde::Serialize)]
+    struct ImpactResponse {
+        schema: &'static str,
+        authority: &'static str,
+        wire: String,
+        clipped: Agw2ClipJson,
+        affected_nodes: Vec<crate::memory::hypergraph::AffectedNodeEntry>,
+    }
+    serde_json::to_string(&ImpactResponse {
+        schema: "aegis-graph-wire-v2",
+        authority: "rust_native_stateful",
+        wire,
+        clipped: Agw2ClipJson {
+            dropped_nodes: clip.dropped_nodes,
+            dropped_edges: clip.dropped_edges,
+            dropped_hyperedges: clip.dropped_hyperedges,
+        },
+        affected_nodes: affected,
+    })
+    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle_id, src_id, dst_id, max_hops=6, max_tokens=Some(1024), wire_mode="c".to_string(), at_timestamp_ms=None, token_counter=None))]
+pub fn aegis_hypergraph_path_agw2(
+    py: Python<'_>,
+    handle_id: u64,
+    src_id: u128,
+    dst_id: u128,
+    max_hops: u8,
+    max_tokens: Option<usize>,
+    wire_mode: String,
+    at_timestamp_ms: Option<u64>,
+    token_counter: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    let mode = parse_agw2_mode_arg(&wire_mode)?;
+    let found = py.detach(move || {
+        py_safe(move || {
+            let arc = lookup_hypergraph_handle(handle_id)?;
+            let engine = arc.lock();
+            Ok::<_, PyErr>(engine.graph.path_agw2_subgraph(
+                src_id,
+                dst_id,
+                max_hops,
+                at_timestamp_ms,
+            ))
+        })?
+    })?;
+    #[derive(serde::Serialize)]
+    struct PathResponse {
+        schema: &'static str,
+        authority: &'static str,
+        found: bool,
+        hop_count: usize,
+        wire: String,
+        path_node_ids: Vec<u128>,
+        clipped: Agw2ClipJson,
+    }
+    let resp = match found {
+        Some((sub, path_nodes)) => {
+            let (wire, clip) =
+                encode_agw2_with_optional_py_counter(py, &sub, mode, max_tokens, token_counter)?;
+            PathResponse {
+                schema: "aegis-graph-wire-v2",
+                authority: "rust_native_stateful",
+                found: true,
+                hop_count: path_nodes.len().saturating_sub(1),
+                wire,
+                path_node_ids: path_nodes,
+                clipped: Agw2ClipJson {
+                    dropped_nodes: clip.dropped_nodes,
+                    dropped_edges: clip.dropped_edges,
+                    dropped_hyperedges: clip.dropped_hyperedges,
+                },
+            }
+        }
+        None => {
+            let empty = crate::memory::wire_agw2::Agw2Graph::default();
+            let (wire, clip) =
+                encode_agw2_with_optional_py_counter(py, &empty, mode, max_tokens, token_counter)?;
+            PathResponse {
+                schema: "aegis-graph-wire-v2",
+                authority: "rust_native_stateful",
+                found: false,
+                hop_count: 0,
+                wire,
+                path_node_ids: Vec::new(),
+                clipped: Agw2ClipJson {
+                    dropped_nodes: clip.dropped_nodes,
+                    dropped_edges: clip.dropped_edges,
+                    dropped_hyperedges: clip.dropped_hyperedges,
+                },
+            }
+        }
+    };
+    serde_json::to_string(&resp)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+pub fn aegis_hypergraph_stats(py: Python<'_>, handle_id: u64) -> PyResult<String> {
+    py.detach(move || {
+        py_safe(move || {
+            let arc = lookup_hypergraph_handle(handle_id)?;
+            let engine = arc.lock();
+            let god_nodes = engine.graph.god_nodes(5);
+            let surprising = engine.graph.surprising_connections(5);
+            #[derive(serde::Serialize)]
+            struct StatsResponse {
+                schema: &'static str,
+                authority: &'static str,
+                node_count: usize,
+                hyperedge_count: usize,
+                indexed_files: usize,
+                revision: u64,
+                csr_live_nodes: usize,
+                god_nodes: Vec<crate::memory::hypergraph::GodNodeEntry>,
+                surprising_count: usize,
+            }
+            serde_json::to_string(&StatsResponse {
+                schema: "aegis-hypergraph-stats-v2",
+                authority: "rust_native_stateful",
+                node_count: engine.graph.node_count(),
+                hyperedge_count: engine.graph.hyperedge_count(),
+                indexed_files: engine.file_manifest.len(),
+                revision: engine.revision,
+                csr_live_nodes: engine.csr_lsm.live_node_count(),
+                god_nodes,
+                surprising_count: surprising.len(),
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        })?
+    })
+}
+
+#[pyfunction]
+pub fn aegis_hypergraph_close(py: Python<'_>, handle_id: u64) -> PyResult<bool> {
+    py.detach(move || {
+        py_safe(move || {
+            let map = STATEFUL_HYPERGRAPHS
+                .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+            Ok(map.lock().remove(&handle_id).is_some())
+        })?
+    })
+}
+
+#[pyfunction]
+pub fn aegis_hypergraph_node_json(
+    py: Python<'_>,
+    handle_id: u64,
+    node_id: u128,
+) -> PyResult<String> {
+    py.detach(move || {
+        py_safe(move || {
+            let arc = lookup_hypergraph_handle(handle_id)?;
+            let engine = arc.lock();
+            let node = engine.graph.get_node(node_id).ok_or_else(|| {
+                pyo3::exceptions::PyKeyError::new_err(format!("unknown graph node_id: {node_id}"))
+            })?;
+            #[derive(serde::Serialize)]
+            struct NodeResponse {
+                schema: &'static str,
+                authority: &'static str,
+                node_id: String,
+                label: String,
+                kind: String,
+                source_file: Option<String>,
+                summary: String,
+                community_id: Option<u32>,
+                lifecycle_rank: u8,
+            }
+            serde_json::to_string(&NodeResponse {
+                schema: "aegis-hypergraph-node-v2",
+                authority: "rust_native_stateful",
+                node_id: node.node_id.to_string(),
+                label: node.label.clone(),
+                kind: format!("{:?}", node.kind).to_ascii_lowercase(),
+                source_file: node.normalized_source_file(),
+                summary: node.summary.clone(),
+                community_id: node.community_id,
+                lifecycle_rank: node.lifecycle_rank,
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        })?
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle_id, node_id, depth=1, max_tokens=Some(1024), wire_mode="c".to_string(), token_counter=None))]
+pub fn aegis_hypergraph_neighbors_agw2(
+    py: Python<'_>,
+    handle_id: u64,
+    node_id: u128,
+    depth: u8,
+    max_tokens: Option<usize>,
+    wire_mode: String,
+    token_counter: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    let mode = parse_agw2_mode_arg(&wire_mode)?;
+    let sub = py.detach(move || {
+        py_safe(move || {
+            let arc = lookup_hypergraph_handle(handle_id)?;
+            let engine = arc.lock();
+            engine
+                .neighbors_agw2_subgraph(node_id, depth)
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyKeyError::new_err(format!(
+                        "unknown graph node_id: {node_id}"
+                    ))
+                })
+        })?
+    })?;
+    let (wire, clip) =
+        encode_agw2_with_optional_py_counter(py, &sub, mode, max_tokens, token_counter)?;
+    #[derive(serde::Serialize)]
+    struct NeighborsResponse {
+        schema: &'static str,
+        authority: &'static str,
+        format: &'static str,
+        mode: &'static str,
+        wire: String,
+        clipped: Agw2ClipJson,
+    }
+    serde_json::to_string(&NeighborsResponse {
+        schema: "aegis-graph-wire-v2",
+        authority: "rust_native_stateful",
+        format: "agw2",
+        mode: if mode == crate::memory::wire_agw2::Agw2Mode::Full {
+            "full"
+        } else {
+            "compact"
+        },
+        wire,
+        clipped: Agw2ClipJson {
+            dropped_nodes: clip.dropped_nodes,
+            dropped_edges: clip.dropped_edges,
+            dropped_hyperedges: clip.dropped_hyperedges,
+        },
+    })
+    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle_id, community_id, max_tokens=Some(1024), wire_mode="c".to_string(), token_counter=None))]
+pub fn aegis_hypergraph_community_agw2(
+    py: Python<'_>,
+    handle_id: u64,
+    community_id: u32,
+    max_tokens: Option<usize>,
+    wire_mode: String,
+    token_counter: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    let mode = parse_agw2_mode_arg(&wire_mode)?;
+    let (sub, member_count) = py.detach(move || {
+        py_safe(move || {
+            let arc = lookup_hypergraph_handle(handle_id)?;
+            let engine = arc.lock();
+            Ok::<_, PyErr>(engine.community_agw2_subgraph(community_id))
+        })?
+    })?;
+    let (wire, clip) =
+        encode_agw2_with_optional_py_counter(py, &sub, mode, max_tokens, token_counter)?;
+    #[derive(serde::Serialize)]
+    struct CommunityResponse {
+        schema: &'static str,
+        authority: &'static str,
+        format: &'static str,
+        mode: &'static str,
+        community_id: u32,
+        member_count: usize,
+        wire: String,
+        clipped: Agw2ClipJson,
+    }
+    serde_json::to_string(&CommunityResponse {
+        schema: "aegis-graph-wire-v2",
+        authority: "rust_native_stateful",
+        format: "agw2",
+        mode: if mode == crate::memory::wire_agw2::Agw2Mode::Full {
+            "full"
+        } else {
+            "compact"
+        },
+        community_id,
+        member_count,
+        wire,
+        clipped: Agw2ClipJson {
+            dropped_nodes: clip.dropped_nodes,
+            dropped_edges: clip.dropped_edges,
+            dropped_hyperedges: clip.dropped_hyperedges,
+        },
+    })
+    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (payload_json, mode="c".to_string(), max_tokens=None, token_counter=None))]
+pub fn aegis_agw2_encode_json(
+    py: Python<'_>,
+    payload_json: String,
+    mode: String,
+    max_tokens: Option<usize>,
+    token_counter: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    let parsed_mode = parse_agw2_mode_arg(&mode)?;
+    let graph = py.detach(move || {
+        py_safe(move || {
+            if payload_json.len() > 16 * 1024 * 1024 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "agw2 encode payload exceeds 16 MiB bound",
+                ));
+            }
+            #[derive(serde::Deserialize)]
+            struct NodeIn {
+                #[serde(default)]
+                id: String,
+                #[serde(default)]
+                label: String,
+                #[serde(default = "default_kind")]
+                kind: String,
+                #[serde(default)]
+                source_file: String,
+                #[serde(default)]
+                loc: String,
+                #[serde(default)]
+                community: Option<u32>,
+                #[serde(default)]
+                priority: f64,
+            }
+            fn default_kind() -> String {
+                "concept".to_string()
+            }
+            fn default_prov() -> String {
+                "EXTRACTED".to_string()
+            }
+            fn default_one_f32() -> f32 {
+                1.0
+            }
+            #[derive(serde::Deserialize)]
+            struct EdgeIn {
+                src_idx: usize,
+                tgt_idx: usize,
+                relation: String,
+                #[serde(default = "default_prov")]
+                provenance: String,
+                #[serde(default = "default_one_f32")]
+                confidence: f32,
+                #[serde(default = "default_one_f32")]
+                weight: f32,
+                #[serde(default)]
+                loc: String,
+            }
+            #[derive(serde::Deserialize)]
+            struct HyperedgeIn {
+                id: String,
+                sources: Vec<usize>,
+                relation: String,
+                targets: Vec<usize>,
+                #[serde(default = "default_prov")]
+                provenance: String,
+                #[serde(default = "default_one_f32")]
+                confidence: f32,
+                #[serde(default = "default_one_f32")]
+                weight: f32,
+            }
+            #[derive(serde::Deserialize)]
+            struct GraphIn {
+                #[serde(default)]
+                nodes: Vec<NodeIn>,
+                #[serde(default)]
+                edges: Vec<EdgeIn>,
+                #[serde(default)]
+                hyperedges: Vec<HyperedgeIn>,
+            }
+            fn parse_prov(raw: &str) -> PyResult<crate::memory::frame::EdgeProvenance> {
+                match raw.trim().to_ascii_uppercase().as_str() {
+                    "EXTRACTED" | "E" => Ok(crate::memory::frame::EdgeProvenance::Extracted),
+                    "INFERRED" | "I" => Ok(crate::memory::frame::EdgeProvenance::Inferred),
+                    "AMBIGUOUS" | "A" => Ok(crate::memory::frame::EdgeProvenance::Ambiguous),
+                    _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "invalid provenance: {raw}"
+                    ))),
+                }
+            }
+            let input: GraphIn = serde_json::from_str(&payload_json).map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("invalid agw2 JSON: {e}"))
+            })?;
+            let nodes = input
+                .nodes
+                .into_iter()
+                .map(|n| crate::memory::wire_agw2::Agw2Node {
+                    id: n.id,
+                    label: n.label,
+                    kind: n.kind,
+                    source_file: n.source_file,
+                    loc: n.loc,
+                    community: n.community,
+                    priority: n.priority,
+                })
+                .collect();
+            let mut edges = Vec::with_capacity(input.edges.len());
+            for e in input.edges {
+                edges.push(crate::memory::wire_agw2::Agw2Edge {
+                    src_idx: e.src_idx,
+                    tgt_idx: e.tgt_idx,
+                    relation: e.relation,
+                    provenance: parse_prov(&e.provenance)?,
+                    confidence: e.confidence,
+                    weight: e.weight,
+                    loc: e.loc,
+                });
+            }
+            let mut hyperedges = Vec::with_capacity(input.hyperedges.len());
+            for h in input.hyperedges {
+                hyperedges.push(crate::memory::wire_agw2::Agw2Hyperedge {
+                    id: h.id,
+                    sources: h.sources,
+                    relation: h.relation,
+                    targets: h.targets,
+                    provenance: parse_prov(&h.provenance)?,
+                    confidence: h.confidence,
+                    weight: h.weight,
+                });
+            }
+            Ok::<_, PyErr>(crate::memory::wire_agw2::Agw2Graph {
+                nodes,
+                edges,
+                hyperedges,
+            })
+        })?
+    })?;
+    let (wire, clip) =
+        encode_agw2_with_optional_py_counter(py, &graph, parsed_mode, max_tokens, token_counter)?;
+    #[derive(serde::Serialize)]
+    struct EncodeResponse {
+        schema: &'static str,
+        authority: &'static str,
+        mode: &'static str,
+        wire: String,
+        clipped: Agw2ClipJson,
+    }
+    serde_json::to_string(&EncodeResponse {
+        schema: "aegis-graph-wire-v2",
+        authority: "rust_native",
+        mode: if parsed_mode == crate::memory::wire_agw2::Agw2Mode::Full {
+            "full"
+        } else {
+            "compact"
+        },
+        wire,
+        clipped: Agw2ClipJson {
+            dropped_nodes: clip.dropped_nodes,
+            dropped_edges: clip.dropped_edges,
+            dropped_hyperedges: clip.dropped_hyperedges,
+        },
+    })
+    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+pub fn aegis_agw2_decode_json(py: Python<'_>, wire: String) -> PyResult<String> {
+    py.detach(move || {
+        py_safe(move || {
+            let decoded = crate::memory::wire_agw2::decode_agw2(&wire)
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+            let nodes: Vec<serde_json::Value> = decoded
+                .graph
+                .nodes
+                .iter()
+                .map(|n| {
+                    serde_json::json!({
+                        "id": n.id,
+                        "label": n.label,
+                        "kind": n.kind,
+                        "source_file": n.source_file,
+                        "loc": n.loc,
+                        "community": n.community,
+                    })
+                })
+                .collect();
+            let edges: Vec<serde_json::Value> = decoded
+                .graph
+                .edges
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "src_idx": e.src_idx,
+                        "tgt_idx": e.tgt_idx,
+                        "relation": e.relation,
+                        "provenance": e.provenance,
+                        "confidence": e.confidence,
+                        "weight": e.weight,
+                        "loc": e.loc,
+                    })
+                })
+                .collect();
+            let hyperedges: Vec<serde_json::Value> = decoded
+                .graph
+                .hyperedges
+                .iter()
+                .map(|h| {
+                    serde_json::json!({
+                        "id": h.id,
+                        "sources": h.sources,
+                        "relation": h.relation,
+                        "targets": h.targets,
+                        "provenance": h.provenance,
+                        "confidence": h.confidence,
+                        "weight": h.weight,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&serde_json::json!({
+                "mode": decoded.mode.as_code(),
+                "nodes": nodes,
+                "edges": edges,
+                "hyperedges": hyperedges,
+                "clipped": {
+                    "dropped_nodes": decoded.clipped.dropped_nodes,
+                    "dropped_edges": decoded.clipped.dropped_edges,
+                    "dropped_hyperedges": decoded.clipped.dropped_hyperedges,
+                },
+            }))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        })?
     })
 }
 

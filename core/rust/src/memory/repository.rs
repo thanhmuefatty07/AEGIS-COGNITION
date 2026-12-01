@@ -420,7 +420,7 @@ fn ensure_column(
 
 impl MemoryRepository {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MemoryRepositoryError> {
-        let connection = Connection::open(path)?;
+        let mut connection = Connection::open(path)?;
         connection.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
@@ -535,6 +535,77 @@ impl MemoryRepository {
                  code_fingerprint_hex TEXT,
                  PRIMARY KEY(memory_id, owner_id, scope_kind)
              );
+             CREATE TABLE IF NOT EXISTS hypergraph_nodes (
+                 node_id TEXT PRIMARY KEY NOT NULL,
+                 label TEXT NOT NULL,
+                 summary TEXT NOT NULL DEFAULT '',
+                 kind TEXT NOT NULL,
+                 source_file TEXT,
+                 ast_fingerprint INTEGER NOT NULL DEFAULT 0,
+                 lifecycle_rank INTEGER NOT NULL DEFAULT 1,
+                 is_synthetic INTEGER NOT NULL DEFAULT 0,
+                 community_id INTEGER,
+                 created_at_ms INTEGER NOT NULL DEFAULT 1,
+                 code_fingerprint INTEGER,
+                 embedding BLOB
+             );
+             CREATE INDEX IF NOT EXISTS hypergraph_nodes_source_file_idx
+                 ON hypergraph_nodes(source_file);
+             CREATE TABLE IF NOT EXISTS hypergraph_edges (
+                 hyperedge_id TEXT PRIMARY KEY NOT NULL,
+                 relation TEXT NOT NULL,
+                 sources_json TEXT NOT NULL,
+                 targets_json TEXT NOT NULL,
+                 provenance TEXT NOT NULL,
+                 confidence REAL NOT NULL,
+                 weight REAL NOT NULL,
+                 valid_from_ms INTEGER NOT NULL DEFAULT 1,
+                 invalidated_at_ms INTEGER,
+                 code_fingerprint INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS hypergraph_edge_targets (
+                 target_id TEXT NOT NULL,
+                 hyperedge_id TEXT NOT NULL,
+                 PRIMARY KEY(target_id, hyperedge_id)
+             );
+             CREATE INDEX IF NOT EXISTS hypergraph_edge_targets_edge_idx
+                 ON hypergraph_edge_targets(hyperedge_id);
+             CREATE TABLE IF NOT EXISTS hypergraph_edge_extra_sources (
+                 source_id TEXT NOT NULL,
+                 hyperedge_id TEXT NOT NULL,
+                 PRIMARY KEY(source_id, hyperedge_id)
+             );
+             CREATE INDEX IF NOT EXISTS hypergraph_edge_extra_sources_edge_idx
+                 ON hypergraph_edge_extra_sources(hyperedge_id);
+             CREATE TABLE IF NOT EXISTS hypergraph_file_manifest (
+                 relative_path TEXT PRIMARY KEY NOT NULL,
+                 mtime_ns INTEGER NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 blake3_hex TEXT NOT NULL,
+                 extractor_ver INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS hypergraph_communities (
+                 community_id INTEGER PRIMARY KEY NOT NULL,
+                 node_ids_json TEXT NOT NULL,
+                 internal_cohesion REAL NOT NULL,
+                 conductance REAL NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS hypergraph_reflections (
+                 node_id TEXT PRIMARY KEY NOT NULL,
+                 supporting_outcomes INTEGER NOT NULL DEFAULT 0,
+                 contradicting_outcomes INTEGER NOT NULL DEFAULT 0,
+                 last_reflected_at_ms INTEGER NOT NULL DEFAULT 1,
+                 recorded_code_fingerprint INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS hypergraph_dead_ends (
+                 query_hash INTEGER NOT NULL,
+                 node_id TEXT NOT NULL,
+                 observed_at_ms INTEGER NOT NULL DEFAULT 1,
+                 PRIMARY KEY(query_hash, node_id)
+             );
+             CREATE INDEX IF NOT EXISTS hypergraph_dead_ends_node_idx
+                 ON hypergraph_dead_ends(node_id);
              ",
         )?;
         ensure_column(&connection, "memory_records", "validation_basis TEXT")?;
@@ -544,6 +615,110 @@ impl MemoryRepository {
             "memory_records",
             "memory_kind TEXT NOT NULL DEFAULT 'SEMANTIC_FACT'",
         )?;
+        ensure_column(&connection, "hypergraph_edges", "source_file TEXT")?;
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS hypergraph_edges_source_file_idx
+                 ON hypergraph_edges(source_file);",
+        )?;
+        let has_edges = connection
+            .query_row("SELECT 1 FROM hypergraph_edges LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        let has_edge_targets = connection
+            .query_row("SELECT 1 FROM hypergraph_edge_targets LIMIT 1", [], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some();
+        let extra_sources_migrated = connection
+            .query_row(
+                "SELECT 1 FROM memory_index_state WHERE index_name = 'hypergraph_edge_extra_sources' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if (has_edges && !has_edge_targets) || !extra_sources_migrated {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx_has_edges = tx
+                .query_row("SELECT 1 FROM hypergraph_edges LIMIT 1", [], |_| Ok(()))
+                .optional()?
+                .is_some();
+            let tx_has_targets = tx
+                .query_row("SELECT 1 FROM hypergraph_edge_targets LIMIT 1", [], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .is_some();
+            let tx_extra_migrated = tx
+                .query_row(
+                    "SELECT 1 FROM memory_index_state WHERE index_name = 'hypergraph_edge_extra_sources' LIMIT 1",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            let need_targets = tx_has_edges && !tx_has_targets;
+            let need_extra = tx_has_edges && !tx_extra_migrated;
+            if need_targets || need_extra {
+                let mut target_pairs: Vec<(String, String)> = Vec::new();
+                let mut extra_source_pairs: Vec<(String, String)> = Vec::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT hyperedge_id, sources_json, targets_json, source_file FROM hypergraph_edges",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let eid: String = row.get(0)?;
+                        if need_targets {
+                            let tgts_json: String = row.get(2)?;
+                            if let Ok(tgts) = serde_json::from_str::<Vec<u128>>(&tgts_json) {
+                                for t in tgts {
+                                    target_pairs.push((t.to_string(), eid.clone()));
+                                }
+                            }
+                        }
+                        if need_extra {
+                            let srcs_json: String = row.get(1)?;
+                            let owner_sf: Option<String> = row.get(3)?;
+                            if let Ok(srcs) = serde_json::from_str::<Vec<u128>>(&srcs_json) {
+                                let start_idx = usize::from(owner_sf.is_some());
+                                for s in srcs.into_iter().skip(start_idx) {
+                                    extra_source_pairs.push((s.to_string(), eid.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !target_pairs.is_empty() {
+                    let mut ins = tx.prepare_cached(
+                        "INSERT OR IGNORE INTO hypergraph_edge_targets (target_id, hyperedge_id)
+                         VALUES (?1, ?2)",
+                    )?;
+                    for (tid, eid) in target_pairs {
+                        ins.execute(params![tid, eid])?;
+                    }
+                }
+                if !extra_source_pairs.is_empty() {
+                    let mut ins_src = tx.prepare_cached(
+                        "INSERT OR IGNORE INTO hypergraph_edge_extra_sources (source_id, hyperedge_id)
+                         VALUES (?1, ?2)",
+                    )?;
+                    for (sid, eid) in extra_source_pairs {
+                        ins_src.execute(params![sid, eid])?;
+                    }
+                }
+            }
+            if !tx_extra_migrated {
+                tx.execute(
+                    "INSERT OR IGNORE INTO memory_index_state
+                        (index_name, generation, dirty_generation, updated_at_ms)
+                     VALUES ('hypergraph_edge_extra_sources', 1, 0, 0)",
+                    [],
+                )?;
+            }
+            tx.commit()?;
+        }
         let mut repository = Self { connection };
         repository.rebuild_pending_indexes()?;
         Ok(repository)
@@ -584,6 +759,908 @@ impl MemoryRepository {
         drop(backup_connection);
         fs::rename(&staging, destination)
             .map_err(|error| MemoryRepositoryError::Io(error.to_string()))
+    }
+
+    /// Create an integrity-checked backup and write a sibling `CHECKPOINT_REQUIRED`
+    /// wipe-guard sentinel recording the verified backup digest and live record floor.
+    pub fn backup_with_checkpoint_guard(
+        &self,
+        destination: impl AsRef<Path>,
+        guard_path: impl AsRef<Path>,
+    ) -> Result<String, MemoryRepositoryError> {
+        let dest = destination.as_ref();
+        self.backup_to(dest)?;
+        let bytes = fs::read(dest).map_err(|e| MemoryRepositoryError::Io(e.to_string()))?;
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        let node_count: i64 =
+            self.connection
+                .query_row("SELECT COUNT(*) FROM hypergraph_nodes", [], |r| r.get(0))?;
+        let mem_count: i64 =
+            self.connection
+                .query_row("SELECT COUNT(*) FROM memory_records", [], |r| r.get(0))?;
+        let guard_payload = serde_json::json!({
+            "schema": "aegis-checkpoint-guard-v1",
+            "status": "CHECKPOINT_REQUIRED",
+            "backup_digest": digest,
+            "hypergraph_nodes": node_count,
+            "memory_records": mem_count,
+        });
+        let guard = guard_path.as_ref();
+        if let Some(parent) = guard.parent() {
+            fs::create_dir_all(parent).map_err(|e| MemoryRepositoryError::Io(e.to_string()))?;
+        }
+        let tmp = guard.with_extension("guard.tmp");
+        fs::write(&tmp, guard_payload.to_string())
+            .map_err(|e| MemoryRepositoryError::Io(e.to_string()))?;
+        fs::rename(&tmp, guard).map_err(|e| MemoryRepositoryError::Io(e.to_string()))?;
+        Ok(digest)
+    }
+
+    /// Fail closed with `CHECKPOINT_REQUIRED` if the primary DB reset to empty while
+    /// a verified non-empty recovery checkpoint sentinel exists.
+    pub fn verify_checkpoint_wipe_guard(
+        &self,
+        guard_path: impl AsRef<Path>,
+    ) -> Result<(), MemoryRepositoryError> {
+        let guard = guard_path.as_ref();
+        if !guard.is_file() {
+            return Ok(());
+        }
+        let raw =
+            fs::read_to_string(guard).map_err(|e| MemoryRepositoryError::Io(e.to_string()))?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|_| MemoryRepositoryError::Conflict("CHECKPOINT_REQUIRED:corrupt_guard"))?;
+        let prev_nodes = parsed
+            .get("hypergraph_nodes")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let prev_mems = parsed
+            .get("memory_records")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let curr_nodes: i64 =
+            self.connection
+                .query_row("SELECT COUNT(*) FROM hypergraph_nodes", [], |r| r.get(0))?;
+        let curr_mems: i64 =
+            self.connection
+                .query_row("SELECT COUNT(*) FROM memory_records", [], |r| r.get(0))?;
+        if (prev_nodes > 0 && curr_nodes == 0) || (prev_mems > 0 && curr_mems == 0) {
+            return Err(MemoryRepositoryError::Conflict(
+                "CHECKPOINT_REQUIRED:primary_store_wiped_while_checkpoint_exists",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn save_hypergraph_state(
+        &mut self,
+        graph: &crate::memory::hypergraph::MemoryHypergraph,
+        manifest: &std::collections::BTreeMap<
+            String,
+            crate::memory::ast_extract::FileManifestEntry,
+        >,
+    ) -> Result<(), MemoryRepositoryError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM hypergraph_nodes", [])?;
+        tx.execute("DELETE FROM hypergraph_edge_targets", [])?;
+        tx.execute("DELETE FROM hypergraph_edge_extra_sources", [])?;
+        tx.execute("DELETE FROM hypergraph_edges", [])?;
+        tx.execute("DELETE FROM hypergraph_file_manifest", [])?;
+        tx.execute("DELETE FROM hypergraph_reflections", [])?;
+        tx.execute("DELETE FROM hypergraph_dead_ends", [])?;
+        {
+            let mut node_stmt = tx.prepare_cached(
+                "INSERT INTO hypergraph_nodes
+                    (node_id, label, summary, kind, source_file, ast_fingerprint, lifecycle_rank,
+                     is_synthetic, community_id, created_at_ms, code_fingerprint, embedding)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            for node in graph.nodes().values() {
+                let emb_bytes: Option<Vec<u8>> = node
+                    .quantized_embedding
+                    .as_ref()
+                    .map(|v| v.iter().map(|&b| b as u8).collect());
+                node_stmt.execute(params![
+                    node.node_id.to_string(),
+                    node.label,
+                    node.summary,
+                    node.kind.as_str(),
+                    node.normalized_source_file(),
+                    node.ast_fingerprint as i64,
+                    i64::from(node.lifecycle_rank),
+                    i64::from(node.is_synthetic),
+                    node.community_id.map(i64::from),
+                    node.created_at_ms as i64,
+                    node.code_fingerprint.map(|v| v as i64),
+                    emb_bytes,
+                ])?;
+            }
+        }
+        {
+            let mut edge_stmt = tx.prepare_cached(
+                "INSERT INTO hypergraph_edges
+                    (hyperedge_id, relation, sources_json, targets_json, provenance,
+                     confidence, weight, valid_from_ms, invalidated_at_ms, code_fingerprint, source_file)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            let mut target_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO hypergraph_edge_targets (target_id, hyperedge_id)
+                 VALUES (?1, ?2)",
+            )?;
+            let mut extra_src_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO hypergraph_edge_extra_sources (source_id, hyperedge_id)
+                 VALUES (?1, ?2)",
+            )?;
+            for edge in graph.hyperedges().values() {
+                let eid_str = edge.hyperedge_id.to_string();
+                let srcs = serde_json::to_string(&edge.sources)
+                    .map_err(|_| MemoryRepositoryError::InvalidInput("invalid sources"))?;
+                let tgts = serde_json::to_string(&edge.targets)
+                    .map_err(|_| MemoryRepositoryError::InvalidInput("invalid targets"))?;
+                let prov = serde_json::to_string(&edge.provenance)
+                    .map_err(|_| MemoryRepositoryError::InvalidInput("invalid provenance"))?;
+                let owner_sf = edge
+                    .sources
+                    .first()
+                    .and_then(|sid| graph.get_node(*sid))
+                    .and_then(crate::memory::hypergraph::HyperNode::normalized_source_file);
+                let has_owner_sf = owner_sf.is_some();
+                edge_stmt.execute(params![
+                    &eid_str,
+                    edge.relation,
+                    srcs,
+                    tgts,
+                    prov.trim_matches('"'),
+                    f64::from(edge.confidence),
+                    f64::from(edge.weight),
+                    edge.valid_from_ms as i64,
+                    edge.invalidated_at_ms.map(|v| v as i64),
+                    edge.code_fingerprint.map(|v| v as i64),
+                    owner_sf,
+                ])?;
+                for &target_id in &edge.targets {
+                    target_stmt.execute(params![target_id.to_string(), &eid_str])?;
+                }
+                let extra_start = usize::from(has_owner_sf);
+                for &src_id in edge.sources.iter().skip(extra_start) {
+                    extra_src_stmt.execute(params![src_id.to_string(), &eid_str])?;
+                }
+            }
+        }
+        {
+            let mut man_stmt = tx.prepare_cached(
+                "INSERT INTO hypergraph_file_manifest
+                    (relative_path, mtime_ns, size_bytes, blake3_hex, extractor_ver)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for entry in manifest.values() {
+                man_stmt.execute(params![
+                    entry.relative_path,
+                    entry.mtime_ns as i64,
+                    entry.size_bytes as i64,
+                    entry.blake3_hex,
+                    i64::from(entry.extractor_ver),
+                ])?;
+            }
+        }
+        {
+            let mut ref_stmt = tx.prepare_cached(
+                "INSERT INTO hypergraph_reflections
+                    (node_id, supporting_outcomes, contradicting_outcomes, last_reflected_at_ms, recorded_code_fingerprint)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (&nid, rec) in graph.reflect_records() {
+                ref_stmt.execute(params![
+                    nid.to_string(),
+                    i64::from(rec.supporting_outcomes),
+                    i64::from(rec.contradicting_outcomes),
+                    rec.last_reflected_at_ms as i64,
+                    rec.recorded_code_fingerprint.map(|v| v as i64),
+                ])?;
+            }
+        }
+        {
+            let mut de_stmt = tx.prepare_cached(
+                "INSERT INTO hypergraph_dead_ends (query_hash, node_id, observed_at_ms)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (&(qh, nid), &ts) in graph.dead_ends() {
+                de_stmt.execute(params![qh as i64, nid.to_string(), ts as i64])?;
+            }
+        }
+        tx.commit()?;
+        let _ = self
+            .connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
+    /// Persist ONLY changed and removed files in O(delta) SQLite operations instead of
+    /// wiping and rewriting the entire hypergraph table on every 1-file workspace save.
+    pub fn save_hypergraph_incremental(
+        &mut self,
+        changed_files: &[String],
+        removed_files: &[String],
+        graph: &crate::memory::hypergraph::MemoryHypergraph,
+        manifest: &std::collections::BTreeMap<
+            String,
+            crate::memory::ast_extract::FileManifestEntry,
+        >,
+    ) -> Result<(), MemoryRepositoryError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut has_extra_sources = tx
+            .query_row(
+                "SELECT 1 FROM hypergraph_edge_extra_sources LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        let mut prior_node_ids: std::collections::HashSet<u128> = std::collections::HashSet::new();
+        if !removed_files.is_empty() {
+            let mut sel_old =
+                tx.prepare_cached("SELECT node_id FROM hypergraph_nodes WHERE source_file = ?1")?;
+            let mut del_nodes =
+                tx.prepare_cached("DELETE FROM hypergraph_nodes WHERE source_file = ?1")?;
+            let mut del_edge_targets = tx.prepare_cached(
+                "DELETE FROM hypergraph_edge_targets
+                 WHERE hyperedge_id IN (SELECT hyperedge_id FROM hypergraph_edges WHERE source_file = ?1)",
+            )?;
+            let mut del_edge_extra_sources = tx.prepare_cached(
+                "DELETE FROM hypergraph_edge_extra_sources
+                 WHERE hyperedge_id IN (SELECT hyperedge_id FROM hypergraph_edges WHERE source_file = ?1)",
+            )?;
+            let mut del_edges =
+                tx.prepare_cached("DELETE FROM hypergraph_edges WHERE source_file = ?1")?;
+            let mut del_man =
+                tx.prepare_cached("DELETE FROM hypergraph_file_manifest WHERE relative_path = ?1")?;
+            for rf in removed_files {
+                let norm = crate::memory::hypergraph::normalize_repo_relative_path(rf);
+                {
+                    let mut rows = sel_old.query(params![&norm])?;
+                    while let Some(row) = rows.next()? {
+                        if let Ok(id_str) = row.get::<_, String>(0)
+                            && let Ok(nid) = id_str.parse::<u128>()
+                        {
+                            prior_node_ids.insert(nid);
+                        }
+                    }
+                }
+                del_nodes.execute(params![&norm])?;
+                del_edge_targets.execute(params![&norm])?;
+                if has_extra_sources {
+                    del_edge_extra_sources.execute(params![&norm])?;
+                }
+                del_edges.execute(params![&norm])?;
+                del_man.execute(params![&norm])?;
+            }
+        }
+        let mut surviving_changed_ids: std::collections::HashSet<u128> =
+            std::collections::HashSet::new();
+        if !changed_files.is_empty() {
+            let changed_set: std::collections::HashSet<String> = changed_files
+                .iter()
+                .map(|f| crate::memory::hypergraph::normalize_repo_relative_path(f))
+                .collect();
+            let mut changed_node_ids: std::collections::HashSet<u128> =
+                std::collections::HashSet::new();
+            {
+                struct ExistingNodeRow {
+                    label: String,
+                    summary: String,
+                    kind: String,
+                    source_file: Option<String>,
+                    ast_fingerprint: i64,
+                    lifecycle_rank: i64,
+                    is_synthetic: i64,
+                    community_id: Option<i64>,
+                    code_fingerprint: Option<i64>,
+                    embedding: Option<Vec<u8>>,
+                }
+                let mut existing_nodes: std::collections::HashMap<u128, ExistingNodeRow> =
+                    std::collections::HashMap::new();
+                {
+                    let mut sel_nodes = tx.prepare_cached(
+                        "SELECT node_id, label, summary, kind, source_file, ast_fingerprint,
+                                lifecycle_rank, is_synthetic, community_id, code_fingerprint, embedding
+                         FROM hypergraph_nodes WHERE source_file = ?1",
+                    )?;
+                    for sf in &changed_set {
+                        let mut rows = sel_nodes.query(params![sf])?;
+                        while let Some(row) = rows.next()? {
+                            if let Ok(id_str) = row.get::<_, String>(0)
+                                && let Ok(nid) = id_str.parse::<u128>()
+                            {
+                                prior_node_ids.insert(nid);
+                                existing_nodes.insert(
+                                    nid,
+                                    ExistingNodeRow {
+                                        label: row.get(1)?,
+                                        summary: row.get(2)?,
+                                        kind: row.get(3)?,
+                                        source_file: row.get(4)?,
+                                        ast_fingerprint: row.get(5)?,
+                                        lifecycle_rank: row.get(6)?,
+                                        is_synthetic: row.get(7)?,
+                                        community_id: row.get(8)?,
+                                        code_fingerprint: row.get(9)?,
+                                        embedding: row.get(10)?,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                let mut ins_node_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO hypergraph_nodes
+                        (node_id, label, summary, kind, source_file, ast_fingerprint, lifecycle_rank,
+                         is_synthetic, community_id, created_at_ms, code_fingerprint, embedding)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )?;
+                let mut upd_node_stmt = tx.prepare_cached(
+                    "UPDATE hypergraph_nodes
+                     SET label = ?2, summary = ?3, kind = ?4, ast_fingerprint = ?5,
+                         lifecycle_rank = ?6, is_synthetic = ?7, community_id = ?8,
+                         created_at_ms = ?9, code_fingerprint = ?10, embedding = ?11
+                     WHERE node_id = ?1",
+                )?;
+                let mut upsert_node = |node: &crate::memory::hypergraph::HyperNode,
+                                       sf: &str|
+                 -> Result<(), MemoryRepositoryError> {
+                    changed_node_ids.insert(node.node_id);
+                    surviving_changed_ids.insert(node.node_id);
+                    let emb_bytes: Option<Vec<u8>> = node
+                        .quantized_embedding
+                        .as_ref()
+                        .map(|v| v.iter().map(|&b| b as u8).collect());
+                    let ast_fp = node.ast_fingerprint as i64;
+                    let lc = i64::from(node.lifecycle_rank);
+                    let synth = i64::from(node.is_synthetic);
+                    let comm = node.community_id.map(i64::from);
+                    let cfp = node.code_fingerprint.map(|v| v as i64);
+                    let kind_str = node.kind.as_str();
+                    if let Some(old) = existing_nodes.remove(&node.node_id) {
+                        let same_file = old.source_file.as_deref() == Some(sf);
+                        if same_file
+                            && old.label == node.label
+                            && old.summary == node.summary
+                            && old.kind == kind_str
+                            && old.ast_fingerprint == ast_fp
+                            && old.lifecycle_rank == lc
+                            && old.is_synthetic == synth
+                            && old.community_id == comm
+                            && old.code_fingerprint == cfp
+                            && old.embedding == emb_bytes
+                        {
+                            return Ok(());
+                        }
+                        if same_file {
+                            upd_node_stmt.execute(params![
+                                node.node_id.to_string(),
+                                node.label,
+                                node.summary,
+                                kind_str,
+                                ast_fp,
+                                lc,
+                                synth,
+                                comm,
+                                node.created_at_ms as i64,
+                                cfp,
+                                emb_bytes,
+                            ])?;
+                        } else {
+                            ins_node_stmt.execute(params![
+                                node.node_id.to_string(),
+                                node.label,
+                                node.summary,
+                                kind_str,
+                                Some(sf),
+                                ast_fp,
+                                lc,
+                                synth,
+                                comm,
+                                node.created_at_ms as i64,
+                                cfp,
+                                emb_bytes,
+                            ])?;
+                        }
+                    } else {
+                        ins_node_stmt.execute(params![
+                            node.node_id.to_string(),
+                            node.label,
+                            node.summary,
+                            kind_str,
+                            Some(sf),
+                            ast_fp,
+                            lc,
+                            synth,
+                            comm,
+                            node.created_at_ms as i64,
+                            cfp,
+                            emb_bytes,
+                        ])?;
+                    }
+                    Ok(())
+                };
+                if graph.has_indexes() {
+                    for sf in &changed_set {
+                        if let Some(nids) = graph.node_ids_for_file(sf) {
+                            for &nid in nids {
+                                if let Some(node) = graph.get_node(nid) {
+                                    upsert_node(node, sf)?;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for node in graph.nodes().values() {
+                        let Some(sf) = node.normalized_source_file() else {
+                            continue;
+                        };
+                        if !changed_set.contains(&sf) {
+                            continue;
+                        }
+                        upsert_node(node, &sf)?;
+                    }
+                }
+                if !existing_nodes.is_empty() {
+                    let mut del_node_by_id =
+                        tx.prepare_cached("DELETE FROM hypergraph_nodes WHERE node_id = ?1")?;
+                    for deleted_nid in existing_nodes.into_keys() {
+                        del_node_by_id.execute(params![deleted_nid.to_string()])?;
+                    }
+                }
+            }
+            {
+                struct ExistingEdgeRow {
+                    eid_str: String,
+                    relation: String,
+                    sources_json: String,
+                    targets_json: String,
+                    provenance: String,
+                    confidence: f64,
+                    weight: f64,
+                    invalidated_at_ms: Option<i64>,
+                    code_fingerprint: Option<i64>,
+                    source_file: Option<String>,
+                }
+                let mut existing_edges: std::collections::HashMap<u128, ExistingEdgeRow> =
+                    std::collections::HashMap::new();
+                {
+                    let mut sel_edges = tx.prepare_cached(
+                        "SELECT hyperedge_id, relation, sources_json, targets_json, provenance,
+                                confidence, weight, invalidated_at_ms, code_fingerprint, source_file
+                         FROM hypergraph_edges WHERE source_file = ?1",
+                    )?;
+                    for sf in &changed_set {
+                        let mut rows = sel_edges.query(params![sf])?;
+                        while let Some(row) = rows.next()? {
+                            let eid_str: String = row.get(0)?;
+                            if let Ok(eid) = eid_str.parse::<u128>() {
+                                existing_edges.insert(
+                                    eid,
+                                    ExistingEdgeRow {
+                                        eid_str,
+                                        relation: row.get(1)?,
+                                        sources_json: row.get(2)?,
+                                        targets_json: row.get(3)?,
+                                        provenance: row.get(4)?,
+                                        confidence: row.get(5)?,
+                                        weight: row.get(6)?,
+                                        invalidated_at_ms: row.get(7)?,
+                                        code_fingerprint: row.get(8)?,
+                                        source_file: row.get(9)?,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                let mut edge_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO hypergraph_edges
+                        (hyperedge_id, relation, sources_json, targets_json, provenance,
+                         confidence, weight, valid_from_ms, invalidated_at_ms, code_fingerprint, source_file)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )?;
+                let mut del_targets_by_eid = tx.prepare_cached(
+                    "DELETE FROM hypergraph_edge_targets WHERE hyperedge_id = ?1",
+                )?;
+                let mut ins_target = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO hypergraph_edge_targets (target_id, hyperedge_id)
+                     VALUES (?1, ?2)",
+                )?;
+                let mut del_extra_sources_by_eid = tx.prepare_cached(
+                    "DELETE FROM hypergraph_edge_extra_sources WHERE hyperedge_id = ?1",
+                )?;
+                let mut ins_extra_source = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO hypergraph_edge_extra_sources (source_id, hyperedge_id)
+                     VALUES (?1, ?2)",
+                )?;
+                let mut upsert_edge =
+                    |edge: &crate::memory::hypergraph::HyperEdge| -> Result<(), MemoryRepositoryError> {
+                        let srcs = serde_json::to_string(&edge.sources)
+                            .map_err(|_| MemoryRepositoryError::InvalidInput("invalid sources"))?;
+                        let tgts = serde_json::to_string(&edge.targets)
+                            .map_err(|_| MemoryRepositoryError::InvalidInput("invalid targets"))?;
+                        let prov_json = serde_json::to_string(&edge.provenance)
+                            .map_err(|_| MemoryRepositoryError::InvalidInput("invalid provenance"))?;
+                        let prov_str = prov_json.trim_matches('"');
+                        let conf = f64::from(edge.confidence);
+                        let wt = f64::from(edge.weight);
+                        let inv = edge.invalidated_at_ms.map(|v| v as i64);
+                        let cfp = edge.code_fingerprint.map(|v| v as i64);
+                        let owner_sf = edge
+                            .sources
+                            .first()
+                            .and_then(|sid| graph.get_node(*sid))
+                            .and_then(crate::memory::hypergraph::HyperNode::normalized_source_file);
+                        let has_owner_sf = owner_sf.is_some();
+                        let (eid_str, targets_changed, sources_changed) =
+                            if let Some(old) = existing_edges.remove(&edge.hyperedge_id) {
+                                if old.relation == edge.relation
+                                    && old.sources_json == srcs
+                                    && old.targets_json == tgts
+                                    && old.provenance == prov_str
+                                    && old.confidence.to_bits() == conf.to_bits()
+                                    && old.weight.to_bits() == wt.to_bits()
+                                    && old.invalidated_at_ms == inv
+                                    && old.code_fingerprint == cfp
+                                    && old.source_file == owner_sf
+                                {
+                                    return Ok(());
+                                }
+                                let t_changed = old.targets_json != tgts;
+                                let s_changed =
+                                    old.sources_json != srcs || old.source_file != owner_sf;
+                                (old.eid_str, t_changed, s_changed)
+                            } else {
+                                (edge.hyperedge_id.to_string(), true, true)
+                            };
+                        edge_stmt.execute(params![
+                            &eid_str,
+                            edge.relation,
+                            srcs,
+                            tgts,
+                            prov_str,
+                            conf,
+                            wt,
+                            edge.valid_from_ms as i64,
+                            inv,
+                            cfp,
+                            owner_sf,
+                        ])?;
+                        if targets_changed {
+                            del_targets_by_eid.execute(params![&eid_str])?;
+                            for &target_id in &edge.targets {
+                                ins_target.execute(params![target_id.to_string(), &eid_str])?;
+                            }
+                        }
+                        if sources_changed {
+                            if has_extra_sources {
+                                del_extra_sources_by_eid.execute(params![&eid_str])?;
+                            }
+                            let extra_start = usize::from(has_owner_sf);
+                            for &src_id in edge.sources.iter().skip(extra_start) {
+                                ins_extra_source.execute(params![src_id.to_string(), &eid_str])?;
+                                has_extra_sources = true;
+                            }
+                        }
+                        Ok(())
+                    };
+                if let Some(edge_ids) = graph.outgoing_edge_ids_for_nodes(&changed_node_ids) {
+                    for eid in edge_ids {
+                        if let Some(edge) = graph.get_hyperedge(eid) {
+                            upsert_edge(edge)?;
+                        }
+                    }
+                } else {
+                    for edge in graph.hyperedges().values() {
+                        if !edge.sources.iter().any(|s| changed_node_ids.contains(s)) {
+                            continue;
+                        }
+                        upsert_edge(edge)?;
+                    }
+                }
+                if !existing_edges.is_empty() {
+                    let mut del_edge_by_id =
+                        tx.prepare_cached("DELETE FROM hypergraph_edges WHERE hyperedge_id = ?1")?;
+                    for removed in existing_edges.into_values() {
+                        del_targets_by_eid.execute(params![&removed.eid_str])?;
+                        if has_extra_sources {
+                            del_extra_sources_by_eid.execute(params![&removed.eid_str])?;
+                        }
+                        del_edge_by_id.execute(params![&removed.eid_str])?;
+                    }
+                }
+            }
+            {
+                let mut man_stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO hypergraph_file_manifest
+                        (relative_path, mtime_ns, size_bytes, blake3_hex, extractor_ver)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for sf in &changed_set {
+                    if let Some(entry) = manifest.get(sf) {
+                        man_stmt.execute(params![
+                            entry.relative_path,
+                            entry.mtime_ns as i64,
+                            entry.size_bytes as i64,
+                            entry.blake3_hex,
+                            i64::from(entry.extractor_ver),
+                        ])?;
+                    }
+                }
+            }
+        }
+        // Scrub any dangling cross-file edges (both target-referenced and secondary-source
+        // multi-source hyperedges) plus orphan reflection/dead-end rows via O(|delta|) indexed lookups.
+        let mut to_remove: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if has_extra_sources && !prior_node_ids.is_empty() {
+            let mut sel_extra = tx.prepare_cached(
+                "SELECT hyperedge_id FROM hypergraph_edge_extra_sources WHERE source_id = ?1",
+            )?;
+            for prior_id in &prior_node_ids {
+                let sid = prior_id.to_string();
+                let mut rows = sel_extra.query(params![sid])?;
+                while let Some(row) = rows.next()? {
+                    let eid_str: String = row.get(0)?;
+                    let still_live = eid_str
+                        .parse::<u128>()
+                        .ok()
+                        .is_some_and(|eid| graph.get_hyperedge(eid).is_some());
+                    if !still_live {
+                        to_remove.insert(eid_str);
+                    }
+                }
+            }
+        }
+        let deleted_ids: Vec<u128> = prior_node_ids
+            .into_iter()
+            .filter(|id| !surviving_changed_ids.contains(id))
+            .collect();
+        if !deleted_ids.is_empty() {
+            {
+                let mut sel_dangling = tx.prepare_cached(
+                    "SELECT hyperedge_id FROM hypergraph_edge_targets WHERE target_id = ?1",
+                )?;
+                for deleted_id in &deleted_ids {
+                    let tid = deleted_id.to_string();
+                    let mut rows = sel_dangling.query(params![tid])?;
+                    while let Some(row) = rows.next()? {
+                        to_remove.insert(row.get(0)?);
+                    }
+                }
+            }
+            let has_reflections = tx
+                .query_row("SELECT 1 FROM hypergraph_reflections LIMIT 1", [], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .is_some();
+            if has_reflections {
+                let mut del_ref =
+                    tx.prepare_cached("DELETE FROM hypergraph_reflections WHERE node_id = ?1")?;
+                for deleted_id in &deleted_ids {
+                    del_ref.execute(params![deleted_id.to_string()])?;
+                }
+            }
+            let has_dead_ends = tx
+                .query_row("SELECT 1 FROM hypergraph_dead_ends LIMIT 1", [], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if has_dead_ends {
+                let mut del_de =
+                    tx.prepare_cached("DELETE FROM hypergraph_dead_ends WHERE node_id = ?1")?;
+                for deleted_id in &deleted_ids {
+                    del_de.execute(params![deleted_id.to_string()])?;
+                }
+            }
+        }
+        if !to_remove.is_empty() {
+            let mut del_targets =
+                tx.prepare_cached("DELETE FROM hypergraph_edge_targets WHERE hyperedge_id = ?1")?;
+            let mut del_extra = tx.prepare_cached(
+                "DELETE FROM hypergraph_edge_extra_sources WHERE hyperedge_id = ?1",
+            )?;
+            let mut del_by_id =
+                tx.prepare_cached("DELETE FROM hypergraph_edges WHERE hyperedge_id = ?1")?;
+            for eid in to_remove {
+                del_targets.execute(params![&eid])?;
+                if has_extra_sources {
+                    del_extra.execute(params![&eid])?;
+                }
+                del_by_id.execute(params![&eid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_hypergraph_reflections(
+        &mut self,
+        graph: &crate::memory::hypergraph::MemoryHypergraph,
+    ) -> Result<(), MemoryRepositoryError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM hypergraph_reflections", [])?;
+        tx.execute("DELETE FROM hypergraph_dead_ends", [])?;
+        {
+            let mut ref_stmt = tx.prepare_cached(
+                "INSERT INTO hypergraph_reflections
+                    (node_id, supporting_outcomes, contradicting_outcomes, last_reflected_at_ms, recorded_code_fingerprint)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (&nid, rec) in graph.reflect_records() {
+                ref_stmt.execute(params![
+                    nid.to_string(),
+                    i64::from(rec.supporting_outcomes),
+                    i64::from(rec.contradicting_outcomes),
+                    rec.last_reflected_at_ms as i64,
+                    rec.recorded_code_fingerprint.map(|v| v as i64),
+                ])?;
+            }
+        }
+        {
+            let mut de_stmt = tx.prepare_cached(
+                "INSERT INTO hypergraph_dead_ends (query_hash, node_id, observed_at_ms)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (&(qh, nid), &ts) in graph.dead_ends() {
+                de_stmt.execute(params![qh as i64, nid.to_string(), ts as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_hypergraph_state(
+        &self,
+    ) -> Result<
+        (
+            crate::memory::hypergraph::MemoryHypergraph,
+            std::collections::BTreeMap<String, crate::memory::ast_extract::FileManifestEntry>,
+        ),
+        MemoryRepositoryError,
+    > {
+        let mut graph = crate::memory::hypergraph::MemoryHypergraph::new();
+        {
+            let mut stmt = self.connection.prepare(
+                "SELECT node_id, label, summary, kind, source_file, ast_fingerprint,
+                        lifecycle_rank, is_synthetic, community_id, created_at_ms,
+                        code_fingerprint, embedding
+                 FROM hypergraph_nodes",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id_str: String = row.get(0)?;
+                let node_id: u128 = id_str
+                    .parse()
+                    .map_err(|_| MemoryRepositoryError::InvalidInput("corrupt node_id"))?;
+                let kind_str: String = row.get(3)?;
+                let kind: crate::memory::hypergraph::HyperNodeKind =
+                    serde_json::from_str(&format!("\"{kind_str}\""))
+                        .unwrap_or(crate::memory::hypergraph::HyperNodeKind::Concept);
+                let emb_raw: Option<Vec<u8>> = row.get(11)?;
+                let node = crate::memory::hypergraph::HyperNode {
+                    node_id,
+                    label: row.get(1)?,
+                    summary: row.get(2)?,
+                    kind,
+                    source_file: row.get(4)?,
+                    ast_fingerprint: row.get::<_, i64>(5)? as u64,
+                    lifecycle_rank: (row.get::<_, i64>(6)?).clamp(0, 255) as u8,
+                    is_synthetic: row.get::<_, i64>(7)? != 0,
+                    community_id: row.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u32),
+                    created_at_ms: (row.get::<_, i64>(9)?).max(1) as u64,
+                    code_fingerprint: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+                    quantized_embedding: emb_raw
+                        .map(|bytes| bytes.into_iter().map(|b| b as i8).collect()),
+                };
+                let _ = graph.upsert_node(node);
+            }
+        }
+        {
+            let mut stmt = self.connection.prepare(
+                "SELECT hyperedge_id, relation, sources_json, targets_json, provenance,
+                        confidence, weight, valid_from_ms, invalidated_at_ms, code_fingerprint
+                 FROM hypergraph_edges",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let eid_str: String = row.get(0)?;
+                let hyperedge_id: u128 = eid_str
+                    .parse()
+                    .map_err(|_| MemoryRepositoryError::InvalidInput("corrupt hyperedge_id"))?;
+                let sources: Vec<u128> =
+                    serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default();
+                let targets: Vec<u128> =
+                    serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
+                let prov_str: String = row.get(4)?;
+                let provenance: crate::memory::frame::EdgeProvenance =
+                    serde_json::from_str(&format!("\"{prov_str}\""))
+                        .unwrap_or(crate::memory::frame::EdgeProvenance::Extracted);
+                let edge = crate::memory::hypergraph::HyperEdge {
+                    hyperedge_id,
+                    relation: row.get(1)?,
+                    sources,
+                    targets,
+                    provenance,
+                    confidence: row.get::<_, f64>(5)? as f32,
+                    weight: row.get::<_, f64>(6)? as f32,
+                    valid_from_ms: (row.get::<_, i64>(7)?).max(1) as u64,
+                    invalidated_at_ms: row.get::<_, Option<i64>>(8)?.map(|v| v.max(1) as u64),
+                    code_fingerprint: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                    source_location: None,
+                    source_revision: None,
+                };
+                let _ = graph.upsert_hyperedge(edge);
+            }
+        }
+        let mut manifest = std::collections::BTreeMap::new();
+        {
+            let mut stmt = self.connection.prepare(
+                "SELECT relative_path, mtime_ns, size_bytes, blake3_hex, extractor_ver
+                 FROM hypergraph_file_manifest",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let rel: String = row.get(0)?;
+                manifest.insert(
+                    rel.clone(),
+                    crate::memory::ast_extract::FileManifestEntry {
+                        relative_path: rel,
+                        mtime_ns: row.get::<_, i64>(1)? as u64,
+                        size_bytes: row.get::<_, i64>(2)? as u64,
+                        blake3_hex: row.get(3)?,
+                        extractor_ver: row.get::<_, i64>(4)?.max(0) as u32,
+                    },
+                );
+            }
+        }
+        {
+            let mut stmt = self.connection.prepare(
+                "SELECT node_id, supporting_outcomes, contradicting_outcomes,
+                        last_reflected_at_ms, recorded_code_fingerprint
+                 FROM hypergraph_reflections",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id_str: String = row.get(0)?;
+                if let Ok(nid) = id_str.parse::<u128>() {
+                    let _ = graph.set_reflect_record(
+                        nid,
+                        crate::memory::hypergraph::NodeReflectRecord {
+                            supporting_outcomes: row.get::<_, i64>(1)?.max(0) as u32,
+                            contradicting_outcomes: row.get::<_, i64>(2)?.max(0) as u32,
+                            last_reflected_at_ms: row.get::<_, i64>(3)?.max(1) as u64,
+                            recorded_code_fingerprint: row
+                                .get::<_, Option<i64>>(4)?
+                                .map(|v| v as u64),
+                        },
+                    );
+                }
+            }
+        }
+        {
+            let mut stmt = self
+                .connection
+                .prepare("SELECT query_hash, node_id, observed_at_ms FROM hypergraph_dead_ends")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let qh = row.get::<_, i64>(0)? as u64;
+                let id_str: String = row.get(1)?;
+                if let Ok(nid) = id_str.parse::<u128>() {
+                    let ts = row.get::<_, i64>(2)?.max(1) as u64;
+                    graph.set_dead_end_raw(qh, nid, ts);
+                }
+            }
+        }
+        Ok((graph, manifest))
     }
 
     fn sync_index_in_transaction(
@@ -4508,5 +5585,420 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].memory_id, 20);
         assert_eq!(results[0].lifecycle, "ACTIVE");
+    }
+
+    #[test]
+    fn hypergraph_sqlite_persistence_and_checkpoint_required_wipe_guard() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("hg.db");
+        let backup_path = dir.path().join("hg.backup.db");
+        let guard_path = dir.path().join("hg.checkpoint.json");
+
+        let mut repo = MemoryRepository::open(&db_path).unwrap();
+        let mut hg = crate::memory::hypergraph::MemoryHypergraph::new();
+        let mut n1 = crate::memory::hypergraph::HyperNode::new(
+            101,
+            "MemoryHypergraph",
+            crate::memory::hypergraph::HyperNodeKind::Symbol,
+        );
+        n1.source_file = Some("core/rust/src/memory/hypergraph.rs".to_string());
+        let n2 = crate::memory::hypergraph::HyperNode::new(
+            102,
+            "CsrLsmEngine",
+            crate::memory::hypergraph::HyperNodeKind::Symbol,
+        );
+        hg.upsert_node(n1).unwrap();
+        hg.upsert_node(n2).unwrap();
+        hg.upsert_hyperedge(crate::memory::hypergraph::HyperEdge::binary(
+            201,
+            101,
+            102,
+            "uses",
+            crate::memory::frame::EdgeProvenance::Extracted,
+            1.0,
+            1.0,
+            10,
+        ))
+        .unwrap();
+        let mut manifest = std::collections::BTreeMap::new();
+        manifest.insert(
+            "core/rust/src/memory/hypergraph.rs".to_string(),
+            crate::memory::ast_extract::FileManifestEntry {
+                relative_path: "core/rust/src/memory/hypergraph.rs".to_string(),
+                mtime_ns: 42,
+                size_bytes: 128,
+                blake3_hex: "aa".repeat(32),
+                extractor_ver: 1,
+            },
+        );
+
+        repo.save_hypergraph_state(&hg, &manifest).unwrap();
+        let digest = repo
+            .backup_with_checkpoint_guard(&backup_path, &guard_path)
+            .unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(repo.verify_checkpoint_wipe_guard(&guard_path).is_ok());
+
+        let (loaded, loaded_manifest) = repo.load_hypergraph_state().unwrap();
+        assert_eq!(loaded.node_count(), 2);
+        assert_eq!(loaded.hyperedge_count(), 1);
+        assert_eq!(loaded_manifest.len(), 1);
+
+        // Simulate catastrophic primary DB wipe -> fail closed with CHECKPOINT_REQUIRED
+        drop(repo);
+        fs::remove_file(&db_path).unwrap();
+        let fresh_repo = MemoryRepository::open(&db_path).unwrap();
+        assert!(matches!(
+            fresh_repo.verify_checkpoint_wipe_guard(&guard_path),
+            Err(MemoryRepositoryError::Conflict(msg)) if msg.contains("CHECKPOINT_REQUIRED")
+        ));
+    }
+
+    #[test]
+    fn hypergraph_incremental_save_and_reflections_dead_ends_roundtrip() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("hg_inc.db");
+        let mut repo = MemoryRepository::open(&db_path).unwrap();
+        let mut hg = crate::memory::hypergraph::MemoryHypergraph::new();
+
+        let mut a = crate::memory::hypergraph::HyperNode::new(
+            10,
+            "AuthCore",
+            crate::memory::hypergraph::HyperNodeKind::Symbol,
+        );
+        a.source_file = Some("src/a.rs".to_string());
+        let mut b = crate::memory::hypergraph::HyperNode::new(
+            20,
+            "GatewayClient",
+            crate::memory::hypergraph::HyperNodeKind::Symbol,
+        );
+        b.source_file = Some("src/b.rs".to_string());
+        hg.upsert_node(a).unwrap();
+        hg.upsert_node(b).unwrap();
+        hg.upsert_hyperedge(crate::memory::hypergraph::HyperEdge::binary(
+            100,
+            20,
+            10,
+            "calls",
+            crate::memory::frame::EdgeProvenance::Extracted,
+            1.0,
+            1.0,
+            5,
+        ))
+        .unwrap();
+        hg.record_reflect_outcome(10, true, 1_000, None).unwrap();
+        hg.record_reflect_outcome(10, true, 1_001, None).unwrap();
+        hg.record_dead_end("unrelated noise query", 20, 1_002)
+            .unwrap();
+
+        let mut manifest = std::collections::BTreeMap::new();
+        for f in ["src/a.rs", "src/b.rs"] {
+            manifest.insert(
+                f.to_string(),
+                crate::memory::ast_extract::FileManifestEntry {
+                    relative_path: f.to_string(),
+                    mtime_ns: 1,
+                    size_bytes: 10,
+                    blake3_hex: "11".repeat(32),
+                    extractor_ver: 1,
+                },
+            );
+        }
+        repo.save_hypergraph_state(&hg, &manifest).unwrap();
+
+        // Update only src/a.rs incrementally while keeping src/b.rs and incoming cross-file edge
+        let mut a2 = crate::memory::hypergraph::HyperNode::new(
+            10,
+            "AuthCoreV2",
+            crate::memory::hypergraph::HyperNodeKind::Symbol,
+        );
+        a2.source_file = Some("src/a.rs".to_string());
+        hg.upsert_node(a2).unwrap();
+        repo.save_hypergraph_incremental(&["src/a.rs".to_string()], &[], &hg, &manifest)
+            .unwrap();
+        drop(repo);
+
+        let reopened = MemoryRepository::open(&db_path).unwrap();
+        let (loaded, loaded_manifest) = reopened.load_hypergraph_state().unwrap();
+        assert_eq!(loaded.node_count(), 2);
+        assert_eq!(loaded.get_node(10).unwrap().label, "AuthCoreV2");
+        assert_eq!(loaded.hyperedge_count(), 1);
+        assert_eq!(loaded_manifest.len(), 2);
+        let verdict = loaded.evaluate_node_reflect(10, 1_010);
+        assert_eq!(verdict.corroboration_count, 2);
+        assert!(loaded.is_dead_end_for_query("unrelated noise query", 20, 1_010));
+    }
+
+    #[test]
+    fn hypergraph_edge_targets_backfill_and_indexed_dangling_scrub_preserve_survivors() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("hg_targets_idx.db");
+        let mut repo = MemoryRepository::open(&db_path).unwrap();
+        let mut hg = crate::memory::hypergraph::MemoryHypergraph::new();
+
+        let mut survivor = crate::memory::hypergraph::HyperNode::new(
+            10,
+            "AuthCore",
+            crate::memory::hypergraph::HyperNodeKind::Symbol,
+        );
+        survivor.source_file = Some("src/a.rs".to_string());
+        let mut doomed = crate::memory::hypergraph::HyperNode::new(
+            11,
+            "LegacyHelper",
+            crate::memory::hypergraph::HyperNodeKind::Symbol,
+        );
+        doomed.source_file = Some("src/a.rs".to_string());
+        let mut caller = crate::memory::hypergraph::HyperNode::new(
+            20,
+            "GatewayClient",
+            crate::memory::hypergraph::HyperNodeKind::Symbol,
+        );
+        caller.source_file = Some("src/b.rs".to_string());
+        for node in [survivor, doomed, caller] {
+            hg.upsert_node(node).unwrap();
+        }
+        // Surviving incoming cross-file edge: 20 -> 10
+        hg.upsert_hyperedge(crate::memory::hypergraph::HyperEdge::binary(
+            100,
+            20,
+            10,
+            "calls",
+            crate::memory::frame::EdgeProvenance::Extracted,
+            1.0,
+            1.0,
+            5,
+        ))
+        .unwrap();
+        // Dangling incoming cross-file edge once node 11 is deleted: 20 -> 11
+        hg.upsert_hyperedge(crate::memory::hypergraph::HyperEdge::binary(
+            101,
+            20,
+            11,
+            "calls",
+            crate::memory::frame::EdgeProvenance::Extracted,
+            1.0,
+            1.0,
+            5,
+        ))
+        .unwrap();
+
+        let mut manifest = std::collections::BTreeMap::new();
+        for f in ["src/a.rs", "src/b.rs"] {
+            manifest.insert(
+                f.to_string(),
+                crate::memory::ast_extract::FileManifestEntry {
+                    relative_path: f.to_string(),
+                    mtime_ns: 1,
+                    size_bytes: 10,
+                    blake3_hex: "22".repeat(32),
+                    extractor_ver: 1,
+                },
+            );
+        }
+        repo.save_hypergraph_state(&hg, &manifest).unwrap();
+
+        // Simulate a legacy DB that has `hypergraph_edges` populated while `hypergraph_edge_targets` is empty
+        repo.connection
+            .execute("DELETE FROM hypergraph_edge_targets", [])
+            .unwrap();
+        drop(repo);
+
+        // Reopening must idempotently backfill `hypergraph_edge_targets`
+        let mut repo = MemoryRepository::open(&db_path).unwrap();
+        let backfilled_rows: i64 = repo
+            .connection
+            .query_row("SELECT COUNT(*) FROM hypergraph_edge_targets", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(backfilled_rows, 2);
+
+        // Verify query plan uses primary key index on `hypergraph_edge_targets` (no full table scan)
+        let plan: String = repo
+            .connection
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT hyperedge_id FROM hypergraph_edge_targets WHERE target_id = '11'",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("SEARCH") && plan.contains("hypergraph_edge_targets"),
+            "expected indexed SEARCH plan, got: {plan}"
+        );
+
+        // Edit src/a.rs: keep node 10, remove node 11
+        let mut survivor_v2 = crate::memory::hypergraph::HyperNode::new(
+            10,
+            "AuthCore",
+            crate::memory::hypergraph::HyperNodeKind::Symbol,
+        );
+        survivor_v2.source_file = Some("src/a.rs".to_string());
+        hg.replace_file_subgraph("src/a.rs", &[survivor_v2], &[])
+            .unwrap();
+        repo.save_hypergraph_incremental(&["src/a.rs".to_string()], &[], &hg, &manifest)
+            .unwrap();
+
+        let remaining_target_rows: i64 = repo
+            .connection
+            .query_row("SELECT COUNT(*) FROM hypergraph_edge_targets", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining_target_rows, 1);
+        drop(repo);
+
+        // Reopen and confirm 100% preservation of edge 100 and 100% scrubbing of dangling edge 101
+        let reopened = MemoryRepository::open(&db_path).unwrap();
+        let (loaded, _) = reopened.load_hypergraph_state().unwrap();
+        assert_eq!(loaded.node_count(), 2);
+        assert!(loaded.get_node(10).is_some());
+        assert!(loaded.get_node(11).is_none());
+        assert_eq!(loaded.hyperedge_count(), 1);
+        assert!(loaded.get_hyperedge(100).is_some());
+        assert!(loaded.get_hyperedge(101).is_none());
+    }
+
+    #[test]
+    fn incremental_save_scrubs_multisource_hyperedges_orphan_reflections_and_tracks_node_moves() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("hg_multi_src.db");
+        let mut repo = MemoryRepository::open(&db_path).unwrap();
+        let mut hg = crate::memory::hypergraph::MemoryHypergraph::new();
+
+        let mk_node = |id: u128, label: &str, sf: &str| {
+            let mut n = crate::memory::hypergraph::HyperNode::new(
+                id,
+                label,
+                crate::memory::hypergraph::HyperNodeKind::Symbol,
+            );
+            n.source_file = Some(sf.to_string());
+            n
+        };
+        for n in [
+            mk_node(10, "PrimarySrc", "src/a.rs"),
+            mk_node(20, "SecondarySrc", "src/b.rs"),
+            mk_node(21, "MoverSym", "src/a.rs"),
+            mk_node(30, "TargetSym", "src/c.rs"),
+        ] {
+            hg.upsert_node(n).unwrap();
+        }
+        hg.upsert_hyperedge(crate::memory::hypergraph::HyperEdge {
+            hyperedge_id: 500,
+            relation: "co_validates".to_string(),
+            sources: vec![10, 20],
+            targets: vec![30],
+            provenance: crate::memory::frame::EdgeProvenance::Extracted,
+            confidence: 1.0,
+            weight: 1.0,
+            valid_from_ms: 10,
+            invalidated_at_ms: None,
+            code_fingerprint: None,
+            source_location: None,
+            source_revision: None,
+        })
+        .unwrap();
+        hg.record_reflect_outcome(20, true, 100, None).unwrap();
+        hg.record_dead_end("stale query", 20, 101).unwrap();
+
+        let mut manifest = std::collections::BTreeMap::new();
+        for f in ["src/a.rs", "src/b.rs", "src/c.rs"] {
+            manifest.insert(
+                f.to_string(),
+                crate::memory::ast_extract::FileManifestEntry {
+                    relative_path: f.to_string(),
+                    mtime_ns: 1,
+                    size_bytes: 10,
+                    blake3_hex: "33".repeat(32),
+                    extractor_ver: 1,
+                },
+            );
+        }
+        repo.save_hypergraph_state(&hg, &manifest).unwrap();
+
+        // Simulate legacy DB before extra_sources migration
+        repo.connection
+            .execute("DELETE FROM hypergraph_edge_extra_sources", [])
+            .unwrap();
+        repo.connection
+            .execute(
+                "DELETE FROM memory_index_state WHERE index_name = 'hypergraph_edge_extra_sources'",
+                [],
+            )
+            .unwrap();
+        drop(repo);
+
+        // Reopen must backfill hypergraph_edge_extra_sources for secondary source 20
+        let mut repo = MemoryRepository::open(&db_path).unwrap();
+        let extra_rows: i64 = repo
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM hypergraph_edge_extra_sources",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(extra_rows, 1);
+
+        // Edit src/b.rs deleting SecondarySrc (node 20) while src/a.rs is untouched -> edge 500 & reflections/dead-ends must be scrubbed!
+        hg.replace_file_subgraph("src/b.rs", &[], &[]).unwrap();
+        repo.save_hypergraph_incremental(&["src/b.rs".to_string()], &[], &hg, &manifest)
+            .unwrap();
+
+        let edges_left: i64 = repo
+            .connection
+            .query_row("SELECT COUNT(*) FROM hypergraph_edges", [], |r| r.get(0))
+            .unwrap();
+        let targets_left: i64 = repo
+            .connection
+            .query_row("SELECT COUNT(*) FROM hypergraph_edge_targets", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let extra_left: i64 = repo
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM hypergraph_edge_extra_sources",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let refs_left: i64 = repo
+            .connection
+            .query_row("SELECT COUNT(*) FROM hypergraph_reflections", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let de_left: i64 = repo
+            .connection
+            .query_row("SELECT COUNT(*) FROM hypergraph_dead_ends", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(edges_left, 0, "multi-source ghost edge must be deleted");
+        assert_eq!(targets_left, 0, "orphan edge targets must be deleted");
+        assert_eq!(extra_left, 0, "orphan extra sources must be deleted");
+        assert_eq!(refs_left, 0, "orphan reflection row must be deleted");
+        assert_eq!(de_left, 0, "orphan dead-end row must be deleted");
+
+        // Move node 21 from src/a.rs to src/b.rs in a multi-file changed_files batch
+        let moved = mk_node(21, "MoverSym", "src/b.rs");
+        hg.upsert_node(moved).unwrap();
+        repo.save_hypergraph_incremental(
+            &["src/a.rs".to_string(), "src/b.rs".to_string()],
+            &[],
+            &hg,
+            &manifest,
+        )
+        .unwrap();
+        let stored_sf: Option<String> = repo
+            .connection
+            .query_row(
+                "SELECT source_file FROM hypergraph_nodes WHERE node_id = '21'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_sf.as_deref(), Some("src/b.rs"));
     }
 }

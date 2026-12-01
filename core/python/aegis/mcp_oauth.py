@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, cast
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
+from .oauth_keeper import build_ssh_port_forward_hint, parse_manual_callback_url, pkce_s256_challenge
 from .secrets import SecretStoreError
 
 
@@ -973,6 +974,11 @@ def _authorization_url(
 
 
 def _pkce_challenge(verifier: str) -> str:
+    if 43 <= len(verifier) <= 128:
+        try:
+            return pkce_s256_challenge(verifier)
+        except Exception:
+            pass
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
@@ -1049,4 +1055,37 @@ def re_full_bearer_token(value: str) -> bool:
     )
 
 
-__all__ = ["McpOAuthClient", "McpOAuthError", "OAuthHttpResponse"]
+def submit_manual_callback_url(
+    callback_url: str,
+    *,
+    expected_state: str,
+    expected_issuer: str | None = None,
+    require_issuer: bool = False,
+) -> str:
+    """Validate a user-pasted loopback callback URL for headless/SSH PKCE sign-in."""
+
+    try:
+        return parse_manual_callback_url(
+            callback_url,
+            expected_state=expected_state,
+            expected_issuer=expected_issuer,
+            require_issuer=require_issuer,
+        )
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        raise McpOAuthError(str(exc), code=code if isinstance(code, str) else "invalid_callback") from None
+
+
+def ssh_forward_hint(port: int, *, remote_host: str = "<remote-host>") -> str:
+    """Return an SSH local port-forwarding command for remote headless OAuth sign-in."""
+
+    return build_ssh_port_forward_hint(port, remote_host=remote_host)
+
+
+__all__ = [
+    "McpOAuthClient",
+    "McpOAuthError",
+    "OAuthHttpResponse",
+    "ssh_forward_hint",
+    "submit_manual_callback_url",
+]

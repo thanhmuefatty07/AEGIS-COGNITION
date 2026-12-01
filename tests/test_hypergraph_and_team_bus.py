@@ -876,3 +876,540 @@ def test_stack_b_chunked_session_v2_and_legacy_reflect_safety_guard(monkeypatch)
     fallback_res = small.analyze(query="auth handler", prefer_native=True)
     assert fallback_res["authority"] == "python_fallback"
     assert fallback_res["retrieval_hits"][0]["reflect_disposition"] == "DEPRECATED"
+
+
+def test_agw2_lossless_roundtrip_zero_overshoot_supertype_impact_and_dead_end() -> None:
+    from aegis_cognition.hypergraph import (
+        HypergraphEdgeSpec,
+        HypergraphEngine,
+        HypergraphNodeSpec,
+        decode_agw2,
+        encode_agw2,
+        unescape_agw2,
+        utf8_byte_ceiling_tokens,
+    )
+
+    # 1. Adversarial framing/ANSI/comma/newline lossless roundtrip in Full mode
+    adv_nodes = [
+        {
+            "id": "n\t1,a\n@E\x1b[31m",
+            "label": "Auth\tHandler\n@N\tspoof",
+            "kind": "symbol",
+            "source_file": "src/auth.py",
+            "loc": "L10-L42",
+            "community": 3,
+            "priority": 1.0,
+        },
+        {
+            "id": "n2",
+            "label": "TokenVerifier",
+            "kind": "symbol",
+            "source_file": "src/auth.py",
+            "loc": "L50-L90",
+            "community": 3,
+            "priority": 0.9,
+        },
+        {
+            "id": "n3",
+            "label": "SessionStore",
+            "kind": "symbol",
+            "source_file": "src/store.py",
+            "loc": "L1-L20",
+            "community": 4,
+            "priority": 0.8,
+        },
+    ]
+    adv_edges = [
+        {"src_idx": 0, "tgt_idx": 1, "relation": "calls", "provenance": "EXTRACTED", "confidence": 1.0, "weight": 0.9, "loc": "L20"},
+        {"src_idx": 1, "tgt_idx": 2, "relation": "calls", "provenance": "INFERRED", "confidence": 0.75, "weight": 0.6, "loc": ""},
+    ]
+    wire_full, clip_full = encode_agw2(adv_nodes, adv_edges, mode="full")
+    assert clip_full == {"dropped_nodes": 0, "dropped_edges": 0, "dropped_hyperedges": 0}
+    decoded = decode_agw2(wire_full)
+    assert decoded["mode"] == "full"
+    assert [n["id"] for n in decoded["nodes"]] == [n["id"] for n in adv_nodes]
+    assert [n["label"] for n in decoded["nodes"]] == [n["label"] for n in adv_nodes]
+    assert len(decoded["edges"]) == 2
+    assert decoded["edges"][1]["provenance"] == "INFERRED"
+
+    # Non-ASCII hex digits in \x escape MUST be rejected fail-closed
+    with pytest.raises(ValueError, match="non-ASCII"):
+        unescape_agw2("\\x\uff12c")
+
+    # 2. Zero-overshoot budget packing preserves incident edges while never exceeding budget (including micro-budget)
+    budget = 140
+    clipped_wire, clip_stats = encode_agw2(adv_nodes, adv_edges, mode="compact", max_tokens=budget)
+    assert utf8_byte_ceiling_tokens(clipped_wire) <= budget
+    dec_clipped = decode_agw2(clipped_wire)
+    assert dec_clipped["clipped"] == clip_stats
+
+    micro_wire, _ = encode_agw2(adv_nodes, adv_edges, mode="compact", max_tokens=10)
+    assert utf8_byte_ceiling_tokens(micro_wire) <= 10
+
+    # Unicode line separators (\u2028, \u2029, \x85) MUST NOT split @agw2 wire lines
+    uni_nodes = [
+        {"id": "u1", "label": "Alpha\u2028Beta\u2029Gamma\x85End", "kind": "symbol", "source_file": "src/u.py", "loc": "", "community": 1}
+    ]
+    uni_wire, _ = encode_agw2(uni_nodes, (), mode="full")
+    uni_dec = decode_agw2(uni_wire)
+    assert uni_dec["nodes"][0]["label"] == "Alpha\u2028Beta\u2029Gamma\x85End"
+
+    # 3. Supertype stepping_stones + has_method member seeding + query-scoped dead_end + shortest_path
+    eng = HypergraphEngine()
+    eng.upsert_node(HypergraphNodeSpec(1, "BaseAuth", kind="symbol", source_file="src/base.py", summary="base auth verifier"))
+    eng.upsert_node(HypergraphNodeSpec(2, "BaseAuth.verify", kind="symbol", source_file="src/base.py", summary="verify token"))
+    eng.upsert_node(HypergraphNodeSpec(3, "OAuthClient", kind="symbol", source_file="src/oauth.py", summary="oauth client verify"))
+    eng.upsert_node(HypergraphNodeSpec(4, "handle_request", kind="symbol", source_file="src/server.py", summary="http handler"))
+    eng.upsert_edge(HypergraphEdgeSpec(10, "has_method", (1,), (2,), provenance="EXTRACTED"))
+    eng.upsert_edge(HypergraphEdgeSpec(11, "inherits", (3,), (1,), provenance="EXTRACTED"))
+    eng.upsert_edge(HypergraphEdgeSpec(12, "calls", (4,), (2,), provenance="EXTRACTED"))
+
+    # Changing src/oauth.py reaches handle_request in 1 hop via BaseAuth -> BaseAuth.verify stepping stone!
+    impact = eng.analyze(deduplicate=False, cluster_leiden=False, changed_paths=["src/oauth.py"], blast_max_hops=1, prefer_native=False)
+    affected_ids = {int(a["node_id"]) for a in impact["affected_nodes"]}
+    assert 4 in affected_ids
+
+    # Shortest path connects OAuthClient -> BaseAuth -> BaseAuth.verify -> handle_request
+    sp = eng.shortest_path(3, 4, max_hops=6)
+    assert sp is not None and sp[0][0] == 3 and sp[0][-1] == 4
+
+    # Query-scoped dead_end demotes target node only for the marked query
+    before = eng.analyze(deduplicate=False, cluster_leiden=False, query="oauth client verify", top_k=4, prefer_native=False)
+    old_score = next(h["fused_score"] for h in before["retrieval_hits"] if h["node_id"] == 3)
+    eng.record_dead_end("oauth client verify", 3)
+    after = eng.analyze(deduplicate=False, cluster_leiden=False, query="oauth client verify", top_k=4, prefer_native=False)
+    new_score = next(h["fused_score"] for h in after["retrieval_hits"] if h["node_id"] == 3)
+    assert new_score < old_score * 0.5
+    assert eng.is_dead_end_for_query("unrelated query", 3) is False
+
+
+def test_agw2_bpe_token_counter_packing_utilization_zero_overshoot_and_adversarial() -> None:
+    from aegis_cognition.hypergraph import (
+        HypergraphEdgeSpec,
+        HypergraphEngine,
+        HypergraphNodeSpec,
+        decode_agw2,
+        encode_agw2,
+        make_tiktoken_counter,
+        utf8_byte_ceiling_tokens,
+    )
+
+    # Build a rich graph whose full @agw2 wire exceeds 1024 BPE tokens (~4 KiB+)
+    nodes = [
+        {
+            "id": f"sym:{i}",
+            "label": f"verify_hypergraph_component_handler_{i}",
+            "kind": "symbol",
+            "source_file": f"core/rust/src/memory/mod_{i % 6}.rs",
+            "loc": f"L{i * 10 + 1}",
+            "community": i % 4,
+            "priority": 500.0 - float(i),
+        }
+        for i in range(160)
+    ]
+    edges = [
+        {
+            "src_idx": i,
+            "tgt_idx": i + 1,
+            "relation": "calls",
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "weight": 1.0,
+            "loc": "",
+        }
+        for i in range(159)
+    ]
+
+    # Use real tiktoken if installed, plus deterministic ~3.5 bytes/token BPE model
+    real_or_ceiling = make_tiktoken_counter("cl100k_base")
+    has_tiktoken = real_or_ceiling is not utf8_byte_ceiling_tokens
+
+    def _sim_bpe(text: str) -> int:
+        return (len(text.encode("utf-8")) + 3) // 4 + text.count("\n")
+
+    counters = [real_or_ceiling] if has_tiktoken else [_sim_bpe]
+    budget = 1024
+    for counter in counters:
+        wire, clip = encode_agw2(nodes, edges, mode="compact", max_tokens=budget, token_counter=counter)
+        used = counter(wire)
+        assert used <= budget, f"overshot budget: {used} > {budget}"
+        util = used / budget
+        assert util >= 0.94, f"under-packed BPE budget: util={util:.3f} ({used}/{budget})"
+        # Must pack substantially more real context bytes than the naive 1024-byte ceiling!
+        assert len(wire.encode("utf-8")) > budget * 2
+        decoded = decode_agw2(wire)
+        assert decoded["clipped"] == clip
+        assert len(decoded["edges"]) > 0
+
+    # Adversarial all-caps/base64 high-entropy payload: 0% overshoot guaranteed!
+    adv_nodes = [
+        {
+            "id": f"ADV{i}",
+            "label": f"ZXCVBNMASDFGHJKLQWERTYUIOP{i * 7919:08X}+/=9876543210",
+            "kind": "symbol",
+            "source_file": f"A/B/C/X{i}.rs",
+            "loc": "",
+            "community": 1,
+            "priority": 100.0 - float(i),
+        }
+        for i in range(60)
+    ]
+    for counter in counters:
+        adv_wire, _ = encode_agw2(adv_nodes, (), mode="compact", max_tokens=512, token_counter=counter)
+        assert counter(adv_wire) <= 512
+
+    # Stateful engine keeps native Rust authority even when caller supplies a Python token_counter!
+    eng = HypergraphEngine()
+    for i in range(1, 45):
+        eng.upsert_node(
+            HypergraphNodeSpec(
+                i,
+                f"hypergraph_token_packer_symbol_{i}",
+                kind="symbol",
+                source_file=f"src/pack_{i % 4}.rs",
+                summary=f"token packing benchmark node {i} hypergraph query",
+                community_id=1,
+            )
+        )
+    for i in range(1, 44):
+        eng.upsert_edge(HypergraphEdgeSpec(i, "calls", (i,), (i + 1,), provenance="EXTRACTED"))
+    hid = eng.open_native_handle()
+    try:
+        res_q = eng.query_agw2("hypergraph token packer", top_k=30, depth=2, max_tokens=256, token_counter=_sim_bpe)
+        assert _sim_bpe(res_q["wire"]) <= 256
+        res_i = eng.impact_agw2(["src/pack_1.rs"], max_hops=2, max_tokens=256, token_counter=_sim_bpe)
+        assert _sim_bpe(res_i["wire"]) <= 256
+        res_p = eng.path_agw2(1, 5, max_hops=6, max_tokens=256, token_counter=_sim_bpe)
+        assert res_p["found"] is True and _sim_bpe(res_p["wire"]) <= 256
+        res_n = eng.neighbors_agw2_native(1, depth=2, max_tokens=256, token_counter=_sim_bpe)
+        assert _sim_bpe(res_n["wire"]) <= 256
+        res_c = eng.community_agw2_native(1, max_tokens=256, token_counter=_sim_bpe)
+        assert _sim_bpe(res_c["wire"]) <= 256
+        if hid is not None:
+            assert res_q["authority"] == "rust_stateful"
+            assert res_i["authority"] == "rust_stateful"
+            assert res_p["authority"] == "rust_stateful"
+            assert res_n["authority"] == "rust_stateful"
+            assert res_c["authority"] == "rust_stateful"
+            # Callback exception MUST propagate cleanly across PyO3 boundary without panicking
+            def _boom(_s: str) -> int:
+                raise ZeroDivisionError("counter boom")
+
+            with pytest.raises(ZeroDivisionError, match="counter boom"):
+                eng.query_agw2("hypergraph token packer", top_k=10, max_tokens=64, token_counter=_boom)
+    finally:
+        eng.close_native_handle()
+
+
+def test_agw2_bool_counter_rejection_and_csr_delta_rename_reopen(tmp_path: Path) -> None:
+    import time
+
+    from aegis_cognition.hypergraph import encode_agw2
+
+    # token_counter returning bool MUST raise TypeError (bool is a Python int subclass!)
+    nodes = [
+        {"id": "1", "label": "alpha_sym", "kind": "symbol", "source_file": "a.py", "loc": "", "community": 1, "priority": 10.0},
+        {"id": "2", "label": "beta_sym", "kind": "symbol", "source_file": "b.py", "loc": "", "community": 1, "priority": 9.0},
+    ]
+
+    def _bad_bool_counter(_text: str) -> int:
+        return True  # type: ignore[return-value]
+
+    with pytest.raises(TypeError):
+        encode_agw2(nodes, (), mode="compact", max_tokens=64, token_counter=_bad_bool_counter)
+
+    # Workspace sync -> 1-file symbol rename (same node_count, <10% tombstones -> .csr.delta!) -> close & reopen handle
+    # Auto-derived sibling `.aegcsr2` + `.aegcsr2.delta` must NOT serve stale pre-rename symbol!
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "alpha.py").write_text("def unique_old_symbol_omega():\n    return 1\n", encoding="utf-8")
+    (ws / "caller.py").write_text(
+        "from alpha import unique_old_symbol_omega\n\ndef invoke_it():\n    return unique_old_symbol_omega()\n",
+        encoding="utf-8",
+    )
+    for idx in range(12):
+        (ws / f"mod_{idx}.py").write_text(
+            f"def helper_fn_{idx}(x):\n    return x + {idx}\n\nclass HelperCls_{idx}:\n    pass\n",
+            encoding="utf-8",
+        )
+    db_path = tmp_path / "graph.db"
+
+    eng1 = HypergraphEngine()
+    hid1 = eng1.open_native_handle(db_path=str(db_path))
+    if hid1 is None:
+        return
+    try:
+        res1 = eng1.sync_workspace_native(str(ws), db_path=str(db_path))
+        assert res1["authority"] == "rust_stateful"
+        csr_file = Path(f"{db_path}.aegcsr2")
+        assert csr_file.exists(), "open_native_handle(db_path=...) should auto-derive sibling .aegcsr2"
+
+        # Rename symbol in alpha.py WITHOUT changing node count (same 1 file + 1 symbol, <10% tombstones)
+        time.sleep(0.05)
+        (ws / "alpha.py").write_text("def unique_new_symbol_zephyr():\n    return 2\n", encoding="utf-8")
+        res2 = eng1.sync_workspace_native(str(ws), db_path=str(db_path))
+        assert res2["report"]["files_reindexed"] == 1
+        assert res2["node_count"] == res1["node_count"]
+        assert Path(f"{db_path}.aegcsr2.delta").exists()
+    finally:
+        eng1.close_native_handle()
+
+    # Reopen from disk in a brand-new engine: CSR + `.csr.delta` must reflect the renamed symbol!
+    eng2 = HypergraphEngine()
+    hid2 = eng2.open_native_handle(db_path=str(db_path))
+    try:
+        assert hid2 is not None
+        q_new = eng2.query_agw2("unique_new_symbol_zephyr", top_k=5, depth=1, max_tokens=512)
+        assert q_new["authority"] == "rust_stateful"
+        assert "unique_new_symbol_zephyr" in q_new["wire"]
+        assert "unique_old_symbol_omega" not in q_new["wire"]
+    finally:
+        eng2.close_native_handle()
+
+
+def test_targeted_changed_paths_sync_preserves_incoming_edges_on_reopen_and_rejects_traversal(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+    import time
+
+    ws = tmp_path / "ws"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "pkg" / "auth.py").write_text(
+        "class AuthBase:\n"
+        "    def verify_token(self):\n"
+        "        return True\n"
+        "    def legacy_helper(self):\n"
+        "        return False\n",
+        encoding="utf-8",
+    )
+    (ws / "pkg" / "client.py").write_text(
+        "from pkg.auth import AuthBase\n"
+        "def run_client():\n"
+        "    verify_token()\n"
+        "    return legacy_helper()\n",
+        encoding="utf-8",
+    )
+    (ws / "pkg" / "untouched.py").write_text("def untouched_symbol():\n    return 99\n", encoding="utf-8")
+    (ws / "pkg" / "doomed.py").write_text("def doomed_symbol():\n    return 0\n", encoding="utf-8")
+    db_path = tmp_path / "targeted.db"
+
+    eng1 = HypergraphEngine()
+    hid1 = eng1.open_native_handle(db_path=str(db_path))
+    if hid1 is None:
+        return
+    try:
+        r0 = eng1.sync_workspace_native(str(ws), db_path=str(db_path))
+        assert r0["authority"] == "rust_stateful"
+        assert r0["report"]["files_scanned"] == 4
+        assert r0["report"]["files_reindexed"] == 4
+
+        # Modify ONLY pkg/auth.py (keep verify_token, delete legacy_helper, add refresh_token)
+        # and also modify pkg/untouched.py on disk WITHOUT listing it in changed_paths:
+        # targeted sync MUST scan only listed valid paths and reject traversal attempts.
+        time.sleep(0.05)
+        (ws / "pkg" / "auth.py").write_text(
+            "class AuthBase:\n"
+            "    def verify_token(self):\n"
+            "        return 1\n"
+            "    def refresh_token(self):\n"
+            "        return 2\n",
+            encoding="utf-8",
+        )
+        (ws / "pkg" / "untouched.py").write_text(
+            "def untouched_symbol():\n    return 99\ndef unlisted_new_sym():\n    return 1\n",
+            encoding="utf-8",
+        )
+        r1 = eng1.sync_workspace_native(
+            str(ws),
+            db_path=str(db_path),
+            changed_paths=["pkg/auth.py", "../escape.py", "/etc/passwd"],
+        )
+        assert r1["report"]["files_scanned"] == 1
+        assert r1["report"]["files_reindexed"] == 1
+        assert r1["report"]["files_removed"] == 0
+
+        # Delete pkg/doomed.py via changed_paths
+        (ws / "pkg" / "doomed.py").unlink()
+        r2 = eng1.sync_workspace_native(
+            str(ws),
+            db_path=str(db_path),
+            changed_paths=["pkg/doomed.py"],
+        )
+        assert r2["report"]["files_removed"] == 1
+    finally:
+        eng1.close_native_handle()
+
+    # Verify normalized hypergraph_edge_targets table is populated and has zero orphaned target rows
+    conn = sqlite3.connect(str(db_path))
+    try:
+        edge_count = conn.execute("SELECT COUNT(*) FROM hypergraph_edges").fetchone()[0]
+        target_rows = conn.execute("SELECT COUNT(*) FROM hypergraph_edge_targets").fetchone()[0]
+        orphan_targets = conn.execute(
+            "SELECT COUNT(*) FROM hypergraph_edge_targets "
+            "WHERE hyperedge_id NOT IN (SELECT hyperedge_id FROM hypergraph_edges)"
+        ).fetchone()[0]
+        assert edge_count > 0
+        assert target_rows >= edge_count
+        assert orphan_targets == 0
+    finally:
+        conn.close()
+
+    # Reopen and verify: incoming cross-file edge to verify_token survived, dangling legacy_helper scrubbed,
+    # refresh_token indexed, doomed_symbol removed, unlisted_new_sym not walked during targeted sync
+    eng2 = HypergraphEngine()
+    hid2 = eng2.open_native_handle(db_path=str(db_path))
+    try:
+        assert hid2 is not None
+        q_refresh = eng2.query_agw2("refresh_token", top_k=5, depth=1, max_tokens=512)
+        assert "refresh_token" in q_refresh["wire"]
+        q_verify = eng2.query_agw2("verify_token run_client", top_k=5, depth=2, max_tokens=1024)
+        assert "verify_token" in q_verify["wire"]
+        assert "run_client" in q_verify["wire"]
+        assert "legacy_helper" not in q_verify["wire"]
+        assert "doomed_symbol" not in q_verify["wire"]
+        q_unlisted = eng2.query_agw2("unlisted_new_sym", top_k=5, depth=1, max_tokens=512)
+        assert "unlisted_new_sym" not in q_unlisted["wire"]
+    finally:
+        eng2.close_native_handle()
+
+
+def test_incremental_save_scrubs_multisource_edges_orphan_reflections_and_windows_case_paths(
+    tmp_path: Path,
+) -> None:
+    import json
+    import os
+    import sqlite3
+
+    ws = tmp_path / "ws"
+    (ws / "pkg").mkdir(parents=True)
+    # >= 25 files (~100 nodes) so single-file edits stay strictly in O(delta) save_hypergraph_incremental
+    for i in range(25):
+        (ws / "pkg" / f"mod_{i:02d}.py").write_text(
+            f"def fn_{i}_a():\n    return {i}\ndef fn_{i}_b():\n    return {i}\ndef fn_{i}_c():\n    return {i}\n",
+            encoding="utf-8",
+        )
+    db_path = tmp_path / "inc_integrity.db"
+    eng = HypergraphEngine()
+    hid = eng.open_native_handle(db_path=str(db_path))
+    if hid is None:
+        return
+    try:
+        r0 = eng.sync_workspace_native(ws, db_path=db_path)
+        assert r0["authority"] == "rust_stateful"
+        assert r0["node_count"] == 100
+
+        # Bare string changed_paths must fail closed with TypeError rather than iterating characters
+        with pytest.raises(TypeError, match="sequence of path strings"):
+            eng.sync_workspace_native(ws, db_path=db_path, changed_paths="pkg/mod_00.py")
+
+        # Empty changed_paths=[] scans 0 files
+        r_empty = eng.sync_workspace_native(ws, db_path=db_path, changed_paths=[])
+        assert r_empty["report"]["files_scanned"] == 0
+        assert r_empty["report"]["files_reindexed"] == 0
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            nid_0a = int(
+                conn.execute(
+                    "SELECT node_id FROM hypergraph_nodes WHERE source_file='pkg/mod_00.py' AND label='fn_0_a'"
+                ).fetchone()[0]
+            )
+            nid_0b = int(
+                conn.execute(
+                    "SELECT node_id FROM hypergraph_nodes WHERE source_file='pkg/mod_00.py' AND label='fn_0_b'"
+                ).fetchone()[0]
+            )
+            nid_1a = int(
+                conn.execute(
+                    "SELECT node_id FROM hypergraph_nodes WHERE source_file='pkg/mod_01.py' AND label='fn_1_a'"
+                ).fetchone()[0]
+            )
+            nid_2a = int(
+                conn.execute(
+                    "SELECT node_id FROM hypergraph_nodes WHERE source_file='pkg/mod_02.py' AND label='fn_2_a'"
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+
+        # Record reflection + dead_end on fn_0_a, then remove fn_0_a incrementally
+        eng.record_reflect_native(nid_0a, supporting=True, query="dead_end_probe", dead_end=True, db_path=db_path)
+        (ws / "pkg" / "mod_00.py").write_text("def fn_0_b():\n    return 0\ndef fn_0_c():\n    return 0\n", encoding="utf-8")
+        eng.sync_workspace_native(ws, db_path=db_path, changed_paths=["pkg/mod_00.py"])
+
+        # Add multi-source hyperedge spanning mod_01 (primary) and mod_02 (secondary) -> mod_00
+        from aegis_cognition import aegis_nerve as native_nerve
+
+        native_nerve.aegis_hypergraph_upsert_delta(
+            hid,
+            json.dumps(
+                {
+                    "nodes": [],
+                    "hyperedges": [
+                        {
+                            "hyperedge_id": 999999001,
+                            "relation": "co_validates",
+                            "sources": [nid_1a, nid_2a],
+                            "targets": [nid_0b],
+                            "provenance": "EXTRACTED",
+                            "confidence": 1.0,
+                            "weight": 1.0,
+                            "valid_from_ms": 100,
+                            "invalidated_at_ms": None,
+                            "code_fingerprint": None,
+                        }
+                    ],
+                    "deduplicate": False,
+                    "recluster": False,
+                }
+            ),
+            str(db_path),
+        )
+        # Edit ONLY secondary source file mod_02.py deleting nid_2a
+        (ws / "pkg" / "mod_02.py").write_text("def fn_2_b():\n    return 2\ndef fn_2_c():\n    return 2\n", encoding="utf-8")
+        eng.sync_workspace_native(ws, db_path=db_path, changed_paths=["pkg/mod_02.py"])
+
+        if os.name == "nt":
+            # Windows mixed-case relative and mixed-case ancestor absolute paths must NOT duplicate manifest/nodes
+            (ws / "pkg" / "mod_03.py").write_text(
+                "def fn_3_a():\n    return 33\ndef fn_3_added():\n    return 34\n",
+                encoding="utf-8",
+            )
+            r_case = eng.sync_workspace_native(ws, db_path=db_path, changed_paths=["PKG/Mod_03.py"])
+            assert r_case["report"]["files_reindexed"] == 1
+
+            abs_mixed = str((ws / "pkg" / "mod_04.py").resolve()).replace("\\ws\\", "\\WS\\")
+            (ws / "pkg" / "mod_04.py").write_text("def fn_4_a():\n    return 44\n", encoding="utf-8")
+            r_abs = eng.sync_workspace_native(ws, db_path=db_path, changed_paths=[abs_mixed])
+            assert r_abs["report"]["files_reindexed"] == 1
+    finally:
+        eng.close_native_handle()
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM hypergraph_reflections").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM hypergraph_dead_ends").fetchone()[0] == 0
+        assert (
+            conn.execute("SELECT COUNT(*) FROM hypergraph_edges WHERE hyperedge_id='999999001'").fetchone()[0] == 0
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM hypergraph_edge_targets WHERE hyperedge_id='999999001'").fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM hypergraph_edge_extra_sources WHERE hyperedge_id='999999001'"
+            ).fetchone()[0]
+            == 0
+        )
+        if os.name == "nt":
+            mod3_manifest = conn.execute(
+                "SELECT relative_path FROM hypergraph_file_manifest WHERE lower(relative_path) LIKE '%mod_03.py'"
+            ).fetchall()
+            assert mod3_manifest == [("pkg/mod_03.py",)]
+    finally:
+        conn.close()
+
+
+

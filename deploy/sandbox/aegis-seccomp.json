@@ -1,0 +1,71 @@
+{
+  "defaultAction": "SCMP_ACT_ERRNO",
+  "defaultErrnoRet": 1,
+  "archMap": [
+    {
+      "architecture": "SCMP_ARCH_X86_64",
+      "subArchitectures": ["SCMP_ARCH_X86", "SCMP_ARCH_X32"]
+    },
+    {
+      "architecture": "SCMP_ARCH_AARCH64",
+      "subArchitectures": ["SCMP_ARCH_ARM"]
+    }
+  ],
+  "syscalls": [
+    {
+      "names": [
+        "accept", "accept4", "access", "arch_prctl", "bind", "brk", "chdir",
+        "chmod", "clock_getres", "clock_gettime", "clock_nanosleep", "close",
+        "close_range", "connect", "copy_file_range", "dup", "dup2", "dup3",
+        "epoll_create", "epoll_create1", "epoll_ctl", "epoll_pwait", "epoll_pwait2",
+        "epoll_wait", "eventfd", "eventfd2", "execve", "execveat", "exit",
+        "exit_group", "faccessat", "faccessat2", "fadvise64", "fallocate",
+        "fchdir", "fchmod", "fchmodat", "fcntl", "fdatasync", "flock", "fstat",
+        "fstatfs", "fsync", "ftruncate", "futex", "getcwd", "getdents",
+        "getdents64", "getegid", "geteuid", "getgid", "getgroups", "getpeername",
+        "getpgid", "getpgrp", "getpid", "getppid", "getrandom", "getrlimit",
+        "getrusage", "getsid", "getsockname", "getsockopt", "gettid",
+        "gettimeofday", "getuid", "ioctl", "kill", "listen", "lseek", "lstat",
+        "madvise", "memfd_create", "mkdir", "mkdirat", "mmap", "mprotect",
+        "mremap", "munmap", "nanosleep", "newfstatat", "open", "openat",
+        "openat2", "pipe", "pipe2", "poll", "ppoll", "prctl", "pread64",
+        "preadv", "preadv2", "prlimit64", "pselect6", "pwrite64", "pwritev",
+        "pwritev2", "read", "readlink", "readlinkat", "readv", "recvfrom",
+        "recvmmsg", "recvmsg", "rename", "renameat", "renameat2", "rmdir",
+        "rseq", "rt_sigaction", "rt_sigpending", "rt_sigprocmask",
+        "rt_sigreturn", "rt_sigsuspend", "rt_sigtimedwait", "sched_getaffinity",
+        "sched_yield", "select", "sendfile", "sendmmsg", "sendmsg", "sendto",
+        "set_robust_list", "set_tid_address", "setpgid", "setsid", "setsockopt",
+        "shutdown", "sigaltstack", "socket", "socketpair", "stat", "statfs",
+        "statx", "symlink", "symlinkat", "tgkill", "time", "tkill", "truncate",
+        "umask", "uname", "unlink", "unlinkat", "utimensat", "vfork", "wait4",
+        "waitid", "write", "writev", "fork"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 2114060288,
+          "valueTwo": 0,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "ptrace", "process_vm_readv", "process_vm_writev", "mount", "umount2",
+        "pivot_root", "unshare", "setns", "kexec_load", "kexec_file_load",
+        "bpf", "userfaultfd", "io_uring_setup", "io_uring_enter",
+        "io_uring_register", "keyctl", "add_key", "request_key",
+        "perf_event_open", "reboot", "init_module", "finit_module",
+        "delete_module", "swapon", "swapoff", "acct", "chroot", "open_by_handle_at"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1
+    }
+  ]
+}

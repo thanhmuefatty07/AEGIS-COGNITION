@@ -2600,6 +2600,130 @@ def _snapshot_revision(
     return _digest("aegis-source-snapshot-v1", *parts)
 
 
+_WINDOWS_RESERVED_DEVICES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _is_windows_reserved_or_ads(segment: str) -> bool:
+    if ":" in segment:
+        return True
+    stem = segment.split(".", 1)[0].rstrip(" ").upper()
+    return stem in _WINDOWS_RESERVED_DEVICES
+
+
+def scan_read_beneath(
+    root: Path | str,
+    rel_path: Path | str,
+    *,
+    max_bytes: int = MAX_FILE_BYTES,
+) -> bytes:
+    """TOCTOU-safe bounded file reader confined beneath `root` (native Rust fast path + Python fallback)."""
+
+    if type(max_bytes) is not int or not 1 <= max_bytes <= 32 * 1024 * 1024:
+        raise CodeIntelligenceError("max_bytes must be within [1, 32 MiB]")
+    try:
+        root_path = Path(root).resolve(strict=True)
+    except OSError as exc:
+        raise CodeIntelligenceError(f"scan_read root is invalid or inaccessible: {exc}") from exc
+    if not root_path.is_dir():
+        raise CodeIntelligenceError("scan_read root is not a directory")
+    rel_str = str(rel_path)
+    if not rel_str or "\x00" in rel_str:
+        raise CodeIntelligenceError("relative scan_read path is invalid")
+
+    # Accelerated OS-native Rust fast path (Linux openat2 / POSIX openat O_NOFOLLOW / Windows reparse check)
+    try:
+        from aegis_cognition import aegis_nerve  # type: ignore[import-not-found]
+
+        native_fn = getattr(aegis_nerve, "aegis_scan_read_beneath", None)
+        if callable(native_fn):
+            try:
+                raw_bytes = native_fn(str(root_path), rel_str, int(max_bytes))
+                if isinstance(raw_bytes, (bytes, bytearray)):
+                    return bytes(raw_bytes)
+            except ValueError as exc:
+                raise CodeIntelligenceError(str(exc)) from exc
+    except ImportError:
+        pass
+
+    # Pure-Python fail-closed symlink/junction/traversal fallback
+    if rel_str.startswith(("/", "\\")):
+        raise CodeIntelligenceError("absolute path forbidden in scan_read_beneath")
+    rel_p = Path(rel_str)
+    if rel_p.drive or rel_p.root or rel_p.is_absolute() or ".." in rel_p.parts:
+        raise CodeIntelligenceError("absolute, drive-relative, or parent traversal path forbidden in scan_read_beneath")
+    cur = root_path
+    parts = [part for part in rel_p.parts if part not in {"", "."}]
+    if not parts:
+        raise CodeIntelligenceError("path resolves to root itself")
+    for idx, part in enumerate(parts):
+        if _is_windows_reserved_or_ads(part):
+            raise CodeIntelligenceError(f"reserved device or NTFS stream blocked in scan_read_beneath: {part}")
+        cur = cur / part
+        if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+            raise CodeIntelligenceError(f"symlink or junction blocked in scan_read_beneath: {part}")
+        try:
+            resolved = cur.resolve(strict=True)
+        except OSError as exc:
+            raise CodeIntelligenceError(f"scan_read target could not be resolved: {exc}") from exc
+        try:
+            resolved.relative_to(root_path)
+        except ValueError as exc:
+            raise CodeIntelligenceError("scan_read_beneath target escaped root") from exc
+        if idx + 1 < len(parts):
+            if not resolved.is_dir():
+                raise CodeIntelligenceError("intermediate component is not a directory")
+        else:
+            if not resolved.is_file():
+                raise CodeIntelligenceError("target is not a regular file")
+            try:
+                st = resolved.lstat()
+            except OSError as exc:
+                raise CodeIntelligenceError(f"scan_read stat failed: {exc}") from exc
+            if stat_module.S_ISLNK(st.st_mode) or not stat_module.S_ISREG(st.st_mode):
+                raise CodeIntelligenceError("target is not a regular non-symlink file")
+            if st.st_size > max_bytes:
+                raise CodeIntelligenceError(f"file exceeds maximum allowed read cap ({max_bytes} bytes)")
+            if os.name != "nt":
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+                try:
+                    fd = os.open(str(resolved), flags)
+                except OSError as exc:
+                    raise CodeIntelligenceError(f"scan_read open failed: {exc}") from exc
+                try:
+                    fst = os.fstat(fd)
+                    if not stat_module.S_ISREG(fst.st_mode):
+                        raise CodeIntelligenceError("target is not a regular non-symlink file")
+                    if fst.st_size > max_bytes:
+                        raise CodeIntelligenceError(f"file exceeds maximum allowed read cap ({max_bytes} bytes)")
+                    with os.fdopen(fd, "rb") as handle:
+                        fd = -1
+                        data = handle.read(max_bytes + 1)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            else:
+                try:
+                    with resolved.open("rb") as handle:
+                        data = handle.read(max_bytes + 1)
+                except OSError as exc:
+                    raise CodeIntelligenceError(f"scan_read open failed: {exc}") from exc
+            if len(data) > max_bytes:
+                raise CodeIntelligenceError(f"file exceeds maximum allowed read cap ({max_bytes} bytes)")
+            return data
+    raise CodeIntelligenceError("empty scan_read path")
+
+
 __all__ = [
     "IGNORED_DIRECTORIES",
     "MAX_DIRECTORIES",
@@ -2627,4 +2751,5 @@ __all__ = [
     "build_repository_map",
     "compare_snapshots",
     "invalidate_dependencies",
+    "scan_read_beneath",
 ]

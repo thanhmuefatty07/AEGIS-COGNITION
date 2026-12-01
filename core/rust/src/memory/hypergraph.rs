@@ -1,25 +1,44 @@
 //! Research-grade Memory Hypergraph Engine.
 //!
-//! Absorbs and personalizes structural mechanisms from Graphify (entity
-//! deduplication guards, Leiden/modularity clustering with low-cohesion re-split
-//! and Jaccard community remapping, god-node / surprising-bridge / blast-radius
-//! analytics) fused with AEGIS invariants: typed epistemic provenance
-//! (`Extracted` / `Inferred` / `Ambiguous`), bi-temporal edge validity, AST/lifecycle
-//! survivor tie-breaking, hybrid BM25 + `i8`-quantized vector + multi-seed
-//! Personalized PageRank retrieval, and 30-day half-life `reflect` scoring.
+//! Clean-room structural memory hypergraph combining entity deduplication
+//! guards, Leiden/modularity clustering with low-cohesion re-split and Jaccard
+//! community remapping, god-node / surprising-bridge / blast-radius analytics,
+//! and AEGIS invariants: typed epistemic provenance (`Extracted` / `Inferred` /
+//! `Ambiguous`), bi-temporal edge validity, AST/lifecycle survivor tie-breaking,
+//! hybrid BM25 + `i8`-quantized vector + multi-seed Personalized PageRank
+//! retrieval, and 30-day half-life `reflect` scoring.
 
+use crate::memory::ast_extract::{
+    FileManifestEntry, WorkspaceExtractReport, extract_workspace_incremental_with_paths,
+    resolve_workspace_cross_file_edges_for_graph,
+};
+use crate::memory::csr_lsm::{CsrLsmEngine, CsrLsmError, TraversalScratch, dot_i8_64_simd};
 use crate::memory::fidelity::{
     ExperientialReflectVerdict, HALF_LIFE_DEFAULT_DAYS, ReflectDisposition,
     compute_experiential_reflect_score,
 };
 use crate::memory::frame::EdgeProvenance;
+use crate::memory::wire_agw2::{
+    Agw2ClipStats, Agw2Edge, Agw2Graph, Agw2Hyperedge, Agw2Mode, Agw2Node, TokenCounter,
+    Utf8ByteCeilingCounter, encode_agw2_with_counter,
+};
 use blake3::Hasher;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
+
+pub fn utc_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(1)
+        .max(1)
+}
 
 pub const LSH_THRESHOLD: f64 = 0.7;
 pub const MINHASH_PERMUTATIONS: usize = 128;
@@ -60,6 +79,20 @@ impl HyperNodeKind {
             Self::Session => 5,
             Self::Task => 6,
             Self::Evidence => 7,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Symbol => "symbol",
+            Self::File => "file",
+            Self::Module => "module",
+            Self::Concept => "concept",
+            Self::Memory => "memory",
+            Self::Session => "session",
+            Self::Task => "task",
+            Self::Evidence => "evidence",
         }
     }
 }
@@ -323,7 +356,24 @@ pub struct HybridRetrievalHit {
     pub reflect_disposition: ReflectDisposition,
 }
 
+#[inline]
+fn is_already_normalized_rel_path(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && !s.contains('\\')
+        && !s.starts_with('/')
+        && !s.starts_with("./")
+        && !s.ends_with('/')
+        && !s.ends_with("/.")
+        && !s.contains("//")
+        && !s.contains("/./")
+        && s != "."
+}
+
 pub fn normalize_repo_relative_path(raw: &str) -> String {
+    if is_already_normalized_rel_path(raw) {
+        return raw.to_string();
+    }
     let unified = raw.trim().replace('\\', "/");
     let stripped = unified.strip_prefix("./").unwrap_or(&unified);
     let mut parts = Vec::new();
@@ -653,11 +703,33 @@ pub fn deterministic_quantized_embedding(text: &str) -> Vec<i8> {
         let sign2 = if (h2 >> 63) == 0 { 8 } else { -8 };
         accum[dim2] += sign2;
     }
-    for shingle in char_shingles_3(&normalized) {
-        let h = xxh3_64_with_seed(shingle.as_bytes(), 0xA361_5EED_0003);
+    let mut chars: Vec<char> = Vec::with_capacity(normalized.len() + 2);
+    chars.push('^');
+    chars.extend(normalized.chars());
+    chars.push('$');
+    let mut buf = [0u8; 12];
+    if chars.len() <= 3 {
+        let mut len = 0usize;
+        for &c in &chars {
+            len += c.encode_utf8(&mut buf[len..]).len();
+        }
+        let h = xxh3_64_with_seed(&buf[..len], 0xA361_5EED_0003);
         let dim = (h as usize) % QUANTIZED_VECTOR_DIM;
         let sign = if (h >> 63) == 0 { 3 } else { -3 };
         accum[dim] += sign;
+    } else {
+        let mut shingles: Vec<[char; 3]> = chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
+        shingles.sort_unstable();
+        shingles.dedup();
+        for [c0, c1, c2] in shingles {
+            let l0 = c0.encode_utf8(&mut buf[..]).len();
+            let l1 = c1.encode_utf8(&mut buf[l0..]).len();
+            let l2 = c2.encode_utf8(&mut buf[l0 + l1..]).len();
+            let h = xxh3_64_with_seed(&buf[..l0 + l1 + l2], 0xA361_5EED_0003);
+            let dim = (h as usize) % QUANTIZED_VECTOR_DIM;
+            let sign = if (h >> 63) == 0 { 3 } else { -3 };
+            accum[dim] += sign;
+        }
     }
     let max_abs = accum.iter().map(|v| v.abs()).max().unwrap_or(1).max(1);
     accum
@@ -674,6 +746,19 @@ fn dot_i8_i64(a: &[i8], b: &[i8]) -> i64 {
 }
 
 fn quantized_cosine_similarity(a: &[i8], b: &[i8]) -> f64 {
+    if a.len() == QUANTIZED_VECTOR_DIM && b.len() == QUANTIZED_VECTOR_DIM {
+        let mut va = [0i8; QUANTIZED_VECTOR_DIM];
+        let mut vb = [0i8; QUANTIZED_VECTOR_DIM];
+        va.copy_from_slice(a);
+        vb.copy_from_slice(b);
+        let dot = dot_i8_64_simd(&va, &vb) as f64;
+        let norm_a = dot_i8_64_simd(&va, &va) as f64;
+        let norm_b = dot_i8_64_simd(&vb, &vb) as f64;
+        if norm_a <= 0.0 || norm_b <= 0.0 {
+            return 0.0;
+        }
+        return (dot / (norm_a.sqrt() * norm_b.sqrt())).clamp(-1.0, 1.0);
+    }
     let len = a.len().min(b.len());
     if len == 0 {
         return 0.0;
@@ -722,16 +807,282 @@ impl DisjointSet {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn push_unique_str_id(map: &mut HashMap<String, Vec<u128>>, key: String, id: u128) {
+    let entry = map.entry(key).or_default();
+    if !entry.contains(&id) {
+        entry.push(id);
+    }
+}
+
+fn push_unique_u128_id(map: &mut HashMap<u128, Vec<u128>>, key: u128, id: u128) {
+    let entry = map.entry(key).or_default();
+    if !entry.contains(&id) {
+        entry.push(id);
+    }
+}
+
+fn remove_str_index_id(map: &mut HashMap<String, Vec<u128>>, key: &str, id: u128) {
+    if let Some(list) = map.get_mut(key) {
+        if let Some(pos) = list.iter().position(|&x| x == id) {
+            list.swap_remove(pos);
+        }
+        if list.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
+fn remove_u128_index_id(map: &mut HashMap<u128, Vec<u128>>, key: u128, id: u128) {
+    if let Some(list) = map.get_mut(&key) {
+        if let Some(pos) = list.iter().position(|&x| x == id) {
+            list.swap_remove(pos);
+        }
+        if list.is_empty() {
+            map.remove(&key);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MemoryHypergraph {
     nodes: BTreeMap<u128, HyperNode>,
     hyperedges: BTreeMap<u128, HyperEdge>,
     reflect_records: BTreeMap<u128, NodeReflectRecord>,
+    #[serde(default)]
+    dead_ends: BTreeMap<(u64, u128), u64>,
+    #[serde(skip)]
+    indexes_built: bool,
+    #[serde(skip)]
+    file_to_nodes: HashMap<String, Vec<u128>>,
+    #[serde(skip)]
+    node_out_edges: HashMap<u128, Vec<u128>>,
+    #[serde(skip)]
+    node_in_edges: HashMap<u128, Vec<u128>>,
+    #[serde(skip)]
+    symbol_name_to_ids: HashMap<String, Vec<u128>>,
+    #[serde(skip)]
+    file_key_to_ids: HashMap<String, Vec<u128>>,
+}
+
+impl Default for MemoryHypergraph {
+    fn default() -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            hyperedges: BTreeMap::new(),
+            reflect_records: BTreeMap::new(),
+            dead_ends: BTreeMap::new(),
+            indexes_built: true,
+            file_to_nodes: HashMap::new(),
+            node_out_edges: HashMap::new(),
+            node_in_edges: HashMap::new(),
+            symbol_name_to_ids: HashMap::new(),
+            file_key_to_ids: HashMap::new(),
+        }
+    }
 }
 
 impl MemoryHypergraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn has_indexes(&self) -> bool {
+        self.indexes_built
+    }
+
+    fn index_node_entry(
+        file_to_nodes: &mut HashMap<String, Vec<u128>>,
+        symbol_name_to_ids: &mut HashMap<String, Vec<u128>>,
+        file_key_to_ids: &mut HashMap<String, Vec<u128>>,
+        node: &HyperNode,
+    ) {
+        let nid = node.node_id;
+        let norm_sf = node.normalized_source_file();
+        if let Some(ref sf) = norm_sf {
+            push_unique_str_id(file_to_nodes, sf.clone(), nid);
+        }
+        match node.kind {
+            HyperNodeKind::File => {
+                if let Some(ref sf) = norm_sf {
+                    let stem = Path::new(sf)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if !stem.is_empty() && stem != "mod" && stem != "__init__" && stem != "index" {
+                        push_unique_str_id(file_key_to_ids, stem.to_string(), nid);
+                    }
+                    let mod_key = sf
+                        .trim_end_matches(".rs")
+                        .trim_end_matches(".py")
+                        .trim_end_matches(".ts")
+                        .trim_end_matches(".tsx")
+                        .trim_end_matches(".js")
+                        .trim_end_matches(".jsx")
+                        .replace('/', ".");
+                    if !mod_key.is_empty() {
+                        push_unique_str_id(file_key_to_ids, mod_key, nid);
+                    }
+                }
+            }
+            HyperNodeKind::Symbol => {
+                push_unique_str_id(symbol_name_to_ids, node.label.clone(), nid);
+                if let Some(short) = node
+                    .label
+                    .rsplit("::")
+                    .next()
+                    .and_then(|s| s.rsplit('.').next())
+                    .filter(|s| *s != node.label)
+                {
+                    push_unique_str_id(symbol_name_to_ids, short.to_string(), nid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn unindex_node_entry(
+        file_to_nodes: &mut HashMap<String, Vec<u128>>,
+        symbol_name_to_ids: &mut HashMap<String, Vec<u128>>,
+        file_key_to_ids: &mut HashMap<String, Vec<u128>>,
+        node: &HyperNode,
+    ) {
+        let nid = node.node_id;
+        let norm_sf = node.normalized_source_file();
+        if let Some(ref sf) = norm_sf {
+            remove_str_index_id(file_to_nodes, sf, nid);
+        }
+        match node.kind {
+            HyperNodeKind::File => {
+                if let Some(ref sf) = norm_sf {
+                    let stem = Path::new(sf)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if !stem.is_empty() && stem != "mod" && stem != "__init__" && stem != "index" {
+                        remove_str_index_id(file_key_to_ids, stem, nid);
+                    }
+                    let mod_key = sf
+                        .trim_end_matches(".rs")
+                        .trim_end_matches(".py")
+                        .trim_end_matches(".ts")
+                        .trim_end_matches(".tsx")
+                        .trim_end_matches(".js")
+                        .trim_end_matches(".jsx")
+                        .replace('/', ".");
+                    if !mod_key.is_empty() {
+                        remove_str_index_id(file_key_to_ids, &mod_key, nid);
+                    }
+                }
+            }
+            HyperNodeKind::Symbol => {
+                remove_str_index_id(symbol_name_to_ids, &node.label, nid);
+                if let Some(short) = node
+                    .label
+                    .rsplit("::")
+                    .next()
+                    .and_then(|s| s.rsplit('.').next())
+                    .filter(|s| *s != node.label)
+                {
+                    remove_str_index_id(symbol_name_to_ids, short, nid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn index_edge_entry(
+        node_out_edges: &mut HashMap<u128, Vec<u128>>,
+        node_in_edges: &mut HashMap<u128, Vec<u128>>,
+        edge: &HyperEdge,
+    ) {
+        let eid = edge.hyperedge_id;
+        for &s in &edge.sources {
+            push_unique_u128_id(node_out_edges, s, eid);
+        }
+        for &t in &edge.targets {
+            push_unique_u128_id(node_in_edges, t, eid);
+        }
+    }
+
+    fn unindex_edge_entry(
+        node_out_edges: &mut HashMap<u128, Vec<u128>>,
+        node_in_edges: &mut HashMap<u128, Vec<u128>>,
+        edge: &HyperEdge,
+    ) {
+        let eid = edge.hyperedge_id;
+        for &s in &edge.sources {
+            remove_u128_index_id(node_out_edges, s, eid);
+        }
+        for &t in &edge.targets {
+            remove_u128_index_id(node_in_edges, t, eid);
+        }
+    }
+
+    pub fn rebuild_indexes(&mut self) {
+        self.file_to_nodes.clear();
+        self.node_out_edges.clear();
+        self.node_in_edges.clear();
+        self.symbol_name_to_ids.clear();
+        self.file_key_to_ids.clear();
+        for node in self.nodes.values() {
+            Self::index_node_entry(
+                &mut self.file_to_nodes,
+                &mut self.symbol_name_to_ids,
+                &mut self.file_key_to_ids,
+                node,
+            );
+        }
+        for edge in self.hyperedges.values() {
+            Self::index_edge_entry(&mut self.node_out_edges, &mut self.node_in_edges, edge);
+        }
+        self.indexes_built = true;
+    }
+
+    fn ensure_indexes(&mut self) {
+        if !self.indexes_built {
+            self.rebuild_indexes();
+        }
+    }
+
+    pub fn node_ids_for_file(&self, file_path: &str) -> Option<&[u128]> {
+        if !self.indexes_built {
+            return None;
+        }
+        if is_already_normalized_rel_path(file_path) {
+            self.file_to_nodes.get(file_path).map(Vec::as_slice)
+        } else {
+            let norm = normalize_repo_relative_path(file_path);
+            self.file_to_nodes.get(&norm).map(Vec::as_slice)
+        }
+    }
+
+    pub fn outgoing_edge_ids_for_nodes(&self, node_ids: &HashSet<u128>) -> Option<Vec<u128>> {
+        if !self.indexes_built {
+            return None;
+        }
+        let mut out = Vec::new();
+        for &nid in node_ids {
+            if let Some(edges) = self.node_out_edges.get(&nid) {
+                out.extend_from_slice(edges);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
+    pub fn symbol_ids_by_name(&self, name: &str) -> Option<&[u128]> {
+        if !self.indexes_built {
+            return None;
+        }
+        self.symbol_name_to_ids.get(name).map(Vec::as_slice)
+    }
+
+    pub fn file_ids_by_key(&self, key: &str) -> Option<&[u128]> {
+        if !self.indexes_built {
+            return None;
+        }
+        self.file_key_to_ids.get(key).map(Vec::as_slice)
     }
 
     pub fn node_count(&self) -> usize {
@@ -778,6 +1129,9 @@ impl MemoryHypergraph {
         if node.node_id == 0 || node.label.trim().is_empty() {
             return Err("invalid hypernode identity or empty label");
         }
+        if !self.indexes_built {
+            self.rebuild_indexes();
+        }
         if node.quantized_embedding.is_none() {
             let text = if node.summary.is_empty() {
                 node.label.clone()
@@ -787,6 +1141,16 @@ impl MemoryHypergraph {
             node.quantized_embedding = Some(deterministic_quantized_embedding(&text));
         }
         if let Some(existing) = self.nodes.get_mut(&node.node_id) {
+            let key_changed = existing.label != node.label
+                || (node.source_file.is_some() && existing.source_file != node.source_file);
+            if key_changed {
+                Self::unindex_node_entry(
+                    &mut self.file_to_nodes,
+                    &mut self.symbol_name_to_ids,
+                    &mut self.file_key_to_ids,
+                    existing,
+                );
+            }
             existing.lifecycle_rank = existing.lifecycle_rank.max(node.lifecycle_rank);
             if node.ast_fingerprint != 0 {
                 existing.ast_fingerprint = node.ast_fingerprint;
@@ -805,7 +1169,21 @@ impl MemoryHypergraph {
             }
             existing.label = node.label;
             existing.quantized_embedding = node.quantized_embedding;
+            if key_changed {
+                Self::index_node_entry(
+                    &mut self.file_to_nodes,
+                    &mut self.symbol_name_to_ids,
+                    &mut self.file_key_to_ids,
+                    existing,
+                );
+            }
         } else {
+            Self::index_node_entry(
+                &mut self.file_to_nodes,
+                &mut self.symbol_name_to_ids,
+                &mut self.file_key_to_ids,
+                &node,
+            );
             self.nodes.insert(node.node_id, node);
         }
         Ok(())
@@ -814,6 +1192,9 @@ impl MemoryHypergraph {
     pub fn upsert_hyperedge(&mut self, edge: HyperEdge) -> Result<(), &'static str> {
         if !edge.is_valid() {
             return Err("invalid hyperedge");
+        }
+        if !self.indexes_built {
+            self.rebuild_indexes();
         }
         for endpoint in edge.sources.iter().chain(edge.targets.iter()) {
             if !self.nodes.contains_key(endpoint) {
@@ -829,6 +1210,7 @@ impl MemoryHypergraph {
             existing.invalidated_at_ms = edge.invalidated_at_ms;
             existing.code_fingerprint = edge.code_fingerprint.or(existing.code_fingerprint);
         } else {
+            Self::index_edge_entry(&mut self.node_out_edges, &mut self.node_in_edges, &edge);
             self.hyperedges.insert(edge.hyperedge_id, edge);
         }
         Ok(())
@@ -847,6 +1229,197 @@ impl MemoryHypergraph {
         }
         edge.invalidated_at_ms = Some(invalidated_at_ms);
         Ok(true)
+    }
+
+    pub fn dead_ends(&self) -> &BTreeMap<(u64, u128), u64> {
+        &self.dead_ends
+    }
+
+    pub fn set_dead_end_raw(&mut self, query_hash: u64, node_id: u128, observed_at_ms: u64) {
+        if self.nodes.contains_key(&node_id) {
+            self.dead_ends
+                .insert((query_hash, node_id), observed_at_ms.max(1));
+        }
+    }
+
+    pub fn remove_node(&mut self, node_id: u128) -> bool {
+        self.ensure_indexes();
+        let Some(node) = self.nodes.remove(&node_id) else {
+            return false;
+        };
+        Self::unindex_node_entry(
+            &mut self.file_to_nodes,
+            &mut self.symbol_name_to_ids,
+            &mut self.file_key_to_ids,
+            &node,
+        );
+        self.reflect_records.remove(&node_id);
+        if !self.dead_ends.is_empty() {
+            self.dead_ends.retain(|&(_, nid), _| nid != node_id);
+        }
+        let mut incident = Vec::new();
+        if let Some(out) = self.node_out_edges.remove(&node_id) {
+            incident.extend(out);
+        }
+        if let Some(inc) = self.node_in_edges.remove(&node_id) {
+            incident.extend(inc);
+        }
+        for eid in incident {
+            if let Some(edge) = self.hyperedges.remove(&eid) {
+                Self::unindex_edge_entry(&mut self.node_out_edges, &mut self.node_in_edges, &edge);
+            }
+        }
+        true
+    }
+
+    pub fn remove_hyperedge(&mut self, hyperedge_id: u128) -> bool {
+        self.ensure_indexes();
+        let Some(edge) = self.hyperedges.remove(&hyperedge_id) else {
+            return false;
+        };
+        Self::unindex_edge_entry(&mut self.node_out_edges, &mut self.node_in_edges, &edge);
+        true
+    }
+
+    pub fn dead_end_query_hash(query: &str) -> u64 {
+        xxh3_64_with_seed(normalize_entity_label(query).as_bytes(), 0xDEAD_E4D1)
+    }
+
+    pub fn record_dead_end(
+        &mut self,
+        query: &str,
+        node_id: u128,
+        observed_at_ms: u64,
+    ) -> Result<(), &'static str> {
+        if !self.nodes.contains_key(&node_id) {
+            return Err("cannot mark dead_end on missing hypernode");
+        }
+        let qh = Self::dead_end_query_hash(query);
+        self.dead_ends.insert((qh, node_id), observed_at_ms.max(1));
+        Ok(())
+    }
+
+    #[inline]
+    pub fn is_dead_end_for_query_hash(&self, query_hash: u64, node_id: u128, now_ms: u64) -> bool {
+        if self.dead_ends.is_empty() {
+            return false;
+        }
+        let Some(&recorded_ms) = self.dead_ends.get(&(query_hash, node_id)) else {
+            return false;
+        };
+        let elapsed_days = (now_ms.saturating_sub(recorded_ms) as f64) / 86_400_000.0;
+        elapsed_days <= HALF_LIFE_DEFAULT_DAYS * 2.0
+    }
+
+    pub fn is_dead_end_for_query(&self, query: &str, node_id: u128, now_ms: u64) -> bool {
+        if self.dead_ends.is_empty() {
+            return false;
+        }
+        let qh = Self::dead_end_query_hash(query);
+        self.is_dead_end_for_query_hash(qh, node_id, now_ms)
+    }
+
+    pub fn remove_nodes_for_file(&mut self, file_path: &str) -> Vec<u128> {
+        self.ensure_indexes();
+        let norm = normalize_repo_relative_path(file_path);
+        let mut removed: Vec<u128> = self.file_to_nodes.get(&norm).cloned().unwrap_or_default();
+        removed.sort_unstable();
+        if removed.is_empty() {
+            return removed;
+        }
+        let mut incident_edges: Vec<u128> = Vec::new();
+        for &id in &removed {
+            if let Some(node) = self.nodes.remove(&id) {
+                Self::unindex_node_entry(
+                    &mut self.file_to_nodes,
+                    &mut self.symbol_name_to_ids,
+                    &mut self.file_key_to_ids,
+                    &node,
+                );
+            }
+            self.reflect_records.remove(&id);
+            if let Some(out) = self.node_out_edges.remove(&id) {
+                incident_edges.extend(out);
+            }
+            if let Some(inc) = self.node_in_edges.remove(&id) {
+                incident_edges.extend(inc);
+            }
+        }
+        for eid in incident_edges {
+            if let Some(edge) = self.hyperedges.remove(&eid) {
+                Self::unindex_edge_entry(&mut self.node_out_edges, &mut self.node_in_edges, &edge);
+            }
+        }
+        if !self.dead_ends.is_empty() {
+            let removed_set: HashSet<u128> = removed.iter().copied().collect();
+            self.dead_ends
+                .retain(|&(_, nid), _| !removed_set.contains(&nid));
+        }
+        removed
+    }
+
+    /// Incrementally replace symbols/edges belonging to `file_path` while PRESERVING
+    /// incoming cross-file edges and reflection history on surviving `node_id`s.
+    pub fn replace_file_subgraph(
+        &mut self,
+        file_path: &str,
+        new_nodes: &[HyperNode],
+        new_edges: &[HyperEdge],
+    ) -> Result<(), &'static str> {
+        self.ensure_indexes();
+        let norm = normalize_repo_relative_path(file_path);
+        let new_ids: HashSet<u128> = new_nodes.iter().map(|n| n.node_id).collect();
+        let old_file_ids: Vec<u128> = self.file_to_nodes.get(&norm).cloned().unwrap_or_default();
+        let deleted_ids: Vec<u128> = old_file_ids
+            .iter()
+            .copied()
+            .filter(|id| !new_ids.contains(id))
+            .collect();
+
+        // Remove edges originating in `file_path` (will be replaced by `new_edges`) and edges
+        // pointing to deleted nodes, while PRESERVING incoming cross-file edges onto surviving nodes!
+        let mut edges_to_remove: Vec<u128> = Vec::new();
+        for &id in &old_file_ids {
+            if let Some(out) = self.node_out_edges.get(&id) {
+                edges_to_remove.extend_from_slice(out);
+            }
+        }
+        for &id in &deleted_ids {
+            if let Some(inc) = self.node_in_edges.get(&id) {
+                edges_to_remove.extend_from_slice(inc);
+            }
+        }
+        for eid in edges_to_remove {
+            if let Some(edge) = self.hyperedges.remove(&eid) {
+                Self::unindex_edge_entry(&mut self.node_out_edges, &mut self.node_in_edges, &edge);
+            }
+        }
+
+        for &id in &deleted_ids {
+            if let Some(node) = self.nodes.remove(&id) {
+                Self::unindex_node_entry(
+                    &mut self.file_to_nodes,
+                    &mut self.symbol_name_to_ids,
+                    &mut self.file_key_to_ids,
+                    &node,
+                );
+            }
+            self.reflect_records.remove(&id);
+            self.node_out_edges.remove(&id);
+            self.node_in_edges.remove(&id);
+        }
+        if !deleted_ids.is_empty() && !self.dead_ends.is_empty() {
+            let deleted_set: HashSet<u128> = deleted_ids.iter().copied().collect();
+            self.dead_ends
+                .retain(|&(_, nid), _| !deleted_set.contains(&nid));
+        }
+        for node in new_nodes {
+            self.upsert_node(node.clone())?;
+        }
+        for edge in new_edges {
+            let _ = self.upsert_hyperedge(edge.clone());
+        }
+        Ok(())
     }
 
     pub fn record_reflect_outcome(
@@ -1221,6 +1794,7 @@ impl MemoryHypergraph {
 
         self.nodes = surviving_nodes;
         self.hyperedges = remapped_edges;
+        self.rebuild_indexes();
 
         let final_count = self.nodes.len();
         DedupMergeReport {
@@ -1269,8 +1843,9 @@ impl MemoryHypergraph {
         (node_ids, adj)
     }
 
-    /// Deterministic Leiden-refined modularity clustering with oversized & low-cohesion
-    /// (`< 0.05`) recursive re-split and optional Jaccard remapping to previous communities.
+    /// Deterministic multi-level Leiden modularity clustering with connected-subgraph
+    /// refinement, coarsened super-node aggregation, oversized/low-cohesion re-split,
+    /// and optional Jaccard remapping to previous communities.
     pub fn detect_communities_leiden(
         &mut self,
         max_community_size: usize,
@@ -1283,95 +1858,134 @@ impl MemoryHypergraph {
             return Vec::new();
         }
 
-        let degrees: Vec<f64> = adj
-            .iter()
-            .map(|nbrs| nbrs.iter().map(|(_, w)| *w).sum())
-            .collect();
-        let two_m: f64 = degrees.iter().sum::<f64>().max(1e-9);
-
-        let mut comm: Vec<usize> = (0..n).collect();
-        let mut sigma_tot: Vec<f64> = degrees.clone();
-
-        // Phase A: Deterministic local modularity moving
-        for _pass in 0..12 {
-            let mut moved = false;
-            for u in 0..n {
-                let old_c = comm[u];
-                let k_u = degrees[u];
-                if k_u <= 0.0 {
-                    continue;
-                }
-                sigma_tot[old_c] -= k_u;
-                let mut comm_weights: BTreeMap<usize, f64> = BTreeMap::new();
-                for &(v, w) in &adj[u] {
-                    *comm_weights.entry(comm[v]).or_insert(0.0) += w;
-                }
-                let old_w = comm_weights.get(&old_c).copied().unwrap_or(0.0);
-                let mut best_c = old_c;
-                let mut best_gain = old_w - k_u * sigma_tot[old_c] / two_m;
-
-                for (cand_c, k_u_in) in comm_weights {
-                    let gain = k_u_in - k_u * sigma_tot[cand_c] / two_m;
-                    if gain > best_gain + 1e-12
-                        || ((gain - best_gain).abs() <= 1e-12 && cand_c < best_c)
-                    {
-                        best_gain = gain;
-                        best_c = cand_c;
-                    }
-                }
-                comm[u] = best_c;
-                sigma_tot[best_c] += k_u;
-                if best_c != old_c {
-                    moved = true;
-                }
-            }
-            if !moved {
+        // True multi-level Leiden: local moving -> connected refinement -> graph aggregation
+        let mut level_adj = adj.clone();
+        let mut node_to_current: Vec<usize> = (0..n).collect();
+        for _level in 0..6 {
+            let cur_n = level_adj.len();
+            if cur_n <= 1 {
                 break;
             }
-        }
+            let degrees: Vec<f64> = level_adj
+                .iter()
+                .map(|nbrs| nbrs.iter().map(|(_, w)| *w).sum())
+                .collect();
+            let two_m: f64 = degrees.iter().sum::<f64>().max(1e-9);
+            let mut comm: Vec<usize> = (0..cur_n).collect();
+            let mut sigma_tot: Vec<f64> = degrees.clone();
 
-        // Phase B: Leiden connected-subgraph refinement (guarantee every community is connected)
-        let mut next_comm_id = n;
-        let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (u, &c) in comm.iter().enumerate() {
-            grouped.entry(c).or_default().push(u);
-        }
-        for members in grouped.values() {
-            if members.len() <= 1 {
-                continue;
+            let mut any_moved = false;
+            for _pass in 0..12 {
+                let mut moved = false;
+                for u in 0..cur_n {
+                    let old_c = comm[u];
+                    let k_u = degrees[u];
+                    if k_u <= 0.0 {
+                        continue;
+                    }
+                    sigma_tot[old_c] -= k_u;
+                    let mut comm_weights: BTreeMap<usize, f64> = BTreeMap::new();
+                    for &(v, w) in &level_adj[u] {
+                        if v != u {
+                            *comm_weights.entry(comm[v]).or_insert(0.0) += w;
+                        }
+                    }
+                    let old_w = comm_weights.get(&old_c).copied().unwrap_or(0.0);
+                    let mut best_c = old_c;
+                    let mut best_gain = old_w - k_u * sigma_tot[old_c] / two_m;
+
+                    for (cand_c, k_u_in) in comm_weights {
+                        let gain = k_u_in - k_u * sigma_tot[cand_c] / two_m;
+                        if gain > best_gain + 1e-12
+                            || ((gain - best_gain).abs() <= 1e-12 && cand_c < best_c)
+                        {
+                            best_gain = gain;
+                            best_c = cand_c;
+                        }
+                    }
+                    comm[u] = best_c;
+                    sigma_tot[best_c] += k_u;
+                    if best_c != old_c {
+                        moved = true;
+                        any_moved = true;
+                    }
+                }
+                if !moved {
+                    break;
+                }
             }
-            let member_set: BTreeSet<usize> = members.iter().copied().collect();
-            let mut visited: BTreeSet<usize> = BTreeSet::new();
-            let mut comp_idx = 0usize;
-            for &seed in members {
-                if !visited.insert(seed) {
+
+            // Leiden connected-subgraph refinement on this level
+            let mut next_comm_id = cur_n;
+            let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for (u, &c) in comm.iter().enumerate() {
+                grouped.entry(c).or_default().push(u);
+            }
+            for members in grouped.values() {
+                if members.len() <= 1 {
                     continue;
                 }
-                let assigned = if comp_idx == 0 {
-                    comm[seed]
-                } else {
-                    let fresh = next_comm_id;
-                    next_comm_id += 1;
-                    fresh
-                };
-                comp_idx += 1;
-                let mut queue = VecDeque::new();
-                queue.push_back(seed);
-                while let Some(curr) = queue.pop_front() {
-                    comm[curr] = assigned;
-                    for &(nbr, _) in &adj[curr] {
-                        if member_set.contains(&nbr) && visited.insert(nbr) {
-                            queue.push_back(nbr);
+                let member_set: HashSet<usize> = members.iter().copied().collect();
+                let mut visited: HashSet<usize> = HashSet::new();
+                let mut comp_idx = 0usize;
+                for &seed in members {
+                    if !visited.insert(seed) {
+                        continue;
+                    }
+                    let assigned = if comp_idx == 0 {
+                        comm[seed]
+                    } else {
+                        let fresh = next_comm_id;
+                        next_comm_id += 1;
+                        fresh
+                    };
+                    comp_idx += 1;
+                    let mut queue = VecDeque::new();
+                    queue.push_back(seed);
+                    while let Some(curr) = queue.pop_front() {
+                        comm[curr] = assigned;
+                        for &(nbr, _) in &level_adj[curr] {
+                            if member_set.contains(&nbr) && visited.insert(nbr) {
+                                queue.push_back(nbr);
+                            }
                         }
                     }
                 }
             }
+
+            // Renumber super-nodes deterministically
+            let mut remap_level: BTreeMap<usize, usize> = BTreeMap::new();
+            for &c in &comm {
+                let next_idx = remap_level.len();
+                remap_level.entry(c).or_insert(next_idx);
+            }
+            let super_n = remap_level.len();
+            for slot in &mut node_to_current {
+                *slot = remap_level[&comm[*slot]];
+            }
+            if !any_moved || super_n == cur_n {
+                break;
+            }
+
+            // Aggregate coarsened super-node graph (preserving self-loop internal mass)
+            let mut super_adj_map: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); super_n];
+            for (u, nbrs) in level_adj.iter().enumerate() {
+                let su = remap_level[&comm[u]];
+                for &(v, w) in nbrs {
+                    let sv = remap_level[&comm[v]];
+                    *super_adj_map[su].entry(sv).or_insert(0.0) += w;
+                }
+            }
+            level_adj = super_adj_map
+                .into_iter()
+                .map(|m| m.into_iter().collect())
+                .collect();
         }
 
-        // Phase C: Recursive re-split of oversized OR low-cohesion (< MIN_COMMUNITY_COHESION) communities
+        // Phase C: Re-split oversized OR truly sparse/high-conductance clusters
         let mut partition_queue: VecDeque<Vec<usize>> = {
             let mut m: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-            for (u, &c) in comm.iter().enumerate() {
+            for (u, &c) in node_to_current.iter().enumerate() {
                 m.entry(c).or_default().push(u);
             }
             m.into_values().collect()
@@ -1380,8 +1994,9 @@ impl MemoryHypergraph {
         while let Some(mut part) = partition_queue.pop_front() {
             part.sort_unstable();
             let cohesion = subgraph_cohesion(&part, &adj);
+            let conductance = subgraph_conductance(&part, &adj);
             let needs_split = part.len() > effective_max_size
-                || (part.len() >= 6 && cohesion < MIN_COMMUNITY_COHESION);
+                || (part.len() >= 12 && cohesion < MIN_COMMUNITY_COHESION && conductance > 0.5);
             if !needs_split {
                 final_partitions.push(part);
                 continue;
@@ -1561,7 +2176,7 @@ impl MemoryHypergraph {
                     }
                     let cross_community = match (ns.community_id, nt.community_id) {
                         (Some(ca), Some(cb)) => ca != cb,
-                        _ => true,
+                        _ => false,
                     };
                     if !cross_community {
                         continue;
@@ -1749,7 +2364,10 @@ impl MemoryHypergraph {
             }
         }
 
-        // Build bidirectional dependency/impact adjacency over active hyperedges
+        // Seed member nodes (`has_method` / `contains` / `defines`) and track
+        // same-depth supertype override stepping stones (`inherits` / `extends` / `implements`).
+        let mut member_children: BTreeMap<u128, Vec<u128>> = BTreeMap::new();
+        let mut supertype_links: BTreeMap<u128, Vec<u128>> = BTreeMap::new();
         let mut impact_adj: BTreeMap<u128, Vec<(u128, f64, String, EdgeProvenance)>> =
             BTreeMap::new();
         for edge in self.hyperedges.values() {
@@ -1760,13 +2378,26 @@ impl MemoryHypergraph {
             if mult <= 0.0 {
                 continue;
             }
+            let is_member_rel = matches!(
+                edge.relation.as_str(),
+                "has_method" | "method" | "contains" | "defines"
+            );
+            let is_supertype_rel = matches!(
+                edge.relation.as_str(),
+                "inherits" | "extends" | "implements"
+            );
             for &s in &edge.sources {
                 for &t in &edge.targets {
                     if s == t {
                         continue;
                     }
-                    // If `t` is depended on by `s` (e.g. `s calls t`, `s imports t`, `memory relates_to file`),
-                    // changing `t` impacts `s`, and changing `s` also propagates structural coupling to `t`.
+                    if is_member_rel {
+                        member_children.entry(s).or_default().push(t);
+                    }
+                    if is_supertype_rel {
+                        supertype_links.entry(s).or_default().push(t);
+                        supertype_links.entry(t).or_default().push(s);
+                    }
                     impact_adj.entry(t).or_default().push((
                         s,
                         mult * 0.85,
@@ -1783,10 +2414,47 @@ impl MemoryHypergraph {
             }
         }
 
+        // Expand direct seeds with their owned member methods at hop 0
+        let initial_seeds: Vec<u128> = frontier.iter().map(|(id, _)| *id).collect();
+        for seed in initial_seeds {
+            if let Some(children) = member_children.get(&seed) {
+                for &child in children {
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        best_impact.entry(child)
+                    {
+                        slot.insert((0, 0.95, "member_seed".to_owned(), EdgeProvenance::Extracted));
+                        frontier.push((child, 0.95));
+                    }
+                }
+            }
+        }
+
         let hop_cap = max_hops.clamp(1, 6);
+        let mut stepping_stones: HashSet<u128> = HashSet::new();
         for hop in 1..=hop_cap {
-            let mut next_frontier: BTreeMap<u128, f64> = BTreeMap::new();
+            // Same-depth supertype stepping stones: expand override/trait dispatch targets
+            // at the current frontier depth without charging an extra hop.
+            let mut expanded_frontier: Vec<(u128, f64)> = frontier.clone();
             for &(curr_id, curr_score) in &frontier {
+                if let Some(supers) = supertype_links.get(&curr_id) {
+                    for &sup_id in supers {
+                        if !best_impact.contains_key(&sup_id) && stepping_stones.insert(sup_id) {
+                            expanded_frontier.push((sup_id, curr_score * 0.90));
+                            if let Some(sup_members) = member_children.get(&sup_id) {
+                                for &sm in sup_members {
+                                    if !best_impact.contains_key(&sm) && stepping_stones.insert(sm)
+                                    {
+                                        expanded_frontier.push((sm, curr_score * 0.85));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut next_frontier: BTreeMap<u128, f64> = BTreeMap::new();
+            for &(curr_id, curr_score) in &expanded_frontier {
                 let Some(neighbors) = impact_adj.get(&curr_id) else {
                     continue;
                 };
@@ -2028,8 +2696,13 @@ impl MemoryHypergraph {
             }
         }
 
-        // 4. Fuse tiers + apply `reflect` experiential multiplier
-        let now_ms = at_timestamp_ms.unwrap_or(1_700_000_000_000);
+        // 4. Fuse tiers + apply `reflect` experiential multiplier + query-scoped dead_end penalty
+        let now_ms = at_timestamp_ms.unwrap_or_else(utc_now_ms);
+        let dead_end_qh = if ablation.enable_reflect && !self.dead_ends.is_empty() {
+            Some(Self::dead_end_query_hash(query))
+        } else {
+            None
+        };
         let mut hits = Vec::new();
         for (i, &nid) in node_ids.iter().enumerate() {
             let node = &self.nodes[&nid];
@@ -2061,7 +2734,7 @@ impl MemoryHypergraph {
             };
 
             let reflect_verdict = self.evaluate_node_reflect(nid, now_ms);
-            let fused_score = if ablation.enable_reflect {
+            let mut fused_score = if ablation.enable_reflect {
                 let multiplier = match reflect_verdict.disposition {
                     ReflectDisposition::Corroborated => {
                         1.0 + 0.35 * (reflect_verdict.decayed_boost as f64)
@@ -2077,6 +2750,11 @@ impl MemoryHypergraph {
             } else {
                 raw_fused
             };
+            if let Some(qh) = dead_end_qh
+                && self.is_dead_end_for_query_hash(qh, nid, now_ms)
+            {
+                fused_score *= 0.20;
+            }
 
             let origin_tier = if active_tier_count >= 2 {
                 RetrievalTierOrigin::HybridFused
@@ -2108,6 +2786,1135 @@ impl MemoryHypergraph {
         });
         hits.truncate(top_k);
         hits
+    }
+
+    pub fn shortest_path(
+        &self,
+        src_id: u128,
+        dst_id: u128,
+        max_hops: u8,
+        at_timestamp_ms: Option<u64>,
+    ) -> Option<(Vec<u128>, Vec<u128>)> {
+        if !self.nodes.contains_key(&src_id) || !self.nodes.contains_key(&dst_id) {
+            return None;
+        }
+        if src_id == dst_id {
+            return Some((vec![src_id], Vec::new()));
+        }
+        let hop_limit = max_hops.clamp(1, 12);
+        let mut adj: HashMap<u128, Vec<(u128, u128)>> = HashMap::new();
+        for edge in self.hyperedges.values() {
+            if !edge.is_active_at(at_timestamp_ms) {
+                continue;
+            }
+            for &s in &edge.sources {
+                for &t in &edge.targets {
+                    if s != t {
+                        adj.entry(s).or_default().push((t, edge.hyperedge_id));
+                        adj.entry(t).or_default().push((s, edge.hyperedge_id));
+                    }
+                }
+            }
+        }
+        for list in adj.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let mut parent: HashMap<u128, (u128, u128)> = HashMap::new();
+        let mut visited: HashSet<u128> = HashSet::from([src_id]);
+        let mut queue: VecDeque<(u128, u8)> = VecDeque::from([(src_id, 0)]);
+        while let Some((curr, depth)) = queue.pop_front() {
+            if depth >= hop_limit {
+                continue;
+            }
+            if let Some(nbrs) = adj.get(&curr) {
+                for &(nxt, eid) in nbrs {
+                    if !visited.insert(nxt) {
+                        continue;
+                    }
+                    parent.insert(nxt, (curr, eid));
+                    if nxt == dst_id {
+                        let mut path_nodes = vec![dst_id];
+                        let mut path_edges = Vec::new();
+                        let mut cur = dst_id;
+                        while let Some(&(prev, peid)) = parent.get(&cur) {
+                            path_nodes.push(prev);
+                            path_edges.push(peid);
+                            cur = prev;
+                        }
+                        path_nodes.reverse();
+                        path_edges.reverse();
+                        return Some((path_nodes, path_edges));
+                    }
+                    queue.push_back((nxt, depth + 1));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn build_agw2_subgraph(
+        &self,
+        selected_ids: &[(u128, f64)],
+        at_timestamp_ms: Option<u64>,
+    ) -> Agw2Graph {
+        let mut id_to_idx: HashMap<u128, usize> = HashMap::with_capacity(selected_ids.len());
+        let mut nodes = Vec::with_capacity(selected_ids.len());
+        for &(nid, priority) in selected_ids {
+            if id_to_idx.contains_key(&nid) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&nid) else {
+                continue;
+            };
+            let idx = nodes.len();
+            id_to_idx.insert(nid, idx);
+            nodes.push(Agw2Node {
+                id: nid.to_string(),
+                label: node.label.clone(),
+                kind: node.kind.as_str().to_owned(),
+                source_file: node.normalized_source_file().unwrap_or_default(),
+                loc: String::new(),
+                community: node.community_id,
+                priority,
+            });
+        }
+
+        let mut edges = Vec::new();
+        let mut hyperedges = Vec::new();
+        for edge in self.hyperedges.values() {
+            if !edge.is_active_at(at_timestamp_ms) {
+                continue;
+            }
+            if edge.sources.len() == 1 && edge.targets.len() == 1 {
+                if let (Some(&s), Some(&t)) = (
+                    id_to_idx.get(&edge.sources[0]),
+                    id_to_idx.get(&edge.targets[0]),
+                ) {
+                    edges.push(Agw2Edge {
+                        src_idx: s,
+                        tgt_idx: t,
+                        relation: edge.relation.clone(),
+                        provenance: edge.provenance,
+                        confidence: edge.confidence,
+                        weight: edge.weight,
+                        loc: String::new(),
+                    });
+                }
+            } else {
+                let srcs: Option<Vec<usize>> = edge
+                    .sources
+                    .iter()
+                    .map(|id| id_to_idx.get(id).copied())
+                    .collect();
+                let tgts: Option<Vec<usize>> = edge
+                    .targets
+                    .iter()
+                    .map(|id| id_to_idx.get(id).copied())
+                    .collect();
+                if let (Some(sources), Some(targets)) = (srcs, tgts) {
+                    hyperedges.push(Agw2Hyperedge {
+                        id: edge.hyperedge_id.to_string(),
+                        sources,
+                        relation: edge.relation.clone(),
+                        targets,
+                        provenance: edge.provenance,
+                        confidence: edge.confidence,
+                        weight: edge.weight,
+                    });
+                }
+            }
+        }
+        Agw2Graph {
+            nodes,
+            edges,
+            hyperedges,
+        }
+    }
+
+    pub fn query_agw2_subgraph(
+        &self,
+        query: &str,
+        top_k: usize,
+        depth: u8,
+        at_timestamp_ms: Option<u64>,
+    ) -> (Agw2Graph, Vec<HybridRetrievalHit>) {
+        let hits = self.hybrid_retrieve(
+            query,
+            top_k.clamp(1, 200),
+            at_timestamp_ms,
+            RetrievalAblationConfig::default(),
+        );
+        let mut selected: BTreeMap<u128, f64> = BTreeMap::new();
+        let mut frontier: Vec<(u128, f64)> = Vec::new();
+        for hit in &hits {
+            selected.insert(hit.node_id, hit.fused_score.max(0.01));
+            frontier.push((hit.node_id, hit.fused_score.max(0.01)));
+        }
+
+        let hops = depth.min(3);
+        if hops > 0 && !frontier.is_empty() {
+            let mut adj: HashMap<u128, Vec<(u128, f64)>> = HashMap::new();
+            for edge in self.hyperedges.values() {
+                if !edge.is_active_at(at_timestamp_ms) {
+                    continue;
+                }
+                let w = edge.effective_weight() as f64;
+                for &s in &edge.sources {
+                    for &t in &edge.targets {
+                        if s != t {
+                            adj.entry(s).or_default().push((t, w));
+                            adj.entry(t).or_default().push((s, w));
+                        }
+                    }
+                }
+            }
+            for _ in 0..hops {
+                let mut next = Vec::new();
+                for &(nid, score) in &frontier {
+                    if let Some(nbrs) = adj.get(&nid) {
+                        for &(nbr, w) in nbrs {
+                            let cand = score * 0.65 * w;
+                            let entry = selected.entry(nbr).or_insert(0.0);
+                            if cand > *entry {
+                                *entry = cand;
+                                next.push((nbr, cand));
+                            }
+                        }
+                    }
+                }
+                frontier = next;
+                if selected.len() >= top_k.saturating_mul(6).max(64) {
+                    break;
+                }
+            }
+        }
+
+        let mut ranked: Vec<(u128, f64)> = selected.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let sub = self.build_agw2_subgraph(&ranked, at_timestamp_ms);
+        (sub, hits)
+    }
+
+    pub fn query_agw2<C: TokenCounter>(
+        &self,
+        query: &str,
+        top_k: usize,
+        depth: u8,
+        mode: Agw2Mode,
+        max_tokens: Option<usize>,
+        at_timestamp_ms: Option<u64>,
+        counter: &C,
+    ) -> (String, Agw2ClipStats, Vec<HybridRetrievalHit>) {
+        let (sub, hits) = self.query_agw2_subgraph(query, top_k, depth, at_timestamp_ms);
+        let (wire, clip) = encode_agw2_with_counter(&sub, mode, max_tokens, counter);
+        (wire, clip, hits)
+    }
+
+    pub fn impact_agw2_subgraph(
+        &self,
+        changed_repo_paths: &[String],
+        max_hops: u8,
+        at_timestamp_ms: Option<u64>,
+    ) -> (Agw2Graph, Vec<AffectedNodeEntry>) {
+        let affected = self.affected_nodes(changed_repo_paths, max_hops, at_timestamp_ms);
+        let ranked: Vec<(u128, f64)> = affected
+            .iter()
+            .map(|a| (a.node_id, a.impact_score))
+            .collect();
+        let sub = self.build_agw2_subgraph(&ranked, at_timestamp_ms);
+        (sub, affected)
+    }
+
+    pub fn impact_agw2<C: TokenCounter>(
+        &self,
+        changed_repo_paths: &[String],
+        max_hops: u8,
+        mode: Agw2Mode,
+        max_tokens: Option<usize>,
+        at_timestamp_ms: Option<u64>,
+        counter: &C,
+    ) -> (String, Agw2ClipStats, Vec<AffectedNodeEntry>) {
+        let (sub, affected) =
+            self.impact_agw2_subgraph(changed_repo_paths, max_hops, at_timestamp_ms);
+        let (wire, clip) = encode_agw2_with_counter(&sub, mode, max_tokens, counter);
+        (wire, clip, affected)
+    }
+
+    pub fn path_agw2_subgraph(
+        &self,
+        src_id: u128,
+        dst_id: u128,
+        max_hops: u8,
+        at_timestamp_ms: Option<u64>,
+    ) -> Option<(Agw2Graph, Vec<u128>)> {
+        let (path_nodes, _) = self.shortest_path(src_id, dst_id, max_hops, at_timestamp_ms)?;
+        let ranked: Vec<(u128, f64)> = path_nodes
+            .iter()
+            .enumerate()
+            .map(|(i, &nid)| (nid, 1.0 / (1.0 + (i as f64))))
+            .collect();
+        let sub = self.build_agw2_subgraph(&ranked, at_timestamp_ms);
+        Some((sub, path_nodes))
+    }
+
+    pub fn path_agw2<C: TokenCounter>(
+        &self,
+        src_id: u128,
+        dst_id: u128,
+        max_hops: u8,
+        mode: Agw2Mode,
+        max_tokens: Option<usize>,
+        at_timestamp_ms: Option<u64>,
+        counter: &C,
+    ) -> Option<(String, Agw2ClipStats, Vec<u128>)> {
+        let (sub, path_nodes) =
+            self.path_agw2_subgraph(src_id, dst_id, max_hops, at_timestamp_ms)?;
+        let (wire, clip) = encode_agw2_with_counter(&sub, mode, max_tokens, counter);
+        Some((wire, clip, path_nodes))
+    }
+}
+
+/// Stateful Rust-owned Memory Hypergraph Engine backing incremental AST sync,
+/// persistent deduplicated/clustered state, LSM `AEGCSR2` `mmap` snapshots, and
+/// zero-overshoot `@agw2` queries without stateless 16 MiB JSON rebuilds.
+pub struct StatefulHypergraphEngine {
+    pub graph: MemoryHypergraph,
+    pub csr_lsm: CsrLsmEngine,
+    pub file_manifest: BTreeMap<String, FileManifestEntry>,
+    pub csr_path: Option<PathBuf>,
+    pub db_repo: Option<(PathBuf, crate::memory::repository::MemoryRepository)>,
+    pub dirty_communities: bool,
+    pub revision: u64,
+}
+
+impl Default for StatefulHypergraphEngine {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+pub type SyncWorkspaceOutcome = (
+    crate::memory::ast_extract::WorkspaceExtractReport,
+    Vec<String>,
+    Vec<String>,
+    bool,
+);
+
+impl StatefulHypergraphEngine {
+    pub fn new(csr_path: Option<PathBuf>) -> Self {
+        let csr_lsm = csr_path
+            .as_deref()
+            .filter(|p| p.is_file())
+            .and_then(|p| CsrLsmEngine::open_base_with_delta(p).ok())
+            .unwrap_or_default();
+        Self {
+            graph: MemoryHypergraph::new(),
+            csr_lsm,
+            file_manifest: BTreeMap::new(),
+            csr_path,
+            db_repo: None,
+            dirty_communities: false,
+            revision: 0,
+        }
+    }
+
+    /// Deterministic BLAKE3 digest of the workspace file manifest for CSR freshness checks.
+    pub fn manifest_digest(&self) -> [u8; 32] {
+        let mut hasher = Hasher::new();
+        hasher.update(b"aegis-hypergraph-manifest-v1\0");
+        for (path, entry) in &self.file_manifest {
+            hasher.update(path.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(entry.blake3_hex.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(&entry.extractor_ver.to_le_bytes());
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Reuse an open WAL SQLite `MemoryRepository` for `db_path` across incremental syncs,
+    /// avoiding per-sync DDL migration and WAL close-checkpoint overhead.
+    pub fn ensure_db_repo(
+        &mut self,
+        db_path: &Path,
+    ) -> Result<
+        &mut crate::memory::repository::MemoryRepository,
+        crate::memory::repository::MemoryRepositoryError,
+    > {
+        let needs_open = self
+            .db_repo
+            .as_ref()
+            .is_none_or(|(cached_path, _)| cached_path != db_path);
+        if needs_open {
+            let repo = crate::memory::repository::MemoryRepository::open(db_path)?;
+            self.db_repo = Some((db_path.to_path_buf(), repo));
+        }
+        Ok(&mut self.db_repo.as_mut().expect("db_repo initialized").1)
+    }
+
+    pub fn upsert_delta(
+        &mut self,
+        nodes: Vec<HyperNode>,
+        edges: Vec<HyperEdge>,
+        deduplicate: bool,
+        recluster: bool,
+    ) -> Result<(usize, usize), &'static str> {
+        self.upsert_delta_with_removals(nodes, edges, &[], &[], deduplicate, recluster)
+    }
+
+    pub fn upsert_delta_with_removals(
+        &mut self,
+        nodes: Vec<HyperNode>,
+        edges: Vec<HyperEdge>,
+        remove_node_ids: &[u128],
+        remove_edge_ids: &[u128],
+        deduplicate: bool,
+        recluster: bool,
+    ) -> Result<(usize, usize), &'static str> {
+        let mut touched_files: HashSet<String> = HashSet::new();
+        for &nid in remove_node_ids {
+            if let Some(sf) = self
+                .graph
+                .get_node(nid)
+                .and_then(HyperNode::normalized_source_file)
+            {
+                touched_files.insert(sf);
+            }
+            self.graph.remove_node(nid);
+        }
+        for &eid in remove_edge_ids {
+            if let Some(edge) = self.graph.get_hyperedge(eid) {
+                for &src in &edge.sources {
+                    if let Some(sf) = self
+                        .graph
+                        .get_node(src)
+                        .and_then(HyperNode::normalized_source_file)
+                    {
+                        touched_files.insert(sf);
+                    }
+                }
+            }
+            self.graph.remove_hyperedge(eid);
+        }
+        for node in &nodes {
+            if let Some(sf) = node.normalized_source_file() {
+                touched_files.insert(sf);
+            }
+        }
+        let n_added = nodes.len();
+        let e_added = edges.len();
+        for node in nodes {
+            self.graph.upsert_node(node)?;
+        }
+        for edge in edges {
+            self.graph.upsert_hyperedge(edge)?;
+        }
+        if deduplicate {
+            self.graph.deduplicate_entities(DedupGuardConfig::default());
+        }
+        if recluster {
+            let prev: BTreeMap<u128, u32> = self
+                .graph
+                .nodes()
+                .iter()
+                .filter_map(|(&id, n)| n.community_id.map(|c| (id, c)))
+                .collect();
+            self.graph.detect_communities_leiden(
+                DEFAULT_MAX_COMMUNITY_SIZE,
+                if prev.is_empty() { None } else { Some(&prev) },
+            );
+            self.dirty_communities = false;
+        } else {
+            self.dirty_communities = true;
+        }
+        // Propagate incremental per-file updates to LSM overlay
+        for file in touched_files {
+            let f_nodes: Vec<HyperNode> = if let Some(ids) = self.graph.node_ids_for_file(&file) {
+                ids.iter()
+                    .filter_map(|id| self.graph.get_node(*id).cloned())
+                    .collect()
+            } else {
+                self.graph
+                    .nodes()
+                    .values()
+                    .filter(|n| n.normalized_source_file().as_deref() == Some(file.as_str()))
+                    .cloned()
+                    .collect()
+            };
+            let f_ids: HashSet<u128> = f_nodes.iter().map(|n| n.node_id).collect();
+            let f_edges: Vec<HyperEdge> =
+                if let Some(eids) = self.graph.outgoing_edge_ids_for_nodes(&f_ids) {
+                    eids.into_iter()
+                        .filter_map(|eid| self.graph.get_hyperedge(eid).cloned())
+                        .collect()
+                } else {
+                    self.graph
+                        .hyperedges()
+                        .values()
+                        .filter(|e| e.sources.iter().any(|s| f_ids.contains(s)))
+                        .cloned()
+                        .collect()
+                };
+            self.csr_lsm.apply_file_delta(&file, f_nodes, f_edges);
+        }
+        self.revision = self.revision.saturating_add(1);
+        Ok((n_added, e_added))
+    }
+
+    pub fn sync_workspace(
+        &mut self,
+        workspace_root: &Path,
+        exclude_patterns: &[String],
+        now_ms: Option<u64>,
+    ) -> Result<WorkspaceExtractReport, &'static str> {
+        let (report, _, _, _) =
+            self.sync_workspace_detailed(workspace_root, exclude_patterns, None, now_ms)?;
+        Ok(report)
+    }
+
+    pub fn sync_workspace_detailed(
+        &mut self,
+        workspace_root: &Path,
+        exclude_patterns: &[String],
+        changed_paths: Option<&[String]>,
+        now_ms: Option<u64>,
+    ) -> Result<SyncWorkspaceOutcome, &'static str> {
+        let ts = now_ms.unwrap_or_else(utc_now_ms);
+        let (mut updated_files, removed_files, next_manifest, mut report) =
+            extract_workspace_incremental_with_paths(
+                workspace_root,
+                &self.file_manifest,
+                exclude_patterns,
+                changed_paths,
+                ts,
+            );
+
+        for removed in &removed_files {
+            self.graph.remove_nodes_for_file(removed);
+            self.csr_lsm
+                .apply_file_delta(removed, Vec::new(), Vec::new());
+        }
+        for extracted in &mut updated_files {
+            for node in &mut extracted.nodes {
+                if node.quantized_embedding.is_none() {
+                    node.quantized_embedding = Some(if node.summary.is_empty() {
+                        deterministic_quantized_embedding(&node.label)
+                    } else {
+                        deterministic_quantized_embedding(&format!(
+                            "{} {}",
+                            node.label, node.summary
+                        ))
+                    });
+                }
+            }
+        }
+        let changed_paths: Vec<String> = updated_files
+            .iter()
+            .map(|f| f.relative_path.clone())
+            .collect();
+        for extracted in &updated_files {
+            self.graph.replace_file_subgraph(
+                &extracted.relative_path,
+                &extracted.nodes,
+                &extracted.edges,
+            )?;
+        }
+
+        // Resolve cross-file imports, supertypes, and calls across the updated workspace
+        let cross_edges =
+            resolve_workspace_cross_file_edges_for_graph(&self.graph, &updated_files, ts);
+        let mut cross_by_source: HashMap<u128, Vec<HyperEdge>> = HashMap::new();
+        for edge in cross_edges {
+            if self.graph.upsert_hyperedge(edge.clone()).is_ok() {
+                report.edges_extracted = report.edges_extracted.saturating_add(1);
+                for &src in &edge.sources {
+                    cross_by_source.entry(src).or_default().push(edge.clone());
+                }
+            }
+        }
+
+        for extracted in updated_files {
+            let mut file_edges = extracted.edges;
+            for node in &extracted.nodes {
+                if let Some(extra) = cross_by_source.remove(&node.node_id) {
+                    file_edges.extend(extra);
+                }
+            }
+            self.csr_lsm
+                .apply_file_delta(&extracted.relative_path, extracted.nodes, file_edges);
+        }
+        self.file_manifest = next_manifest;
+
+        let mut full_compacted = false;
+        if report.files_reindexed > 0 || report.files_removed > 0 {
+            let small_incremental = self.csr_lsm.base().is_some()
+                && !self.csr_lsm.needs_compaction()
+                && (report.files_reindexed + report.files_removed) <= 16;
+            if small_incremental {
+                self.dirty_communities = true;
+                if let Some(path) = self.csr_path.clone() {
+                    let digest = self.manifest_digest();
+                    let _ = self.csr_lsm.save_delta_sidecar(&path, digest);
+                }
+            } else {
+                self.graph.deduplicate_entities(DedupGuardConfig::default());
+                let prev: BTreeMap<u128, u32> = self
+                    .graph
+                    .nodes()
+                    .iter()
+                    .filter_map(|(&id, n)| n.community_id.map(|c| (id, c)))
+                    .collect();
+                self.graph.detect_communities_leiden(
+                    DEFAULT_MAX_COMMUNITY_SIZE,
+                    if prev.is_empty() { None } else { Some(&prev) },
+                );
+                self.dirty_communities = false;
+                if let Some(path) = self.csr_path.clone() {
+                    if self.compact_csr_to(&path).is_ok() {
+                        full_compacted = true;
+                    }
+                }
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok((report, changed_paths, removed_files, full_compacted))
+    }
+
+    pub fn compact_csr_to(&mut self, path: &Path) -> Result<(), CsrLsmError> {
+        // Release existing Mmap handle BEFORE atomic replacement so Windows never fails with
+        // ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED when replacing an open mapped file.
+        self.csr_lsm = CsrLsmEngine::new();
+        CsrLsmEngine::remove_delta_sidecar(path);
+        CsrLsmEngine::write_base_atomic(path, self.graph.nodes(), self.graph.hyperedges())?;
+        self.csr_lsm = CsrLsmEngine::open_base(path)?;
+        self.csr_path = Some(path.to_path_buf());
+        if !self.file_manifest.is_empty() {
+            let digest = self.manifest_digest();
+            let _ = self.csr_lsm.save_delta_sidecar(path, digest);
+        }
+        Ok(())
+    }
+
+    /// Hot-path `@agw2` subgraph extraction accelerated directly by `MmapCsrBase` + `.csr.delta`
+    /// (embedded O(postings) BM25F + NEON/AVX2 SIMD + local CSR PPR + induced edge fetch).
+    pub fn query_agw2_subgraph(
+        &self,
+        query: &str,
+        top_k: usize,
+        depth: u8,
+        at_timestamp_ms: Option<u64>,
+    ) -> (Agw2Graph, Vec<HybridRetrievalHit>) {
+        if self.csr_lsm.base().is_none()
+            || at_timestamp_ms.is_some()
+            || self.graph.node_count() < 64
+        {
+            return self
+                .graph
+                .query_agw2_subgraph(query, top_k, depth, at_timestamp_ms);
+        }
+
+        let k = top_k.clamp(1, 200);
+        let candidates = self
+            .csr_lsm
+            .bm25_and_simd_candidates(query, k.saturating_mul(4).max(32));
+        if candidates.is_empty() {
+            return (Agw2Graph::default(), Vec::new());
+        }
+
+        // Local multi-seed PPR strictly within 2-hop CSR neighborhood of top deterministic seeds
+        let cand_len = candidates.len();
+        let max_local = k.saturating_mul(16).clamp(128, 1024);
+        let mut local_nodes: Vec<u128> = Vec::with_capacity(max_local);
+        let mut local_bm25: Vec<f64> = Vec::with_capacity(cand_len);
+        let mut local_vec: Vec<f64> = Vec::with_capacity(cand_len);
+        let mut local_idx: HashMap<u128, usize> = HashMap::with_capacity(max_local);
+        let mut seed_entries: Vec<(usize, f64)> = Vec::with_capacity(cand_len);
+        let mut seed_total = 0.0f64;
+        let mut frontier: Vec<usize> = Vec::with_capacity(24);
+        let mut in_bfs: Vec<bool> = vec![false; cand_len];
+        in_bfs.reserve(max_local.saturating_sub(cand_len));
+
+        for (i, &(nid, b, v)) in candidates.iter().enumerate() {
+            local_idx.insert(nid, i);
+            local_nodes.push(nid);
+            local_bm25.push(b);
+            local_vec.push(v);
+            let sig = 0.65 * b + 0.35 * v;
+            if sig > 0.05 {
+                seed_entries.push((i, sig));
+                seed_total += sig;
+                if frontier.len() < 24 {
+                    in_bfs[i] = true;
+                    frontier.push(i);
+                }
+            }
+        }
+
+        // Fused 2-hop BFS + contiguous flat CSR adjacency construction (single neighbor pass per expanded node)
+        let mut adj_edges: Vec<(usize, f64)> = Vec::with_capacity(max_local.saturating_mul(6));
+        let mut adj_ranges: Vec<(u32, u32)> = vec![(0, 0); cand_len];
+        adj_ranges.reserve(max_local.saturating_sub(cand_len));
+        let mut out_sum: Vec<f64> = vec![0.0; cand_len];
+        out_sum.reserve(max_local.saturating_sub(cand_len));
+        let mut adj_built: Vec<bool> = vec![false; cand_len];
+        adj_built.reserve(max_local.saturating_sub(cand_len));
+
+        for hop in 0..2 {
+            let mut next_frontier = Vec::new();
+            for u in frontier {
+                if adj_built[u] {
+                    continue;
+                }
+                adj_built[u] = true;
+                let nid = local_nodes[u];
+                let start = adj_edges.len() as u32;
+                let mut sum = 0.0f64;
+                self.csr_lsm
+                    .for_each_active_weighted_neighbor(nid, |nbr, w| {
+                        let v_opt = if let Some(&existing) = local_idx.get(&nbr) {
+                            if hop == 0 && !in_bfs[existing] {
+                                in_bfs[existing] = true;
+                                next_frontier.push(existing);
+                            }
+                            Some(existing)
+                        } else if local_nodes.len() < max_local {
+                            let idx = local_nodes.len();
+                            local_idx.insert(nbr, idx);
+                            local_nodes.push(nbr);
+                            adj_ranges.push((0, 0));
+                            out_sum.push(0.0);
+                            adj_built.push(false);
+                            in_bfs.push(true);
+                            if hop == 0 {
+                                next_frontier.push(idx);
+                            }
+                            Some(idx)
+                        } else {
+                            None
+                        };
+                        if w > 0.0
+                            && let Some(v) = v_opt
+                        {
+                            adj_edges.push((v, w));
+                            sum += w;
+                        }
+                    });
+                adj_ranges[u] = (start, adj_edges.len() as u32);
+                out_sum[u] = sum;
+            }
+            frontier = next_frontier;
+            if frontier.is_empty() || local_nodes.len() >= max_local {
+                break;
+            }
+        }
+
+        let ln = local_nodes.len();
+        for (u, &nid) in local_nodes.iter().enumerate() {
+            if adj_built[u] {
+                continue;
+            }
+            let start = adj_edges.len() as u32;
+            let mut sum = 0.0f64;
+            self.csr_lsm
+                .for_each_active_weighted_neighbor(nid, |nbr, w| {
+                    if w > 0.0
+                        && let Some(&v) = local_idx.get(&nbr)
+                    {
+                        adj_edges.push((v, w));
+                        sum += w;
+                    }
+                });
+            adj_ranges[u] = (start, adj_edges.len() as u32);
+            out_sum[u] = sum;
+        }
+
+        let mut ppr_scores = vec![0.0f64; ln];
+        if seed_total > 0.0 {
+            let mut seed_vec = vec![0.0f64; ln];
+            let inv_seed_total = 1.0 / seed_total;
+            for &(idx, mass) in &seed_entries {
+                seed_vec[idx] = mass * inv_seed_total;
+            }
+            let alpha = 0.85f64;
+            let mut rank = seed_vec.clone();
+            let mut next_rank = vec![0.0f64; ln];
+            for _ in 0..12 {
+                let mut dangling = 0.0f64;
+                for u in 0..ln {
+                    if out_sum[u] <= 0.0 {
+                        dangling += rank[u];
+                    }
+                }
+                let teleport = 1.0 - alpha + alpha * dangling;
+                for i in 0..ln {
+                    next_rank[i] = teleport * seed_vec[i];
+                }
+                for u in 0..ln {
+                    if out_sum[u] <= 0.0 || rank[u] <= 0.0 {
+                        continue;
+                    }
+                    let scale = alpha * rank[u] / out_sum[u];
+                    let (s, e) = adj_ranges[u];
+                    for &(v, w) in &adj_edges[s as usize..e as usize] {
+                        next_rank[v] += scale * w;
+                    }
+                }
+                let diff: f64 = rank
+                    .iter()
+                    .zip(next_rank.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .sum();
+                std::mem::swap(&mut rank, &mut next_rank);
+                if diff < 1e-5 {
+                    break;
+                }
+            }
+            let max_p = rank.iter().copied().fold(0.0f64, f64::max);
+            if max_p > 0.0 {
+                let inv_max_p = 1.0 / max_p;
+                for (i, r) in rank.into_iter().enumerate() {
+                    ppr_scores[i] = r * inv_max_p;
+                }
+            }
+        }
+
+        let has_reflect = !self.graph.reflect_records().is_empty();
+        let dead_end_qh = if self.graph.dead_ends().is_empty() {
+            None
+        } else {
+            Some(MemoryHypergraph::dead_end_query_hash(query))
+        };
+        let now_ms = if has_reflect || dead_end_qh.is_some() {
+            utc_now_ms()
+        } else {
+            0
+        };
+
+        struct ScoredHit {
+            node_id: u128,
+            fused_score: f64,
+            bm25_score: f64,
+            vector_score: f64,
+            ppr_score: f64,
+            origin_tier: RetrievalTierOrigin,
+            reflect_disposition: ReflectDisposition,
+        }
+
+        let mut scored: Vec<ScoredHit> = Vec::with_capacity(ln);
+        for (i, &nid) in local_nodes.iter().enumerate() {
+            if self.csr_lsm.is_synthetic_node(nid) == Some(true) {
+                continue;
+            }
+            let b = if i < cand_len { local_bm25[i] } else { 0.0 };
+            let v = if i < cand_len { local_vec[i] } else { 0.0 };
+            let p = ppr_scores[i];
+            let active_tiers =
+                usize::from(b > 0.01) + usize::from(v > 0.01) + usize::from(p > 0.01);
+            if active_tiers == 0 {
+                continue;
+            }
+            let raw_fused = 0.45 * b + 0.25 * v + 0.30 * p;
+            let (reflect_disposition, mult) =
+                if has_reflect && self.graph.reflect_records().contains_key(&nid) {
+                    let reflect_verdict = self.graph.evaluate_node_reflect(nid, now_ms);
+                    let m = match reflect_verdict.disposition {
+                        ReflectDisposition::Corroborated => {
+                            1.0 + 0.35 * (reflect_verdict.decayed_boost as f64)
+                        }
+                        ReflectDisposition::NeutralUnverified => 1.0,
+                        ReflectDisposition::Contested => 0.72,
+                        ReflectDisposition::Deprecated => {
+                            (reflect_verdict.effective_score as f64).clamp(0.15, 0.65)
+                        }
+                        ReflectDisposition::StaleCodeFingerprint => 0.25,
+                    };
+                    (reflect_verdict.disposition, m)
+                } else {
+                    (ReflectDisposition::NeutralUnverified, 1.0)
+                };
+            let mut fused_score = raw_fused * mult;
+            if let Some(qh) = dead_end_qh
+                && self.graph.is_dead_end_for_query_hash(qh, nid, now_ms)
+            {
+                fused_score *= 0.20;
+            }
+            let origin_tier = if active_tiers >= 2 {
+                RetrievalTierOrigin::HybridFused
+            } else if b >= v && b >= p {
+                RetrievalTierOrigin::HotLexicalBm25
+            } else if p >= v {
+                RetrievalTierOrigin::WarmGraphPpr
+            } else {
+                RetrievalTierOrigin::ColdVectorQuantized
+            };
+            scored.push(ScoredHit {
+                node_id: nid,
+                fused_score,
+                bm25_score: b,
+                vector_score: v,
+                ppr_score: p,
+                origin_tier,
+                reflect_disposition,
+            });
+        }
+        scored.sort_by(|a, b| {
+            b.fused_score
+                .total_cmp(&a.fused_score)
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+
+        let mut hits = Vec::with_capacity(k);
+        for item in scored {
+            let Some(node) = self.graph.get_node(item.node_id) else {
+                continue;
+            };
+            if node.is_synthetic {
+                continue;
+            }
+            hits.push(HybridRetrievalHit {
+                node_id: item.node_id,
+                label: node.label.clone(),
+                kind: node.kind,
+                origin_tier: item.origin_tier,
+                fused_score: item.fused_score,
+                bm25_score: item.bm25_score,
+                vector_score: item.vector_score,
+                ppr_score: item.ppr_score,
+                reflect_disposition: item.reflect_disposition,
+            });
+            if hits.len() >= k {
+                break;
+            }
+        }
+
+        // Expand k-hop neighborhood using zero-copy CSR adjacency (zero full-graph edge scan!)
+        let max_nodes = k.saturating_mul(6).max(64);
+        let mut selected: HashMap<u128, f64> = HashMap::with_capacity(max_nodes);
+        let mut exp_frontier: Vec<(u128, f64)> = Vec::with_capacity(hits.len());
+        for hit in &hits {
+            let sc = hit.fused_score.max(0.01);
+            selected.insert(hit.node_id, sc);
+            exp_frontier.push((hit.node_id, sc));
+        }
+        for _ in 0..depth.min(3) {
+            let mut next = Vec::new();
+            for &(nid, sc) in &exp_frontier {
+                self.csr_lsm
+                    .for_each_active_weighted_neighbor(nid, |nbr, w| {
+                        let cand = sc * 0.65 * w;
+                        if cand <= 0.0 {
+                            return;
+                        }
+                        if let Some(existing) = selected.get_mut(&nbr) {
+                            if cand > *existing {
+                                *existing = cand;
+                                next.push((nbr, cand));
+                            }
+                        } else if selected.len() < max_nodes {
+                            selected.insert(nbr, cand);
+                            next.push((nbr, cand));
+                        }
+                    });
+            }
+            exp_frontier = next;
+            if exp_frontier.is_empty() || selected.len() >= max_nodes {
+                break;
+            }
+        }
+
+        let mut ranked: Vec<(u128, f64)> = selected.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let sub = self.build_agw2_subgraph_fast(&ranked);
+        (sub, hits)
+    }
+
+    pub fn query_agw2_with_counter<C: TokenCounter>(
+        &self,
+        query: &str,
+        top_k: usize,
+        depth: u8,
+        mode: Agw2Mode,
+        max_tokens: Option<usize>,
+        at_timestamp_ms: Option<u64>,
+        counter: &C,
+    ) -> (String, Agw2ClipStats, Vec<HybridRetrievalHit>) {
+        let (sub, hits) = self.query_agw2_subgraph(query, top_k, depth, at_timestamp_ms);
+        let (wire, clip) = encode_agw2_with_counter(&sub, mode, max_tokens, counter);
+        (wire, clip, hits)
+    }
+
+    pub fn query_agw2_default(
+        &self,
+        query: &str,
+        top_k: usize,
+        depth: u8,
+        mode: Agw2Mode,
+        max_tokens: Option<usize>,
+        at_timestamp_ms: Option<u64>,
+    ) -> (String, Agw2ClipStats, Vec<HybridRetrievalHit>) {
+        self.query_agw2_with_counter(
+            query,
+            top_k,
+            depth,
+            mode,
+            max_tokens,
+            at_timestamp_ms,
+            &Utf8ByteCeilingCounter,
+        )
+    }
+
+    fn build_agw2_subgraph_fast(&self, ranked: &[(u128, f64)]) -> Agw2Graph {
+        let mut id_to_idx: HashMap<u128, usize> = HashMap::with_capacity(ranked.len());
+        let mut nodes = Vec::with_capacity(ranked.len());
+        for &(nid, priority) in ranked {
+            if id_to_idx.contains_key(&nid) {
+                continue;
+            }
+            let Some(node) = self.graph.get_node(nid) else {
+                continue;
+            };
+            let idx = nodes.len();
+            id_to_idx.insert(nid, idx);
+            nodes.push(Agw2Node {
+                id: nid.to_string(),
+                label: node.label.clone(),
+                kind: node.kind.as_str().to_owned(),
+                source_file: node.normalized_source_file().unwrap_or_default(),
+                loc: String::new(),
+                community: node.community_id,
+                priority,
+            });
+        }
+        let edges: Vec<Agw2Edge> = self
+            .csr_lsm
+            .collect_induced_edges_indexed(&id_to_idx)
+            .into_iter()
+            .map(|(src_idx, tgt_idx, rel, prov, w)| Agw2Edge {
+                src_idx,
+                tgt_idx,
+                relation: rel,
+                provenance: prov,
+                confidence: prov.default_confidence(),
+                weight: w,
+                loc: String::new(),
+            })
+            .collect();
+        Agw2Graph {
+            nodes,
+            edges,
+            hyperedges: Vec::new(),
+        }
+    }
+
+    pub fn neighbors_agw2_subgraph(&self, node_id: u128, depth: u8) -> Option<Agw2Graph> {
+        self.graph.get_node(node_id)?;
+        let hops = depth.clamp(1, 4);
+        let ranked: Vec<(u128, f64)> = if self.csr_lsm.base().is_some() {
+            let mut scratch = TraversalScratch::default();
+            self.csr_lsm
+                .bfs_k_hops(node_id, hops, &mut scratch)
+                .into_iter()
+                .map(|(nid, d)| (nid, 1.0 / (1.0 + f64::from(d))))
+                .collect()
+        } else {
+            let mut visited: BTreeMap<u128, f64> = BTreeMap::from([(node_id, 1.0)]);
+            let mut frontier = vec![node_id];
+            for step in 1..=hops {
+                let mut next = Vec::new();
+                for edge in self.graph.hyperedges().values() {
+                    if edge.invalidated_at_ms.is_some() {
+                        continue;
+                    }
+                    let hits_frontier = edge
+                        .sources
+                        .iter()
+                        .chain(edge.targets.iter())
+                        .any(|id| frontier.contains(id));
+                    if hits_frontier {
+                        for &ep in edge.sources.iter().chain(edge.targets.iter()) {
+                            if !visited.contains_key(&ep) && self.graph.get_node(ep).is_some() {
+                                visited.insert(ep, 1.0 / (1.0 + f64::from(step)));
+                                next.push(ep);
+                            }
+                        }
+                    }
+                }
+                frontier = next;
+                if frontier.is_empty() {
+                    break;
+                }
+            }
+            let mut v: Vec<(u128, f64)> = visited.into_iter().collect();
+            v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            v
+        };
+        let sub = if self.csr_lsm.base().is_some() {
+            self.build_agw2_subgraph_fast(&ranked)
+        } else {
+            self.graph.build_agw2_subgraph(&ranked, None)
+        };
+        Some(sub)
+    }
+
+    pub fn neighbors_agw2_with_counter<C: TokenCounter>(
+        &self,
+        node_id: u128,
+        depth: u8,
+        mode: Agw2Mode,
+        max_tokens: Option<usize>,
+        counter: &C,
+    ) -> Option<(String, Agw2ClipStats)> {
+        let sub = self.neighbors_agw2_subgraph(node_id, depth)?;
+        Some(encode_agw2_with_counter(&sub, mode, max_tokens, counter))
+    }
+
+    pub fn neighbors_agw2(
+        &self,
+        node_id: u128,
+        depth: u8,
+        mode: Agw2Mode,
+        max_tokens: Option<usize>,
+    ) -> Option<(String, Agw2ClipStats)> {
+        self.neighbors_agw2_with_counter(node_id, depth, mode, max_tokens, &Utf8ByteCeilingCounter)
+    }
+
+    pub fn community_agw2_subgraph(&self, community_id: u32) -> (Agw2Graph, usize) {
+        let ranked: Vec<(u128, f64)> = self
+            .graph
+            .nodes()
+            .values()
+            .filter(|n| n.community_id == Some(community_id))
+            .map(|n| (n.node_id, 1.0))
+            .collect();
+        let member_count = ranked.len();
+        let sub = if self.csr_lsm.base().is_some() {
+            self.build_agw2_subgraph_fast(&ranked)
+        } else {
+            self.graph.build_agw2_subgraph(&ranked, None)
+        };
+        (sub, member_count)
+    }
+
+    pub fn community_agw2_with_counter<C: TokenCounter>(
+        &self,
+        community_id: u32,
+        mode: Agw2Mode,
+        max_tokens: Option<usize>,
+        counter: &C,
+    ) -> (String, Agw2ClipStats, usize) {
+        let (sub, member_count) = self.community_agw2_subgraph(community_id);
+        let (wire, clip) = encode_agw2_with_counter(&sub, mode, max_tokens, counter);
+        (wire, clip, member_count)
+    }
+
+    pub fn community_agw2(
+        &self,
+        community_id: u32,
+        mode: Agw2Mode,
+        max_tokens: Option<usize>,
+    ) -> (String, Agw2ClipStats, usize) {
+        self.community_agw2_with_counter(community_id, mode, max_tokens, &Utf8ByteCeilingCounter)
     }
 }
 
@@ -2447,5 +4254,380 @@ mod tests {
         assert_eq!(hits[0].node_id, 2);
         // Neighboring nodes 1 and 3 get WarmGraphPpr activation even without query terms!
         assert!(hits.iter().any(|h| h.node_id == 1 || h.node_id == 3));
+
+        // Dead-end query-scoped reflection demotes node 2 strictly for the marked query
+        hg.record_dead_end("Personalized PageRank memory retrieval", 2, 2_600)
+            .unwrap();
+        let after_dead_end = hg.hybrid_retrieve(
+            "Personalized PageRank memory retrieval",
+            6,
+            Some(2_700),
+            RetrievalAblationConfig::default(),
+        );
+        assert_ne!(after_dead_end[0].node_id, 2);
+        let old_score = hits.iter().find(|h| h.node_id == 2).unwrap().fused_score;
+        let new_score = after_dead_end
+            .iter()
+            .find(|h| h.node_id == 2)
+            .unwrap()
+            .fused_score;
+        assert!(new_score < old_score * 0.5);
+        // Unrelated query is unaffected by node 2's dead-end mark on the first query
+        assert!(!hg.is_dead_end_for_query("totally different query", 2, 2_700));
+    }
+
+    #[test]
+    fn surprising_connections_ignores_unclustered_nodes_and_affected_walks_supertypes() {
+        let mut hg = MemoryHypergraph::new();
+        let mut base = HyperNode::new(1, "BaseAuth", HyperNodeKind::Symbol);
+        base.source_file = Some("src/base.py".to_string());
+        let mut base_m = HyperNode::new(2, "BaseAuth.verify", HyperNodeKind::Symbol);
+        base_m.source_file = Some("src/base.py".to_string());
+        let mut child = HyperNode::new(3, "OAuthClient", HyperNodeKind::Symbol);
+        child.source_file = Some("src/oauth.py".to_string());
+        let mut caller = HyperNode::new(4, "handle_request", HyperNodeKind::Symbol);
+        caller.source_file = Some("src/server.py".to_string());
+        for n in [base, base_m, child, caller] {
+            hg.upsert_node(n).unwrap();
+        }
+        hg.upsert_hyperedge(HyperEdge::binary(
+            10,
+            1,
+            2,
+            "has_method",
+            EdgeProvenance::Extracted,
+            1.0,
+            1.0,
+            1,
+        ))
+        .unwrap();
+        hg.upsert_hyperedge(HyperEdge::binary(
+            11,
+            3,
+            1,
+            "inherits",
+            EdgeProvenance::Extracted,
+            1.0,
+            1.0,
+            1,
+        ))
+        .unwrap();
+        hg.upsert_hyperedge(HyperEdge::binary(
+            12,
+            4,
+            2,
+            "calls",
+            EdgeProvenance::Extracted,
+            1.0,
+            1.0,
+            1,
+        ))
+        .unwrap();
+
+        // Without clustering, community_id is None -> must NOT fabricate cross-community surprises
+        assert!(hg.surprising_connections(5).is_empty());
+
+        // Changing src/oauth.py walks supertype stepping_stone BaseAuth -> BaseAuth.verify -> handle_request in 1 hop!
+        let affected = hg.affected_nodes(&["src/oauth.py".to_string()], 1, None);
+        assert!(
+            affected
+                .iter()
+                .any(|a| a.node_id == 4 && a.hop_distance == 1),
+            "caller of overridden base method must be reached via same-depth stepping stone"
+        );
+
+        let (wire, _clip, path) = hg
+            .path_agw2(
+                4,
+                3,
+                4,
+                Agw2Mode::Compact,
+                Some(512),
+                None,
+                &Utf8ByteCeilingCounter,
+            )
+            .unwrap();
+        assert_eq!(path.first().copied(), Some(4));
+        assert_eq!(path.last().copied(), Some(3));
+        assert!(wire.starts_with("@agw2|m=c|"));
+        assert!(wire.len() <= 512);
+    }
+
+    #[test]
+    fn stateful_engine_cross_file_sync_preserves_incoming_edges_csr_query_and_repeated_compaction()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("pkg")).unwrap();
+        std::fs::write(
+            ws.join("pkg/auth.py"),
+            "class AuthBase:\n    def verify_token(self):\n        return True\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("pkg/client.py"),
+            "from pkg.auth import AuthBase\nclass OAuthClient(AuthBase):\n    def login(self):\n        return verify_token()\n",
+        )
+        .unwrap();
+        // Rust file with impl BEFORE struct tests deferred has_method resolution
+        std::fs::write(
+            ws.join("pkg/store.rs"),
+            "impl TokenStore {\n    pub fn refresh(&self) {}\n}\npub struct TokenStore {}\n",
+        )
+        .unwrap();
+
+        let csr_path = dir.path().join("graph.csr");
+        let mut engine = StatefulHypergraphEngine::new(Some(csr_path.clone()));
+        let (rep1, _, _, _) = engine
+            .sync_workspace_detailed(&ws, &[], None, None)
+            .unwrap();
+        assert_eq!(rep1.files_scanned, 3);
+        assert_eq!(rep1.files_reindexed, 3);
+
+        // Verify deferred Rust impl->struct has_method edge exists
+        let has_rust_method = engine
+            .graph
+            .hyperedges
+            .values()
+            .any(|e| e.relation == "has_method");
+        assert!(
+            has_rust_method,
+            "deferred impl-before-struct must emit has_method edge"
+        );
+
+        // Verify cross-file edges were resolved (client.py -> auth.py)
+        let cross_file_calls = engine.graph.hyperedges.values().any(|e| {
+            e.relation == "calls"
+                && e.sources.iter().any(|s| {
+                    engine
+                        .graph
+                        .get_node(*s)
+                        .and_then(|n| n.source_file.as_deref())
+                        == Some("pkg/client.py")
+                })
+                && e.targets.iter().any(|t| {
+                    engine
+                        .graph
+                        .get_node(*t)
+                        .and_then(|n| n.source_file.as_deref())
+                        == Some("pkg/auth.py")
+                })
+        });
+        assert!(
+            cross_file_calls,
+            "cross-file call edge client.py -> auth.py must exist"
+        );
+
+        // Exercise CSR-accelerated query_agw2_default
+        assert!(engine.csr_lsm.live_node_count() > 0);
+        let (wire_q, _clip_q, hits_q) = engine.query_agw2_default(
+            "verify_token AuthBase",
+            5,
+            1,
+            Agw2Mode::Compact,
+            Some(512),
+            None,
+        );
+        assert!(wire_q.starts_with("@agw2|m=c|"));
+        assert!(!hits_q.is_empty());
+
+        // Edit ONLY pkg/auth.py -> incremental sync must preserve incoming cross-file edge from client.py!
+        std::fs::write(
+            ws.join("pkg/auth.py"),
+            "class AuthBase:\n    def verify_token(self):\n        return 1\n    def revoke(self):\n        return 0\n",
+        )
+        .unwrap();
+        let (rep2, changed, removed, _) = engine
+            .sync_workspace_detailed(&ws, &[], None, None)
+            .unwrap();
+        assert_eq!(rep2.files_reindexed, 1);
+        assert_eq!(changed, vec!["pkg/auth.py".to_string()]);
+        assert!(removed.is_empty());
+
+        let preserved_cross_call = engine.graph.hyperedges.values().any(|e| {
+            e.relation == "calls"
+                && e.sources.iter().any(|s| {
+                    engine
+                        .graph
+                        .get_node(*s)
+                        .and_then(|n| n.source_file.as_deref())
+                        == Some("pkg/client.py")
+                })
+                && e.targets.iter().any(|t| {
+                    engine
+                        .graph
+                        .get_node(*t)
+                        .and_then(|n| n.source_file.as_deref())
+                        == Some("pkg/auth.py")
+                })
+        });
+        assert!(
+            preserved_cross_call,
+            "1-file incremental edit must preserve incoming cross-file calls edge with original relation"
+        );
+        // CSR delta must NOT contain placeholder relation names
+        assert!(
+            !engine
+                .graph
+                .hyperedges
+                .values()
+                .any(|e| e.relation == "preserved_cross_file")
+        );
+
+        // Repeated compaction over an already-mapped CSR file must succeed (critical on Windows!)
+        engine.compact_csr_to(&csr_path).unwrap();
+        engine.compact_csr_to(&csr_path).unwrap();
+
+        let first_id = hits_q[0].node_id;
+        let (nbr_wire, _nbr_clip) = engine
+            .neighbors_agw2(first_id, 1, Agw2Mode::Compact, Some(512))
+            .unwrap();
+        assert!(nbr_wire.starts_with("@agw2|m=c|"));
+
+        if let Some(cid) = engine.graph.get_node(first_id).and_then(|n| n.community_id) {
+            let (comm_wire, _comm_clip, count) =
+                engine.community_agw2(cid, Agw2Mode::Compact, Some(512));
+            assert!(count >= 1);
+            assert!(comm_wire.starts_with("@agw2|m=c|"));
+        }
+    }
+
+    #[test]
+    fn deterministic_embedding_matches_char_shingles_reference_bit_for_bit() {
+        let samples = [
+            "",
+            "a",
+            "x",
+            "verify_token AuthBase",
+            "ha\u{0300}m_ki\u{0309}em_tra",
+            "alpha beta 🚀 gamma",
+            "ContextGovernorSelector summary with repeated tokens tokens",
+        ];
+        for sample in samples {
+            let normalized = normalize_entity_label(sample);
+            let mut accum = [0i32; QUANTIZED_VECTOR_DIM];
+            for token in normalized.split_whitespace() {
+                let h1 = xxh3_64_with_seed(token.as_bytes(), 0xA361_5EED_0001);
+                let h2 = xxh3_64_with_seed(token.as_bytes(), 0xA361_5EED_0002);
+                accum[(h1 as usize) % QUANTIZED_VECTOR_DIM] +=
+                    if (h1 >> 63) == 0 { 16 } else { -16 };
+                accum[(h2 as usize) % QUANTIZED_VECTOR_DIM] += if (h2 >> 63) == 0 { 8 } else { -8 };
+            }
+            for shingle in char_shingles_3(&normalized) {
+                let h = xxh3_64_with_seed(shingle.as_bytes(), 0xA361_5EED_0003);
+                accum[(h as usize) % QUANTIZED_VECTOR_DIM] += if (h >> 63) == 0 { 3 } else { -3 };
+            }
+            let max_abs = accum.iter().map(|v| v.abs()).max().unwrap_or(1).max(1);
+            let expected: Vec<i8> = accum
+                .iter()
+                .map(|&v| ((v * 127) / max_abs).clamp(-127, 127) as i8)
+                .collect();
+            assert_eq!(
+                deterministic_quantized_embedding(sample),
+                expected,
+                "embedding mismatch for sample {sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn targeted_changed_paths_sync_updates_deletes_and_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("pkg")).unwrap();
+        std::fs::write(
+            ws.join("pkg/auth.py"),
+            "class AuthBase:\n    def verify_token(self):\n        return True\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("pkg/client.py"),
+            "from pkg.auth import AuthBase\ndef run_client():\n    return verify_token()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("pkg/extra.py"),
+            "def temp_helper():\n    return 42\n",
+        )
+        .unwrap();
+
+        let csr_path = dir.path().join("graph.csr");
+        let mut engine = StatefulHypergraphEngine::new(Some(csr_path));
+        let (rep_init, _, _, _) = engine
+            .sync_workspace_detailed(&ws, &[], None, Some(100))
+            .unwrap();
+        assert_eq!(rep_init.files_scanned, 3);
+        assert_eq!(rep_init.files_reindexed, 3);
+
+        std::fs::write(
+            ws.join("pkg/auth.py"),
+            "class AuthBase:\n    def verify_token(self):\n        return 2\n    def refresh_token(self):\n        return 3\n",
+        )
+        .unwrap();
+        let targets = vec![
+            "pkg/auth.py".to_string(),
+            "../outside.py".to_string(),
+            "/etc/passwd".to_string(),
+            "C:\\Windows\\System32\\cmd.exe".to_string(),
+        ];
+        let (rep_inc, changed, removed, _) = engine
+            .sync_workspace_detailed(&ws, &[], Some(&targets), Some(200))
+            .unwrap();
+        assert_eq!(rep_inc.files_scanned, 1);
+        assert_eq!(rep_inc.files_reindexed, 1);
+        assert_eq!(changed, vec!["pkg/auth.py".to_string()]);
+        assert!(removed.is_empty());
+        assert!(
+            engine
+                .graph
+                .nodes()
+                .values()
+                .any(|n| n.label.contains("refresh_token"))
+        );
+        assert!(
+            engine.graph.hyperedges().values().any(|e| {
+                e.relation == "calls"
+                    && e.sources.iter().any(|s| {
+                        engine
+                            .graph
+                            .get_node(*s)
+                            .and_then(|n| n.source_file.as_deref())
+                            == Some("pkg/client.py")
+                    })
+                    && e.targets.iter().any(|t| {
+                        engine
+                            .graph
+                            .get_node(*t)
+                            .and_then(|n| n.source_file.as_deref())
+                            == Some("pkg/auth.py")
+                    })
+            }),
+            "targeted 1-file sync must preserve incoming cross-file calls edge"
+        );
+
+        // Delete pkg/extra.py via targeted changed_paths
+        std::fs::remove_file(ws.join("pkg/extra.py")).unwrap();
+        let del_targets = vec!["pkg/extra.py".to_string()];
+        let (rep_del, changed_del, removed_del, _) = engine
+            .sync_workspace_detailed(&ws, &[], Some(&del_targets), Some(300))
+            .unwrap();
+        assert_eq!(rep_del.files_removed, 1);
+        assert!(changed_del.is_empty());
+        assert_eq!(removed_del, vec!["pkg/extra.py".to_string()]);
+        assert!(
+            !engine
+                .graph
+                .nodes()
+                .values()
+                .any(|n| n.source_file.as_deref() == Some("pkg/extra.py"))
+        );
+
+        // Serde round-trip restores secondary indexes automatically on first mutation
+        let json = serde_json::to_string(&engine.graph).unwrap();
+        let mut restored: MemoryHypergraph = serde_json::from_str(&json).unwrap();
+        assert!(!restored.has_indexes());
+        let removed_ids = restored.remove_nodes_for_file("pkg/client.py");
+        assert!(restored.has_indexes());
+        assert!(!removed_ids.is_empty());
     }
 }

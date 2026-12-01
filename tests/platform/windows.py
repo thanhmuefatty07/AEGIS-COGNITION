@@ -225,7 +225,7 @@ def test_windows_installer_stops_at_native_exit_seven(tmp_path: Path, failed_sta
         "rustup",
         '>>"%AEGIS_FAKE_COMMAND_LOG%" echo rustup %*\nif /I "%AEGIS_FAIL_STAGE%"=="rustup" exit /b 7\nexit /b 0',
     )
-    _write_command(fake_bin, "rustc", '>>"%AEGIS_FAKE_COMMAND_LOG%" echo rustc %*\necho rustc 1.99.1\nexit /b 0')
+    _write_command(fake_bin, "rustc", '>>"%AEGIS_FAKE_COMMAND_LOG%" echo rustc %*\necho rustc 1.100.1\nexit /b 0')
     _write_command(
         fake_bin,
         "cargo",

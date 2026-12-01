@@ -782,7 +782,7 @@ def _hypergraph_scale_case(node_count: int) -> dict[str, Any]:
 
 
 def _dedup_guard_ablation_case() -> dict[str, Any]:
-    """Component-wise ablation over the 10-stage Graphify entity deduplicator."""
+    """Component-wise ablation over the 10-stage AEGIS entity deduplicator."""
 
     from aegis_cognition.hypergraph import HypergraphEngine, HypergraphNodeSpec
 

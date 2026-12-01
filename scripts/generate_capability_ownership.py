@@ -235,6 +235,7 @@ PYTHON_MODULE_METADATA: dict[str, dict[str, Any]] = {
 RUST_MODULE_DOMAINS: dict[str, tuple[str, str, list[str]]] = {
     "agent_coordination": ("Rust Multi-Agent Graph & Message Validator", "L0_core_rust", ["core/rust/src/ffi/mod.rs", "aegis_cognition/subagents.py"]),
     "artifact_promotion": ("Tamper-Evident Sandboxed Artifact Promotion & Tri-OS Isolation Profile", "L0_core_rust", ["core/rust/src/sandbox.rs", "aegis_cognition/verification/execution.py"]),
+    "auth_keeper": ("Pure-Rust Clean-Room OAuth/Device-Flow Keeper, Single-Flight Locks & Hardened SSH Projection", "L0_core_rust", ["core/rust/src/ffi/connections.rs", "core/python/aegis/oauth_keeper.py"]),
     "bridge_mmap": ("Zero-Copy Shared-Memory Mmap Ring Buffer Bridge", "L0_core_rust", ["core/rust/src/ffi/bridge.rs", "core/python/aegis/mmap_bridge.py"]),
     "browser_witness": ("Cryptographic Browser DOM/Action Witness Verification", "L0_core_rust", ["core/rust/src/ffi/mod.rs", "aegis-plugins/aegis-browser"]),
     "circuit_breaker": ("Provider & Tool Fault Isolation Circuit Breaker", "L0_core_rust", ["core/rust/src/tool_gateway.rs", "core/rust/src/llm.rs"]),
@@ -276,6 +277,7 @@ RUST_MODULE_DOMAINS: dict[str, tuple[str, str, list[str]]] = {
     "sac": ("Self-Auditing Contract (SAC) State Invariant Checker", "L0_core_rust", ["core/rust/src/replay.rs", "core/rust/src/governance.rs"]),
     "sandbox": ("Untrusted Process & Filesystem/Network Isolation Policy", "L0_core_rust", ["core/rust/src/execution.rs", "aegis-plugins/aegis-sandbox"]),
     "schema": ("JSON Schema & Wire Contract Registry", "L0_core_rust", ["schemas/resource-contract-v1.json", "schemas/lease-token-v1.json"]),
+    "security": ("OS-Native TOCTOU-Safe Confined File Reading (`scan_read` openat2 / Win32 reparse guard)", "L0_core_rust", ["core/rust/src/ffi/security.rs", "core/python/aegis/code_intelligence.py"]),
     "shm": ("POSIX/Windows Shared Memory Segment Lifecycle", "L0_core_rust", ["core/rust/src/bridge_mmap.rs", "core/rust/src/layout.rs"]),
     "skill_registry": ("Verified Skill Manifest Admission & Digest Registry", "L0_core_rust", ["aegis_cognition/lab.py", "aegis-plugins/aegis-skills"]),
     "speculative": ("Speculative Execution Branching & Rollback Guard", "L0_core_rust", ["core/rust/src/mvcc.rs", "core/rust/src/orchestrator.rs"]),

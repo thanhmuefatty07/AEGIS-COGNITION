@@ -73,7 +73,7 @@ def test_unix_installer_success_builds_with_project_toolchain_from_external_cwd(
     _write_shell_command(
         fake_bin,
         "rustc",
-        'printf "rustc %s\\n" "$*" >> "$WP02_SHIM_LOG"\nprintf "rustc 1.99.1\\n"',
+        'printf "rustc %s\\n" "$*" >> "$WP02_SHIM_LOG"\nprintf "rustc 1.100.1\\n"',
     )
     _write_shell_command(
         fake_bin,
@@ -151,6 +151,6 @@ def test_unix_installer_success_builds_with_project_toolchain_from_external_cwd(
     assert result.returncode == 0, output
     assert "Installation complete" in output
     assert f"cargo cwd={expected_repo} " in log
-    assert "toolchain=1.99.1" in log
+    assert "toolchain=1.100.1" in log
     assert "unexpected curl invocation" not in output
     assert (home / ".local" / "bin" / "aegis").is_file()

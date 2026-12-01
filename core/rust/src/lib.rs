@@ -17,6 +17,7 @@
 
 pub mod agent_coordination;
 pub mod artifact_promotion;
+pub mod auth_keeper;
 pub mod bridge_mmap;
 pub mod browser_witness;
 pub mod circuit_breaker;
@@ -58,6 +59,7 @@ pub mod runtime;
 pub mod sac;
 pub mod sandbox;
 pub mod schema;
+pub mod security;
 pub mod shm;
 pub mod skill_registry;
 pub mod speculative;
