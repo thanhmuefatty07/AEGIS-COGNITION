@@ -1,15 +1,57 @@
 {
   "affected_test_paths": [
-    "core/rust/src/gt96.rs"
+    "core/rust/src/agent_coordination.rs",
+    "core/rust/src/artifact_promotion.rs",
+    "core/rust/src/eac/cache/semantic.rs",
+    "core/rust/src/eac/events.rs",
+    "core/rust/src/eac/sandbox/batch.rs",
+    "core/rust/src/eac/sandbox/runtime.rs",
+    "core/rust/src/fast_worktree.rs",
+    "core/rust/src/gt96.rs",
+    "core/rust/src/ipc.rs",
+    "core/rust/src/lab.rs",
+    "core/rust/src/licensing.rs",
+    "core/rust/src/memory/hypergraph.rs",
+    "core/rust/src/physical.rs",
+    "core/rust/src/placement.rs",
+    "core/rust/src/replay.rs",
+    "core/rust/src/resource.rs",
+    "core/rust/src/schema.rs",
+    "core/rust/src/telemetry.rs"
   ],
-  "artifact_hash": "6b0fc3a18e4ba82e702605cc846db01d4cafe776670021be5b73601c5719cbbb",
+  "artifact_hash": "76f9bc544e29c9584a3363a446fc8510e32271d8d9b5cdc55281b1851a098f2e",
   "changed_paths": [
     "core/rust/src/gt96.rs"
   ],
   "changed_unmapped_surface_ids": [],
   "changed_unmapped_surface_paths": [],
   "closure_paths": [
-    "core/rust/src/gt96.rs"
+    "core/rust/src/agent_coordination.rs",
+    "core/rust/src/artifact_promotion.rs",
+    "core/rust/src/browser_witness.rs",
+    "core/rust/src/cli/mod.rs",
+    "core/rust/src/descriptor.rs",
+    "core/rust/src/eac/cache/semantic.rs",
+    "core/rust/src/eac/events.rs",
+    "core/rust/src/eac/sandbox/batch.rs",
+    "core/rust/src/eac/sandbox/runtime.rs",
+    "core/rust/src/fast_worktree.rs",
+    "core/rust/src/ffi/source_watcher.rs",
+    "core/rust/src/gt96.rs",
+    "core/rust/src/ipc.rs",
+    "core/rust/src/lab.rs",
+    "core/rust/src/licensing.rs",
+    "core/rust/src/memory/fidelity.rs",
+    "core/rust/src/memory/frame.rs",
+    "core/rust/src/memory/hypergraph.rs",
+    "core/rust/src/message.rs",
+    "core/rust/src/physical.rs",
+    "core/rust/src/placement.rs",
+    "core/rust/src/policy.rs",
+    "core/rust/src/replay.rs",
+    "core/rust/src/resource.rs",
+    "core/rust/src/schema.rs",
+    "core/rust/src/telemetry.rs"
   ],
   "closure_status": "EXACT_CONTRACT_CLOSURE_SHADOW",
   "critical_audit": {
@@ -67,51 +109,263 @@
     ".github/workflows/provider-public-catalog-smoke.yml",
     ".github/workflows/release.yml",
     "Cargo.toml",
+    "aegis-plugins/aegis-bench/Cargo.toml",
+    "aegis-plugins/aegis-bench/src/environment.rs",
+    "aegis-plugins/aegis-bench/src/lib.rs",
+    "aegis-plugins/aegis-bench/src/open_loop.rs",
+    "aegis-plugins/aegis-bench/src/stats.rs",
+    "aegis-plugins/aegis-browser/Cargo.toml",
+    "aegis-plugins/aegis-browser/src/lib.rs",
+    "aegis-plugins/aegis-evidence/Cargo.toml",
+    "aegis-plugins/aegis-evidence/src/lib.rs",
+    "aegis-plugins/aegis-sandbox/Cargo.toml",
+    "aegis-plugins/aegis-sandbox/src/lib.rs",
+    "aegis-plugins/aegis-search-sdk/Cargo.toml",
+    "aegis-plugins/aegis-search-sdk/src/lib.rs",
+    "aegis-plugins/aegis-search-sdk/tests/evidence_integration.rs",
+    "aegis-plugins/aegis-search-sdk/tests/search_sandbox_integration.rs",
+    "aegis-plugins/aegis-skills/Cargo.toml",
+    "aegis-plugins/aegis-skills/src/lib.rs",
     "aegis_cognition/__init__.py",
+    "aegis_cognition/_async_primitives.py",
+    "aegis_cognition/_public_exports.py",
     "aegis_cognition/aese.py",
+    "aegis_cognition/agent.py",
+    "aegis_cognition/agent_efficiency.py",
+    "aegis_cognition/application.py",
+    "aegis_cognition/benchmark.py",
+    "aegis_cognition/browser_adapters.py",
+    "aegis_cognition/cli.py",
+    "aegis_cognition/code_reuse.py",
+    "aegis_cognition/config.py",
+    "aegis_cognition/desktop_service.py",
+    "aegis_cognition/desktop_services/__init__.py",
+    "aegis_cognition/desktop_services/conversation_svc.py",
+    "aegis_cognition/desktop_services/mcp_extensions_svc.py",
+    "aegis_cognition/desktop_services/memory_hypergraph_svc.py",
+    "aegis_cognition/desktop_services/swarm_svc.py",
+    "aegis_cognition/desktop_services/verification_svc.py",
+    "aegis_cognition/desktop_services/workspace_svc.py",
+    "aegis_cognition/dx_metrics.py",
+    "aegis_cognition/errors.py",
+    "aegis_cognition/extensions.py",
+    "aegis_cognition/goal_contract.py",
+    "aegis_cognition/hypergraph.py",
+    "aegis_cognition/infrastructure.py",
     "aegis_cognition/lab.py",
+    "aegis_cognition/mcp_server.py",
+    "aegis_cognition/metrics.py",
+    "aegis_cognition/models.py",
     "aegis_cognition/observability.py",
+    "aegis_cognition/prompt.py",
+    "aegis_cognition/rag.py",
+    "aegis_cognition/research_adapters.py",
+    "aegis_cognition/runtime.py",
+    "aegis_cognition/subagents.py",
+    "aegis_cognition/team_protocol.py",
+    "aegis_cognition/verification/__init__.py",
+    "aegis_cognition/verification/adapters/__init__.py",
+    "aegis_cognition/verification/adapters/_common.py",
+    "aegis_cognition/verification/adapters/cpp.py",
+    "aegis_cognition/verification/adapters/dotnet.py",
+    "aegis_cognition/verification/adapters/generic.py",
+    "aegis_cognition/verification/adapters/go.py",
+    "aegis_cognition/verification/adapters/jvm.py",
+    "aegis_cognition/verification/adapters/node.py",
+    "aegis_cognition/verification/adapters/python.py",
+    "aegis_cognition/verification/adapters/registry.py",
+    "aegis_cognition/verification/adapters/ruby_php.py",
+    "aegis_cognition/verification/adapters/rust.py",
+    "aegis_cognition/verification/adapters/swift_dart.py",
+    "aegis_cognition/verification/attack_metrics.py",
+    "aegis_cognition/verification/audit_gate.py",
+    "aegis_cognition/verification/boundary_gate.py",
+    "aegis_cognition/verification/contracts.py",
+    "aegis_cognition/verification/cost_budget.py",
+    "aegis_cognition/verification/coverage_ledger.py",
+    "aegis_cognition/verification/discovery.py",
+    "aegis_cognition/verification/execution.py",
+    "aegis_cognition/verification/facade.py",
+    "aegis_cognition/verification/fuzz_smt_gate.py",
+    "aegis_cognition/verification/mutation_gate.py",
+    "aegis_cognition/verification/same_fix.py",
+    "aegis_cognition/verification/sarif_export.py",
+    "aegis_cognition/verification/session.py",
+    "aegis_cognition/verification/surface_router.py",
+    "aegis_cognition/vision_adapters.py",
+    "artifacts/.cli_report_manifest.json",
+    "artifacts/constitution_audit_report.json",
+    "artifacts/dependency_audit_gate_report.json",
+    "cluster/worker_service.py",
+    "core/python/__init__.py",
+    "core/python/aegis/__init__.py",
+    "core/python/aegis/cache_economics.py",
+    "core/python/aegis/capability_state.py",
+    "core/python/aegis/code_intelligence.py",
+    "core/python/aegis/connection_clients.py",
     "core/python/aegis/connections.py",
+    "core/python/aegis/context_compiler.py",
+    "core/python/aegis/contracts.py",
+    "core/python/aegis/conversations.py",
+    "core/python/aegis/desktop_projection.py",
+    "core/python/aegis/desktop_protocol.py",
+    "core/python/aegis/desktop_settings.py",
     "core/python/aegis/discovery.py",
+    "core/python/aegis/evidence.py",
+    "core/python/aegis/hashing.py",
+    "core/python/aegis/learning.py",
+    "core/python/aegis/mcp_oauth.py",
+    "core/python/aegis/native.py",
+    "core/python/aegis/project_registry.py",
     "core/python/aegis/provider.py",
+    "core/python/aegis/provider_identity.py",
+    "core/python/aegis/provider_models.py",
+    "core/python/aegis/provider_registry.py",
+    "core/python/aegis/secrets.py",
+    "core/python/aegis/trust_policy.py",
+    "core/python/aegis_adapter.py",
+    "core/python/aegis_cli.py",
+    "core/python/bridge.py",
+    "core/python/bridge_mmap.py",
+    "core/python/browser_live_collector.py",
+    "core/python/browser_ops_bench.py",
+    "core/python/browser_playwright_runtime.py",
+    "core/python/browser_runtime_adapter.py",
+    "core/python/chatgpt_web_client.py",
+    "core/python/integration.py",
+    "core/python/nim_client.py",
+    "core/python/operator_api.py",
+    "core/python/operator_api_healthcheck.py",
+    "core/python/operator_api_server.py",
+    "core/python/orchestrator.py",
+    "core/python/preflight.py",
+    "core/python/service.py",
+    "core/python/tests.py",
     "core/rust/Cargo.toml",
     "core/rust/benches/architecture_performance.rs",
     "core/rust/benches/nerve_bench.rs",
     "core/rust/benches/resource_runtime.rs",
     "core/rust/benches/shadow_sealer_throughput.rs",
     "core/rust/benches/skill_improvement.rs",
+    "core/rust/crates/aegis-accel-kernels/Cargo.toml",
+    "core/rust/crates/aegis-accel-kernels/src/csr_ppr.rs",
+    "core/rust/crates/aegis-accel-kernels/src/cuda_backend.rs",
+    "core/rust/crates/aegis-accel-kernels/src/int8_simd.rs",
+    "core/rust/crates/aegis-accel-kernels/src/lib.rs",
+    "core/rust/crates/aegis-accel-kernels/src/metal_backend.rs",
+    "core/rust/crates/aegis-graph-core/Cargo.toml",
+    "core/rust/crates/aegis-graph-core/src/analytics/leiden.rs",
+    "core/rust/crates/aegis-graph-core/src/analytics/mod.rs",
+    "core/rust/crates/aegis-graph-core/src/analytics/ppr.rs",
+    "core/rust/crates/aegis-graph-core/src/analytics/retrieval.rs",
+    "core/rust/crates/aegis-graph-core/src/coverage/dynamic_ingest.rs",
+    "core/rust/crates/aegis-graph-core/src/coverage/mod.rs",
+    "core/rust/crates/aegis-graph-core/src/coverage/static_map.rs",
+    "core/rust/crates/aegis-graph-core/src/frontend/mod.rs",
+    "core/rust/crates/aegis-graph-core/src/frontend/resolver.rs",
+    "core/rust/crates/aegis-graph-core/src/frontend/scip.rs",
+    "core/rust/crates/aegis-graph-core/src/frontend/treesitter.rs",
+    "core/rust/crates/aegis-graph-core/src/lib.rs",
+    "core/rust/crates/aegis-graph-core/src/model.rs",
+    "core/rust/crates/aegis-graph-core/src/protocol.rs",
+    "core/rust/crates/aegis-graph-core/src/seams/ffi_sql.rs",
+    "core/rust/crates/aegis-graph-core/src/seams/mcp_http.rs",
+    "core/rust/crates/aegis-graph-core/src/seams/mod.rs",
+    "core/rust/crates/aegis-graph-core/src/seams/pyo3.rs",
+    "core/rust/crates/aegis-graph-core/src/seams/tauri_rpc.rs",
+    "core/rust/crates/aegis-graph-core/src/security.rs",
+    "core/rust/crates/aegis-graph-core/src/store/bitemporal.rs",
+    "core/rust/crates/aegis-graph-core/src/store/format.rs",
+    "core/rust/crates/aegis-graph-core/src/store/mmap_csr.rs",
+    "core/rust/crates/aegis-graph-core/src/store/mod.rs",
+    "core/rust/crates/aegis-graph-core/src/store/overlay.rs",
+    "core/rust/crates/aegis-graph-core/src/watcher.rs",
+    "core/rust/crates/aegis-graph-core/tests/graph_core_tests.rs",
+    "core/rust/crates/aegis-transport/Cargo.toml",
+    "core/rust/crates/aegis-transport/src/adapter.rs",
+    "core/rust/crates/aegis-transport/src/airgap.rs",
+    "core/rust/crates/aegis-transport/src/ble.rs",
+    "core/rust/crates/aegis-transport/src/cellular.rs",
+    "core/rust/crates/aegis-transport/src/dtn_bpv7.rs",
+    "core/rust/crates/aegis-transport/src/error.rs",
+    "core/rust/crates/aegis-transport/src/governor.rs",
+    "core/rust/crates/aegis-transport/src/iridium_sbd.rs",
+    "core/rust/crates/aegis-transport/src/lib.rs",
+    "core/rust/crates/aegis-transport/src/lora_kiss.rs",
+    "core/rust/crates/aegis-transport/src/reticulum.rs",
+    "core/rust/crates/aegis-transport/src/rfcomm.rs",
+    "core/rust/crates/aegis-transport/src/router.rs",
+    "core/rust/crates/aegis-transport/src/sdr.rs",
+    "core/rust/crates/aegis-transport/tests/transport_stage0.rs",
+    "core/rust/crates/aegis-wire-fec/Cargo.toml",
+    "core/rust/crates/aegis-wire-fec/src/channel_sim.rs",
+    "core/rust/crates/aegis-wire-fec/src/codec.rs",
+    "core/rust/crates/aegis-wire-fec/src/crypto.rs",
+    "core/rust/crates/aegis-wire-fec/src/error.rs",
+    "core/rust/crates/aegis-wire-fec/src/fec_fountain.rs",
+    "core/rust/crates/aegis-wire-fec/src/fec_rs.rs",
+    "core/rust/crates/aegis-wire-fec/src/gsm7.rs",
+    "core/rust/crates/aegis-wire-fec/src/lib.rs",
+    "core/rust/crates/aegis-wire-fec/tests/stage0_wire_fec.rs",
     "core/rust/src/agent_coordination.rs",
+    "core/rust/src/artifact_promotion.rs",
     "core/rust/src/bridge_mmap.rs",
+    "core/rust/src/browser_witness.rs",
+    "core/rust/src/circuit_breaker.rs",
     "core/rust/src/cli/mod.rs",
     "core/rust/src/connections.rs",
     "core/rust/src/context.rs",
     "core/rust/src/conversations.rs",
+    "core/rust/src/descriptor.rs",
+    "core/rust/src/distributed.rs",
     "core/rust/src/eac/cache",
+    "core/rust/src/eac/cache/mod.rs",
     "core/rust/src/eac/cache/semantic.rs",
     "core/rust/src/eac/events.rs",
+    "core/rust/src/eac/mod.rs",
     "core/rust/src/eac/sandbox/batch.rs",
+    "core/rust/src/eac/sandbox/mod.rs",
     "core/rust/src/eac/sandbox/runtime.rs",
     "core/rust/src/evidence_index.rs",
     "core/rust/src/execution.rs",
+    "core/rust/src/fast_worktree.rs",
     "core/rust/src/ffi.rs",
+    "core/rust/src/ffi/agent_coordination.rs",
+    "core/rust/src/ffi/compat.rs",
+    "core/rust/src/ffi/connections.rs",
     "core/rust/src/ffi/context.rs",
+    "core/rust/src/ffi/conversations.rs",
     "core/rust/src/ffi/eac.rs",
+    "core/rust/src/ffi/hot.rs",
+    "core/rust/src/ffi/lab.rs",
     "core/rust/src/ffi/learning.rs",
+    "core/rust/src/ffi/mmap.rs",
     "core/rust/src/ffi/runtime.rs",
+    "core/rust/src/ffi/source_watcher.rs",
+    "core/rust/src/ffi/status.rs",
     "core/rust/src/ffi/wasm_plugins.rs",
     "core/rust/src/goal_intake.rs",
     "core/rust/src/governance.rs",
     "core/rust/src/gt96.rs",
+    "core/rust/src/guardrail.rs",
+    "core/rust/src/harness.rs",
     "core/rust/src/hot_engine.rs",
+    "core/rust/src/integrations.rs",
     "core/rust/src/ipc.rs",
     "core/rust/src/lab.rs",
+    "core/rust/src/layout.rs",
     "core/rust/src/learning/mod.rs",
     "core/rust/src/lib.rs",
     "core/rust/src/licensing.rs",
     "core/rust/src/llm.rs",
     "core/rust/src/main.rs",
+    "core/rust/src/memory/fidelity.rs",
+    "core/rust/src/memory/fold.rs",
+    "core/rust/src/memory/frame.rs",
     "core/rust/src/memory/hypergraph.rs",
+    "core/rust/src/memory/mod.rs",
     "core/rust/src/memory/nudge.rs",
+    "core/rust/src/memory/pool.rs",
     "core/rust/src/memory/repository.rs",
     "core/rust/src/memory/session_search.rs",
     "core/rust/src/memory/user_model.rs",
@@ -125,14 +379,56 @@
     "core/rust/src/resource.rs",
     "core/rust/src/resource_platform.rs",
     "core/rust/src/runtime.rs",
+    "core/rust/src/sac.rs",
     "core/rust/src/sandbox.rs",
     "core/rust/src/schema.rs",
+    "core/rust/src/shm.rs",
+    "core/rust/src/skill_registry.rs",
+    "core/rust/src/speculative/draft.rs",
+    "core/rust/src/speculative/mod.rs",
+    "core/rust/src/speculative/orchestrator.rs",
+    "core/rust/src/speculative/verifier.rs",
     "core/rust/src/task_ledger.rs",
     "core/rust/src/telemetry.rs",
     "core/rust/src/tests.rs",
+    "core/rust/src/tool_gateway.rs",
     "core/rust/src/wasm_plugins.rs",
     "core/rust/tests/linux_cgroup_native_probe.rs",
     "core/rust/tests/resource_contract_matrix.rs",
+    "desktop/package.json",
+    "desktop/packaging/build_sidecar.py",
+    "desktop/packaging/sidecar_entry.py",
+    "desktop/src-tauri/src/main.rs",
+    "desktop/src-tauri/src/sidecar.rs",
+    "desktop/src/event_bus.ts",
+    "desktop/src/mcp_registry_selection.js",
+    "desktop/src/preview_backend.ts",
+    "desktop/src/protocol.ts",
+    "desktop/src/stores/settingsMcpStore.ts",
+    "desktop/src/workspace_graph.ts",
+    "desktop/test/e2e/ambiguous-tool-call-review.spec.ts",
+    "desktop/test/e2e/combinatorial-workbench-stress.spec.ts",
+    "desktop/test/e2e/mcp-oauth-settings.spec.ts",
+    "desktop/test/e2e/workbench.spec.ts",
+    "desktop/test/e2e/workspace-graph.spec.ts",
+    "desktop/test/playwright-output-config.test.ts",
+    "desktop/test/protocol-inspection.test.ts",
+    "docs/architecture/capability_ownership.json",
+    "docs/architecture/deployment_policy.json",
+    "docs/architecture/design-closure/design_closure_collect.py",
+    "docs/architecture/document_inventory.json",
+    "docs/architecture/empirical-research/collect.py",
+    "docs/architecture/evidence-pack/collect.py",
+    "docs/architecture/evidence-pack/final_closure_collect.py",
+    "docs/architecture/evidence/current.json",
+    "docs/architecture/not_verified_registry.json",
+    "examples/advanced/custom_tools.py",
+    "examples/advanced/multi_agent.py",
+    "examples/basic/hello_world.py",
+    "examples/basic/simple_research.py",
+    "examples/basic/translation.py",
+    "examples/browser/amazon_scraper.py",
+    "examples/browser/github_trending.py",
     "fuzz/fuzz_targets/aip_v2_codec_frame.rs",
     "fuzz/fuzz_targets/archive_prefix.rs",
     "fuzz/fuzz_targets/browser_witness_packet.rs",
@@ -144,10 +440,24 @@
     "fuzz/fuzz_targets/runtime_ffi_contract.rs",
     "fuzz/fuzz_targets/wasm_bridge_frame.rs",
     "fuzz/fuzz_targets/wasm_sandbox_guard.rs",
+    "pocs/code_orchestration_poc/Cargo.toml",
+    "pocs/code_orchestration_poc/src/lib.rs",
+    "pocs/semantic_cache_poc/Cargo.toml",
+    "pocs/semantic_cache_poc/src/lib.rs",
+    "pocs/tool_batching_poc/Cargo.toml",
+    "pocs/tool_batching_poc/src/lib.rs",
     "pyproject.toml",
+    "quality/registry/aese_s2_mapping.json",
+    "quality/registry/current_affected_closure.json",
     "quality/registry/current_claim_graph.json",
+    "quality/registry/current_cost_measurement.json",
     "quality/registry/current_inventory.json",
     "quality/registry/current_s2_mapping.json",
+    "quality/registry/current_shadow_plan.json",
+    "quality/registry/current_validation_corpus.json",
+    "schemas/lease-token-v1.json",
+    "schemas/resource-contract-v1.json",
+    "schemas/runtime-telemetry-v1.json",
     "scripts/_audit_regen_requirements.py",
     "scripts/aese_affected_closure.py",
     "scripts/aese_claim_graph.py",
@@ -252,6 +562,7 @@
     "tests/test_application_subagents.py",
     "tests/test_architecture_fitness.py",
     "tests/test_benchmark_protocol_v3.py",
+    "tests/test_beyond_internet_transport.py",
     "tests/test_browser_adapters.py",
     "tests/test_cache_economics.py",
     "tests/test_cache_first_prompt.py",
@@ -281,6 +592,7 @@
     "tests/test_evidence_consistency_gate.py",
     "tests/test_extensions.py",
     "tests/test_goal_contract.py",
+    "tests/test_graph_memory_core.py",
     "tests/test_hardware_profile_report.py",
     "tests/test_hypergraph_and_team_bus.py",
     "tests/test_installer_shell.py",
@@ -296,6 +608,7 @@
     "tests/test_memory_context_live_eval.py",
     "tests/test_mmap_stream_buffer_benchmark.py",
     "tests/test_operator_api_healthcheck.py",
+    "tests/test_orchestration_v2.py",
     "tests/test_placement_accelerator_metadata.py",
     "tests/test_platform_secret_store.py",
     "tests/test_platform_suite_scope.py",
@@ -317,6 +630,7 @@
     "tests/test_script_roots.py",
     "tests/test_secret_scan.py",
     "tests/test_security_audit_remediations.py",
+    "tests/test_security_oracle_gates.py",
     "tests/test_sidecar_build_contract.py",
     "tests/test_subagents.py",
     "tests/test_suite_evidence.py",
@@ -342,45 +656,1130 @@
   "phase": "PHASE_3_DETERMINISTIC_AFFECTED_CLOSURE",
   "plan_widened": false,
   "provenance": {
-    "claim_graph_source_tree_sha256": "12e5e0131205d67df6f2ad682d320be6c1bb4b70609e248cddc71f8a7dfc19c4",
+    "claim_graph_source_tree_sha256": "fa8bd154d675dcd11907971bfbfa623e4622dd7e5c22cfce10c447e6ba4de889",
     "claim_scope": "LOCAL_CHECKOUT_ONLY",
-    "edge_digest": "2b47a62553191c763ba1542f9191284cc583f47c9ec205130a6d14530c64e65b",
+    "edge_digest": "6c7c2b7ff7ea626c748a92c9735fff89d6326efeb25af42d4a5f67bc152d900c",
     "environment": {
-      "executable": "python.exe",
+      "executable": "python",
       "implementation": "CPython",
-      "machine": "AMD64",
-      "os": "Windows",
+      "machine": "arm64",
+      "os": "Darwin",
       "python": "3.14.7",
-      "release": "11"
+      "release": "27.0.0"
     },
     "evidence_class": "PLANNING_ONLY",
-    "inventory_source_tree_sha256": "e8009ba7c65c2462d1e79c780a92d8d5d3b1842524dbff2e80b418832db79b09",
-    "mapping_artifact_hash": "01e0b165d57c1727a203e7d6db93bcbac934db8cff0687da262173ae713ffbef",
-    "origin_main_sha": "cf879bf020b5fc0e02e15ca531a7e157f425a85e",
+    "inventory_source_tree_sha256": "d98a5713c0359ea284a187c636b43b47f7928c8e77d3c0dc8e4894657da6e796",
+    "mapping_artifact_hash": "8d24b3e163683c445e6d566e0b7145738b9cd27bd241f28ddc1418a7c7398b2b",
+    "origin_main_sha": "NOT_AVAILABLE",
     "promotion": "DISABLED_IN_SHADOW",
-    "source_sha": "05268e975fdcbb1e2a8610521ebd04809aede0a1",
+    "source_sha": "e41961495f10983eb9992ef251ec77314ac69594",
     "validator": "scripts/aese_affected_closure.py"
   },
-  "reproducible_hash": "356785923ebd40dea9a8636766704fe9383c0c43309c08a9f469962c7b3a862a",
+  "reproducible_hash": "73f31842d0a9c27b2a6a27507d43ac8d02724408d20d74d741d5c3c0b93fa822",
   "schema": "aese-affected-closure-v1",
   "shadow_selection": {
     "authority": "RETAINED_LEGACY_AUTHORITY",
     "execution": "NOT_EXECUTED",
     "would_reuse_item_ids": [],
     "would_run_item_ids": [
-      "AESE-RUST_UNIT_TEST-6E0A9FEABAA1955E"
+      "AESE-RUST_UNIT_TEST-06AD9BFDAEC677E0",
+      "AESE-RUST_UNIT_TEST-1ACBE80688E0CB89",
+      "AESE-RUST_UNIT_TEST-25A082632F2A02C7",
+      "AESE-RUST_UNIT_TEST-55E0A1E324F5D479",
+      "AESE-RUST_UNIT_TEST-638BA20175E8C244",
+      "AESE-RUST_UNIT_TEST-678298D9C8FD4466",
+      "AESE-RUST_UNIT_TEST-6896058315F9E5A4",
+      "AESE-RUST_UNIT_TEST-6E0A9FEABAA1955E",
+      "AESE-RUST_UNIT_TEST-706B6EC4F030313E",
+      "AESE-RUST_UNIT_TEST-7142417A253B65D2",
+      "AESE-RUST_UNIT_TEST-7A210A22178C603B",
+      "AESE-RUST_UNIT_TEST-81DB768D65B2B390",
+      "AESE-RUST_UNIT_TEST-92EBE7488C4A494F",
+      "AESE-RUST_UNIT_TEST-BF8B0155EDA4B74C",
+      "AESE-RUST_UNIT_TEST-D378F0E030D804EB",
+      "AESE-RUST_UNIT_TEST-E9466862660FED61",
+      "AESE-RUST_UNIT_TEST-EB50407EAE4868AB",
+      "AESE-RUST_UNIT_TEST-F78B6AACEB6CDD0A"
     ],
     "would_skip_item_ids": []
   },
-  "source_head": "05268e975fdcbb1e2a8610521ebd04809aede0a1",
-  "source_tree_sha256": "12e5e0131205d67df6f2ad682d320be6c1bb4b70609e248cddc71f8a7dfc19c4",
+  "source_head": "e41961495f10983eb9992ef251ec77314ac69594",
+  "source_tree_sha256": "fa8bd154d675dcd11907971bfbfa623e4622dd7e5c22cfce10c447e6ba4de889",
   "status": "AFFECTED_CLOSURE_PLAN_ONLY_SELECTION_DISABLED",
   "traversed_edges": [
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/agent_coordination.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/agent_coordination.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/agent_coordination.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/agent_coordination.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/artifact_promotion.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/artifact_promotion.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/artifact_promotion.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/artifact_promotion.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/browser_witness.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/browser_witness.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/browser_witness.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/browser_witness.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/cli/mod.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/cli/mod.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/cli/mod.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/cli/mod.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/agent_coordination.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/artifact_promotion.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/browser_witness.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/cli/mod.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/eac/cache/semantic.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/eac/events.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/eac/sandbox/batch.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/eac/sandbox/runtime.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/fast_worktree.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/ffi/source_watcher.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/gt96.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/lab.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/licensing.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/memory/fidelity.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/memory/frame.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/memory/hypergraph.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/physical.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/placement.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/policy.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/replay.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/resource.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/telemetry.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/cache/semantic.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/cache/semantic.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/cache/semantic.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/cache/semantic.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/events.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/events.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/events.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/events.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/sandbox/batch.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/sandbox/batch.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/sandbox/batch.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/sandbox/batch.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/sandbox/runtime.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/sandbox/runtime.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/sandbox/runtime.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/eac/sandbox/runtime.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/fast_worktree.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/fast_worktree.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/fast_worktree.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/fast_worktree.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/ffi/source_watcher.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/ffi/source_watcher.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/ffi/source_watcher.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/ffi/source_watcher.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/gt96.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
     {
       "evidence": "S2:AESE-RUST_UNIT_TEST-6E0A9FEABAA1955E",
       "from": "core/rust/src/gt96.rs",
       "to": "core/rust/src/gt96.rs",
       "type": "TEST"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/gt96.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/gt96.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/gt96.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/agent_coordination.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/artifact_promotion.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/browser_witness.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/cli/mod.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/eac/cache/semantic.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/eac/events.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/eac/sandbox/batch.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/eac/sandbox/runtime.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/fast_worktree.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/ffi/source_watcher.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/gt96.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/lab.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/licensing.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/memory/fidelity.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/memory/frame.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/memory/hypergraph.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/physical.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/placement.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/policy.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/replay.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/resource.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/telemetry.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/lab.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/lab.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/lab.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/lab.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/licensing.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/licensing.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/licensing.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/licensing.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/fidelity.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/fidelity.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/fidelity.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/fidelity.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/frame.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/frame.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/frame.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/frame.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/hypergraph.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/hypergraph.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/hypergraph.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/memory/hypergraph.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/agent_coordination.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/artifact_promotion.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/browser_witness.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/cli/mod.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/eac/cache/semantic.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/eac/events.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/eac/sandbox/batch.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/eac/sandbox/runtime.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/fast_worktree.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/ffi/source_watcher.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/gt96.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/lab.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/licensing.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/memory/fidelity.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/memory/frame.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/memory/hypergraph.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/physical.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/placement.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/policy.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/replay.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/resource.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/telemetry.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/physical.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/physical.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/physical.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/physical.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/placement.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/placement.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/placement.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/placement.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/policy.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/policy.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/policy.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/policy.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/replay.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/replay.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/replay.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "S2:AESE-RUST_UNIT_TEST-706B6EC4F030313E",
+      "from": "core/rust/src/replay.rs",
+      "to": "core/rust/src/replay.rs",
+      "type": "TEST"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/replay.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/resource.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/resource.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/resource.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "S2:AESE-RUST_UNIT_TEST-7142417A253B65D2",
+      "from": "core/rust/src/resource.rs",
+      "to": "core/rust/src/resource.rs",
+      "type": "TEST"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/resource.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/agent_coordination.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/artifact_promotion.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/browser_witness.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/cli/mod.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/eac/cache/semantic.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/eac/events.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/eac/sandbox/batch.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/eac/sandbox/runtime.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/fast_worktree.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/ffi/source_watcher.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/gt96.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/lab.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/licensing.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/memory/fidelity.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/memory/frame.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/memory/hypergraph.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/physical.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/placement.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/policy.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/replay.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/resource.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/telemetry.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/telemetry.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/telemetry.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/telemetry.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/telemetry.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
     }
   ],
   "unknown_dependency_policy": "WIDEN_TO_RETAINED_SUITE",
@@ -467,6 +1866,7 @@
     "AESE-PYTHON_TEST-32654A498E035F3E",
     "AESE-PYTHON_TEST-33515B9DD87F10CD",
     "AESE-PYTHON_TEST-3659AA413CA9EAAC",
+    "AESE-PYTHON_TEST-38D8AAD1C4257AD1",
     "AESE-PYTHON_TEST-3A0AF6A88BA0BEE6",
     "AESE-PYTHON_TEST-49668D157E115233",
     "AESE-PYTHON_TEST-4C616F84A7DDC122",
@@ -477,6 +1877,7 @@
     "AESE-PYTHON_TEST-531B06B9FD4D7938",
     "AESE-PYTHON_TEST-571353885FCC838D",
     "AESE-PYTHON_TEST-57FA9729BC56A64D",
+    "AESE-PYTHON_TEST-589D5E29704C338E",
     "AESE-PYTHON_TEST-58ED8C27D30CA187",
     "AESE-PYTHON_TEST-5A6A60D25655D7D6",
     "AESE-PYTHON_TEST-5C9DA82B63AD1F41",
@@ -518,6 +1919,7 @@
     "AESE-PYTHON_TEST-D19D7CC701B91D33",
     "AESE-PYTHON_TEST-D360D2BD4D944F44",
     "AESE-PYTHON_TEST-D6346E653E3A528B",
+    "AESE-PYTHON_TEST-D69F7B6DEBD4CE7B",
     "AESE-PYTHON_TEST-E4D78EB928F11001",
     "AESE-PYTHON_TEST-E52E4DDD58B7EF88",
     "AESE-PYTHON_TEST-E6F72A4824DD5C11",
@@ -531,6 +1933,7 @@
     "AESE-PYTHON_TEST-F1987F07975FDABF",
     "AESE-PYTHON_TEST-F242A9C1F7667D98",
     "AESE-PYTHON_TEST-F44FE1653A27637B",
+    "AESE-PYTHON_TEST-F673DB964140684A",
     "AESE-PYTHON_TEST-FE43B25803DCE7DA",
     "AESE-PYTHON_TEST-FE4532BF3134C709",
     "AESE-PYTHON_TEST-FF1325E96D098B74",
@@ -551,26 +1954,34 @@
     "AESE-RUST_UNIT_TEST-2C9D296895749679",
     "AESE-RUST_UNIT_TEST-382B75CCEC122E20",
     "AESE-RUST_UNIT_TEST-3850F0947D457EC0",
+    "AESE-RUST_UNIT_TEST-3B120961AFD938BA",
     "AESE-RUST_UNIT_TEST-4126FC7BB01CB145",
     "AESE-RUST_UNIT_TEST-4FCC4984AF6D2C34",
     "AESE-RUST_UNIT_TEST-50D10AB392A44353",
     "AESE-RUST_UNIT_TEST-55E0A1E324F5D479",
     "AESE-RUST_UNIT_TEST-5A5097B40AC1743F",
     "AESE-RUST_UNIT_TEST-62F71A02E7DAEAF0",
+    "AESE-RUST_UNIT_TEST-638BA20175E8C244",
     "AESE-RUST_UNIT_TEST-678298D9C8FD4466",
     "AESE-RUST_UNIT_TEST-6896058315F9E5A4",
     "AESE-RUST_UNIT_TEST-6FA3A82FCA1D2735",
+    "AESE-RUST_UNIT_TEST-7A210A22178C603B",
     "AESE-RUST_UNIT_TEST-8135C64C8D1E687D",
     "AESE-RUST_UNIT_TEST-816051930BE8E9AF",
+    "AESE-RUST_UNIT_TEST-81DB768D65B2B390",
+    "AESE-RUST_UNIT_TEST-836EC5F979B28033",
     "AESE-RUST_UNIT_TEST-92EBE7488C4A494F",
     "AESE-RUST_UNIT_TEST-940C3F295FD42710",
     "AESE-RUST_UNIT_TEST-98A3418661C4B3C9",
     "AESE-RUST_UNIT_TEST-99CDF37239AD5A67",
+    "AESE-RUST_UNIT_TEST-9ECBE6567BCCD611",
     "AESE-RUST_UNIT_TEST-A7BCCA355F3390EC",
     "AESE-RUST_UNIT_TEST-AB06E12C09CF4DD4",
     "AESE-RUST_UNIT_TEST-B07735E7D4D5F66B",
     "AESE-RUST_UNIT_TEST-BB56D2466AB0351F",
+    "AESE-RUST_UNIT_TEST-BF8B0155EDA4B74C",
     "AESE-RUST_UNIT_TEST-D378F0E030D804EB",
+    "AESE-RUST_UNIT_TEST-DB817E975C5CEEFC",
     "AESE-RUST_UNIT_TEST-E9466862660FED61",
     "AESE-RUST_UNIT_TEST-EB50407EAE4868AB",
     "AESE-RUST_UNIT_TEST-EFB18248756AE77E",
@@ -664,6 +2075,7 @@
     "core/rust/benches/shadow_sealer_throughput.rs",
     "core/rust/benches/skill_improvement.rs",
     "core/rust/src/agent_coordination.rs",
+    "core/rust/src/artifact_promotion.rs",
     "core/rust/src/bridge_mmap.rs",
     "core/rust/src/connections.rs",
     "core/rust/src/context.rs",
@@ -673,18 +2085,23 @@
     "core/rust/src/eac/sandbox/batch.rs",
     "core/rust/src/eac/sandbox/runtime.rs",
     "core/rust/src/execution.rs",
+    "core/rust/src/fast_worktree.rs",
     "core/rust/src/ffi/context.rs",
     "core/rust/src/ffi/eac.rs",
     "core/rust/src/ffi/learning.rs",
     "core/rust/src/ffi/runtime.rs",
     "core/rust/src/ffi/wasm_plugins.rs",
     "core/rust/src/hot_engine.rs",
+    "core/rust/src/ipc.rs",
     "core/rust/src/lab.rs",
+    "core/rust/src/layout.rs",
     "core/rust/src/learning/mod.rs",
     "core/rust/src/lib.rs",
     "core/rust/src/licensing.rs",
+    "core/rust/src/memory/fold.rs",
     "core/rust/src/memory/hypergraph.rs",
     "core/rust/src/memory/nudge.rs",
+    "core/rust/src/memory/pool.rs",
     "core/rust/src/memory/repository.rs",
     "core/rust/src/memory/session_search.rs",
     "core/rust/src/memory/user_model.rs",
@@ -693,6 +2110,8 @@
     "core/rust/src/placement.rs",
     "core/rust/src/resource_platform.rs",
     "core/rust/src/sandbox.rs",
+    "core/rust/src/schema.rs",
+    "core/rust/src/shm.rs",
     "core/rust/src/task_ledger.rs",
     "core/rust/src/telemetry.rs",
     "core/rust/src/tests.rs",
@@ -805,6 +2224,7 @@
     "tests/test_application_subagents.py",
     "tests/test_architecture_fitness.py",
     "tests/test_benchmark_protocol_v3.py",
+    "tests/test_beyond_internet_transport.py",
     "tests/test_browser_adapters.py",
     "tests/test_cache_economics.py",
     "tests/test_cache_first_prompt.py",
@@ -833,6 +2253,7 @@
     "tests/test_document_consistency_gate.py",
     "tests/test_extensions.py",
     "tests/test_goal_contract.py",
+    "tests/test_graph_memory_core.py",
     "tests/test_hardware_profile_report.py",
     "tests/test_hypergraph_and_team_bus.py",
     "tests/test_installer_shell.py",
@@ -848,6 +2269,7 @@
     "tests/test_memory_context_live_eval.py",
     "tests/test_mmap_stream_buffer_benchmark.py",
     "tests/test_operator_api_healthcheck.py",
+    "tests/test_orchestration_v2.py",
     "tests/test_placement_accelerator_metadata.py",
     "tests/test_platform_secret_store.py",
     "tests/test_platform_suite_scope.py",
@@ -869,6 +2291,7 @@
     "tests/test_script_roots.py",
     "tests/test_secret_scan.py",
     "tests/test_security_audit_remediations.py",
+    "tests/test_security_oracle_gates.py",
     "tests/test_sidecar_build_contract.py",
     "tests/test_subagents.py",
     "tests/test_suite_evidence_runtime.py",
