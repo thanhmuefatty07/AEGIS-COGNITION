@@ -1189,31 +1189,28 @@ def run(*, hypergraph_scales: tuple[int, ...] = (1_000,)) -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="AEGIS Memory & Context Benchmark")
-    parser.add_argument("--full", action="store_true", help="Run connected hypergraph scales up to 50k nodes")
-    args = parser.parse_args()
-    scales = (1_000, 10_000, 50_000) if args.full else (1_000,)
-    report = run(hypergraph_scales=scales)
-    print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if report["status"] == "PASS" else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__ or "AEGIS Memory & Context Benchmark")
     parser.add_argument("--output", type=Path, help="write JSON evidence to this path")
     parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Run connected hypergraph scales up to 50k nodes",
+    )
+    parser.add_argument(
         "--hypergraph-scales",
-        default="1000",
+        default=None,
         help="comma-separated hypergraph node scales (e.g. 1000,10000,50000,100000)",
     )
     args = parser.parse_args()
-    scales = tuple(int(part.strip()) for part in str(args.hypergraph_scales).split(",") if part.strip())
+    if args.hypergraph_scales is not None:
+        scales = tuple(int(part.strip()) for part in str(args.hypergraph_scales).split(",") if part.strip())
+    elif args.full:
+        scales = (1_000, 10_000, 50_000)
+    else:
+        scales = (1_000,)
     if not scales or any(s < 16 or s > 250_000 for s in scales):
         parser.error("--hypergraph-scales values must be within [16, 250000]")
+
     started = time.perf_counter()
     result = run(hypergraph_scales=scales)
     result["duration_ms"] = round((time.perf_counter() - started) * 1000, 3)
@@ -1222,7 +1219,7 @@ def main() -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered + "\n", encoding="utf-8")
     print(rendered)
-    return 0
+    return 0 if result.get("status") == "PASS" else 1
 
 
 if __name__ == "__main__":

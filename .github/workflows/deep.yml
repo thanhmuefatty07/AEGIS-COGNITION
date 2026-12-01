@@ -452,14 +452,20 @@ jobs:
           python scripts/evidence_consistency_gate.py --generate artifacts/evidence/current.json
           python scripts/dependency_audit_gate.py
           python scripts/wasmtime_migration_gate.py
+      - name: Install pinned uv and workspace package
+        run: |
+          python -m pip install --upgrade pip "uv==${{ env.UV_VERSION }}"
+          uv sync --locked --extra all --extra dev
       - name: Replay and resource evidence
+        env:
+          PYTHONPATH: ${{ github.workspace }}
         run: |
           mkdir -p artifacts
-          python scripts/resource_policy_benchmark.py --profile H1 --iterations 200 --output artifacts/resource-policy-local-only.json > artifacts/resource-policy-benchmark.console.log 2>&1
-          python scripts/hardware_profile_report.py --output artifacts/hardware-profile-local-only.json > artifacts/hardware-profile.console.log 2>&1
-          python scripts/platform_enforcement_probe.py --output artifacts/platform-enforcement-probe.json > artifacts/platform-enforcement-probe.console.log 2>&1
-          python scripts/linux_cgroup_live_probe.py --output artifacts/linux-cgroup-live-probe.json > artifacts/linux-cgroup-live-probe.console.log 2>&1
-          python scripts/communication_payload_benchmark.py --iterations 5 --output artifacts/communication-payload-benchmark.json > artifacts/communication-payload-benchmark.console.log 2>&1
+          uv run --no-sync python scripts/resource_policy_benchmark.py --profile H1 --iterations 200 --output artifacts/resource-policy-local-only.json > artifacts/resource-policy-benchmark.console.log 2>&1
+          uv run --no-sync python scripts/hardware_profile_report.py --output artifacts/hardware-profile-local-only.json > artifacts/hardware-profile.console.log 2>&1
+          uv run --no-sync python scripts/platform_enforcement_probe.py --output artifacts/platform-enforcement-probe.json > artifacts/platform-enforcement-probe.console.log 2>&1
+          uv run --no-sync python scripts/linux_cgroup_live_probe.py --output artifacts/linux-cgroup-live-probe.json > artifacts/linux-cgroup-live-probe.console.log 2>&1
+          uv run --no-sync python scripts/communication_payload_benchmark.py --iterations 5 --output artifacts/communication-payload-benchmark.json > artifacts/communication-payload-benchmark.console.log 2>&1
       - name: Upload sanitized verification evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

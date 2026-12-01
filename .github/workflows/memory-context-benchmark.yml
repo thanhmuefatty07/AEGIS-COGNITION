@@ -56,7 +56,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}
         run: >-
-          uv run --no-project --no-sync --locked --extra all --extra dev
+          uv run --no-project
           python scripts/memory_context_benchmark.py
           --output artifacts/memory-context-benchmark-${{ runner.os }}.json
           > artifacts/memory-context-benchmark.console.log 2>&1
