@@ -452,6 +452,7 @@ test("Scenario 1: Search overlay (Ctrl+F) full keyboard lifecycle, session switc
 
   // Re-open Ctrl+F, type a zero-match query, and verify Enter does not start a new chat
   await composer.focus();
+  await expect(composer).toBeFocused();
   await page.keyboard.press("ControlOrMeta+f");
   await expect(searchDialog).toBeVisible();
   await searchInput.fill("zzzz-nonexistent-query-9999");

@@ -870,7 +870,7 @@ def build_local_verification_commands(
                 working_directory=str(root),
                 timeout_seconds=900.0 if deep else 300.0,
                 source_revision=profile.source_revision,
-                environment={"PYTHONHASHSEED": "0", "PYTHONIOENCODING": "utf-8"},
+                environment={"PYTHONHASHSEED": "0", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"},
             )
             command.validate()
             commands.append(command)
@@ -1074,6 +1074,8 @@ def _verification_environment(command: LocalVerificationCommand, *, is_pytest: b
         if key.casefold() in _SCRUBBED_VERIFICATION_ENV_KEYS or _is_secret_env_key(key):
             continue
         environment[key] = value
+    if is_pytest or command.adapter == "python-pytest":
+        environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     if is_pytest:
         # Test selection belongs in the validated command argv, not ambient environment.
         for key in tuple(environment):

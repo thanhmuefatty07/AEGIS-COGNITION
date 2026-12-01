@@ -1545,3 +1545,53 @@ def test_process_execution_cell_job_object_kills_child_on_timeout() -> None:
             await cell()
 
     asyncio.run(run_timeout_cell())
+
+
+def test_python_verification_same_second_equal_size_edit_avoids_stale_pyc(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+        encoding="utf-8",
+    )
+    calc_path = tmp_path / "calc.py"
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    test_file = tests_dir / "test_calc.py"
+
+    buggy_source = "def add(a: int, b: int) -> int:\n    return a - b\n"
+    fixed_source = "def add(a: int, b: int) -> int:\n    return a + b\n"
+    assert len(buggy_source.encode("utf-8")) == len(fixed_source.encode("utf-8"))
+
+    calc_path.write_text(buggy_source, encoding="utf-8")
+    orig_stat = calc_path.stat()
+    test_file.write_text(
+        "from calc import add\n\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+
+    profile = inspect_project(tmp_path)
+    commands = execution_module.build_local_verification_commands(
+        profile,
+        deep=True,
+        include_rust=False,
+        include_ecosystems=False,
+    )
+    python_cmds = [cmd for cmd in commands if cmd.adapter == "python-pytest"]
+    assert len(python_cmds) == 1
+    cmd = python_cmds[0]
+    assert cmd.environment.get("PYTHONDONTWRITEBYTECODE") == "1"
+
+    red_result = run_local_verification_command(cmd.as_dict())
+    assert red_result["status"] == "FAIL"
+    assert red_result["exit_code"] != 0
+    assert red_result["failed"] == 1
+    assert not list(tmp_path.rglob("*.pyc"))
+
+    calc_path.write_text(fixed_source, encoding="utf-8")
+    os.utime(calc_path, (orig_stat.st_atime, orig_stat.st_mtime))
+
+    green_result = run_local_verification_command(cmd.as_dict())
+    assert green_result["status"] == "PASS"
+    assert green_result["exit_code"] == 0
+    assert green_result["passed"] == 1
+    assert green_result["failed"] == 0
+    assert not list(tmp_path.rglob("*.pyc"))
