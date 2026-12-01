@@ -138,7 +138,27 @@ def _mapping_edges(mapping: dict[str, object]) -> list[dict[str, str]]:
 
 
 _IGNORED_SCAN_DIRS: Final[frozenset[str]] = frozenset(
-    {".git", ".venv", "venv", "node_modules", "target", "__pycache__", ".local", "dist", "build"}
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "target",
+        "__pycache__",
+        ".local",
+        "dist",
+        "build",
+        "artifacts",
+        ".build",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".aegis",
+        ".agents",
+        ".pyinstaller-build",
+        "test-results",
+        ".wheel-smoke",
+    }
 )
 _TEST_FILE_SUFFIXES: Final[tuple[str, ...]] = (
     "_test.py",
@@ -177,7 +197,7 @@ def _iter_repo_files_with_stats(root: Path) -> tuple[set[str], tuple[tuple[str, 
             if entry.is_symlink():
                 continue
             if entry.is_dir(follow_symlinks=False):
-                if name not in _IGNORED_SCAN_DIRS:
+                if name not in _IGNORED_SCAN_DIRS and not name.startswith((".venv-", "target_")):
                     stack.append(Path(entry.path))
             elif entry.is_file(follow_symlinks=False):
                 rel = _normalize(Path(entry.path).relative_to(root).as_posix())
@@ -658,11 +678,10 @@ def _path_set(
                     path = _normalize(str(cast(dict[str, object], raw_value).get("path", "")))
                     if path:
                         known.add(path)
-    for edge in edges:
-        for key in ("from", "to"):
-            path = _normalize(edge[key])
-            if (root / path).exists():
-                known.add(path)
+    candidate_paths = {_normalize(edge[key]) for edge in edges for key in ("from", "to")} - known
+    for path in candidate_paths:
+        if path and (root / path).exists():
+            known.add(path)
     return known, retained
 
 
