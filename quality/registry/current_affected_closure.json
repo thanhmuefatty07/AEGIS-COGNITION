@@ -19,7 +19,7 @@
     "core/rust/src/schema.rs",
     "core/rust/src/telemetry.rs"
   ],
-  "artifact_hash": "76f9bc544e29c9584a3363a446fc8510e32271d8d9b5cdc55281b1851a098f2e",
+  "artifact_hash": "6dd8d29380c1173188b80c4f989b86d089ebc42900f703f88128be42a2f79d72",
   "changed_paths": [
     "core/rust/src/gt96.rs"
   ],
@@ -193,9 +193,6 @@
     "aegis_cognition/verification/session.py",
     "aegis_cognition/verification/surface_router.py",
     "aegis_cognition/vision_adapters.py",
-    "artifacts/.cli_report_manifest.json",
-    "artifacts/constitution_audit_report.json",
-    "artifacts/dependency_audit_gate_report.json",
     "cluster/worker_service.py",
     "core/python/__init__.py",
     "core/python/aegis/__init__.py",
@@ -656,9 +653,9 @@
   "phase": "PHASE_3_DETERMINISTIC_AFFECTED_CLOSURE",
   "plan_widened": false,
   "provenance": {
-    "claim_graph_source_tree_sha256": "fa8bd154d675dcd11907971bfbfa623e4622dd7e5c22cfce10c447e6ba4de889",
+    "claim_graph_source_tree_sha256": "cafe28b5d3d9a40506857a0a39712b9011c7a734def5ce85e4e46d8a6309c27b",
     "claim_scope": "LOCAL_CHECKOUT_ONLY",
-    "edge_digest": "6c7c2b7ff7ea626c748a92c9735fff89d6326efeb25af42d4a5f67bc152d900c",
+    "edge_digest": "983a2cd275d8d4ec7e0f613cb95c1e25864a3702078364ecf10e284bf95248ef",
     "environment": {
       "executable": "python",
       "implementation": "CPython",
@@ -668,14 +665,14 @@
       "release": "27.0.0"
     },
     "evidence_class": "PLANNING_ONLY",
-    "inventory_source_tree_sha256": "d98a5713c0359ea284a187c636b43b47f7928c8e77d3c0dc8e4894657da6e796",
-    "mapping_artifact_hash": "8d24b3e163683c445e6d566e0b7145738b9cd27bd241f28ddc1418a7c7398b2b",
+    "inventory_source_tree_sha256": "791630afdb26ccee14e741c8499bb3f090add62bc37f7543222b95ba7d13d83a",
+    "mapping_artifact_hash": "c226dedb81a336940f6022fd9590cb1e0d7a99eb072b970d53c5d63e85b12f5a",
     "origin_main_sha": "NOT_AVAILABLE",
     "promotion": "DISABLED_IN_SHADOW",
-    "source_sha": "e41961495f10983eb9992ef251ec77314ac69594",
+    "source_sha": "53c8d4c0dca9206ac4612e97050e27b8fd3b8a39",
     "validator": "scripts/aese_affected_closure.py"
   },
-  "reproducible_hash": "73f31842d0a9c27b2a6a27507d43ac8d02724408d20d74d741d5c3c0b93fa822",
+  "reproducible_hash": "3ef42518cdb4cba0083d5c7b09744aa9f0d26238e3b8214a90c61edd99fedd64",
   "schema": "aese-affected-closure-v1",
   "shadow_selection": {
     "authority": "RETAINED_LEGACY_AUTHORITY",
@@ -703,8 +700,8 @@
     ],
     "would_skip_item_ids": []
   },
-  "source_head": "e41961495f10983eb9992ef251ec77314ac69594",
-  "source_tree_sha256": "fa8bd154d675dcd11907971bfbfa623e4622dd7e5c22cfce10c447e6ba4de889",
+  "source_head": "53c8d4c0dca9206ac4612e97050e27b8fd3b8a39",
+  "source_tree_sha256": "cafe28b5d3d9a40506857a0a39712b9011c7a734def5ce85e4e46d8a6309c27b",
   "status": "AFFECTED_CLOSURE_PLAN_ONLY_SELECTION_DISABLED",
   "traversed_edges": [
     {
