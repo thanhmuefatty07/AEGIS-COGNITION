@@ -1,6 +1,10 @@
 [workspace]
 members = [
     "core/rust",
+    "core/rust/crates/aegis-graph-core",
+    "core/rust/crates/aegis-accel-kernels",
+    "core/rust/crates/aegis-wire-fec",
+    "core/rust/crates/aegis-transport",
     "aegis-plugins/aegis-search-sdk",
     "aegis-plugins/aegis-browser",
     "aegis-plugins/aegis-sandbox",
@@ -13,6 +17,10 @@ members = [
 ]
 default-members = [
     "core/rust",
+    "core/rust/crates/aegis-graph-core",
+    "core/rust/crates/aegis-accel-kernels",
+    "core/rust/crates/aegis-wire-fec",
+    "core/rust/crates/aegis-transport",
     "aegis-plugins/aegis-search-sdk",
     "aegis-plugins/aegis-browser",
     "aegis-plugins/aegis-sandbox",

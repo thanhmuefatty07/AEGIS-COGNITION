@@ -234,6 +234,7 @@ PYTHON_MODULE_METADATA: dict[str, dict[str, Any]] = {
 
 RUST_MODULE_DOMAINS: dict[str, tuple[str, str, list[str]]] = {
     "agent_coordination": ("Rust Multi-Agent Graph & Message Validator", "L0_core_rust", ["core/rust/src/ffi/mod.rs", "aegis_cognition/subagents.py"]),
+    "artifact_promotion": ("Tamper-Evident Sandboxed Artifact Promotion & Tri-OS Isolation Profile", "L0_core_rust", ["core/rust/src/sandbox.rs", "aegis_cognition/verification/execution.py"]),
     "bridge_mmap": ("Zero-Copy Shared-Memory Mmap Ring Buffer Bridge", "L0_core_rust", ["core/rust/src/ffi/bridge.rs", "core/python/aegis/mmap_bridge.py"]),
     "browser_witness": ("Cryptographic Browser DOM/Action Witness Verification", "L0_core_rust", ["core/rust/src/ffi/mod.rs", "aegis-plugins/aegis-browser"]),
     "circuit_breaker": ("Provider & Tool Fault Isolation Circuit Breaker", "L0_core_rust", ["core/rust/src/tool_gateway.rs", "core/rust/src/llm.rs"]),
@@ -246,6 +247,7 @@ RUST_MODULE_DOMAINS: dict[str, tuple[str, str, list[str]]] = {
     "eac": ("Evidence-Authenticated Computation (EAC) Proof Certificates", "L0_core_rust", ["core/rust/src/replay.rs", "core/rust/src/hot_engine.rs"]),
     "evidence_index": ("Content-Addressable Evidence Index & Merkle Digests", "L0_core_rust", ["core/rust/src/ffi/evidence.rs", "core/python/aegis/evidence.py"]),
     "execution": ("OS-Enforced Execution Lanes (Rayon CPU, Tokio I/O, Accelerator, Sandbox)", "L0_core_rust", ["core/rust/src/runtime.rs", "aegis_cognition/runtime.py"]),
+    "fast_worktree": ("Fast Ephemeral Git Worktree Materializer & Patch Harvester", "L0_core_rust", ["aegis_cognition/subagents.py", "aegis_cognition/agent_efficiency.py"]),
     "ffi": ("PyO3 Native Boundary (`aegis_nerve`) Exposing Rust Authorities to Python", "L1_ffi_bridge", ["aegis_cognition/runtime.py", "core/python/aegis_adapter.py"]),
     "goal_intake": ("Goal Intake Validation & Budget Enforcement", "L0_core_rust", ["aegis_cognition/goal_contract.py", "core/rust/src/orchestrator.rs"]),
     "governance": ("Constitutional Policy & Trust-Tier Governance Authority", "L0_core_rust", ["core/rust/src/policy.rs", "core/rust/src/guardrail.rs"]),

@@ -191,13 +191,14 @@ pub fn compute_blast_radius(
     let mut test_syms: BTreeSet<u32> = BTreeSet::new();
 
     let collect_seams_and_tests = |sid: u32,
-                                       touched: &mut Vec<TouchedSeam>,
-                                       seen: &mut BTreeSet<(u32, u32, u8)>,
-                                       tests: &mut BTreeSet<u32>| {
+                                   touched: &mut Vec<TouchedSeam>,
+                                   seen: &mut BTreeSet<(u32, u32, u8)>,
+                                   tests: &mut BTreeSet<u32>| {
         if let Some(sv) = snapshot.sym(sid)
-            && (sv.kind == SymKind::Test || (sv.flags & sym_flags::IS_TEST) != 0) {
-                tests.insert(sid);
-            }
+            && (sv.kind == SymKind::Test || (sv.flags & sym_flags::IS_TEST) != 0)
+        {
+            tests.insert(sid);
+        }
         for (dst, meta) in snapshot.fwd_edges(sid) {
             let rel = meta.rel_kind();
             if include_seams && rel.is_seam() && seen.insert((sid, dst, rel.code())) {
@@ -207,11 +208,13 @@ pub fn compute_blast_radius(
                     rel_kind: rel,
                 });
             }
-            if include_tests && matches!(rel, RelKind::TestedBy | RelKind::DynamicCovered)
+            if include_tests
+                && matches!(rel, RelKind::TestedBy | RelKind::DynamicCovered)
                 && let Some(dv) = snapshot.sym(dst)
-                    && (dv.kind == SymKind::Test || (dv.flags & sym_flags::IS_TEST) != 0) {
-                        tests.insert(dst);
-                    }
+                && (dv.kind == SymKind::Test || (dv.flags & sym_flags::IS_TEST) != 0)
+            {
+                tests.insert(dst);
+            }
         }
         for (src, meta) in snapshot.rev_edges(sid) {
             let rel = meta.rel_kind();
@@ -239,7 +242,10 @@ pub fn compute_blast_radius(
             // Reverse edges (callers / dependents) carry strong impact
             for (src, meta) in snapshot.rev_edges(curr) {
                 let rel = meta.rel_kind();
-                if matches!(rel, RelKind::Defines | RelKind::TestedBy | RelKind::DynamicCovered) {
+                if matches!(
+                    rel,
+                    RelKind::Defines | RelKind::TestedBy | RelKind::DynamicCovered
+                ) {
                     continue;
                 }
                 let mult = if rel.is_seam() { 0.92 } else { 0.86 };
@@ -247,9 +253,9 @@ pub fn compute_blast_radius(
                 if cand < 0.05 {
                     continue;
                 }
-                let should_update = best
-                    .get(&src)
-                    .is_none_or(|&(ph, ps, _)| cand > ps + 1e-9 || ((cand - ps).abs() <= 1e-9 && hop < ph));
+                let should_update = best.get(&src).is_none_or(|&(ph, ps, _)| {
+                    cand > ps + 1e-9 || ((cand - ps).abs() <= 1e-9 && hop < ph)
+                });
                 if should_update {
                     best.insert(src, (hop, cand, rel));
                     let entry = next_frontier.entry(src).or_insert(0.0);
@@ -261,7 +267,10 @@ pub fn compute_blast_radius(
             // Forward seams & callees
             for (dst, meta) in snapshot.fwd_edges(curr) {
                 let rel = meta.rel_kind();
-                if matches!(rel, RelKind::Defines | RelKind::TestedBy | RelKind::DynamicCovered) {
+                if matches!(
+                    rel,
+                    RelKind::Defines | RelKind::TestedBy | RelKind::DynamicCovered
+                ) {
                     continue;
                 }
                 let mult = if rel.is_seam() { 0.90 } else { 0.65 };
@@ -269,9 +278,9 @@ pub fn compute_blast_radius(
                 if cand < 0.05 {
                     continue;
                 }
-                let should_update = best
-                    .get(&dst)
-                    .is_none_or(|&(ph, ps, _)| cand > ps + 1e-9 || ((cand - ps).abs() <= 1e-9 && hop < ph));
+                let should_update = best.get(&dst).is_none_or(|&(ph, ps, _)| {
+                    cand > ps + 1e-9 || ((cand - ps).abs() <= 1e-9 && hop < ph)
+                });
                 if should_update {
                     best.insert(dst, (hop, cand, rel));
                     let entry = next_frontier.entry(dst).or_insert(0.0);
@@ -310,17 +319,18 @@ pub fn compute_blast_radius(
     let affected_test_syms: Vec<u32> = test_syms.into_iter().collect();
     for &tid in &affected_test_syms {
         if let Some(sv) = snapshot.sym(tid)
-            && let Some(fv) = snapshot.file(sv.file_id) {
-                commands.insert(format_test_command(
-                    &fv.rel_path,
-                    fv.lang,
-                    if sv.kind == SymKind::File {
-                        None
-                    } else {
-                        Some(&sv.short_name)
-                    },
-                ));
-            }
+            && let Some(fv) = snapshot.file(sv.file_id)
+        {
+            commands.insert(format_test_command(
+                &fv.rel_path,
+                fv.lang,
+                if sv.kind == SymKind::File {
+                    None
+                } else {
+                    Some(&sv.short_name)
+                },
+            ));
+        }
     }
 
     BlastRadiusResult {

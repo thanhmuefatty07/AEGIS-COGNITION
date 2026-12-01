@@ -279,7 +279,9 @@ impl CompactHandle {
     #[cfg(feature = "alloc")]
     /// Formats canonical `@kind:<lowercase hex>` as an owned `String`.
     pub fn to_string_handle(&self) -> alloc::string::String {
-        let mut s = alloc::string::String::with_capacity(self.kind.prefix().len() + self.raw_len as usize * 2);
+        let mut s = alloc::string::String::with_capacity(
+            self.kind.prefix().len() + self.raw_len as usize * 2,
+        );
         let _ = self.write_str_handle(&mut s);
         s
     }
@@ -449,7 +451,11 @@ impl CompactTaskFrame {
         }
         let mut cursor = 0usize;
         let packed_kind_status = (self.aip_kind as u8) * 5 + (self.status as u8);
-        write_u8(out, &mut cursor, ((MsgType::TaskDelegation as u8) << 5) | (packed_kind_status & 0x1F))?;
+        write_u8(
+            out,
+            &mut cursor,
+            ((MsgType::TaskDelegation as u8) << 5) | (packed_kind_status & 0x1F),
+        )?;
         write_bytes(out, &mut cursor, &self.run_short_id.to_be_bytes())?;
         write_bytes(out, &mut cursor, &self.sender_short_id.to_be_bytes())?;
         write_bytes(out, &mut cursor, &self.recipient_short_id.to_be_bytes())?;
@@ -493,8 +499,10 @@ impl CompactTaskFrame {
         let recipient_short_id = read_u16_be(input, &mut cursor)?;
         let task_id = read_uvarint(input, &mut cursor)?;
         let delta_seq = read_uvarint(input, &mut cursor)?;
-        let goal_revision = u32::try_from(read_uvarint(input, &mut cursor)?).map_err(|_| WireError::InvalidField)?;
-        let goal_round = u32::try_from(read_uvarint(input, &mut cursor)?).map_err(|_| WireError::InvalidField)?;
+        let goal_revision = u32::try_from(read_uvarint(input, &mut cursor)?)
+            .map_err(|_| WireError::InvalidField)?;
+        let goal_round = u32::try_from(read_uvarint(input, &mut cursor)?)
+            .map_err(|_| WireError::InvalidField)?;
         if task_id == 0 || goal_revision == 0 || goal_round == 0 {
             return Err(WireError::InvalidField);
         }
@@ -519,7 +527,9 @@ impl CompactTaskFrame {
             let mut rh = [0u8; 8];
             let slice = read_slice(input, &mut cursor, 8)?;
             rh.copy_from_slice(slice);
-            resource_hashes.push(rh).map_err(|_| WireError::BufferTooSmall)?;
+            resource_hashes
+                .push(rh)
+                .map_err(|_| WireError::BufferTooSmall)?;
         }
 
         let metric_cnt = read_u8(input, &mut cursor)? as usize;
@@ -529,7 +539,8 @@ impl CompactTaskFrame {
         let mut metric_deltas = HVec::new();
         for _ in 0..metric_cnt {
             let metric_id = read_u8(input, &mut cursor)?;
-            let delta = i16::from_be_bytes([read_u8(input, &mut cursor)?, read_u8(input, &mut cursor)?]);
+            let delta =
+                i16::from_be_bytes([read_u8(input, &mut cursor)?, read_u8(input, &mut cursor)?]);
             metric_deltas
                 .push(CompactMetricDelta { metric_id, delta })
                 .map_err(|_| WireError::BufferTooSmall)?;
@@ -582,7 +593,11 @@ impl TeamBoardDeltaFrame {
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
         let mut cursor = 0usize;
         let flags = if self.resync_required { 1u8 } else { 0u8 };
-        write_u8(out, &mut cursor, ((MsgType::TeamBoardDelta as u8) << 5) | flags)?;
+        write_u8(
+            out,
+            &mut cursor,
+            ((MsgType::TeamBoardDelta as u8) << 5) | flags,
+        )?;
         write_bytes(out, &mut cursor, &self.latest_seq.to_be_bytes())?;
         write_bytes(out, &mut cursor, &self.oldest_retained_seq.to_be_bytes())?;
         write_u8(out, &mut cursor, self.changed_tasks.len() as u8)?;
@@ -596,7 +611,11 @@ impl TeamBoardDeltaFrame {
             write_u8(out, &mut cursor, status_fence)?;
             write_bytes(out, &mut cursor, &task.owner_short_id.to_be_bytes())?;
             write_bytes(out, &mut cursor, &task.updated_seq.to_be_bytes())?;
-            if task.blocked_by.len() > 8 || task.blocks.len() > 8 || task.handles.len() > 8 || task.resource_hashes.len() > 8 {
+            if task.blocked_by.len() > 8
+                || task.blocks.len() > 8
+                || task.handles.len() > 8
+                || task.resource_hashes.len() > 8
+            {
                 return Err(WireError::InvalidField);
             }
             let deps_cnt = ((task.blocked_by.len() as u8) << 4) | (task.blocks.len() as u8);
@@ -659,11 +678,15 @@ impl TeamBoardDeltaFrame {
             }
             let mut blocked_by = HVec::new();
             for _ in 0..bb_cnt {
-                blocked_by.push(read_u16_be(input, &mut cursor)?).map_err(|_| WireError::BufferTooSmall)?;
+                blocked_by
+                    .push(read_u16_be(input, &mut cursor)?)
+                    .map_err(|_| WireError::BufferTooSmall)?;
             }
             let mut blocks = HVec::new();
             for _ in 0..blk_cnt {
-                blocks.push(read_u16_be(input, &mut cursor)?).map_err(|_| WireError::BufferTooSmall)?;
+                blocks
+                    .push(read_u16_be(input, &mut cursor)?)
+                    .map_err(|_| WireError::BufferTooSmall)?;
             }
             let mut handles = HVec::new();
             for _ in 0..h_cnt {
@@ -675,7 +698,9 @@ impl TeamBoardDeltaFrame {
             for _ in 0..r_cnt {
                 let mut rh = [0u8; 8];
                 rh.copy_from_slice(read_slice(input, &mut cursor, 8)?);
-                resource_hashes.push(rh).map_err(|_| WireError::BufferTooSmall)?;
+                resource_hashes
+                    .push(rh)
+                    .map_err(|_| WireError::BufferTooSmall)?;
             }
             changed_tasks
                 .push(TeamBoardDeltaTask {
@@ -784,7 +809,9 @@ impl AuditVoteFrame {
         for _ in 0..rcpt_cnt {
             let mut rh = [0u8; 4];
             rh.copy_from_slice(read_slice(input, &mut cursor, 4)?);
-            verified_receipt_hashes.push(rh).map_err(|_| WireError::BufferTooSmall)?;
+            verified_receipt_hashes
+                .push(rh)
+                .map_err(|_| WireError::BufferTooSmall)?;
         }
         let mut findings = HVec::new();
         if has_findings {
@@ -936,7 +963,10 @@ impl FullEnvelopeRecord {
         if self.task_id == 0 || self.goal_revision == 0 || self.goal_round == 0 {
             return Err(WireError::InvalidField);
         }
-        if self.handles.len() > 64 || self.touched_resources.len() > 256 || self.metric_deltas.len() > 32 {
+        if self.handles.len() > 64
+            || self.touched_resources.len() > 256
+            || self.metric_deltas.len() > 32
+        {
             return Err(WireError::InvalidField);
         }
         for (i, h) in self.handles.iter().enumerate() {
@@ -962,7 +992,11 @@ impl FullEnvelopeRecord {
         let mut out = alloc::vec![0u8; MAX_AIP_WIRE_BYTES];
         let mut cursor = 0usize;
         let ks = (self.kind as u8) * 5 + (self.status as u8);
-        write_u8(&mut out, &mut cursor, ((MsgType::FullEnvelope as u8) << 5) | (ks & 0x1F))?;
+        write_u8(
+            &mut out,
+            &mut cursor,
+            ((MsgType::FullEnvelope as u8) << 5) | (ks & 0x1F),
+        )?;
         write_str(&mut out, &mut cursor, &self.run_id)?;
         write_str(&mut out, &mut cursor, &self.sender_agent)?;
         write_str(&mut out, &mut cursor, &self.recipient_agent)?;
@@ -1013,7 +1047,8 @@ impl FullEnvelopeRecord {
         let goal_revision = read_uvarint(input, &mut cursor)?;
         let goal_round = read_uvarint(input, &mut cursor)?;
 
-        let h_cnt = usize::try_from(read_uvarint(input, &mut cursor)?).map_err(|_| WireError::InvalidField)?;
+        let h_cnt = usize::try_from(read_uvarint(input, &mut cursor)?)
+            .map_err(|_| WireError::InvalidField)?;
         if h_cnt > 64 {
             return Err(WireError::InvalidField);
         }
@@ -1024,7 +1059,8 @@ impl FullEnvelopeRecord {
             handles.push(h);
         }
 
-        let r_cnt = usize::try_from(read_uvarint(input, &mut cursor)?).map_err(|_| WireError::InvalidField)?;
+        let r_cnt = usize::try_from(read_uvarint(input, &mut cursor)?)
+            .map_err(|_| WireError::InvalidField)?;
         if r_cnt > 256 {
             return Err(WireError::InvalidField);
         }
@@ -1033,7 +1069,8 @@ impl FullEnvelopeRecord {
             touched_resources.push(read_string(input, &mut cursor, 512)?);
         }
 
-        let m_cnt = usize::try_from(read_uvarint(input, &mut cursor)?).map_err(|_| WireError::InvalidField)?;
+        let m_cnt = usize::try_from(read_uvarint(input, &mut cursor)?)
+            .map_err(|_| WireError::InvalidField)?;
         if m_cnt > 32 {
             return Err(WireError::InvalidField);
         }
@@ -1068,7 +1105,11 @@ impl FullEnvelopeRecord {
 
 #[cfg(feature = "alloc")]
 fn validate_bounded_id(s: &str, max_len: usize) -> Result<(), WireError> {
-    if s.trim().is_empty() || s.len() > max_len || s.contains('\0') || s.chars().any(char::is_whitespace) {
+    if s.trim().is_empty()
+        || s.len() > max_len
+        || s.contains('\0')
+        || s.chars().any(char::is_whitespace)
+    {
         return Err(WireError::InvalidField);
     }
     Ok(())
@@ -1086,7 +1127,9 @@ fn write_u8(out: &mut [u8], cursor: &mut usize, val: u8) -> Result<(), WireError
 
 #[inline]
 fn write_bytes(out: &mut [u8], cursor: &mut usize, bytes: &[u8]) -> Result<(), WireError> {
-    let end = cursor.checked_add(bytes.len()).ok_or(WireError::BufferTooSmall)?;
+    let end = cursor
+        .checked_add(bytes.len())
+        .ok_or(WireError::BufferTooSmall)?;
     if end > out.len() {
         return Err(WireError::BufferTooSmall);
     }
@@ -1182,7 +1225,11 @@ fn read_svarint(input: &[u8], cursor: &mut usize) -> Result<i64, WireError> {
 }
 
 #[cfg(feature = "alloc")]
-fn read_string(input: &[u8], cursor: &mut usize, max_len: usize) -> Result<alloc::string::String, WireError> {
+fn read_string(
+    input: &[u8],
+    cursor: &mut usize,
+    max_len: usize,
+) -> Result<alloc::string::String, WireError> {
     let len = usize::try_from(read_uvarint(input, cursor)?).map_err(|_| WireError::InvalidField)?;
     if len > max_len {
         return Err(WireError::InvalidField);

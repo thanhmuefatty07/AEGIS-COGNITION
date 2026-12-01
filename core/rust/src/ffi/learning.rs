@@ -1871,10 +1871,7 @@ impl HypergraphSessionRegistry {
                 self.sessions.remove(&evict_id);
             }
         }
-        let entry = self
-            .sessions
-            .entry(session_id.to_owned())
-            .or_default();
+        let entry = self.sessions.entry(session_id.to_owned()).or_default();
         entry.last_used_seq = seq;
         entry
     }
@@ -1980,7 +1977,8 @@ fn apply_hypergraph_batch(
         hg.upsert_node(node).map_err(|e| (true, e.to_owned()))?;
     }
     for edge in hyperedges {
-        hg.upsert_hyperedge(edge).map_err(|e| (true, e.to_owned()))?;
+        hg.upsert_hyperedge(edge)
+            .map_err(|e| (true, e.to_owned()))?;
     }
     for (raw_key, rec) in reflect_records {
         let nid = parse_hypergraph_u128_key(&raw_key).map_err(|e| (true, e))?;
@@ -2067,7 +2065,12 @@ fn require_session_id(raw: &Option<String>) -> Result<String, (bool, String)> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 256)
-        .ok_or_else(|| (true, "session_id must be a non-empty bounded string".to_owned()))?;
+        .ok_or_else(|| {
+            (
+                true,
+                "session_id must be a non-empty bounded string".to_owned(),
+            )
+        })?;
     Ok(trimmed.to_owned())
 }
 
@@ -2100,15 +2103,20 @@ pub fn hypergraph_analyze_json_inner(payload_json: &str) -> Result<String, (bool
             let nodes = std::mem::take(&mut input.nodes);
             let hyperedges = std::mem::take(&mut input.hyperedges);
             let reflects = std::mem::take(&mut input.reflect_records);
-            let mut reg = hypergraph_sessions()
-                .lock()
-                .map_err(|_| (false, "hypergraph session registry lock poisoned".to_owned()))?;
+            let mut reg = hypergraph_sessions().lock().map_err(|_| {
+                (
+                    false,
+                    "hypergraph session registry lock poisoned".to_owned(),
+                )
+            })?;
             reg.sessions.remove(&session_id);
             let session = reg.touch_or_insert(&session_id);
             session.graph = crate::memory::hypergraph::MemoryHypergraph::new();
             session.graph_revision = input.graph_revision.clone();
             session.finalized = false;
-            if let Err(err) = apply_hypergraph_batch(&mut session.graph, nodes, hyperedges, reflects) {
+            if let Err(err) =
+                apply_hypergraph_batch(&mut session.graph, nodes, hyperedges, reflects)
+            {
                 reg.sessions.remove(&session_id);
                 return Err(err);
             }
@@ -2129,9 +2137,12 @@ pub fn hypergraph_analyze_json_inner(payload_json: &str) -> Result<String, (bool
             let nodes = std::mem::take(&mut input.nodes);
             let hyperedges = std::mem::take(&mut input.hyperedges);
             let reflects = std::mem::take(&mut input.reflect_records);
-            let mut reg = hypergraph_sessions()
-                .lock()
-                .map_err(|_| (false, "hypergraph session registry lock poisoned".to_owned()))?;
+            let mut reg = hypergraph_sessions().lock().map_err(|_| {
+                (
+                    false,
+                    "hypergraph session registry lock poisoned".to_owned(),
+                )
+            })?;
             let Some(session) = reg.sessions.get_mut(&session_id) else {
                 return Err((true, format!("unknown hypergraph session '{session_id}'")));
             };
@@ -2158,9 +2169,12 @@ pub fn hypergraph_analyze_json_inner(payload_json: &str) -> Result<String, (bool
         }
         "session_finalize" => {
             let session_id = require_session_id(&input.session_id)?;
-            let mut reg = hypergraph_sessions()
-                .lock()
-                .map_err(|_| (false, "hypergraph session registry lock poisoned".to_owned()))?;
+            let mut reg = hypergraph_sessions().lock().map_err(|_| {
+                (
+                    false,
+                    "hypergraph session registry lock poisoned".to_owned(),
+                )
+            })?;
             reg.seq = reg.seq.saturating_add(1);
             let seq = reg.seq;
             let Some(session) = reg.sessions.get_mut(&session_id) else {
@@ -2188,9 +2202,12 @@ pub fn hypergraph_analyze_json_inner(payload_json: &str) -> Result<String, (bool
             let session_id = require_session_id(&input.session_id)?;
             let ephemeral_reflects = std::mem::take(&mut input.reflect_records);
             let mut working_graph = {
-                let mut reg = hypergraph_sessions()
-                    .lock()
-                    .map_err(|_| (false, "hypergraph session registry lock poisoned".to_owned()))?;
+                let mut reg = hypergraph_sessions().lock().map_err(|_| {
+                    (
+                        false,
+                        "hypergraph session registry lock poisoned".to_owned(),
+                    )
+                })?;
                 reg.seq = reg.seq.saturating_add(1);
                 let seq = reg.seq;
                 let Some(session) = reg.sessions.get_mut(&session_id) else {
@@ -2200,15 +2217,23 @@ pub fn hypergraph_analyze_json_inner(payload_json: &str) -> Result<String, (bool
                 session.graph.clone()
             };
             if !ephemeral_reflects.is_empty() {
-                apply_hypergraph_batch(&mut working_graph, Vec::new(), Vec::new(), ephemeral_reflects)?;
+                apply_hypergraph_batch(
+                    &mut working_graph,
+                    Vec::new(),
+                    Vec::new(),
+                    ephemeral_reflects,
+                )?;
             }
             run_hypergraph_analysis_on(&mut working_graph, &input, Some(&session_id))
         }
         "session_drop" => {
             let session_id = require_session_id(&input.session_id)?;
-            let mut reg = hypergraph_sessions()
-                .lock()
-                .map_err(|_| (false, "hypergraph session registry lock poisoned".to_owned()))?;
+            let mut reg = hypergraph_sessions().lock().map_err(|_| {
+                (
+                    false,
+                    "hypergraph session registry lock poisoned".to_owned(),
+                )
+            })?;
             let existed = reg.sessions.remove(&session_id).is_some();
             serde_json::to_string(&serde_json::json!({
                 "schema": "aegis-hypergraph-session-v2",
@@ -2239,11 +2264,116 @@ pub fn aegis_hypergraph_analyze_json(py: Python<'_>, payload_json: String) -> Py
     })
 }
 
+fn graph_core_query_json_inner(
+    workspace_root: &str,
+    query: &str,
+    top_k: usize,
+) -> Result<(bool, String), (bool, String)> {
+    let trimmed_root = workspace_root.trim();
+    if trimmed_root.is_empty() || trimmed_root.contains('\0') {
+        return Err((
+            true,
+            "workspace_root must be a valid non-empty path".to_owned(),
+        ));
+    }
+    if query.trim().is_empty() || query.len() > 4_096 {
+        return Err((true, "query must be bounded non-empty text".to_owned()));
+    }
+    let bounded_k = top_k.clamp(1, 256);
+    let root_path = std::path::Path::new(trimmed_root);
+    let engine = aegis_graph_core::GraphEngine::build(root_path, false)
+        .map_err(|err| (false, format!("graph-core build failed: {err}")))?;
+    let status = engine.status();
+    let snap = engine.snapshot();
+    let hits = engine.retrieve(query, bounded_k);
+    let hit_json: Vec<serde_json::Value> = hits
+        .into_iter()
+        .map(|h| {
+            let sym = snap.sym(h.sym_id);
+            let file_path = sym
+                .as_ref()
+                .and_then(|s| snap.file(s.file_id))
+                .map(|f| f.rel_path)
+                .unwrap_or_default();
+            serde_json::json!({
+                "sym_id": h.sym_id,
+                "qualname": sym.as_ref().map(|s| s.qualname.as_str()).unwrap_or(""),
+                "file_path": file_path,
+                "start_line": sym.as_ref().map(|s| s.start_line).unwrap_or(0),
+                "end_line": sym.as_ref().map(|s| s.end_line).unwrap_or(0),
+                "fused_score": h.fused_score,
+                "exact_score": h.exact_score,
+                "bm25_score": h.bm25_score,
+                "trigram_score": h.trigram_score,
+                "ppr_score": h.ppr_score,
+            })
+        })
+        .collect();
+    let out = serde_json::json!({
+        "schema": "aegis-graph-core-query-v1",
+        "status": {
+            "epoch": status.epoch,
+            "merkle_root": status.merkle_root,
+            "file_count": status.file_count,
+            "symbol_count": status.symbol_count,
+            "edge_count": status.edge_count,
+        },
+        "hits": hit_json,
+    });
+    serde_json::to_string(&out)
+        .map(|s| (true, s))
+        .map_err(|err| {
+            (
+                false,
+                format!("graph-core JSON serialization failed: {err}"),
+            )
+        })
+}
+
+#[pyfunction]
+pub fn aegis_graph_core_query_json(
+    py: Python<'_>,
+    workspace_root: String,
+    query: String,
+    top_k: usize,
+) -> PyResult<String> {
+    py.detach(move || {
+        py_safe(
+            move || match graph_core_query_json_inner(&workspace_root, &query, top_k) {
+                Ok((_, payload)) => Ok(payload),
+                Err((true, msg)) => Err(pyo3::exceptions::PyValueError::new_err(msg)),
+                Err((false, msg)) => Err(pyo3::exceptions::PyRuntimeError::new_err(msg)),
+            },
+        )?
+    })
+}
+
 #[cfg(test)]
 mod hypergraph_ffi_tests {
     use super::hypergraph_analyze_json_inner;
     use crate::memory::frame::EdgeProvenance;
     use crate::memory::hypergraph::{HyperEdge, HyperNode, HyperNodeKind};
+
+    #[test]
+    fn graph_core_query_json_indexes_workspace_and_ranks_symbols() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("sample.py"),
+            "def validate_auth_token(token: str) -> bool:\n    return len(token) > 8\n",
+        )
+        .expect("write sample.py");
+        let (_, json_str) = super::graph_core_query_json_inner(
+            tmp.path().to_str().expect("utf8 path"),
+            "validate_auth_token",
+            5,
+        )
+        .expect("graph-core query");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("parse json");
+        assert_eq!(parsed["schema"], "aegis-graph-core-query-v1");
+        assert!(parsed["status"]["file_count"].as_u64().unwrap_or(0) >= 1);
+        assert!(parsed["status"]["symbol_count"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(parsed["hits"][0]["qualname"], "validate_auth_token");
+    }
 
     #[test]
     fn single_shot_reflect_records_applies_deprecated_and_corroborated_natively() {

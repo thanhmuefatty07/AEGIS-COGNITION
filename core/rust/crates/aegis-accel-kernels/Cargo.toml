@@ -7,9 +7,6 @@ publish = false
 license-file = "../../../../LICENSE.txt"
 description = "Self-authored SIMD (NEON dotprod / AVX2 / AVX-512 VNNI), Apple Metal, and CUDA acceleration kernels for Aegis"
 
-# Keep this crate standalone so it builds and tests without mutating the root workspace.
-[workspace]
-
 [features]
 default = []
 cuda = []

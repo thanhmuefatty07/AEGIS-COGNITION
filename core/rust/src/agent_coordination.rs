@@ -464,6 +464,103 @@ pub struct TeamBoardDelta {
     pub changed_tasks: Vec<TeamTaskRecord>,
 }
 
+impl TeamTaskStatus {
+    fn to_wire_status(self) -> aegis_wire_fec::TaskStatus {
+        match self {
+            Self::Pending => aegis_wire_fec::TaskStatus::Pending,
+            Self::Claimed => aegis_wire_fec::TaskStatus::InProgress,
+            Self::Blocked => aegis_wire_fec::TaskStatus::Blocked,
+            Self::Completed => aegis_wire_fec::TaskStatus::Completed,
+            Self::Failed => aegis_wire_fec::TaskStatus::Failed,
+        }
+    }
+}
+
+impl TeamBoardDelta {
+    /// Encode this bounded delta slice into a compact `aegis-wire-fec` binary frame (`AIP-v2-BIN`).
+    pub fn to_wire_frame(&self) -> Result<Vec<u8>, &'static str> {
+        let latest_seq =
+            u16::try_from(self.latest_seq).map_err(|_| "latest_seq exceeds wire u16 range")?;
+        let oldest_retained_seq = u16::try_from(self.oldest_retained_seq)
+            .map_err(|_| "oldest_retained_seq exceeds wire u16 range")?;
+        let mut changed_tasks: aegis_wire_fec::WireVec<
+            aegis_wire_fec::TeamBoardDeltaTask,
+            { aegis_wire_fec::codec::MAX_DELTA_TASKS },
+        > = aegis_wire_fec::WireVec::new();
+
+        for rec in &self.changed_tasks {
+            let task_id =
+                u16::try_from(rec.task_id).map_err(|_| "task_id exceeds compact wire u16 range")?;
+            let fence = u8::try_from(rec.lease_fence_token.min(31))
+                .map_err(|_| "fence token out of range")?;
+            let updated_seq = u16::try_from(rec.updated_seq)
+                .map_err(|_| "updated_seq exceeds compact wire u16 range")?;
+
+            let mut blocked_by: aegis_wire_fec::WireVec<u16, 8> = aegis_wire_fec::WireVec::new();
+            for &dep in &rec.blocked_by {
+                let d = u16::try_from(dep).map_err(|_| "blocked_by id exceeds wire u16 range")?;
+                blocked_by
+                    .push(d)
+                    .map_err(|_| "blocked_by exceeds wire bound (8)")?;
+            }
+            let mut blocks: aegis_wire_fec::WireVec<u16, 8> = aegis_wire_fec::WireVec::new();
+            for &blk in &rec.blocks {
+                let b = u16::try_from(blk).map_err(|_| "blocks id exceeds wire u16 range")?;
+                blocks
+                    .push(b)
+                    .map_err(|_| "blocks exceeds wire bound (8)")?;
+            }
+            let mut handles: aegis_wire_fec::WireVec<aegis_wire_fec::CompactHandle, 8> =
+                aegis_wire_fec::WireVec::new();
+            for raw_handle in &rec.result_handles {
+                let parsed = aegis_wire_fec::CompactHandle::from_str_handle(raw_handle)
+                    .map_err(|_| "invalid compact handle for wire frame")?;
+                handles
+                    .push(parsed)
+                    .map_err(|_| "handles exceed wire bound (8)")?;
+            }
+            let mut resource_hashes: aegis_wire_fec::WireVec<[u8; 8], 8> =
+                aegis_wire_fec::WireVec::new();
+            for res in &rec.lease_resources {
+                resource_hashes
+                    .push(aegis_wire_fec::resource_hash_u64(res))
+                    .map_err(|_| "lease_resources exceed wire bound (8)")?;
+            }
+
+            changed_tasks
+                .push(aegis_wire_fec::TeamBoardDeltaTask {
+                    task_id,
+                    status: rec.status.to_wire_status(),
+                    lease_fence_token: fence,
+                    owner_short_id: rec
+                        .owner_agent_id
+                        .as_deref()
+                        .map(aegis_wire_fec::short_id_u16)
+                        .unwrap_or(0),
+                    updated_seq,
+                    blocked_by,
+                    blocks,
+                    handles,
+                    resource_hashes,
+                })
+                .map_err(|_| "changed_tasks exceed wire frame bound")?;
+        }
+
+        let frame = aegis_wire_fec::TeamBoardDeltaFrame {
+            latest_seq,
+            oldest_retained_seq,
+            resync_required: self.resync_required,
+            changed_tasks,
+        };
+        let mut buf = vec![0u8; aegis_wire_fec::MAX_AIP_WIRE_BYTES];
+        let written = frame
+            .encode(&mut buf)
+            .map_err(|_| "failed to encode TeamBoardDeltaFrame")?;
+        buf.truncate(written);
+        Ok(buf)
+    }
+}
+
 const DEFAULT_MAX_DELTA_LOG: usize = 2_048;
 
 /// Monotonic delta-synchronized multi-agent task board (`AIP-v2`) enforcing
@@ -969,10 +1066,22 @@ mod tests {
     #[test]
     fn compact_handles_accept_all_six_prefixes_and_8_to_64_hex() {
         for prefix in ["@sym", "@ev", "@fold", "@obl", "@art", "@patch"] {
-            assert!(is_valid_compact_handle(&format!("{prefix}:{}", "a".repeat(8))));
-            assert!(is_valid_compact_handle(&format!("{prefix}:{}", "f".repeat(64))));
-            assert!(!is_valid_compact_handle(&format!("{prefix}:{}", "a".repeat(7))));
-            assert!(!is_valid_compact_handle(&format!("{prefix}:{}", "a".repeat(65))));
+            assert!(is_valid_compact_handle(&format!(
+                "{prefix}:{}",
+                "a".repeat(8)
+            )));
+            assert!(is_valid_compact_handle(&format!(
+                "{prefix}:{}",
+                "f".repeat(64)
+            )));
+            assert!(!is_valid_compact_handle(&format!(
+                "{prefix}:{}",
+                "a".repeat(7)
+            )));
+            assert!(!is_valid_compact_handle(&format!(
+                "{prefix}:{}",
+                "a".repeat(65)
+            )));
             assert!(!is_valid_compact_handle(&format!("{prefix}:ABCDEF12")));
         }
         assert!(!is_valid_compact_handle("@unknown:deadbeef"));
@@ -1002,7 +1111,11 @@ mod tests {
         assert_eq!(lease1.lease_expires_at_ms, Some(11_000));
 
         // Heartbeat with wrong fence fails; right fence extends TTL
-        assert!(board.heartbeat_task(1, "coder-1", 99, 1_000, 10_500).is_err());
+        assert!(
+            board
+                .heartbeat_task(1, "coder-1", 99, 1_000, 10_500)
+                .is_err()
+        );
         let renewed = board
             .heartbeat_task(1, "coder-1", 1, 2_000, 10_500)
             .expect("renew lease");
@@ -1031,7 +1144,9 @@ mod tests {
 
         // Bounded delta log overflow marks stale cursor with resync_required=true
         for idx in 10..40_u128 {
-            board.upsert_task(idx, vec![], vec![]).expect("fill delta log");
+            board
+                .upsert_task(idx, vec![], vec![])
+                .expect("fill delta log");
         }
         let stale_delta = board.delta_board_since(1);
         assert!(stale_delta.resync_required);
@@ -1050,5 +1165,20 @@ mod tests {
                 ],
             )
             .expect("complete with @art/@patch");
+
+        // Verify binary wire integration via aegis-wire-fec
+        let last_delta = board.delta_board_since(stale_delta.latest_seq.saturating_sub(1));
+        let encoded = last_delta
+            .to_wire_frame()
+            .expect("encode compact wire delta");
+        assert!(
+            encoded.len() <= 64,
+            "compact delta exceeded RF budget: {}",
+            encoded.len()
+        );
+        let decoded = aegis_wire_fec::TeamBoardDeltaFrame::decode(&encoded)
+            .expect("decode compact wire delta");
+        assert_eq!(decoded.latest_seq as u64, last_delta.latest_seq);
+        assert_eq!(decoded.changed_tasks.len(), last_delta.changed_tasks.len());
     }
 }

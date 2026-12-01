@@ -852,8 +852,12 @@ def build_local_verification_commands(
     if "python" in profile.languages and ("pytest" in profile.frameworks or "unittest" in profile.frameworks):
         test_paths = _python_test_paths(root, deep=deep, changed_paths=changed_paths)
         executable = Path(
-            tool_overrides["python"] if tool_overrides and "python" in tool_overrides else sys.executable
-        ).resolve()
+            os.path.abspath(
+                os.path.expanduser(
+                    tool_overrides["python"] if tool_overrides and "python" in tool_overrides else sys.executable
+                )
+            )
+        )
         if test_paths and executable.is_file():
             use_pytest = "pytest" in profile.frameworks
             argv = ("-m", "pytest", "-q", *test_paths) if use_pytest else ("-m", "unittest", "discover")

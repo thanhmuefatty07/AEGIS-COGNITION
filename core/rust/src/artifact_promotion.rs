@@ -315,7 +315,9 @@ pub fn promote_artifacts(
             .unwrap_or(usize::MAX - 1)
             .saturating_add(1);
         let mut buffer = Vec::with_capacity(
-            usize::try_from(pre_stat.size_bytes).unwrap_or(0).min(1024 * 1024),
+            usize::try_from(pre_stat.size_bytes)
+                .unwrap_or(0)
+                .min(1024 * 1024),
         );
         (&mut src_file)
             .take(max_read as u64)
@@ -338,7 +340,8 @@ pub fn promote_artifacts(
             platform::ensure_dirs_no_follow(&artifacts_dir, parent_segments, &rel_path)?;
 
         // Step 9: Create destination leaf exclusively (O_CREAT | O_EXCL | O_NOFOLLOW / CREATE_NEW).
-        let mut dest_file = platform::create_leaf_exclusive_no_follow(&dest_parent, leaf, &rel_path)?;
+        let mut dest_file =
+            platform::create_leaf_exclusive_no_follow(&dest_parent, leaf, &rel_path)?;
 
         // Step 10: Verify destination fd is regular and nlink == 1.
         let dest_stat = platform::inspect_open_file(&dest_file, &rel_path)?;
@@ -354,12 +357,13 @@ pub fn promote_artifacts(
 
         let file_hash = blake3::hash(&buffer).to_hex().to_string();
         let written_bytes = buffer.len() as u64;
-        total_bytes = total_bytes
-            .checked_add(written_bytes)
-            .ok_or(PromotionError::TotalBudgetExceeded {
-                total_bytes: u64::MAX,
-                cap_bytes: policy.max_total_bytes,
-            })?;
+        total_bytes =
+            total_bytes
+                .checked_add(written_bytes)
+                .ok_or(PromotionError::TotalBudgetExceeded {
+                    total_bytes: u64::MAX,
+                    cap_bytes: policy.max_total_bytes,
+                })?;
         if total_bytes > policy.max_total_bytes {
             return Err(PromotionError::TotalBudgetExceeded {
                 total_bytes,
@@ -517,7 +521,10 @@ pub fn build_tri_os_sandbox_profile(
     ];
 
     let mut windows_acl_grants = BTreeMap::new();
-    windows_acl_grants.insert(target_str.clone(), "GENERIC_READ|GENERIC_EXECUTE".to_string());
+    windows_acl_grants.insert(
+        target_str.clone(),
+        "GENERIC_READ|GENERIC_EXECUTE".to_string(),
+    );
     windows_acl_grants.insert(
         toolchain_str.clone(),
         "GENERIC_READ|GENERIC_EXECUTE".to_string(),
@@ -638,8 +645,9 @@ mod platform {
     }
 
     fn str_cstring(segment: &str, label: &str) -> Result<CString, PromotionError> {
-        CString::new(segment.as_bytes())
-            .map_err(|_| PromotionError::InvalidRelativePath(label.to_string(), "NUL byte in segment"))
+        CString::new(segment.as_bytes()).map_err(|_| {
+            PromotionError::InvalidRelativePath(label.to_string(), "NUL byte in segment")
+        })
     }
 
     fn map_open_err(label: &str, err: io::Error) -> PromotionError {
@@ -650,6 +658,30 @@ mod platform {
         } else {
             PromotionError::Io(label.to_string(), err)
         }
+    }
+
+    fn map_openat_dir_err(
+        parent_fd: std::os::fd::RawFd,
+        c_seg: &CString,
+        label: &str,
+        err: io::Error,
+    ) -> PromotionError {
+        if err.raw_os_error() == Some(libc::ENOTDIR) {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    parent_fd,
+                    c_seg.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } == 0
+                && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+            {
+                return PromotionError::SymlinkOrReparseRejected(label.to_string());
+            }
+        }
+        map_open_err(label, err)
     }
 
     pub(super) fn open_verified_root_dir(path: &Path) -> Result<DirHandle, PromotionError> {
@@ -692,7 +724,12 @@ mod platform {
                 )
             };
             if next_raw < 0 {
-                return Err(map_open_err(label, io::Error::last_os_error()));
+                return Err(map_openat_dir_err(
+                    current.as_raw_fd(),
+                    &c_seg,
+                    label,
+                    io::Error::last_os_error(),
+                ));
             }
             current = unsafe { OwnedFd::from_raw_fd(next_raw) };
         }
@@ -725,7 +762,12 @@ mod platform {
                 )
             };
             if next_raw < 0 {
-                return Err(map_open_err(label, io::Error::last_os_error()));
+                return Err(map_openat_dir_err(
+                    current.as_raw_fd(),
+                    &c_seg,
+                    label,
+                    io::Error::last_os_error(),
+                ));
             }
             current = unsafe { OwnedFd::from_raw_fd(next_raw) };
         }
@@ -1062,7 +1104,14 @@ mod tests {
         std::fs::write(scratch.join("allowed.txt"), b"hello").unwrap();
         std::fs::write(scratch.join("extra.txt"), b"sneaky").unwrap();
 
-        for bad in ["../escape.txt", "/abs.txt", "a\\b.txt", "CON", "nul.txt", ".hidden"] {
+        for bad in [
+            "../escape.txt",
+            "/abs.txt",
+            "a\\b.txt",
+            "CON",
+            "nul.txt",
+            ".hidden",
+        ] {
             assert!(matches!(
                 validate_relative_artifact_path(bad),
                 Err(PromotionError::InvalidRelativePath(_, _))
@@ -1185,10 +1234,7 @@ mod tests {
             is_regular: true,
             is_reparse_or_link: false,
         };
-        assert!(
-            base.verify_unchanged_against(&base, 12, "file.txt")
-                .is_ok()
-        );
+        assert!(base.verify_unchanged_against(&base, 12, "file.txt").is_ok());
 
         let swapped_inode = FileIdentitySnapshot {
             ino_or_index: 101,
@@ -1225,14 +1271,21 @@ mod tests {
         .expect("valid profile");
         assert!(profile.network_outbound_denied);
         assert!(profile.macos_seatbelt_sbpl.contains("(deny default)"));
-        assert!(profile.macos_seatbelt_sbpl.contains("(deny network-outbound)"));
+        assert!(
+            profile
+                .macos_seatbelt_sbpl
+                .contains("(deny network-outbound)")
+        );
         assert!(
             profile
                 .linux_namespaces
                 .contains(&"CLONE_NEWNET".to_string())
         );
         assert_eq!(
-            profile.windows_acl_grants.get("/work/scratch").map(String::as_str),
+            profile
+                .windows_acl_grants
+                .get("/work/scratch")
+                .map(String::as_str),
             Some("GENERIC_READ|GENERIC_WRITE|DELETE")
         );
 

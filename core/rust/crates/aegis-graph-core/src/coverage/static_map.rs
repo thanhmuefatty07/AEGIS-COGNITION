@@ -15,7 +15,9 @@ pub fn build_static_tested_by_edges(
     for edge in existing_edges {
         let rel = edge.meta.rel_kind();
         if rel == RelKind::Calls || rel.is_seam() || rel == RelKind::References {
-            adj.entry(edge.src_sym_id).or_default().push(edge.dst_sym_id);
+            adj.entry(edge.src_sym_id)
+                .or_default()
+                .push(edge.dst_sym_id);
         }
     }
 
@@ -49,7 +51,12 @@ pub fn build_static_tested_by_edges(
                     out.push(ResolvedEdge {
                         src_sym_id: prod_gid,
                         dst_sym_id: test_gid,
-                        meta: PackedEdgeMeta::pack(RelKind::TestedBy, Provenance::Extracted, 0.95, 0),
+                        meta: PackedEdgeMeta::pack(
+                            RelKind::TestedBy,
+                            Provenance::Extracted,
+                            0.95,
+                            0,
+                        ),
                     });
                     hop1_targets.push(prod_gid);
                 }

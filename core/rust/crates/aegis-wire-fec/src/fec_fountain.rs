@@ -125,7 +125,8 @@ impl FountainBlockCodec {
         let first = symbols.first().ok_or(WireError::FecUncorrectable)?;
         let k = usize::from(first.source_k);
         let symbol_size = usize::from(first.symbol_size);
-        let object_len = usize::try_from(first.object_len).map_err(|_| WireError::InvalidFecParameters)?;
+        let object_len =
+            usize::try_from(first.object_len).map_err(|_| WireError::InvalidFecParameters)?;
         if k == 0 || k > 128 || symbol_size == 0 || object_len > k * symbol_size {
             return Err(WireError::InvalidFecParameters);
         }

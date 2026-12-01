@@ -34,9 +34,7 @@ pub use cellular::{
     CellularSmsAdapter, NbIotUdpAdapter, SmsEncodingMode, VirtualSmsModemEndpoint,
     decode_sms_submit_binary_pdu, encode_sms_submit_binary_pdu, virtual_sms_pair,
 };
-pub use dtn_bpv7::{
-    Bpv7Bundle, ClusterPartitionState, DtnBundleStore, IpnEid, SideEffectClass,
-};
+pub use dtn_bpv7::{Bpv7Bundle, ClusterPartitionState, DtnBundleStore, IpnEid, SideEffectClass};
 pub use error::TransportError;
 pub use governor::{GovernorPolicy, PersistedTransportGovernor};
 pub use iridium_sbd::{
@@ -59,6 +57,4 @@ pub use rfcomm::{
     virtual_rfcomm_pair,
 };
 pub use router::{RouteOutcome, TransportRouter};
-pub use sdr::{
-    SimulatedCoaxSdrBackend, SoapyIpcCommand, SoapySdrAdapter, SoapySdrBackend,
-};
+pub use sdr::{SimulatedCoaxSdrBackend, SoapyIpcCommand, SoapySdrAdapter, SoapySdrBackend};

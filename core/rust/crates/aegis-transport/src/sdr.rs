@@ -31,7 +31,12 @@ pub trait SoapySdrBackend: Send + Sync {
     fn driver_name(&self) -> &str;
     fn realization_mode(&self) -> AdapterRealizationMode;
     fn is_rx_only(&self) -> bool;
-    fn submit_tx_burst(&self, freq_hz: u64, tx_power_dbm: i32, frame: &[u8]) -> Result<(), TransportError>;
+    fn submit_tx_burst(
+        &self,
+        freq_hz: u64,
+        tx_power_dbm: i32,
+        frame: &[u8],
+    ) -> Result<(), TransportError>;
     fn poll_rx_demod(&self) -> Result<Option<(Vec<u8>, LinkTelemetry)>, TransportError>;
 }
 
@@ -83,7 +88,12 @@ impl SoapySdrBackend for SimulatedCoaxSdrBackend {
         self.rx_only
     }
 
-    fn submit_tx_burst(&self, freq_hz: u64, _tx_power_dbm: i32, frame: &[u8]) -> Result<(), TransportError> {
+    fn submit_tx_burst(
+        &self,
+        freq_hz: u64,
+        _tx_power_dbm: i32,
+        frame: &[u8],
+    ) -> Result<(), TransportError> {
         if self.rx_only {
             return Err(TransportError::SdrTxInterlockDenied(
                 "SDR backend configured RX-only",

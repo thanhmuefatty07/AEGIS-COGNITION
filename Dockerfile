@@ -10,6 +10,7 @@ COPY core/rust/Cargo.toml core/rust/Cargo.toml
 COPY core/rust/src core/rust/src
 COPY core/rust/benches core/rust/benches
 COPY core/rust/tests core/rust/tests
+COPY core/rust/crates core/rust/crates
 COPY aegis-plugins aegis-plugins
 COPY pocs pocs
 RUN PYO3_BUILD_EXTENSION_MODULE=1 cargo build --locked --release --manifest-path core/rust/Cargo.toml --bin aegis-nerve-cli

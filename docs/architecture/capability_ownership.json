@@ -1,5 +1,5 @@
 {
-  "artifact_hash": "2ded79818d02ef3bb7b29108ce0d372d25dd00c9f1264eec9e273406e9d348a9",
+  "artifact_hash": "e8cc90ab915ee88aebce9e8d068240aed860a06151cda8b1605e70b5449c83a1",
   "layer_hierarchy": [
     "L0_core_rust",
     "L1_ffi_bridge",
@@ -738,6 +738,21 @@
       "performance_budget": "Deterministic execution; zero unbounded allocation on hot path"
     },
     {
+      "canonical_owner": "core/rust/src/artifact_promotion.rs",
+      "capability_id": "CAP-RS-ARTIFACT-PROMOTION",
+      "consumers": [
+        "core/rust/src/sandbox.rs",
+        "aegis_cognition/verification/execution.py"
+      ],
+      "domain": "Tamper-Evident Sandboxed Artifact Promotion & Tri-OS Isolation Profile",
+      "layer": "L0_core_rust",
+      "module": "artifact_promotion",
+      "owning_tests": [
+        "core/rust/src/tests.rs"
+      ],
+      "performance_budget": "Deterministic execution; zero unbounded allocation on hot path"
+    },
+    {
       "canonical_owner": "core/rust/src/bridge_mmap.rs",
       "capability_id": "CAP-RS-BRIDGE-MMAP",
       "consumers": [
@@ -912,6 +927,21 @@
       "domain": "OS-Enforced Execution Lanes (Rayon CPU, Tokio I/O, Accelerator, Sandbox)",
       "layer": "L0_core_rust",
       "module": "execution",
+      "owning_tests": [
+        "core/rust/src/tests.rs"
+      ],
+      "performance_budget": "Deterministic execution; zero unbounded allocation on hot path"
+    },
+    {
+      "canonical_owner": "core/rust/src/fast_worktree.rs",
+      "capability_id": "CAP-RS-FAST-WORKTREE",
+      "consumers": [
+        "aegis_cognition/subagents.py",
+        "aegis_cognition/agent_efficiency.py"
+      ],
+      "domain": "Fast Ephemeral Git Worktree Materializer & Patch Harvester",
+      "layer": "L0_core_rust",
+      "module": "fast_worktree",
       "owning_tests": [
         "core/rust/src/tests.rs"
       ],
@@ -1448,7 +1478,7 @@
     "duplicate_canonical_owner_count": 0,
     "python_owner_module_count": 20,
     "python_public_export_count": 268,
-    "rust_public_module_count": 48,
+    "rust_public_module_count": 50,
     "surface_capability_count": 4,
     "unmapped_export_count": 0,
     "workspace_plugin_crate_count": 6

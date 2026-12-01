@@ -8951,7 +8951,8 @@ mod tests {
             Some(test_digest("goal-bind")),
             [0; 32],
         );
-        let e2 = RunEvent::context_pack_built(2, run_id, 20, 128, test_digest("pack"), e1.event_hash);
+        let e2 =
+            RunEvent::context_pack_built(2, run_id, 20, 128, test_digest("pack"), e1.event_hash);
         let e3 = RunEvent::llm_response_received(
             3,
             run_id,
@@ -9010,7 +9011,8 @@ mod tests {
         let prev = stale_policy.last().unwrap().event_hash;
         let e_policy_early =
             RunEvent::policy_decision_recorded(4, run_id, 40, policy_trace, tool_ir, prev);
-        let e_req = RunEvent::tool_call_requested(5, run_id, 55, tool_ir, e_policy_early.event_hash);
+        let e_req =
+            RunEvent::tool_call_requested(5, run_id, 55, tool_ir, e_policy_early.event_hash);
         let binding = tool_call_completion_binding_hash(55, tool_ir, policy_trace, evidence);
         let e_done_stale = RunEvent::new(
             6,
@@ -9031,8 +9033,14 @@ mod tests {
         let mut bad_subject = base_prefix(run_id);
         let prev = bad_subject.last().unwrap().event_hash;
         let e_req = RunEvent::tool_call_requested(4, run_id, 55, tool_ir, prev);
-        let e_pol =
-            RunEvent::policy_decision_recorded(5, run_id, 40, policy_trace, tool_ir, e_req.event_hash);
+        let e_pol = RunEvent::policy_decision_recorded(
+            5,
+            run_id,
+            40,
+            policy_trace,
+            tool_ir,
+            e_req.event_hash,
+        );
         let mismatched_binding =
             tool_call_completion_binding_hash(99, tool_ir, policy_trace, evidence);
         let e_done_bad_subj = RunEvent::new(
@@ -9055,8 +9063,14 @@ mod tests {
         let prev = bad_ir.last().unwrap().event_hash;
         let other_ir = test_digest("other-tool-ir");
         let e_req = RunEvent::tool_call_requested(4, run_id, 55, tool_ir, prev);
-        let e_pol =
-            RunEvent::policy_decision_recorded(5, run_id, 40, policy_trace, other_ir, e_req.event_hash);
+        let e_pol = RunEvent::policy_decision_recorded(
+            5,
+            run_id,
+            40,
+            policy_trace,
+            other_ir,
+            e_req.event_hash,
+        );
         let ir_binding = tool_call_completion_binding_hash(55, tool_ir, policy_trace, evidence);
         let e_done_bad_ir = RunEvent::new(
             6,
@@ -9077,8 +9091,14 @@ mod tests {
         let mut bad_binding = base_prefix(run_id);
         let prev = bad_binding.last().unwrap().event_hash;
         let e_req = RunEvent::tool_call_requested(4, run_id, 55, tool_ir, prev);
-        let e_pol =
-            RunEvent::policy_decision_recorded(5, run_id, 40, policy_trace, tool_ir, e_req.event_hash);
+        let e_pol = RunEvent::policy_decision_recorded(
+            5,
+            run_id,
+            40,
+            policy_trace,
+            tool_ir,
+            e_req.event_hash,
+        );
         let e_done_bad_hash = RunEvent::new(
             6,
             run_id,
@@ -9099,8 +9119,14 @@ mod tests {
         let mut happy = base_prefix(run_id);
         let prev = happy.last().unwrap().event_hash;
         let e_req = RunEvent::tool_call_requested(4, run_id, 55, tool_ir, prev);
-        let e_pol =
-            RunEvent::policy_decision_recorded(5, run_id, 40, policy_trace, tool_ir, e_req.event_hash);
+        let e_pol = RunEvent::policy_decision_recorded(
+            5,
+            run_id,
+            40,
+            policy_trace,
+            tool_ir,
+            e_req.event_hash,
+        );
         let e_app = RunEvent::approval_token_recorded(
             6,
             run_id,

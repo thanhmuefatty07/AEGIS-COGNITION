@@ -106,14 +106,15 @@ fn parse_coverage_json(root: &Value, out: &mut BTreeMap<String, BTreeMap<u32, u6
                     if let Some(segs) = f.get("segments").and_then(Value::as_array) {
                         for seg in segs {
                             if let Some(arr) = seg.as_array()
-                                && arr.len() >= 4 {
-                                    let line = arr[0].as_u64().unwrap_or(0) as u32;
-                                    let count = arr[2].as_u64().unwrap_or(0);
-                                    let has_count = arr[3].as_bool().unwrap_or(false);
-                                    if has_count && count > 0 && line > 0 {
-                                        *map.entry(line).or_insert(0) += count;
-                                    }
+                                && arr.len() >= 4
+                            {
+                                let line = arr[0].as_u64().unwrap_or(0) as u32;
+                                let count = arr[2].as_u64().unwrap_or(0);
+                                let has_count = arr[3].as_bool().unwrap_or(false);
+                                if has_count && count > 0 && line > 0 {
+                                    *map.entry(line).or_insert(0) += count;
                                 }
+                            }
                         }
                     }
                 }
@@ -130,9 +131,10 @@ fn parse_coverage_json(root: &Value, out: &mut BTreeMap<String, BTreeMap<u32, u6
             if let Some(lines) = fobj.get("executed_lines").and_then(Value::as_array) {
                 for l in lines {
                     if let Some(line_no) = l.as_u64().and_then(|v| u32::try_from(v).ok())
-                        && line_no > 0 {
-                            *map.entry(line_no).or_insert(0) += 1;
-                        }
+                        && line_no > 0
+                    {
+                        *map.entry(line_no).or_insert(0) += 1;
+                    }
                 }
             }
         }
@@ -157,9 +159,9 @@ fn parse_coverage_json(root: &Value, out: &mut BTreeMap<String, BTreeMap<u32, u6
                             .and_then(|l| l.get("start"))
                             .and_then(|s| s.get("line"))
                             .and_then(Value::as_u64)
-                        {
-                            *map.entry(line as u32).or_insert(0) += hits;
-                        }
+                    {
+                        *map.entry(line as u32).or_insert(0) += hits;
+                    }
                 }
             }
         }
@@ -175,13 +177,16 @@ fn parse_lcov(text: &str, out: &mut BTreeMap<String, BTreeMap<u32, u64>>) {
         } else if line == "end_of_record" {
             current_file = None;
         } else if let Some(da) = line.strip_prefix("DA:")
-            && let Some(ref file) = current_file {
-                let mut parts = da.split(',');
-                if let (Some(l_str), Some(c_str)) = (parts.next(), parts.next())
-                    && let (Ok(l), Ok(c)) = (l_str.parse::<u32>(), c_str.parse::<u64>())
-                        && l > 0 && c > 0 {
-                            *out.entry(file.clone()).or_default().entry(l).or_insert(0) += c;
-                        }
+            && let Some(ref file) = current_file
+        {
+            let mut parts = da.split(',');
+            if let (Some(l_str), Some(c_str)) = (parts.next(), parts.next())
+                && let (Ok(l), Ok(c)) = (l_str.parse::<u32>(), c_str.parse::<u64>())
+                && l > 0
+                && c > 0
+            {
+                *out.entry(file.clone()).or_default().entry(l).or_insert(0) += c;
             }
+        }
     }
 }

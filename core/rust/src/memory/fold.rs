@@ -98,7 +98,12 @@ pub struct SlabHeader {
 }
 
 const _: () = assert!(
-    std::mem::size_of::<SlabHeader>() == if cfg!(target_arch = "aarch64") { 128 } else { 64 }
+    std::mem::size_of::<SlabHeader>()
+        == if cfg!(target_arch = "aarch64") {
+            128
+        } else {
+            64
+        }
 );
 
 /// # INVARIANT: Null Pointer Optimization for Generation tracking
@@ -1038,7 +1043,10 @@ mod tests {
             payload: direct_hash.to_vec(),
             fidelity: 0.75,
         };
-        store.frames.try_insert(direct_frame).expect("direct insert");
+        store
+            .frames
+            .try_insert(direct_frame)
+            .expect("direct insert");
         let direct_ptr = SemanticPointer {
             node_id: 999,
             session_id: 77,

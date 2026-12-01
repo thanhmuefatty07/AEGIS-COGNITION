@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "aegis-wire-fec"
 version = "0.1.0"
@@ -16,15 +14,19 @@ crate-type = ["rlib"]
 [features]
 default = ["std", "alloc", "raptorq-fec"]
 alloc = ["zeroize/alloc", "ed25519-dalek/alloc"]
-std = ["alloc", "snow/std", "snow/use-getrandom", "ed25519-dalek/std", "ed25519-dalek/rand_core", "blake3/std"]
+std = ["alloc", "snow/std", "ed25519-dalek/rand_core", "blake3/std", "dep:getrandom"]
 raptorq-fec = ["std", "dep:raptorq"]
 
 [dependencies]
 blake3 = { version = "1.8", default-features = false }
-ed25519-dalek = { version = "2.2", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 heapless = { version = "0.9", default-features = false }
 raptorq = { version = "1.7", optional = true }
-snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519"] }
+snow = { version = "0.10", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false }
+blake2 = { version = "0.10", default-features = false }
+getrandom = { version = "0.3", optional = true }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", default-features = false }
 
 [dev-dependencies]

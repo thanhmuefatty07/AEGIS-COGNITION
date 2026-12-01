@@ -8,7 +8,9 @@ use thiserror::Error;
 pub enum TransportError {
     #[error("invalid endpoint URI or address: {0}")]
     InvalidEndpoint(String),
-    #[error("peer endpoint lacks required pinned 32/64-hex static pubkey (unless enrolled in PAIRING_XX)")]
+    #[error(
+        "peer endpoint lacks required pinned 32/64-hex static pubkey (unless enrolled in PAIRING_XX)"
+    )]
     PeerNotPinned,
     #[error("invalid or malformed transport frame: {0}")]
     InvalidFrame(String),

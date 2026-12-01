@@ -16,7 +16,10 @@ pub const RNS_HEADER_TYPE_2_OVERHEAD: usize = 35;
 pub const RNS_MAX_HOPS: u8 = 128;
 
 /// Computes the 16-byte self-certifying Reticulum destination hash from X25519 + Ed25519 public keys.
-pub fn reticulum_destination_hash(enc_pub: &[u8; 32], sig_pub: &[u8; 32]) -> [u8; RNS_DEST_HASH_LEN] {
+pub fn reticulum_destination_hash(
+    enc_pub: &[u8; 32],
+    sig_pub: &[u8; 32],
+) -> [u8; RNS_DEST_HASH_LEN] {
     let mut hasher = Sha256::new();
     hasher.update(enc_pub);
     hasher.update(sig_pub);
@@ -89,7 +92,9 @@ impl ReticulumPacket {
 
     pub fn decode(raw: &[u8]) -> Result<Self, TransportError> {
         if raw.len() < RNS_HEADER_TYPE_1_OVERHEAD {
-            return Err(TransportError::InvalidFrame("Reticulum packet shorter than 19 B".to_string()));
+            return Err(TransportError::InvalidFrame(
+                "Reticulum packet shorter than 19 B".to_string(),
+            ));
         }
         let flags = raw[0];
         let ht_code = (flags >> 6) & 0x01;
@@ -110,7 +115,9 @@ impl ReticulumPacket {
         let mut cursor = 2usize;
         let transport_id = if header_type == ReticulumHeaderType::Type2 {
             if raw.len() < RNS_HEADER_TYPE_2_OVERHEAD {
-                return Err(TransportError::InvalidFrame("Reticulum Type2 packet shorter than 35 B".to_string()));
+                return Err(TransportError::InvalidFrame(
+                    "Reticulum Type2 packet shorter than 35 B".to_string(),
+                ));
             }
             let mut tid = [0u8; RNS_DEST_HASH_LEN];
             tid.copy_from_slice(&raw[cursor..cursor + RNS_DEST_HASH_LEN]);
@@ -172,16 +179,18 @@ impl ReticulumAnnounce {
                 "Reticulum announce destination hash mismatch".to_string(),
             ));
         }
-        let vk = VerifyingKey::from_bytes(&self.sig_pub)
-            .map_err(|_| TransportError::InvalidFrame("invalid Ed25519 announce pubkey".to_string()))?;
+        let vk = VerifyingKey::from_bytes(&self.sig_pub).map_err(|_| {
+            TransportError::InvalidFrame("invalid Ed25519 announce pubkey".to_string())
+        })?;
         let mut signed_data = Vec::with_capacity(90);
         signed_data.extend_from_slice(&self.destination_hash);
         signed_data.extend_from_slice(&self.enc_pub);
         signed_data.extend_from_slice(&self.sig_pub);
         signed_data.extend_from_slice(&self.random_hash);
         let sig = Signature::from_bytes(&self.signature);
-        vk.verify_strict(&signed_data, &sig)
-            .map_err(|_| TransportError::InvalidFrame("Reticulum announce Ed25519 signature invalid".to_string()))
+        vk.verify_strict(&signed_data, &sig).map_err(|_| {
+            TransportError::InvalidFrame("Reticulum announce Ed25519 signature invalid".to_string())
+        })
     }
 }
 
@@ -222,7 +231,9 @@ impl ReticulumRouter {
     ) -> Result<(), TransportError> {
         announce.verify()?;
         if hops >= RNS_MAX_HOPS {
-            return Err(TransportError::InvalidFrame("Reticulum announce hop ceiling reached".to_string()));
+            return Err(TransportError::InvalidFrame(
+                "Reticulum announce hop ceiling reached".to_string(),
+            ));
         }
         let next_hops = hops + 1;
         let should_update = match self.routes.get(&announce.destination_hash) {
@@ -275,7 +286,11 @@ impl ReticulumRouter {
         let mut forwarded = packet.clone();
         forwarded.hops += 1;
         forwarded.header_type = ReticulumHeaderType::Type2;
-        forwarded.transport_id = Some(route.next_hop_transport_id.unwrap_or(self.local_transport_id));
+        forwarded.transport_id = Some(
+            route
+                .next_hop_transport_id
+                .unwrap_or(self.local_transport_id),
+        );
         Ok(RouteAction::Forward {
             via_interface: route.next_hop_interface.clone(),
             packet: forwarded,

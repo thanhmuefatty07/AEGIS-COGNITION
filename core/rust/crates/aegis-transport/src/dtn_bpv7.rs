@@ -88,18 +88,22 @@ impl IpnEid {
             .as_array()
             .ok_or_else(|| TransportError::Cbor("BPv7 EID must be CBOR array".to_string()))?;
         if arr.len() != 2 {
-            return Err(TransportError::Cbor("BPv7 EID must have 2 elements".to_string()));
+            return Err(TransportError::Cbor(
+                "BPv7 EID must have 2 elements".to_string(),
+            ));
         }
         let scheme = arr[0]
             .as_integer()
             .and_then(|i| i64::try_from(i).ok())
             .ok_or_else(|| TransportError::Cbor("BPv7 EID scheme must be integer".to_string()))?;
         if scheme != 2 {
-            return Err(TransportError::Cbor("only compact ipn (scheme=2) EIDs supported".to_string()));
+            return Err(TransportError::Cbor(
+                "only compact ipn (scheme=2) EIDs supported".to_string(),
+            ));
         }
-        let ssp = arr[1]
-            .as_array()
-            .ok_or_else(|| TransportError::Cbor("ipn EID ssp must be 2-element array".to_string()))?;
+        let ssp = arr[1].as_array().ok_or_else(|| {
+            TransportError::Cbor("ipn EID ssp must be 2-element array".to_string())
+        })?;
         if ssp.len() != 2 {
             return Err(TransportError::Cbor("ipn ssp length != 2".to_string()));
         }
@@ -186,27 +190,33 @@ impl Bpv7Bundle {
 
     /// Decodes and verifies RFC 9171 BPv7 CBOR bundle & CRC-32C checksums.
     pub fn decode_cbor(raw: &[u8]) -> Result<Self, TransportError> {
-        let top: Value = ciborium::from_reader(raw)
-            .map_err(|e| TransportError::Cbor(e.to_string()))?;
+        let top: Value =
+            ciborium::from_reader(raw).map_err(|e| TransportError::Cbor(e.to_string()))?;
         let blocks = top
             .as_array()
             .ok_or_else(|| TransportError::Cbor("BPv7 bundle must be CBOR array".to_string()))?;
         if blocks.len() < 2 {
-            return Err(TransportError::Cbor("BPv7 bundle missing payload block".to_string()));
+            return Err(TransportError::Cbor(
+                "BPv7 bundle missing payload block".to_string(),
+            ));
         }
 
         let primary = blocks[0]
             .as_array()
             .ok_or_else(|| TransportError::Cbor("BPv7 primary block must be array".to_string()))?;
         if primary.len() != 9 {
-            return Err(TransportError::Cbor("BPv7 primary block length mismatch".to_string()));
+            return Err(TransportError::Cbor(
+                "BPv7 primary block length mismatch".to_string(),
+            ));
         }
         let version = primary[0]
             .as_integer()
             .and_then(|i| u64::try_from(i).ok())
             .ok_or_else(|| TransportError::Cbor("invalid BPv7 version".to_string()))?;
         if version != 7 {
-            return Err(TransportError::Cbor(format!("unsupported BPv7 version {version}")));
+            return Err(TransportError::Cbor(format!(
+                "unsupported BPv7 version {version}"
+            )));
         }
         let bundle_flags = primary[1]
             .as_integer()
@@ -226,7 +236,9 @@ impl Bpv7Bundle {
             ciborium::into_writer(&Value::Array(zeroed), &mut tmp)
                 .map_err(|e| TransportError::Cbor(e.to_string()))?;
             if crc32c_castagnoli(&tmp).to_be_bytes().as_slice() != expected_crc.as_slice() {
-                return Err(TransportError::Cbor("BPv7 primary block CRC-32C mismatch".to_string()));
+                return Err(TransportError::Cbor(
+                    "BPv7 primary block CRC-32C mismatch".to_string(),
+                ));
             }
         }
         let destination = IpnEid::from_cbor_value(&primary[3])?;
@@ -236,7 +248,9 @@ impl Bpv7Bundle {
             .as_array()
             .ok_or_else(|| TransportError::Cbor("invalid BPv7 creation timestamp".to_string()))?;
         if ts_arr.len() != 2 {
-            return Err(TransportError::Cbor("invalid BPv7 creation timestamp len".to_string()));
+            return Err(TransportError::Cbor(
+                "invalid BPv7 creation timestamp len".to_string(),
+            ));
         }
         let creation_ms = ts_arr[0]
             .as_integer()
@@ -255,7 +269,9 @@ impl Bpv7Bundle {
             .as_array()
             .ok_or_else(|| TransportError::Cbor("BPv7 payload block must be array".to_string()))?;
         if payload_blk.len() != 6 {
-            return Err(TransportError::Cbor("BPv7 payload block length mismatch".to_string()));
+            return Err(TransportError::Cbor(
+                "BPv7 payload block length mismatch".to_string(),
+            ));
         }
         let blk_crc_type = payload_blk[3]
             .as_integer()
@@ -271,12 +287,16 @@ impl Bpv7Bundle {
             ciborium::into_writer(&Value::Array(zeroed), &mut tmp)
                 .map_err(|e| TransportError::Cbor(e.to_string()))?;
             if crc32c_castagnoli(&tmp).to_be_bytes().as_slice() != expected_crc.as_slice() {
-                return Err(TransportError::Cbor("BPv7 payload block CRC-32C mismatch".to_string()));
+                return Err(TransportError::Cbor(
+                    "BPv7 payload block CRC-32C mismatch".to_string(),
+                ));
             }
         }
         let payload = payload_blk[4]
             .as_bytes()
-            .ok_or_else(|| TransportError::Cbor("BPv7 payload data must be CBOR byte string".to_string()))?
+            .ok_or_else(|| {
+                TransportError::Cbor("BPv7 payload data must be CBOR byte string".to_string())
+            })?
             .clone();
 
         Ok(Self {
@@ -356,9 +376,10 @@ impl DtnBundleStore {
             return Ok(false);
         }
         let cbor = bundle.encode_cbor()?;
-        let guard = self.conn.lock().map_err(|_| {
-            TransportError::Unavailable("DTN mutex poisoned".to_string())
-        })?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| TransportError::Unavailable("DTN mutex poisoned".to_string()))?;
         let existing: Option<String> = guard
             .query_row(
                 "SELECT bundle_id FROM dtn_bpv7_bundles WHERE bundle_id = ?1",
@@ -388,9 +409,10 @@ impl DtnBundleStore {
         &self,
         now_ms: u64,
     ) -> Result<Option<(Bpv7Bundle, SideEffectClass)>, TransportError> {
-        let mut guard = self.conn.lock().map_err(|_| {
-            TransportError::Unavailable("DTN mutex poisoned".to_string())
-        })?;
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| TransportError::Unavailable("DTN mutex poisoned".to_string()))?;
         let tx = guard.transaction()?;
         tx.execute(
             "DELETE FROM dtn_bpv7_bundles WHERE expires_at_ms <= ?1",
@@ -423,9 +445,10 @@ impl DtnBundleStore {
     }
 
     pub fn pending_count(&self, now_ms: u64) -> Result<usize, TransportError> {
-        let guard = self.conn.lock().map_err(|_| {
-            TransportError::Unavailable("DTN mutex poisoned".to_string())
-        })?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| TransportError::Unavailable("DTN mutex poisoned".to_string()))?;
         let cnt: i64 = guard.query_row(
             "SELECT COUNT(*) FROM dtn_bpv7_bundles WHERE expires_at_ms > ?1",
             params![i64::try_from(now_ms).unwrap_or(i64::MAX)],

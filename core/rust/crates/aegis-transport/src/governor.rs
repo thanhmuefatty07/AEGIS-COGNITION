@@ -110,7 +110,8 @@ impl PersistedTransportGovernor {
                         "VN_MIC_AS923_2 enforces <= 1% (10000 ppm) duty cycle".to_string(),
                     ));
                 }
-                let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(10_000))) / 1_000_000;
+                let cap_ms =
+                    (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(10_000))) / 1_000_000;
                 Ok(("AS923_2".to_string(), 3_600_000, Some(cap_ms)))
             }
             RegulatoryProfile::UsFcc915 => {
@@ -144,7 +145,8 @@ impl PersistedTransportGovernor {
                             "EU_ETSI_868 Band K (863-865 MHz) caps TX power at <= 14 dBm (got {tx_power_dbm} dBm)"
                         )));
                     }
-                    let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(1_000))) / 1_000_000;
+                    let cap_ms =
+                        (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(1_000))) / 1_000_000;
                     Ok(("ETSI_BAND_K".to_string(), 3_600_000, Some(cap_ms)))
                 } else if (865_001..=868_600).contains(&freq_khz) {
                     if tx_power_dbm > 14 {
@@ -152,7 +154,8 @@ impl PersistedTransportGovernor {
                             "EU_ETSI_868 Band L/M (865-868.6 MHz) caps TX power at <= 14 dBm (got {tx_power_dbm} dBm)"
                         )));
                     }
-                    let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(10_000))) / 1_000_000;
+                    let cap_ms =
+                        (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(10_000))) / 1_000_000;
                     Ok(("ETSI_BAND_L".to_string(), 3_600_000, Some(cap_ms)))
                 } else if (869_400..=869_650).contains(&freq_khz) {
                     if tx_power_dbm > 27 {
@@ -160,7 +163,8 @@ impl PersistedTransportGovernor {
                             "EU_ETSI_868 Band Q (869.4-869.65 MHz) caps TX power at <= 27 dBm (got {tx_power_dbm} dBm)"
                         )));
                     }
-                    let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(100_000))) / 1_000_000;
+                    let cap_ms =
+                        (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(100_000))) / 1_000_000;
                     Ok(("ETSI_BAND_Q".to_string(), 3_600_000, Some(cap_ms)))
                 } else {
                     Err(TransportError::RegulatoryBlocked(format!(
@@ -168,7 +172,11 @@ impl PersistedTransportGovernor {
                     )))
                 }
             }
-            _ => Ok((policy.regulatory_profile.as_str().to_string(), 3_600_000, None)),
+            _ => Ok((
+                policy.regulatory_profile.as_str().to_string(),
+                3_600_000,
+                None,
+            )),
         }
     }
 
@@ -213,9 +221,10 @@ impl PersistedTransportGovernor {
         let (subband_key, window_ms, cap_opt) =
             Self::resolve_window(policy, freq_khz, sf, bw_khz, tx_power_dbm, airtime_ms)?;
 
-        let mut guard = self.conn.lock().map_err(|_| {
-            TransportError::Unavailable("governor mutex poisoned".to_string())
-        })?;
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| TransportError::Unavailable("governor mutex poisoned".to_string()))?;
         let tx = guard.transaction()?;
 
         let remaining_airtime = if let Some(cap_ms) = cap_opt {
@@ -292,9 +301,10 @@ impl PersistedTransportGovernor {
         let Some(cap_ms) = cap_opt else {
             return Ok(None);
         };
-        let guard = self.conn.lock().map_err(|_| {
-            TransportError::Unavailable("governor mutex poisoned".to_string())
-        })?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| TransportError::Unavailable("governor mutex poisoned".to_string()))?;
         let cutoff = i64::try_from(now_ms.saturating_sub(window_ms)).unwrap_or(0);
         let used_i64: i64 = guard.query_row(
             "SELECT COALESCE(SUM(airtime_ms), 0)

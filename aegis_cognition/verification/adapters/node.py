@@ -16,7 +16,7 @@ from ._common import (
 )
 from .generic import AdapterFailure, BoundedCommand, GenericBoundedAdapter, ParsedTestResult
 
-_TAP_COUNT_RE = re.compile(r"^#\s+(tests|pass|fail|skipped|todo)\s+(\d+)\s*$", re.MULTILINE)
+_TAP_COUNT_RE = re.compile(r"^(?:#|\u2139)\s+(tests|pass|fail|skipped|todo)\s+(\d+)\s*$", re.MULTILINE)
 _COLLECTION_OR_RUNNER_FAILURE_RE = re.compile(
     r"npx canceled due to missing packages|Cannot find module|ERR_MODULE_NOT_FOUND|"
     r"command not found|SyntaxError:|ReferenceError:|TypeError:|Failed to load url",
@@ -232,7 +232,8 @@ class NodeAdapter(ManifestDrivenAdapter):
                 detail=f"Vitest/Jest JSON parsed ({passed}/{total} passed)",
                 raw_output=output,
             )
-        tap_counts = {k.lower(): int(v) for k, v in _TAP_COUNT_RE.findall(output)}
+        cleaned_output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+        tap_counts = {k.lower(): int(v) for k, v in _TAP_COUNT_RE.findall(cleaned_output)}
         if "tests" in tap_counts:
             total = tap_counts["tests"]
             passed = tap_counts.get("pass", 0)

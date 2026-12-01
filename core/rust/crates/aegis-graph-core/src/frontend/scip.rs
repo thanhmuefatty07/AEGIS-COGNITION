@@ -124,7 +124,8 @@ impl<'a> WireReader<'a> {
     fn read_tag(&mut self) -> Result<(u32, u8), ScipError> {
         let raw = self.read_varint()?;
         let wire = (raw & 0x07) as u8;
-        let field = u32::try_from(raw >> 3).map_err(|_| ScipError::MalformedWire("field overflow"))?;
+        let field =
+            u32::try_from(raw >> 3).map_err(|_| ScipError::MalformedWire("field overflow"))?;
         if field == 0 {
             return Err(ScipError::MalformedWire("zero field number"));
         }
@@ -133,7 +134,8 @@ impl<'a> WireReader<'a> {
 
     fn read_bytes(&mut self) -> Result<&'a [u8], ScipError> {
         let len_u64 = self.read_varint()?;
-        let len = usize::try_from(len_u64).map_err(|_| ScipError::MalformedWire("length overflow"))?;
+        let len =
+            usize::try_from(len_u64).map_err(|_| ScipError::MalformedWire("length overflow"))?;
         let end = self
             .pos
             .checked_add(len)
@@ -267,7 +269,8 @@ fn decode_symbol_info(bytes: &[u8], depth: usize) -> Result<ScipSymbolInfo, Scip
             (3, WIRE_BYTES) => info.documentation.push(reader.read_string()?),
             (4, WIRE_BYTES) => {
                 let slice = reader.read_bytes()?;
-                info.relationships.push(decode_relationship(slice, depth + 1)?);
+                info.relationships
+                    .push(decode_relationship(slice, depth + 1)?);
             }
             _ => reader.skip_field(wire)?,
         }
@@ -506,9 +509,14 @@ pub fn resolve_scip_edges(
     (edges, report)
 }
 
-fn find_enclosing_symbol(file: &ExtractedFile, line: u32) -> Option<&crate::model::ExtractedSymbol> {
+fn find_enclosing_symbol(
+    file: &ExtractedFile,
+    line: u32,
+) -> Option<&crate::model::ExtractedSymbol> {
     file.symbols
         .iter()
-        .filter(|s| s.kind != crate::model::SymKind::File && s.start_line <= line && line <= s.end_line)
+        .filter(|s| {
+            s.kind != crate::model::SymKind::File && s.start_line <= line && line <= s.end_line
+        })
         .min_by_key(|s| (s.end_line.saturating_sub(s.start_line), s.start_line))
 }

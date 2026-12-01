@@ -8,10 +8,10 @@ use aegis_transport::{
     RfcommSppAdapter, RouteAction, RouteOutcome, SbdixResponse, SideEffectClass,
     SimulatedCoaxSdrBackend, SmsEncodingMode, SoapySdrAdapter, TransportAdapter, TransportError,
     TransportRouter, VirtualKissLoraAdapter, build_legacy_adv_pdu, build_rnode_config_sequence,
-    decode_optical_raptorq_qr_frames, decode_sms_submit_binary_pdu, encode_optical_raptorq_qr_frames,
-    encode_sms_submit_binary_pdu, reticulum_destination_hash, sbdwb_checksum, virtual_ble_pair,
-    virtual_iridium_pair, virtual_kiss_pair, virtual_optical_pair, virtual_rfcomm_pair,
-    virtual_sms_pair,
+    decode_optical_raptorq_qr_frames, decode_sms_submit_binary_pdu,
+    encode_optical_raptorq_qr_frames, encode_sms_submit_binary_pdu, reticulum_destination_hash,
+    sbdwb_checksum, virtual_ble_pair, virtual_iridium_pair, virtual_kiss_pair,
+    virtual_optical_pair, virtual_rfcomm_pair, virtual_sms_pair,
 };
 use aegis_wire_fec::{
     AegisNoiseHandshake, AipKind, CompactHandle, CompactMetricDelta, CompactTaskFrame,
@@ -48,22 +48,52 @@ async fn ble_gatt_fits_legacy_31b_adv_and_windows_rejects_l2cap_coc() {
     let peer = pinned_peer("ble://ae150001-6a5e-4f3b-9e2c-0001ae150001", key);
 
     let (rx_a, rx_b) = virtual_ble_pair();
-    let win_gatt = BleAdapter::new_virtual("win-gatt", BlePlatformProfile::windows_bt42(), false, rx_a.clone(), rx_b.clone());
-    let mac_gatt = BleAdapter::new_virtual("mac-gatt", BlePlatformProfile::macos_aqua_helper(), false, rx_b, rx_a);
+    let win_gatt = BleAdapter::new_virtual(
+        "win-gatt",
+        BlePlatformProfile::windows_bt42(),
+        false,
+        rx_a.clone(),
+        rx_b.clone(),
+    );
+    let mac_gatt = BleAdapter::new_virtual(
+        "mac-gatt",
+        BlePlatformProfile::macos_aqua_helper(),
+        false,
+        rx_b,
+        rx_a,
+    );
 
     let payload = vec![0xA5u8; 100];
-    let receipt = win_gatt.send_frame(&peer, &payload, 1_700_000_000_000).await.unwrap();
+    let receipt = win_gatt
+        .send_frame(&peer, &payload, 1_700_000_000_000)
+        .await
+        .unwrap();
     assert_eq!(receipt.bytes_sent, 100);
     assert_eq!(receipt.realization_mode, AdapterRealizationMode::Simulated);
-    assert_eq!(win_gatt.capabilities().realization_mode.as_str(), "SIMULATED");
-    let rx = mac_gatt.recv_frame(500).await.unwrap().expect("BLE GATT frame received");
+    assert_eq!(
+        win_gatt.capabilities().realization_mode.as_str(),
+        "SIMULATED"
+    );
+    let rx = mac_gatt
+        .recv_frame(500)
+        .await
+        .unwrap()
+        .expect("BLE GATT frame received");
     assert_eq!(rx.payload, payload);
 
     // Windows WinRT L2CAP CoC MUST fail closed with UnsupportedOnPlatform
     let (l_a, l_b) = virtual_ble_pair();
-    let win_l2cap = BleAdapter::new_virtual("win-l2cap", BlePlatformProfile::windows_bt42(), true, l_a, l_b);
+    let win_l2cap = BleAdapter::new_virtual(
+        "win-l2cap",
+        BlePlatformProfile::windows_bt42(),
+        true,
+        l_a,
+        l_b,
+    );
     assert!(matches!(
-        win_l2cap.send_frame(&peer, &payload, 1_700_000_000_000).await,
+        win_l2cap
+            .send_frame(&peer, &payload, 1_700_000_000_000)
+            .await,
         Err(TransportError::UnsupportedOnPlatform(_))
     ));
 
@@ -81,7 +111,9 @@ async fn ble_gatt_fits_legacy_31b_adv_and_windows_rejects_l2cap_coc() {
         data_class: "HANDLE_DELTA".to_string(),
     };
     assert!(matches!(
-        win_gatt.send_frame(&unpinned, &payload, 1_700_000_000_000).await,
+        win_gatt
+            .send_frame(&unpinned, &payload, 1_700_000_000_000)
+            .await,
         Err(TransportError::PeerNotPinned)
     ));
 }
@@ -99,7 +131,11 @@ async fn rfcomm_streams_256kib_patch_with_blake3_integrity() {
 
     let receipt = tx_rfcomm.send_frame(&peer, &patch_256k, 1).await.unwrap();
     assert!(receipt.fragments_sent > 260);
-    let rx = rx_rfcomm.recv_frame(1_000).await.unwrap().expect("256 KiB patch reassembled");
+    let rx = rx_rfcomm
+        .recv_frame(1_000)
+        .await
+        .unwrap()
+        .expect("256 KiB patch reassembled");
     assert_eq!(blake3::hash(&rx.payload), expected_hash);
 }
 
@@ -117,7 +153,9 @@ async fn lora_kiss_rnode_end_to_end_noise_rs_and_persisted_vn_duty_cycle() {
     let cfg_frames = dec.push_bytes(&init_bytes).unwrap();
     assert_eq!(cfg_frames.len(), 6);
     let special = KissFrame::data(vec![0xC0, 0xDB, 0xDC, 0xDD, 0x42]);
-    let decoded_special = KissDecoder::default().push_bytes(&special.encode()).unwrap();
+    let decoded_special = KissDecoder::default()
+        .push_bytes(&special.encode())
+        .unwrap();
     assert_eq!(decoded_special, vec![special]);
 
     // Build real Noise IK + CompactTaskFrame (<= 80B) + RS(100,80) (= 100B)
@@ -148,12 +186,21 @@ async fn lora_kiss_rnode_end_to_end_noise_rs_and_persisted_vn_duty_cycle() {
     let mut sess_r = hs_r.into_session().unwrap();
 
     let mut handles = HVec::new();
-    handles.push(CompactHandle::from_str_handle("@sym:0123456789abcdef01234567").unwrap()).unwrap();
-    handles.push(CompactHandle::from_str_handle("@patch:fedcba9876543210fedcba98").unwrap()).unwrap();
+    handles
+        .push(CompactHandle::from_str_handle("@sym:0123456789abcdef01234567").unwrap())
+        .unwrap();
+    handles
+        .push(CompactHandle::from_str_handle("@patch:fedcba9876543210fedcba98").unwrap())
+        .unwrap();
     let mut res = HVec::new();
     res.push(resource_hash_u64("file:connections.rs")).unwrap();
     let mut metrics = HVec::new();
-    metrics.push(CompactMetricDelta { metric_id: 1, delta: 7 }).unwrap();
+    metrics
+        .push(CompactMetricDelta {
+            metric_id: 1,
+            delta: 7,
+        })
+        .unwrap();
     let task = CompactTaskFrame {
         aip_kind: AipKind::TaskClaim,
         status: TaskStatus::InProgress,
@@ -213,9 +260,16 @@ async fn lora_kiss_rnode_end_to_end_noise_rs_and_persisted_vn_duty_cycle() {
             k_a,
         );
 
-        let receipt = tx_lora.send_frame(&peer, &rs_frame[..fec_len], now).await.unwrap();
+        let receipt = tx_lora
+            .send_frame(&peer, &rs_frame[..fec_len], now)
+            .await
+            .unwrap();
         assert!((553..=555).contains(&receipt.airtime_ms)); // Exact SF9 100B ToA = 553.98 ms!
-        let mut rx = rx_lora.recv_frame(500).await.unwrap().expect("KISS LoRa frame delivered");
+        let mut rx = rx_lora
+            .recv_frame(500)
+            .await
+            .unwrap()
+            .expect("KISS LoRa frame delivered");
         assert!(rx.telemetry.rssi_dbm.is_some());
         // Simulate 4 burst corrupted RF bytes repaired by RS(100,80) before Noise decrypt
         rx.payload[3] ^= 0xFF;
@@ -223,16 +277,25 @@ async fn lora_kiss_rnode_end_to_end_noise_rs_and_persisted_vn_duty_cycle() {
         rx.payload[85] ^= 0xAA;
         rx.payload[98] ^= 0x11;
         rs_decode_in_place(&mut rx.payload, 20, &[]).unwrap();
-        let (_flags, dec_pt_len) = sess_r.open_frame(&rx.payload[..noise_len], &mut buf).unwrap();
+        let (_flags, dec_pt_len) = sess_r
+            .open_frame(&rx.payload[..noise_len], &mut buf)
+            .unwrap();
         assert_eq!(CompactTaskFrame::decode(&buf[..dec_pt_len]).unwrap(), task);
 
-        let rem = tx_lora.airtime_budget_remaining_ms(now + 1000).await.unwrap().unwrap();
+        let rem = tx_lora
+            .airtime_budget_remaining_ms(now + 1000)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(rem, 36_000 - receipt.airtime_ms);
     }
 
     // Reopen governor DB -> verify airtime deduction survived restart!
     let reopened_gov = PersistedTransportGovernor::open(&gov_path).unwrap();
-    let rem_after_restart = reopened_gov.remaining_airtime_ms(&vn_policy, 921_400, now + 2000).unwrap().unwrap();
+    let rem_after_restart = reopened_gov
+        .remaining_airtime_ms(&vn_policy, 921_400, now + 2000)
+        .unwrap()
+        .unwrap();
     assert!(rem_after_restart < 36_000);
 }
 
@@ -248,7 +311,9 @@ async fn reticulum_multihop_and_bpv7_dtn_partition_safety() {
     let relay_id = [0xEEu8; 16];
     let local_id = [0x11u8; 16];
     let mut router = ReticulumRouter::new(relay_id);
-    router.ingest_announce(&announce, "lora-rnode", None, 1).unwrap();
+    router
+        .ingest_announce(&announce, "lora-rnode", None, 1)
+        .unwrap();
     assert_eq!(router.lookup_route(&dest).unwrap().hop_count, 2);
 
     let pkt = ReticulumPacket {
@@ -265,7 +330,10 @@ async fn reticulum_multihop_and_bpv7_dtn_partition_safety() {
     assert_eq!(decoded, pkt);
 
     match router.route_incoming(&decoded, &local_id).unwrap() {
-        RouteAction::Forward { via_interface, packet } => {
+        RouteAction::Forward {
+            via_interface,
+            packet,
+        } => {
             assert_eq!(via_interface, "lora-rnode");
             assert_eq!(packet.header_type, ReticulumHeaderType::Type2);
             assert_eq!(packet.hops, 2);
@@ -284,9 +352,18 @@ async fn reticulum_multihop_and_bpv7_dtn_partition_safety() {
     let dtn_path = dir.path().join("dtn.db");
     let bundle = Bpv7Bundle {
         bundle_flags: 0,
-        destination: IpnEid { node: 42, service: 1 },
-        source: IpnEid { node: 1, service: 7 },
-        report_to: IpnEid { node: 1, service: 0 },
+        destination: IpnEid {
+            node: 42,
+            service: 1,
+        },
+        source: IpnEid {
+            node: 1,
+            service: 7,
+        },
+        report_to: IpnEid {
+            node: 1,
+            service: 0,
+        },
         creation_ms: 1_700_000_000_000,
         sequence_num: 1,
         lifetime_ms: 600_000,
@@ -300,15 +377,27 @@ async fn reticulum_multihop_and_bpv7_dtn_partition_safety() {
     assert!(Bpv7Bundle::decode_cbor(&bad_cbor).is_err()); // CRC-32C rejects corruption!
 
     let store = Arc::new(DtnBundleStore::open(&dtn_path).unwrap());
-    let transport_router = TransportRouter::new(IpnEid { node: 1, service: 7 }, Arc::clone(&store));
-    let peer = pinned_peer("dtn://ipn/42.1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    let transport_router = TransportRouter::new(
+        IpnEid {
+            node: 1,
+            service: 7,
+        },
+        Arc::clone(&store),
+    );
+    let peer = pinned_peer(
+        "dtn://ipn/42.1",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
 
     // Partitioned + ExternalWrite -> MUST FAIL CLOSED (PartitionPausesSideEffects)
     assert!(matches!(
         transport_router
             .dispatch(
                 &peer,
-                IpnEid { node: 42, service: 1 },
+                IpnEid {
+                    node: 42,
+                    service: 1
+                },
                 b"external-write",
                 SideEffectClass::ExternalWrite,
                 ClusterPartitionState::WriterPartitioned,
@@ -323,7 +412,10 @@ async fn reticulum_multihop_and_bpv7_dtn_partition_safety() {
     let outcome = transport_router
         .dispatch(
             &peer,
-            IpnEid { node: 42, service: 1 },
+            IpnEid {
+                node: 42,
+                service: 1,
+            },
             b"delta-sync",
             SideEffectClass::LocalReversible,
             ClusterPartitionState::WriterPartitioned,
@@ -384,7 +476,10 @@ async fn cellular_sms_pdu_nbiot_udp_iridium_sbd_sdr_interlock_and_optical_qr() {
         sms_a,
     );
     let sms_peer = pinned_peer("sms://+84901234567", key);
-    sms_tx.send_frame(&sms_peer, &[0x7Au8; 100], 1000).await.unwrap();
+    sms_tx
+        .send_frame(&sms_peer, &[0x7Au8; 100], 1000)
+        .await
+        .unwrap();
     let got_sms = sms_rx.recv_frame(500).await.unwrap().unwrap();
     assert_eq!(got_sms.payload, vec![0x7Au8; 100]);
     assert!(matches!(
@@ -407,13 +502,38 @@ async fn cellular_sms_pdu_nbiot_udp_iridium_sbd_sdr_interlock_and_optical_qr() {
     let nb_rx_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let nb_rx_addr = nb_rx_sock.local_addr().unwrap();
     drop(nb_rx_sock);
-    let nb_rx = NbIotUdpAdapter::bind("nb-rx", nb_rx_addr, "127.0.0.1:9".parse().unwrap(), Arc::clone(&gov), nb_pol.clone()).await.unwrap();
-    let nb_tx = NbIotUdpAdapter::bind("nb-tx", "127.0.0.1:0".parse().unwrap(), nb_rx.local_addr().unwrap(), Arc::clone(&gov), nb_pol).await.unwrap();
+    let nb_rx = NbIotUdpAdapter::bind(
+        "nb-rx",
+        nb_rx_addr,
+        "127.0.0.1:9".parse().unwrap(),
+        Arc::clone(&gov),
+        nb_pol.clone(),
+    )
+    .await
+    .unwrap();
+    let nb_tx = NbIotUdpAdapter::bind(
+        "nb-tx",
+        "127.0.0.1:0".parse().unwrap(),
+        nb_rx.local_addr().unwrap(),
+        Arc::clone(&gov),
+        nb_pol,
+    )
+    .await
+    .unwrap();
     let nb_peer = pinned_peer("coap+nbiot://nidd-01", key);
-    assert_eq!(nb_tx.capabilities().realization_mode, AdapterRealizationMode::Loopback);
+    assert_eq!(
+        nb_tx.capabilities().realization_mode,
+        AdapterRealizationMode::Loopback
+    );
     assert_eq!(nb_tx.capabilities().realization_mode.as_str(), "LOOPBACK");
-    let nb_receipt = nb_tx.send_frame(&nb_peer, b"noise-ik-udp-datagram", 3000).await.unwrap();
-    assert_eq!(nb_receipt.realization_mode, AdapterRealizationMode::Loopback);
+    let nb_receipt = nb_tx
+        .send_frame(&nb_peer, b"noise-ik-udp-datagram", 3000)
+        .await
+        .unwrap();
+    assert_eq!(
+        nb_receipt.realization_mode,
+        AdapterRealizationMode::Loopback
+    );
     let nb_got = nb_rx.recv_frame(500).await.unwrap().unwrap();
     assert_eq!(nb_got.payload, b"noise-ik-udp-datagram");
 
@@ -438,7 +558,10 @@ async fn cellular_sms_pdu_nbiot_udp_iridium_sbd_sdr_interlock_and_optical_qr() {
     )
     .await
     .unwrap();
-    assert_eq!(nb_phys.capabilities().realization_mode, AdapterRealizationMode::Physical);
+    assert_eq!(
+        nb_phys.capabilities().realization_mode,
+        AdapterRealizationMode::Physical
+    );
     assert_eq!(nb_phys.capabilities().realization_mode.as_str(), "PHYSICAL");
 
     // 3. Iridium SBD (+SBDWB / +SBDIX)
@@ -458,11 +581,25 @@ async fn cellular_sms_pdu_nbiot_udp_iridium_sbd_sdr_interlock_and_optical_qr() {
         tier2_declaration_id: None,
         coax_interlock_confirmed: false,
     };
-    let sbd_tx = IridiumSbdAdapter::new_virtual("sbd-tx", 15, Arc::clone(&gov), sbd_pol.clone(), sbd_a.clone(), sbd_b.clone());
-    let sbd_rx = IridiumSbdAdapter::new_virtual("sbd-rx", 15, Arc::clone(&gov), sbd_pol, sbd_b, sbd_a);
+    let sbd_tx = IridiumSbdAdapter::new_virtual(
+        "sbd-tx",
+        15,
+        Arc::clone(&gov),
+        sbd_pol.clone(),
+        sbd_a.clone(),
+        sbd_b.clone(),
+    );
+    let sbd_rx =
+        IridiumSbdAdapter::new_virtual("sbd-rx", 15, Arc::clone(&gov), sbd_pol, sbd_b, sbd_a);
     let sbd_peer = pinned_peer("sbd://300234063904190", key);
-    sbd_tx.send_frame(&sbd_peer, &[0xCCu8; 129], 4000).await.unwrap();
-    assert_eq!(sbd_rx.recv_frame(500).await.unwrap().unwrap().payload, vec![0xCCu8; 129]);
+    sbd_tx
+        .send_frame(&sbd_peer, &[0xCCu8; 129], 4000)
+        .await
+        .unwrap();
+    assert_eq!(
+        sbd_rx.recv_frame(500).await.unwrap().unwrap().payload,
+        vec![0xCCu8; 129]
+    );
 
     // 4. SoapySDR RX-only default blocks TX; LAB_COAX_ONLY + coax interlock permits bench TX
     let rx_backend = SimulatedCoaxSdrBackend::new("rtlsdr", true);
@@ -484,7 +621,10 @@ async fn cellular_sms_pdu_nbiot_udp_iridium_sbd_sdr_interlock_and_optical_qr() {
         Err(TransportError::SdrTxInterlockDenied(_))
     ));
     rx_backend.inject_rx_frame(vec![9, 8, 7], -61, 14.2, 921_400_000);
-    assert_eq!(sdr_rx.recv_frame(100).await.unwrap().unwrap().payload, vec![9, 8, 7]);
+    assert_eq!(
+        sdr_rx.recv_frame(100).await.unwrap().unwrap().payload,
+        vec![9, 8, 7]
+    );
 
     let coax_backend = SimulatedCoaxSdrBackend::new("hackrf", false);
     let coax_pol = GovernorPolicy {
@@ -500,23 +640,38 @@ async fn cellular_sms_pdu_nbiot_udp_iridium_sbd_sdr_interlock_and_optical_qr() {
     };
     let sdr_coax = SoapySdrAdapter::new("sdr-coax", coax_backend, Arc::clone(&gov), coax_pol);
     let sdr_tx_peer = pinned_peer("sdr://hackrf/attenuated-tx/921400", key);
-    let tx_rec = sdr_coax.send_frame(&sdr_tx_peer, &[0x44u8; 100], 6000).await.unwrap();
+    let tx_rec = sdr_coax
+        .send_frame(&sdr_tx_peer, &[0x44u8; 100], 6000)
+        .await
+        .unwrap();
     assert_eq!(tx_rec.airtime_ms, 16); // 50 kbps GMSK 100B = 16 ms
-    assert_eq!(sdr_coax.recv_frame(100).await.unwrap().unwrap().payload, vec![0x44u8; 100]);
+    assert_eq!(
+        sdr_coax.recv_frame(100).await.unwrap().unwrap().payload,
+        vec![0x44u8; 100]
+    );
 
     // 5. Optical animated RaptorQ QR recovery even when 2 QR frames are missed
     let qr_payload = vec![0x3Eu8; 1_024];
     let qr_frames = encode_optical_raptorq_qr_frames(&qr_payload, 128, 4).unwrap();
     assert_eq!(qr_frames.len(), 12); // 8 source + 4 repair
     let partial_scan: Vec<String> = qr_frames.into_iter().skip(2).collect(); // Drop first 2 frames
-    assert_eq!(decode_optical_raptorq_qr_frames(&partial_scan).unwrap(), qr_payload);
+    assert_eq!(
+        decode_optical_raptorq_qr_frames(&partial_scan).unwrap(),
+        qr_payload
+    );
 
     let (opt_a, opt_b) = virtual_optical_pair();
     let opt_tx = OpticalQrAdapter::new_virtual("opt-tx", opt_a.clone(), opt_b.clone());
     let opt_rx = OpticalQrAdapter::new_virtual("opt-rx", opt_b, opt_a);
     let opt_peer = pinned_peer("serial://optical-qr/115200", key);
-    opt_tx.send_frame(&opt_peer, b"airgap-patch-blob", 7000).await.unwrap();
-    assert_eq!(opt_rx.recv_frame(500).await.unwrap().unwrap().payload, b"airgap-patch-blob");
+    opt_tx
+        .send_frame(&opt_peer, b"airgap-patch-blob", 7000)
+        .await
+        .unwrap();
+    assert_eq!(
+        opt_rx.recv_frame(500).await.unwrap().unwrap().payload,
+        b"airgap-patch-blob"
+    );
 }
 
 #[tokio::test]
@@ -530,8 +685,13 @@ async fn transport_router_direct_delivery_dtn_failover_and_flush() {
 
     // Phase A: Failover to BPv7 DTN when WinRT L2CAP CoC is unsupported and KISS LoRa MTU (115 B) is exceeded,
     // followed by successful flush_dtn_queue over loopback NB-IoT UDP once an eligible adapter is registered.
-    let mut failover_router =
-        TransportRouter::new(IpnEid { node: 10, service: 1 }, Arc::clone(&store));
+    let mut failover_router = TransportRouter::new(
+        IpnEid {
+            node: 10,
+            service: 1,
+        },
+        Arc::clone(&store),
+    );
     let (l_a, l_b) = virtual_ble_pair();
     let win_l2cap = Arc::new(BleAdapter::new_virtual(
         "win-l2cap",
@@ -604,7 +764,10 @@ async fn transport_router_direct_delivery_dtn_failover_and_flush() {
     let queued = failover_router
         .dispatch(
             &dtn_peer,
-            IpnEid { node: 22, service: 1 },
+            IpnEid {
+                node: 22,
+                service: 1,
+            },
             &big_payload,
             SideEffectClass::LocalReversible,
             ClusterPartitionState::WriterReachable,
@@ -624,12 +787,22 @@ async fn transport_router_direct_delivery_dtn_failover_and_flush() {
         .unwrap();
     assert_eq!(flushed, 1);
     assert_eq!(store.pending_count(now + 300).unwrap(), 0);
-    let received_raw = udp_rx.recv_frame(500).await.unwrap().expect("flushed BPv7 bundle received");
+    let received_raw = udp_rx
+        .recv_frame(500)
+        .await
+        .unwrap()
+        .expect("flushed BPv7 bundle received");
     let decoded_bundle = Bpv7Bundle::decode_cbor(&received_raw.payload).unwrap();
     assert_eq!(decoded_bundle.payload, big_payload);
 
     // Phase B: Direct preference routing chooses lowest-latency / zero-tariff BLE over paid SMS
-    let mut direct_router = TransportRouter::new(IpnEid { node: 10, service: 1 }, store);
+    let mut direct_router = TransportRouter::new(
+        IpnEid {
+            node: 10,
+            service: 1,
+        },
+        store,
+    );
     let (sms_a, sms_b) = virtual_sms_pair();
     let sms_pol = GovernorPolicy {
         connection_id: "router-sms".to_string(),
@@ -683,7 +856,10 @@ async fn transport_router_direct_delivery_dtn_failover_and_flush() {
     let outcome = direct_router
         .dispatch(
             &ble_peer,
-            IpnEid { node: 33, service: 1 },
+            IpnEid {
+                node: 33,
+                service: 1,
+            },
             b"fast-direct-handle",
             SideEffectClass::LocalReversible,
             ClusterPartitionState::WriterReachable,
@@ -696,7 +872,11 @@ async fn transport_router_direct_delivery_dtn_failover_and_flush() {
         RouteOutcome::DeliveredDirect(receipt) => assert_eq!(receipt.bytes_sent, 18),
         other => panic!("expected direct delivery, got {other:?}"),
     }
-    let rx_ble = ble_rx.recv_frame(500).await.unwrap().expect("BLE preferred path delivered");
+    let rx_ble = ble_rx
+        .recv_frame(500)
+        .await
+        .unwrap()
+        .expect("BLE preferred path delivered");
     assert_eq!(rx_ble.payload, b"fast-direct-handle");
     assert!(sms_rx.recv_frame(50).await.unwrap().is_none());
 }
@@ -787,7 +967,13 @@ async fn governor_enforces_subband_tx_power_caps_and_router_preserves_dtn_side_e
 
     // 4. TransportRouter::flush_dtn_queue failure preserves persisted SideEffectClass
     let store = Arc::new(DtnBundleStore::open_in_memory().unwrap());
-    let mut router = TransportRouter::new(IpnEid { node: 10, service: 1 }, Arc::clone(&store));
+    let mut router = TransportRouter::new(
+        IpnEid {
+            node: 10,
+            service: 1,
+        },
+        Arc::clone(&store),
+    );
     let (l_a, l_b) = virtual_ble_pair();
     let failing_l2cap = Arc::new(BleAdapter::new_virtual(
         "win-l2cap",
@@ -803,7 +989,10 @@ async fn governor_enforces_subband_tx_power_caps_and_router_preserves_dtn_side_e
     let queued = router
         .dispatch(
             &peer,
-            IpnEid { node: 99, service: 2 },
+            IpnEid {
+                node: 99,
+                service: 2,
+            },
             b"preserve-side-effect",
             SideEffectClass::ExternalWrite,
             ClusterPartitionState::WriterReachable,

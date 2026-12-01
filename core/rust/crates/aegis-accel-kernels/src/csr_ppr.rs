@@ -219,13 +219,12 @@ impl CsrGraph {
         #[cfg(target_arch = "aarch64")]
         let backend = CsrPprBackend::CpuNeonFma;
         #[cfg(target_arch = "x86_64")]
-        let backend = if std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
-            CsrPprBackend::CpuAvx2Fma
-        } else {
-            CsrPprBackend::CpuScalar
-        };
+        let backend =
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                CsrPprBackend::CpuAvx2Fma
+            } else {
+                CsrPprBackend::CpuScalar
+            };
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let backend = CsrPprBackend::CpuScalar;
 
@@ -405,7 +404,12 @@ unsafe fn spmv_row_neon_fma(rank: &[f32], cols: &[u32], weights: &[f32]) -> f32 
             rank[cols[i + 3] as usize],
         ];
         // SAFETY: `gathered` is 4 f32s and `i + 4 <= len == weights.len()`.
-        let (vr, vw) = unsafe { (vld1q_f32(gathered.as_ptr()), vld1q_f32(weights.as_ptr().add(i))) };
+        let (vr, vw) = unsafe {
+            (
+                vld1q_f32(gathered.as_ptr()),
+                vld1q_f32(weights.as_ptr().add(i)),
+            )
+        };
         acc = vfmaq_f32(acc, vr, vw);
         i += 4;
     }
@@ -552,7 +556,10 @@ mod tests {
 
             // Probability conservation sanity check
             let sum_mass: f32 = dispatch_out.iter().sum();
-            assert!((sum_mass - 1.0).abs() <= 1e-4, "probability sum drifted: {sum_mass}");
+            assert!(
+                (sum_mass - 1.0).abs() <= 1e-4,
+                "probability sum drifted: {sum_mass}"
+            );
         }
     }
 }

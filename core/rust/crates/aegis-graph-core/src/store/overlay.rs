@@ -1,6 +1,8 @@
 //! Live generational `DeltaOverlay` + `GraphSnapshot` uniting `MmapCsr` with `<5ms` incremental patches.
 
-use crate::model::{ExtractedFile, Lang, PackedEdgeMeta, Provenance, RelKind, ResolvedEdge, SymKind};
+use crate::model::{
+    ExtractedFile, Lang, PackedEdgeMeta, Provenance, RelKind, ResolvedEdge, SymKind,
+};
 use crate::store::format::{FileBuildRecord, SymBuildRecord, build_csr_bytes};
 use crate::store::mmap_csr::MmapCsr;
 use fixedbitset::FixedBitSet;
@@ -220,7 +222,10 @@ impl GraphSnapshot {
         } else {
             let idx = (file_id - self.overlay.base_file_count) as usize;
             idx < self.overlay.added_files.len()
-                && !self.overlay.added_tombstones_overlay_files.contains(&file_id)
+                && !self
+                    .overlay
+                    .added_tombstones_overlay_files
+                    .contains(&file_id)
         }
     }
 
@@ -313,13 +318,14 @@ impl GraphSnapshot {
         }
         let mut out = Vec::new();
         if sym_id < self.overlay.base_sym_count
-            && let Some(ref base) = self.base {
-                for (dst, meta) in base.fwd_edges(sym_id) {
-                    if self.is_sym_alive(dst) {
-                        out.push((dst, meta));
-                    }
+            && let Some(ref base) = self.base
+        {
+            for (dst, meta) in base.fwd_edges(sym_id) {
+                if self.is_sym_alive(dst) {
+                    out.push((dst, meta));
                 }
             }
+        }
         if let Some(extra) = self.overlay.added_fwd.get(&sym_id) {
             for &(dst, meta) in extra {
                 if self.is_sym_alive(dst) {
@@ -336,13 +342,14 @@ impl GraphSnapshot {
         }
         let mut out = Vec::new();
         if sym_id < self.overlay.base_sym_count
-            && let Some(ref base) = self.base {
-                for (src, meta) in base.rev_edges(sym_id) {
-                    if self.is_sym_alive(src) {
-                        out.push((src, meta));
-                    }
+            && let Some(ref base) = self.base
+        {
+            for (src, meta) in base.rev_edges(sym_id) {
+                if self.is_sym_alive(src) {
+                    out.push((src, meta));
                 }
             }
+        }
         if let Some(extra) = self.overlay.added_rev.get(&sym_id) {
             for &(src, meta) in extra {
                 if self.is_sym_alive(src) {

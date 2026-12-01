@@ -116,9 +116,7 @@ impl GraphEngine {
                 blake3_hash: f.blake3_hash,
             });
             for sym in &f.symbols {
-                let parent_sym_id = sym
-                    .parent_sym_id_with(base_gid)
-                    .unwrap_or(u32::MAX);
+                let parent_sym_id = sym.parent_sym_id_with(base_gid).unwrap_or(u32::MAX);
                 syms_build.push(SymBuildRecord {
                     file_id: fid as u32,
                     parent_sym_id,
@@ -137,11 +135,17 @@ impl GraphEngine {
             }
             file_imports_map.insert(
                 fid as u32,
-                res_out.file_imports[fid].iter().map(|&x| x as u32).collect(),
+                res_out.file_imports[fid]
+                    .iter()
+                    .map(|&x| x as u32)
+                    .collect(),
             );
             rev_importers_map.insert(
                 fid as u32,
-                res_out.reverse_importers[fid].iter().map(|&x| x as u32).collect(),
+                res_out.reverse_importers[fid]
+                    .iter()
+                    .map(|&x| x as u32)
+                    .collect(),
             );
             extracted_cache.insert(fid as u32, Arc::new(f));
         }
@@ -266,14 +270,16 @@ impl GraphEngine {
                 Ok(contained) => {
                     if let Some(old_fid) = old_fid_opt
                         && let Some(old_rec) = cur.file(old_fid)
-                            && old_rec.blake3_hash == contained.blake3_hash {
-                                stats.files_unchanged_short_circuit += 1;
-                                continue;
-                            }
+                        && old_rec.blake3_hash == contained.blake3_hash
+                    {
+                        stats.files_unchanged_short_circuit += 1;
+                        continue;
+                    }
                     let Ok(text) = String::from_utf8(contained.bytes) else {
                         continue;
                     };
-                    let extracted = treesitter::extract_file(&rel, lang, contained.blake3_hash, &text);
+                    let extracted =
+                        treesitter::extract_file(&rel, lang, contained.blake3_hash, &text);
                     let mut old_sym_refs: Vec<(u32, SymKind, String, String)> = Vec::new();
                     if let Some(old_fid) = old_fid_opt {
                         if let Some(old_sids) = next_overlay.syms_by_file.get(&old_fid) {
@@ -360,11 +366,15 @@ impl GraphEngine {
                         }
                     }
                     next_overlay.syms_by_file.insert(new_fid, new_sids);
-                    next_overlay.extracted_cache.insert(new_fid, Arc::new(extracted));
+                    next_overlay
+                        .extracted_cache
+                        .insert(new_fid, Arc::new(extracted));
                     if let Some(old_fid) = old_fid_opt {
                         if let Some(old_imps) = next_overlay.file_imports.remove(&old_fid) {
                             for target_fid in &old_imps {
-                                if let Some(rev) = next_overlay.reverse_importers.get_mut(target_fid) {
+                                if let Some(rev) =
+                                    next_overlay.reverse_importers.get_mut(target_fid)
+                                {
                                     rev.remove(&old_fid);
                                     rev.insert(new_fid);
                                 }
@@ -409,8 +419,7 @@ impl GraphEngine {
         }
 
         // Re-resolve ONLY dirty files + cached reverse-importer / direct-import closure without touching clean repo files
-        stats.reverse_importers_reresolved =
-            touched_fids.len().saturating_sub(reparsed_fids.len());
+        stats.reverse_importers_reresolved = touched_fids.len().saturating_sub(reparsed_fids.len());
 
         let mut scope_fids: Vec<u32> = Vec::new();
         let mut scope_files: Vec<ExtractedFile> = Vec::new();
@@ -429,10 +438,9 @@ impl GraphEngine {
         // Only fall back to seam-provider scan when dirty files created brand-new unresolved files without edges yet
         if reparsed_fids.iter().any(|fid| {
             !next_overlay.file_imports.contains_key(fid)
-                && next_overlay
-                    .extracted_cache
-                    .get(fid)
-                    .is_some_and(|f| !f.seams.is_empty() || !f.calls.is_empty() || !f.imports.is_empty())
+                && next_overlay.extracted_cache.get(fid).is_some_and(|f| {
+                    !f.seams.is_empty() || !f.calls.is_empty() || !f.imports.is_empty()
+                })
         }) && next_overlay.extracted_cache.len() <= 256
         {
             expanded_fids.extend(next_overlay.extracted_cache.keys().copied());
@@ -513,7 +521,9 @@ impl GraphEngine {
             if let Some(&nfid) = old_to_new_fid.get(&old_fid) {
                 next_overlay.file_imports.insert(
                     nfid,
-                    imps.iter().filter_map(|o| old_to_new_fid.get(o).copied()).collect(),
+                    imps.iter()
+                        .filter_map(|o| old_to_new_fid.get(o).copied())
+                        .collect(),
                 );
             }
         }
@@ -521,7 +531,9 @@ impl GraphEngine {
             if let Some(&nfid) = old_to_new_fid.get(&old_fid) {
                 next_overlay.reverse_importers.insert(
                     nfid,
-                    revs.iter().filter_map(|o| old_to_new_fid.get(o).copied()).collect(),
+                    revs.iter()
+                        .filter_map(|o| old_to_new_fid.get(o).copied())
+                        .collect(),
                 );
             }
         }
@@ -531,7 +543,8 @@ impl GraphEngine {
             base: Some(new_csr),
             overlay: Arc::new(next_overlay),
         };
-        let (sym_to_comm, summaries) = detect_communities(&temp_snap, 64, Some(&cur.overlay.communities));
+        let (sym_to_comm, summaries) =
+            detect_communities(&temp_snap, 64, Some(&cur.overlay.communities));
         let mut ov_final = (*temp_snap.overlay).clone();
         ov_final.communities = sym_to_comm;
         *self.communities_cache.lock() = summaries;
@@ -546,7 +559,10 @@ impl GraphEngine {
     }
 
     /// Ingest a binary `.scip` protobuf payload and upgrade matching edges to `COMPILER_PROVEN`.
-    pub fn ingest_scip_bytes(&self, scip_bytes: &[u8]) -> Result<ScipIngestReport, GraphEngineError> {
+    pub fn ingest_scip_bytes(
+        &self,
+        scip_bytes: &[u8],
+    ) -> Result<ScipIngestReport, GraphEngineError> {
         let index = decode_scip_index(scip_bytes)?;
         let _guard = self.write_lock.lock();
         let cur = self.snapshot.load_full();
@@ -599,7 +615,15 @@ impl GraphEngine {
     ) -> String {
         let snap = self.snapshot.load_full();
         let ref_store = self.reflect.lock();
-        render_l0_skeleton(&snap, query, token_budget, hops, include_tests, Some(&ref_store), 1_700_000_000_000)
+        render_l0_skeleton(
+            &snap,
+            query,
+            token_budget,
+            hops,
+            include_tests,
+            Some(&ref_store),
+            1_700_000_000_000,
+        )
     }
 
     /// Retrieve ranked symbol hits directly.
@@ -617,7 +641,13 @@ impl GraphEngine {
         max_bytes: usize,
     ) -> Result<Vec<HydratedSpan>, GraphEngineError> {
         let snap = self.snapshot.load_full();
-        Ok(hydrate_handles(&self.workspace_root, &snap, sym_ids, context_lines, max_bytes)?)
+        Ok(hydrate_handles(
+            &self.workspace_root,
+            &snap,
+            sym_ids,
+            context_lines,
+            max_bytes,
+        )?)
     }
 
     /// L2: Impact closure + touched cross-language seams + affected runnable test commands.
@@ -641,7 +671,12 @@ impl GraphEngine {
     }
 
     /// Record experiential outcome on a symbol.
-    pub fn record_reflect(&self, sym_id: u32, supporting: bool, observed_at_ms: u64) -> ReflectVerdict {
+    pub fn record_reflect(
+        &self,
+        sym_id: u32,
+        supporting: bool,
+        observed_at_ms: u64,
+    ) -> ReflectVerdict {
         let snap = self.snapshot.load_full();
         let ast_hash = snap.sym(sym_id).map(|s| s.ast_hash);
         self.reflect
@@ -700,10 +735,11 @@ fn collect_cached_files_and_offsets(snap: &GraphSnapshot) -> (Vec<ExtractedFile>
             continue;
         }
         if let Some(sids) = snap.overlay.syms_by_file.get(&fid)
-            && let Some(&first_sid) = sids.first() {
-                files.push((**ext).clone());
-                offsets.push(first_sid);
-            }
+            && let Some(&first_sid) = sids.first()
+        {
+            files.push((**ext).clone());
+            offsets.push(first_sid);
+        }
     }
     (files, offsets)
 }
@@ -761,7 +797,11 @@ fn resolve_scoped_overlay_subset(
         .collect()
 }
 
-fn persist_csr_generation(root: &Path, epoch: u64, bytes: &[u8]) -> Result<PathBuf, std::io::Error> {
+fn persist_csr_generation(
+    root: &Path,
+    epoch: u64,
+    bytes: &[u8],
+) -> Result<PathBuf, std::io::Error> {
     let dir = root.join(".aegis");
     std::fs::create_dir_all(&dir)?;
     let csr_path = dir.join(format!("graph.{epoch}.csr"));
@@ -790,14 +830,16 @@ fn try_open_latest_csr(root: &Path) -> Result<Option<Arc<MmapCsr>>, GraphEngineE
     if let Ok(name) = std::fs::read_to_string(&head_path) {
         let candidate = dir.join(name.trim());
         if candidate.is_file()
-            && let Ok(csr) = MmapCsr::open_mmap(&candidate) {
-                return Ok(Some(Arc::new(csr)));
-            }
+            && let Ok(csr) = MmapCsr::open_mmap(&candidate)
+        {
+            return Ok(Some(Arc::new(csr)));
+        }
     }
     let canonical = dir.join("graph.csr");
     if canonical.is_file()
-        && let Ok(csr) = MmapCsr::open_mmap(&canonical) {
-            return Ok(Some(Arc::new(csr)));
-        }
+        && let Ok(csr) = MmapCsr::open_mmap(&canonical)
+    {
+        return Ok(Some(Arc::new(csr)));
+    }
     Ok(None)
 }

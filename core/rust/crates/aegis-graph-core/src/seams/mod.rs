@@ -37,7 +37,11 @@ pub fn link_all_seams(
     for linker in linkers {
         for edge in linker.link(files, file_sym_offsets) {
             if edge.src_sym_id != edge.dst_sym_id
-                && seen.insert((edge.src_sym_id, edge.dst_sym_id, edge.meta.rel_kind().code()))
+                && seen.insert((
+                    edge.src_sym_id,
+                    edge.dst_sym_id,
+                    edge.meta.rel_kind().code(),
+                ))
             {
                 edges.push(edge);
             }

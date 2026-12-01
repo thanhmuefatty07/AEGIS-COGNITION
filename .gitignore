@@ -37,6 +37,7 @@ target/
 **/target_*/
 **/.benchmarks/
 **/build/
+**/.build/
 !fuzz/fuzz_targets/
 !fuzz/fuzz_targets/*.rs
 

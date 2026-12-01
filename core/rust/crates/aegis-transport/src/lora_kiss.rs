@@ -114,7 +114,9 @@ impl KissDecoder {
                     _ => {
                         self.in_frame = false;
                         self.buf.clear();
-                        return Err(TransportError::InvalidFrame("invalid KISS escape byte".to_string()));
+                        return Err(TransportError::InvalidFrame(
+                            "invalid KISS escape byte".to_string(),
+                        ));
                     }
                 };
                 self.buf.push(unescaped);
@@ -126,7 +128,9 @@ impl KissDecoder {
                 if self.buf.len() > 2048 {
                     self.in_frame = false;
                     self.buf.clear();
-                    return Err(TransportError::InvalidFrame("KISS frame exceeds 2048 B bound".to_string()));
+                    return Err(TransportError::InvalidFrame(
+                        "KISS frame exceeds 2048 B bound".to_string(),
+                    ));
                 }
             }
         }
@@ -143,36 +147,54 @@ pub fn build_rnode_config_sequence(
     cr: u8,
 ) -> Vec<u8> {
     let mut seq = Vec::new();
-    seq.extend_from_slice(&KissFrame {
-        port: 0,
-        command: RNODE_CMD_FREQUENCY,
-        payload: freq_hz.to_be_bytes().to_vec(),
-    }.encode());
-    seq.extend_from_slice(&KissFrame {
-        port: 0,
-        command: RNODE_CMD_BANDWIDTH,
-        payload: bw_hz.to_be_bytes().to_vec(),
-    }.encode());
-    seq.extend_from_slice(&KissFrame {
-        port: 0,
-        command: RNODE_CMD_TXPOWER,
-        payload: vec![tx_power_dbm],
-    }.encode());
-    seq.extend_from_slice(&KissFrame {
-        port: 0,
-        command: RNODE_CMD_SF,
-        payload: vec![sf],
-    }.encode());
-    seq.extend_from_slice(&KissFrame {
-        port: 0,
-        command: RNODE_CMD_CR,
-        payload: vec![cr],
-    }.encode());
-    seq.extend_from_slice(&KissFrame {
-        port: 0,
-        command: RNODE_CMD_RADIO_STATE,
-        payload: vec![0x01],
-    }.encode());
+    seq.extend_from_slice(
+        &KissFrame {
+            port: 0,
+            command: RNODE_CMD_FREQUENCY,
+            payload: freq_hz.to_be_bytes().to_vec(),
+        }
+        .encode(),
+    );
+    seq.extend_from_slice(
+        &KissFrame {
+            port: 0,
+            command: RNODE_CMD_BANDWIDTH,
+            payload: bw_hz.to_be_bytes().to_vec(),
+        }
+        .encode(),
+    );
+    seq.extend_from_slice(
+        &KissFrame {
+            port: 0,
+            command: RNODE_CMD_TXPOWER,
+            payload: vec![tx_power_dbm],
+        }
+        .encode(),
+    );
+    seq.extend_from_slice(
+        &KissFrame {
+            port: 0,
+            command: RNODE_CMD_SF,
+            payload: vec![sf],
+        }
+        .encode(),
+    );
+    seq.extend_from_slice(
+        &KissFrame {
+            port: 0,
+            command: RNODE_CMD_CR,
+            payload: vec![cr],
+        }
+        .encode(),
+    );
+    seq.extend_from_slice(
+        &KissFrame {
+            port: 0,
+            command: RNODE_CMD_RADIO_STATE,
+            payload: vec![0x01],
+        }
+        .encode(),
+    );
     seq
 }
 
@@ -219,7 +241,8 @@ impl RNodeSerialAdapter {
                 latency_class: LatencyClass::Seconds,
                 tariff_minor_units_per_msg: 0,
                 regulatory_profile: policy.regulatory_profile,
-                encryption_allowed: policy.regulatory_profile != RegulatoryProfile::UsFccPart97Amateur,
+                encryption_allowed: policy.regulatory_profile
+                    != RegulatoryProfile::UsFccPart97Amateur,
                 rx_only: false,
             },
             governor,
@@ -385,7 +408,8 @@ impl VirtualKissLoraAdapter {
                 latency_class: LatencyClass::Seconds,
                 tariff_minor_units_per_msg: 0,
                 regulatory_profile: policy.regulatory_profile,
-                encryption_allowed: policy.regulatory_profile != RegulatoryProfile::UsFccPart97Amateur,
+                encryption_allowed: policy.regulatory_profile
+                    != RegulatoryProfile::UsFccPart97Amateur,
                 rx_only: false,
             },
             governor,

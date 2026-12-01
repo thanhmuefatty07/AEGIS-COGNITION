@@ -222,8 +222,8 @@ unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
 #[target_feature(enable = "avx512f,avx512vnni")]
 unsafe fn dot_i8_avx512vnni(a: &[i8], b: &[i8], head_query_sum: i32) -> i32 {
     use core::arch::x86_64::{
-        __m512i, _mm512_dpbusd_epi32, _mm512_loadu_si512, _mm512_reduce_add_epi32, _mm512_set1_epi8,
-        _mm512_setzero_si512, _mm512_xor_si512,
+        __m512i, _mm512_dpbusd_epi32, _mm512_loadu_si512, _mm512_reduce_add_epi32,
+        _mm512_set1_epi8, _mm512_setzero_si512, _mm512_xor_si512,
     };
     let len = a.len();
     let sign_flip = _mm512_set1_epi8(-128i8);
@@ -295,7 +295,11 @@ impl Int8EmbeddingSlab {
             vectors[offset..offset + dim].copy_from_slice(row);
             let sq: u32 = row.iter().map(|&v| (v as i32 * v as i32) as u32).sum();
             norm_sq.push(sq);
-            inv_norms.push(if sq == 0 { 0.0 } else { 1.0 / (sq as f32).sqrt() });
+            inv_norms.push(if sq == 0 {
+                0.0
+            } else {
+                1.0 / (sq as f32).sqrt()
+            });
         }
         Ok(Self {
             rows: rows.len(),
@@ -329,12 +333,20 @@ impl Int8EmbeddingSlab {
     }
 
     /// Exact scalar-oracle cosine Top-K search over all rows in the slab.
-    pub fn cosine_top_k_scalar(&self, query: &[i8], k: usize) -> Result<Vec<ScoredNeighbor>, &'static str> {
+    pub fn cosine_top_k_scalar(
+        &self,
+        query: &[i8],
+        k: usize,
+    ) -> Result<Vec<ScoredNeighbor>, &'static str> {
         self.cosine_top_k_with_backend(query, k, Int8KernelBackend::Scalar)
     }
 
     /// Cosine Top-K search over all rows using runtime-selected SIMD kernels.
-    pub fn cosine_top_k(&self, query: &[i8], k: usize) -> Result<Vec<ScoredNeighbor>, &'static str> {
+    pub fn cosine_top_k(
+        &self,
+        query: &[i8],
+        k: usize,
+    ) -> Result<Vec<ScoredNeighbor>, &'static str> {
         self.cosine_top_k_with_backend(query, k, Int8KernelBackend::detect())
     }
 
@@ -458,12 +470,8 @@ impl Int8EmbeddingSlab {
                 let (r2, r3) = rest.split_at_mut(rows);
                 for row_idx in 0..rows {
                     let row = &vectors[row_idx * stride..(row_idx + 1) * stride];
-                    let [d0, d1, d2, d3] = dot4_padded_with_backend(
-                        row,
-                        [q0, q1, q2, q3],
-                        [s0, s1, s2, s3],
-                        backend,
-                    );
+                    let [d0, d1, d2, d3] =
+                        dot4_padded_with_backend(row, [q0, q1, q2, q3], [s0, s1, s2, s3], backend);
                     r0[row_idx] = d0;
                     r1[row_idx] = d1;
                     r2[row_idx] = d2;
@@ -471,7 +479,8 @@ impl Int8EmbeddingSlab {
                 }
             } else {
                 for local_q in 0..tile_q {
-                    let q = &queries.data[(q_base + local_q) * stride..(q_base + local_q + 1) * stride];
+                    let q =
+                        &queries.data[(q_base + local_q) * stride..(q_base + local_q + 1) * stride];
                     let qs = queries.sums[q_base + local_q];
                     let row_out = &mut tile_out[local_q * rows..(local_q + 1) * rows];
                     for (row_idx, dst) in row_out.iter_mut().enumerate() {
@@ -691,11 +700,17 @@ mod tests {
     #[test]
     fn dot_i8_simd_is_bit_exact_with_scalar_oracle_across_lengths_and_extrema() {
         let active = Int8KernelBackend::detect();
-        for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 257, 515] {
+        for len in [
+            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 257, 515,
+        ] {
             let a = deterministic_i8_vec(0x1234 + len as u64, len);
             let b = deterministic_i8_vec(0x5678 + len as u64, len);
             let oracle = dot_i8_scalar(&a, &b);
-            assert_eq!(dot_i8(&a, &b), oracle, "failed runtime dispatch at len={len}");
+            assert_eq!(
+                dot_i8(&a, &b),
+                oracle,
+                "failed runtime dispatch at len={len}"
+            );
             assert_eq!(
                 dot_i8_with_backend(&a, &b, active),
                 oracle,
@@ -768,7 +783,9 @@ mod tests {
             .map(|q| deterministic_i8_vec(0xBEEF + q as u64, dim))
             .collect();
         let query_refs: Vec<&[i8]> = owned_queries.iter().map(|v| v.as_slice()).collect();
-        let batch_oracle = slab.batch_dot_argmax_scalar(&query_refs).expect("oracle batch");
+        let batch_oracle = slab
+            .batch_dot_argmax_scalar(&query_refs)
+            .expect("oracle batch");
         let batch_simd = slab
             .batch_dot_argmax(&query_refs, Int8KernelBackend::detect())
             .expect("simd batch");

@@ -129,11 +129,16 @@ fn is_ignored_dir_name(name: &str) -> bool {
 
 fn is_secret_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == ".env" || lower.starts_with(".env.") || lower.ends_with(".pem") || lower.ends_with(".key")
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
 }
 
 /// Compute BLAKE3 Merkle root over sorted `(relative_path, file_blake3)` pairs.
-pub fn compute_merkle_root<'a>(entries: impl IntoIterator<Item = (&'a str, &'a [u8; 32])>) -> [u8; 32] {
+pub fn compute_merkle_root<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a [u8; 32])>,
+) -> [u8; 32] {
     let mut sorted: BTreeMap<&'a str, &'a [u8; 32]> = BTreeMap::new();
     for (path, hash) in entries {
         sorted.insert(path, hash);
@@ -260,11 +265,8 @@ pub fn walk_workspace_files(
         });
     }
 
-    let merkle_root = compute_merkle_root(
-        files
-            .iter()
-            .map(|f| (f.rel_path.as_str(), &f.blake3_hash)),
-    );
+    let merkle_root =
+        compute_merkle_root(files.iter().map(|f| (f.rel_path.as_str(), &f.blake3_hash)));
     Ok(WalkResult {
         files,
         merkle_root,
@@ -496,8 +498,12 @@ fn read_segments_no_follow(
     for &seg in &segments[..segments.len().saturating_sub(1)] {
         cur.push(seg);
         let meta = std::fs::symlink_metadata(&cur)?;
-        if meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(ContainmentError::ReparseOrSymlink(cur.display().to_string()));
+        if meta.file_type().is_symlink()
+            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(ContainmentError::ReparseOrSymlink(
+                cur.display().to_string(),
+            ));
         }
         if !meta.is_dir() {
             return Err(ContainmentError::UnsafePath(cur.display().to_string()));
@@ -532,7 +538,9 @@ fn read_segments_no_follow(
     if file_meta.file_type().is_symlink()
         || file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     {
-        return Err(ContainmentError::ReparseOrSymlink(cur.display().to_string()));
+        return Err(ContainmentError::ReparseOrSymlink(
+            cur.display().to_string(),
+        ));
     }
     let wide: Vec<u16> = cur.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `wide` is NUL-terminated; `FILE_FLAG_OPEN_REPARSE_POINT` opens reparse target directly for attribute check.

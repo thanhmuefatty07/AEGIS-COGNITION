@@ -205,6 +205,7 @@ mod unix {
             offset: i64,
         ) -> *mut std::ffi::c_void;
 
+        #[cfg(target_os = "linux")]
         pub fn madvise(
             addr: *mut std::ffi::c_void,
             len: usize,
@@ -221,6 +222,7 @@ mod unix {
     #[cfg(target_os = "macos")]
     pub const MAP_ANON: std::ffi::c_int = 0x1000;
     pub const MAP_FAILED: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+    #[cfg(target_os = "linux")]
     pub const MADV_HUGEPAGE: std::ffi::c_int = 14;
 }
 
@@ -383,6 +385,9 @@ mod tests {
         buf.populate_pages();
         // Verify volatile zero writes touched the boundary page cleanly
         assert_eq!(unsafe { std::ptr::read_volatile(buf.as_ptr()) }, 0);
-        assert_eq!(unsafe { std::ptr::read_volatile(buf.as_ptr().add(page)) }, 0);
+        assert_eq!(
+            unsafe { std::ptr::read_volatile(buf.as_ptr().add(page)) },
+            0
+        );
     }
 }

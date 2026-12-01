@@ -36,7 +36,10 @@ fn main() {
             .arg(&obj)
             .status()
             .expect("failed to archive libaegis_metal_ppr.a");
-        assert!(ar_status.success(), "ar failed to create libaegis_metal_ppr.a");
+        assert!(
+            ar_status.success(),
+            "ar failed to create libaegis_metal_ppr.a"
+        );
 
         println!("cargo::rustc-link-search=native={}", out_dir.display());
         println!("cargo::rustc-link-lib=static=aegis_metal_ppr");
@@ -61,7 +64,10 @@ fn main() {
             .arg(&obj)
             .status()
             .expect("CUDA feature enabled but nvcc could not be launched");
-        assert!(status.success(), "nvcc failed to compile kernels/csr_ppr.cu");
+        assert!(
+            status.success(),
+            "nvcc failed to compile kernels/csr_ppr.cu"
+        );
 
         let ar_status = Command::new("ar")
             .arg("rcs")
@@ -69,7 +75,10 @@ fn main() {
             .arg(&obj)
             .status()
             .expect("failed to archive libaegis_cuda_ppr.a");
-        assert!(ar_status.success(), "ar failed to create libaegis_cuda_ppr.a");
+        assert!(
+            ar_status.success(),
+            "ar failed to create libaegis_cuda_ppr.a"
+        );
 
         println!("cargo::rustc-link-search=native={}", out_dir.display());
         println!("cargo::rustc-link-lib=static=aegis_cuda_ppr");

@@ -269,9 +269,8 @@ pub unsafe fn write_seqlock_frame(
     let word_bytes = word_count * 8;
     if word_count > 0 {
         // SAFETY: `body_ptr` is 8-byte aligned and `word_bytes <= payload.len() <= max_payload`.
-        let body_words = unsafe {
-            core::slice::from_raw_parts(body_ptr as *const AtomicU64, word_count)
-        };
+        let body_words =
+            unsafe { core::slice::from_raw_parts(body_ptr as *const AtomicU64, word_count) };
         let (word_chunks, _) = payload[..word_bytes].as_chunks::<8>();
         for (slot, chunk) in body_words.iter().zip(word_chunks.iter()) {
             slot.store(u64::from_ne_bytes(*chunk), Ordering::Relaxed);
@@ -353,9 +352,8 @@ pub unsafe fn read_seqlock_frame_into(
         let word_bytes = word_count * 8;
         if word_count > 0 {
             // SAFETY: `body_ptr` is 8-byte aligned and `word_bytes <= len <= max_payload`.
-            let body_words = unsafe {
-                core::slice::from_raw_parts(body_ptr as *const AtomicU64, word_count)
-            };
+            let body_words =
+                unsafe { core::slice::from_raw_parts(body_ptr as *const AtomicU64, word_count) };
             let (dst_chunks, _) = scratch[..word_bytes].as_chunks_mut::<8>();
             for (dst_chunk, slot) in dst_chunks.iter_mut().zip(body_words.iter()) {
                 *dst_chunk = slot.load(Ordering::Relaxed).to_ne_bytes();
@@ -468,7 +466,11 @@ mod tests {
                 unsafe { read_seqlock_frame_into(&region, 4, &mut scratch) }.expect("read_into");
             assert_eq!(seq_w, seq_r);
             assert_eq!(&scratch[..], &payload[..]);
-            assert_eq!(scratch.as_ptr(), original_ptr, "scratch reused without realloc");
+            assert_eq!(
+                scratch.as_ptr(),
+                original_ptr,
+                "scratch reused without realloc"
+            );
 
             let (seq_r2, owned) = unsafe { read_seqlock_frame(&region, 4) }.expect("read");
             assert_eq!(seq_r2, seq_w);

@@ -2418,8 +2418,7 @@ impl HardwareRooflineProfile {
     pub fn for_profile(profile: &crate::resource::HardwareProfile) -> Self {
         match profile.cpu.architecture {
             crate::resource::CpuArchitecture::Aarch64
-                if cfg!(target_os = "macos")
-                    || profile.cpu.features.cache_line_bytes >= 128 =>
+                if cfg!(target_os = "macos") || profile.cpu.features.cache_line_bytes >= 128 =>
             {
                 Self::apple_m1_pro(profile.cpu.usable_parallelism, &profile.cpu.features)
             }

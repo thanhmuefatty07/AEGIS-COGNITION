@@ -210,8 +210,10 @@ impl MmapCsr {
         let mut out = Vec::with_capacity((end - start) as usize);
         for idx in start..end {
             let p = (idx as usize) * 4;
-            if let (Some(tgt), Some(meta)) = (read_u32(bytes, tgt_base + p), read_u32(bytes, meta_base + p))
-            {
+            if let (Some(tgt), Some(meta)) = (
+                read_u32(bytes, tgt_base + p),
+                read_u32(bytes, meta_base + p),
+            ) {
                 out.push((tgt, PackedEdgeMeta(meta)));
             }
         }
@@ -244,12 +246,13 @@ impl MmapCsr {
                 let mut matched = Vec::new();
                 for i in 0..count {
                     if let Some(sid) = read_u32(bytes, items_off + ((start + i) as usize) * 4)
-                        && let Some(sv) = self.sym(sid) {
-                            let short = sv.qualname.rsplit(['.', ':']).next().unwrap_or(sv.qualname);
-                            if short.eq_ignore_ascii_case(&lower) {
-                                matched.push(sid);
-                            }
+                        && let Some(sv) = self.sym(sid)
+                    {
+                        let short = sv.qualname.rsplit(['.', ':']).next().unwrap_or(sv.qualname);
+                        if short.eq_ignore_ascii_case(&lower) {
+                            matched.push(sid);
                         }
+                    }
                 }
                 return matched;
             }
@@ -261,7 +264,8 @@ impl MmapCsr {
     fn arena_str(&self, off: u32, len: u16) -> Option<&str> {
         let start = (self.header.sec_arena_off as usize).checked_add(off as usize)?;
         let end = start.checked_add(len as usize)?;
-        let arena_end = (self.header.sec_arena_off as usize).checked_add(self.header.arena_len as usize)?;
+        let arena_end =
+            (self.header.sec_arena_off as usize).checked_add(self.header.arena_len as usize)?;
         if end > arena_end {
             return None;
         }
@@ -274,7 +278,9 @@ fn validate_section_bounds(h: &GraphHeader, body_len: usize) -> Result<(), CsrEr
         if !off.is_multiple_of(64) {
             return Err(CsrError::CorruptImage);
         }
-        let end = (off as usize).checked_add(bytes).ok_or(CsrError::CorruptImage)?;
+        let end = (off as usize)
+            .checked_add(bytes)
+            .ok_or(CsrError::CorruptImage)?;
         if end > body_len {
             return Err(CsrError::CorruptImage);
         }

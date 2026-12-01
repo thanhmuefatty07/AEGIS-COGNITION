@@ -114,6 +114,10 @@ def _capability_ownership_ok() -> bool:
         return False
 
 
+def _is_desktop_package(name: str) -> bool:
+    return name == "desktop" or name.startswith("desktop.")
+
+
 def _layer_import_direction_ok() -> bool:
     for path in (ROOT / "core" / "python").rglob("*.py"):
         if path.name == "tests.py":
@@ -122,12 +126,12 @@ def _layer_import_direction_ok() -> bool:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name.startswith("desktop"):
+                    if _is_desktop_package(alias.name):
                         return False
                     if alias.name.startswith("aegis_cognition") and alias.name != "aegis_cognition.aegis_nerve":
                         return False
             elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module.startswith("desktop"):
+                if node.level == 0 and _is_desktop_package(node.module):
                     return False
                 if node.module == "aegis_cognition":
                     if any(alias.name != "aegis_nerve" for alias in node.names):
@@ -138,9 +142,14 @@ def _layer_import_direction_ok() -> bool:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                if any(alias.name.startswith("desktop") for alias in node.names):
+                if any(_is_desktop_package(alias.name) for alias in node.names):
                     return False
-            elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("desktop"):
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and node.level == 0
+                and _is_desktop_package(node.module)
+            ):
                 return False
     return True
 
@@ -190,6 +199,10 @@ def main() -> int:
             and set(workspace.get("default-members", []))
             == {
                 "core/rust",
+                "core/rust/crates/aegis-graph-core",
+                "core/rust/crates/aegis-accel-kernels",
+                "core/rust/crates/aegis-wire-fec",
+                "core/rust/crates/aegis-transport",
                 "aegis-plugins/aegis-search-sdk",
                 "aegis-plugins/aegis-browser",
                 "aegis-plugins/aegis-sandbox",

@@ -44,7 +44,15 @@ pub fn extract_file(
     let is_test_file = is_likely_test_path(rel_path);
     let file_ast_hash = xxh3_64_with_seed(text.as_bytes(), 0xAE61_5001);
 
-    let mut ctx = ParseCtx::new(rel_path, lang, blake3_hash, text, line_count, is_test_file, file_ast_hash);
+    let mut ctx = ParseCtx::new(
+        rel_path,
+        lang,
+        blake3_hash,
+        text,
+        line_count,
+        is_test_file,
+        file_ast_hash,
+    );
 
     if let Some(ts_lang) = ts_language(lang) {
         let parsed = THREAD_PARSER.with(|cell| {
@@ -62,7 +70,9 @@ pub fn extract_file(
             match lang {
                 Lang::Python => walk_python(&mut ctx, root),
                 Lang::Rust => walk_rust(&mut ctx, root, false),
-                Lang::TypeScript | Lang::Tsx | Lang::JavaScript => walk_js_ts(&mut ctx, root, false),
+                Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+                    walk_js_ts(&mut ctx, root, false)
+                }
                 Lang::Go => walk_go(&mut ctx, root),
                 Lang::C | Lang::Cpp => walk_c_cpp(&mut ctx, root, false),
                 Lang::Java | Lang::CSharp => walk_java_cs(&mut ctx, root),
@@ -212,7 +222,13 @@ impl<'a> ParseCtx<'a> {
         idx
     }
 
-    fn push_call(&mut self, callee_name: String, receiver_hint: Option<String>, line: u32, is_self: bool) {
+    fn push_call(
+        &mut self,
+        callee_name: String,
+        receiver_hint: Option<String>,
+        line: u32,
+        is_self: bool,
+    ) {
         if callee_name.is_empty() {
             return;
         }
@@ -223,12 +239,17 @@ impl<'a> ParseCtx<'a> {
         if matches!(
             lower_recv.as_str(),
             "subprocess" | "command" | "std::process::command"
-        ) || matches!(lower_callee.as_str(), "system" | "popen" | "exec" | "eval" | "spawn")
-        {
+        ) || matches!(
+            lower_callee.as_str(),
+            "system" | "popen" | "exec" | "eval" | "spawn"
+        ) {
             self.add_surface_flag(caller_local_idx, sym_flags::PROCESS_EXEC);
         }
         if lower_recv.contains("sqlite")
-            || matches!(lower_callee.as_str(), "execute" | "executemany" | "query" | "query_row")
+            || matches!(
+                lower_callee.as_str(),
+                "execute" | "executemany" | "query" | "query_row"
+            )
         {
             self.add_surface_flag(caller_local_idx, sym_flags::FS_IO);
         }
@@ -256,8 +277,18 @@ impl<'a> ParseCtx<'a> {
         }
     }
 
-    fn push_seam(&mut self, kind: SeamMarkerKind, key: String, owner_local_idx: usize, role: SeamRole, line: u32) {
-        let cleaned = key.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`').to_owned();
+    fn push_seam(
+        &mut self,
+        kind: SeamMarkerKind,
+        key: String,
+        owner_local_idx: usize,
+        role: SeamRole,
+        line: u32,
+    ) {
+        let cleaned = key
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+            .to_owned();
         if cleaned.is_empty() {
             return;
         }
@@ -284,10 +315,7 @@ impl<'a> ParseCtx<'a> {
 }
 
 fn compact_sig(raw: &str) -> String {
-    let single_line = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if single_line.len() > 140 {
         let mut end = 137;
         while end > 0 && !single_line.is_char_boundary(end) {
@@ -338,7 +366,9 @@ fn walk_python(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
             for child in node.named_children(&mut cursor) {
                 if child.kind() == "decorator" {
                     decorators.push(ctx.text(child).to_owned());
-                } else if child.kind() == "function_definition" || child.kind() == "class_definition" {
+                } else if child.kind() == "function_definition"
+                    || child.kind() == "class_definition"
+                {
                     walk_python_def(ctx, child, &decorators);
                 }
             }
@@ -472,7 +502,8 @@ fn walk_python_def(ctx: &mut ParseCtx<'_>, node: Node<'_>, decorators: &[String]
         .unwrap_or_default();
     let is_async = ctx.text(node).trim_start().starts_with("async ");
     let has_pytest_dec = decorators.iter().any(|d| d.contains("pytest"));
-    let is_test = (name.starts_with("test_") && (ctx.file.is_test_file || has_pytest_dec)) || has_pytest_dec;
+    let is_test =
+        (name.starts_with("test_") && (ctx.file.is_test_file || has_pytest_dec)) || has_pytest_dec;
 
     let mut flags = 0u16;
     if is_async {
@@ -512,12 +543,30 @@ fn walk_python_def(ctx: &mut ParseCtx<'_>, node: Node<'_>, decorators: &[String]
                 || dec.contains(".delete(")
                 || dec.contains(".route(")
             {
-                ctx.push_seam(SeamMarkerKind::HttpRoute, route, sym_idx, SeamRole::Provider, line);
+                ctx.push_seam(
+                    SeamMarkerKind::HttpRoute,
+                    route,
+                    sym_idx,
+                    SeamRole::Provider,
+                    line,
+                );
             } else if dec.contains("tool") {
-                ctx.push_seam(SeamMarkerKind::McpTool, route, sym_idx, SeamRole::Provider, line);
+                ctx.push_seam(
+                    SeamMarkerKind::McpTool,
+                    route,
+                    sym_idx,
+                    SeamRole::Provider,
+                    line,
+                );
             }
         } else if dec.contains("mcp.tool") {
-            ctx.push_seam(SeamMarkerKind::McpTool, name.clone(), sym_idx, SeamRole::Provider, line);
+            ctx.push_seam(
+                SeamMarkerKind::McpTool,
+                name.clone(),
+                sym_idx,
+                SeamRole::Provider,
+                line,
+            );
         }
     }
     // Check method prefix `_tool_` as MCP tool handler convention
@@ -561,7 +610,13 @@ fn check_python_call_seams(
         let named: Vec<Node<'_>> = args.named_children(&mut cursor).collect();
         if named.len() >= 2 && named[1].kind() == "string" {
             let fn_name = unquote_str(ctx.text(named[1]));
-            ctx.push_seam(SeamMarkerKind::Pyo3, fn_name, owner, SeamRole::Consumer, line);
+            ctx.push_seam(
+                SeamMarkerKind::Pyo3,
+                fn_name,
+                owner,
+                SeamRole::Consumer,
+                line,
+            );
         }
     } else if callee == "call_tool" || callee == "register_tool" {
         if let Some(arg) = first_string_arg(ctx, args) {
@@ -573,15 +628,30 @@ fn check_python_call_seams(
             ctx.push_seam(SeamMarkerKind::McpTool, arg, owner, role, line);
         }
     } else if let Some(r) = recv
-        && (r.contains("native") || r.contains("aegis_nerve")) && !callee.is_empty() {
-            ctx.push_seam(SeamMarkerKind::Pyo3, callee.to_owned(), owner, SeamRole::Consumer, line);
-        }
+        && (r.contains("native") || r.contains("aegis_nerve"))
+        && !callee.is_empty()
+    {
+        ctx.push_seam(
+            SeamMarkerKind::Pyo3,
+            callee.to_owned(),
+            owner,
+            SeamRole::Consumer,
+            line,
+        );
+    }
     if matches!(callee, "execute" | "executemany" | "executescript")
-        && let Some(sql_txt) = first_string_arg(ctx, args) {
-            for tbl in extract_sql_table_refs(&sql_txt) {
-                ctx.push_seam(SeamMarkerKind::SqlTable, tbl, owner, SeamRole::Consumer, line);
-            }
+        && let Some(sql_txt) = first_string_arg(ctx, args)
+    {
+        for tbl in extract_sql_table_refs(&sql_txt) {
+            ctx.push_seam(
+                SeamMarkerKind::SqlTable,
+                tbl,
+                owner,
+                SeamRole::Consumer,
+                line,
+            );
         }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -657,15 +727,39 @@ fn walk_rust(ctx: &mut ParseCtx<'_>, node: Node<'_>, in_pymethods: bool) {
             if is_pyfunction {
                 let export_name = attrs
                     .iter()
-                    .find_map(|a| if a.contains("pyo3(name") { extract_quoted_arg(a) } else { None })
+                    .find_map(|a| {
+                        if a.contains("pyo3(name") {
+                            extract_quoted_arg(a)
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or_else(|| name.clone());
-                ctx.push_seam(SeamMarkerKind::Pyo3, export_name, sym_idx, SeamRole::Provider, line);
+                ctx.push_seam(
+                    SeamMarkerKind::Pyo3,
+                    export_name,
+                    sym_idx,
+                    SeamRole::Provider,
+                    line,
+                );
             }
             if is_tauri {
-                ctx.push_seam(SeamMarkerKind::TauriCmd, name.clone(), sym_idx, SeamRole::Provider, line);
+                ctx.push_seam(
+                    SeamMarkerKind::TauriCmd,
+                    name.clone(),
+                    sym_idx,
+                    SeamRole::Provider,
+                    line,
+                );
             }
             if is_extern {
-                ctx.push_seam(SeamMarkerKind::ExternC, name, sym_idx, SeamRole::Provider, line);
+                ctx.push_seam(
+                    SeamMarkerKind::ExternC,
+                    name,
+                    sym_idx,
+                    SeamRole::Provider,
+                    line,
+                );
             }
 
             ctx.scope_stack.push(sym_idx);
@@ -735,13 +829,19 @@ fn walk_rust(ctx: &mut ParseCtx<'_>, node: Node<'_>, in_pymethods: bool) {
                             SymKind::Struct,
                             format!("impl {ty_name}"),
                             None,
-                            if impl_pymethods { sym_flags::PYO3_EXPORT } else { 0 },
+                            if impl_pymethods {
+                                sym_flags::PYO3_EXPORT
+                            } else {
+                                0
+                            },
                             trait_name.into_iter().collect(),
                         )
                     });
                 if let Some(tr) = ctx.field_text(node, "trait") {
                     let clean_tr = tr.split('<').next().unwrap_or(tr).trim().to_owned();
-                    if !clean_tr.is_empty() && !ctx.file.symbols[target_idx].base_names.contains(&clean_tr) {
+                    if !clean_tr.is_empty()
+                        && !ctx.file.symbols[target_idx].base_names.contains(&clean_tr)
+                    {
                         ctx.file.symbols[target_idx].base_names.push(clean_tr);
                     }
                 }
@@ -807,7 +907,12 @@ fn walk_rust(ctx: &mut ParseCtx<'_>, node: Node<'_>, in_pymethods: bool) {
             if mac == "wrap_pyfunction" {
                 let raw = ctx.text(node);
                 if let Some(inner) = raw.split('(').nth(1) {
-                    let sym = inner.split(',').next().unwrap_or("").trim().trim_end_matches(')');
+                    let sym = inner
+                        .split(',')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_end_matches(')');
                     let short = sym.rsplit("::").next().unwrap_or(sym).to_owned();
                     let owner = ctx.current_scope();
                     ctx.push_seam(SeamMarkerKind::Pyo3, short, owner, SeamRole::Provider, line);
@@ -857,45 +962,46 @@ fn expand_rust_use_paths(raw: &str) -> Vec<String> {
 
 fn expand_braced_use(expr: &str, out: &mut Vec<String>) {
     if let Some(open) = expr.find('{')
-        && let Some(close) = expr.rfind('}') {
-            let prefix = expr[..open].trim().trim_end_matches("::");
-            let inner = &expr[open + 1..close];
-            let mut depth = 0usize;
-            let mut start = 0usize;
-            for (i, ch) in inner.char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => depth = depth.saturating_sub(1),
-                    ',' if depth == 0 => {
-                        let part = inner[start..i].trim();
-                        if !part.is_empty() && part != "self" {
-                            let combined = if prefix.is_empty() {
-                                part.to_owned()
-                            } else {
-                                format!("{prefix}::{part}")
-                            };
-                            expand_braced_use(&combined, out);
-                        } else if part == "self" && !prefix.is_empty() {
-                            out.push(prefix.to_owned());
-                        }
-                        start = i + 1;
+        && let Some(close) = expr.rfind('}')
+    {
+        let prefix = expr[..open].trim().trim_end_matches("::");
+        let inner = &expr[open + 1..close];
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    let part = inner[start..i].trim();
+                    if !part.is_empty() && part != "self" {
+                        let combined = if prefix.is_empty() {
+                            part.to_owned()
+                        } else {
+                            format!("{prefix}::{part}")
+                        };
+                        expand_braced_use(&combined, out);
+                    } else if part == "self" && !prefix.is_empty() {
+                        out.push(prefix.to_owned());
                     }
-                    _ => {}
+                    start = i + 1;
                 }
+                _ => {}
             }
-            let tail = inner[start..].trim();
-            if !tail.is_empty() && tail != "self" {
-                let combined = if prefix.is_empty() {
-                    tail.to_owned()
-                } else {
-                    format!("{prefix}::{tail}")
-                };
-                expand_braced_use(&combined, out);
-            } else if tail == "self" && !prefix.is_empty() {
-                out.push(prefix.to_owned());
-            }
-            return;
         }
+        let tail = inner[start..].trim();
+        if !tail.is_empty() && tail != "self" {
+            let combined = if prefix.is_empty() {
+                tail.to_owned()
+            } else {
+                format!("{prefix}::{tail}")
+            };
+            expand_braced_use(&combined, out);
+        } else if tail == "self" && !prefix.is_empty() {
+            out.push(prefix.to_owned());
+        }
+        return;
+    }
     let clean = expr.split(" as ").next().unwrap_or(expr).trim();
     if !clean.is_empty() {
         out.push(clean.to_owned());
@@ -947,7 +1053,8 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
                 for child in node.named_children(&mut cursor) {
                     if child.kind() == "class_heritage" || child.kind() == "extends_clause" {
                         let txt = ctx.text(child);
-                        for tok in txt.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$') {
+                        for tok in txt.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+                        {
                             if !tok.is_empty() && tok != "extends" && tok != "implements" {
                                 bases.push(tok.to_owned());
                             }
@@ -1080,7 +1187,8 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
                         format!("const {name}")
                     };
                     let flags = if exported { sym_flags::PUBLIC } else { 0 };
-                    let sym_idx = ctx.push_symbol(node, name, sym_kind, sig, None, flags, Vec::new());
+                    let sym_idx =
+                        ctx.push_symbol(node, name, sym_kind, sig, None, flags, Vec::new());
                     if let Some(val_node) = value {
                         ctx.scope_stack.push(sym_idx);
                         walk_js_ts(ctx, val_node, false);
@@ -1123,10 +1231,11 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
 fn collect_js_import_names(ctx: &ParseCtx<'_>, node: Node<'_>, out: &mut Vec<String>) {
     if (node.kind() == "identifier" || node.kind() == "import_specifier")
         && node.kind() == "import_specifier"
-            && let Some(n) = ctx.field_text(node, "name") {
-                out.push(n.to_owned());
-                return;
-            }
+        && let Some(n) = ctx.field_text(node, "name")
+    {
+        out.push(n.to_owned());
+        return;
+    }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         collect_js_import_names(ctx, child, out);
@@ -1156,48 +1265,71 @@ fn check_js_call_seams(
     }
     if callee == "invoke" {
         if let Some(cmd) = first_string_arg(ctx, args) {
-            ctx.push_seam(SeamMarkerKind::TauriCmd, cmd, owner, SeamRole::Consumer, line);
+            ctx.push_seam(
+                SeamMarkerKind::TauriCmd,
+                cmd,
+                owner,
+                SeamRole::Consumer,
+                line,
+            );
         }
     } else if matches!(callee, "request" | "dispatch" | "invokeRpc" | "rpcCall") {
         if let Some(method) = first_string_arg(ctx, args) {
-            ctx.push_seam(SeamMarkerKind::RpcMethod, method, owner, SeamRole::Consumer, line);
+            ctx.push_seam(
+                SeamMarkerKind::RpcMethod,
+                method,
+                owner,
+                SeamRole::Consumer,
+                line,
+            );
         }
-    } else if callee == "fetch" || (recv.is_some() && matches!(callee, "get" | "post" | "put" | "delete" | "patch")) {
+    } else if callee == "fetch"
+        || (recv.is_some() && matches!(callee, "get" | "post" | "put" | "delete" | "patch"))
+    {
         if let Some(arg) = first_string_arg(ctx, args)
-            && arg.starts_with('/') {
-                let role = if recv.is_some_and(|r| r == "app" || r == "router") {
-                    SeamRole::Provider
-                } else {
-                    SeamRole::Consumer
-                };
-                ctx.push_seam(SeamMarkerKind::HttpRoute, arg, owner, role, line);
-            }
-    } else if matches!(callee, "it" | "test" | "describe") && ctx.file.is_test_file
-        && let Some(title) = first_string_arg(ctx, args) {
-            let sym_name = title
-                .chars()
-                .map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' })
-                .collect::<String>();
-            if !sym_name.is_empty() {
-                let sym_idx = ctx.push_symbol(
-                    call_node,
-                    sym_name,
-                    SymKind::Test,
-                    format!("{callee}({title})"),
-                    None,
-                    sym_flags::IS_TEST,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(sym_idx);
-                let mut cursor = args.walk();
-                for ch in args.named_children(&mut cursor) {
-                    if ch.kind() == "arrow_function" || ch.kind() == "function_expression" {
-                        walk_js_ts(ctx, ch, false);
-                    }
-                }
-                ctx.scope_stack.pop();
-            }
+            && arg.starts_with('/')
+        {
+            let role = if recv.is_some_and(|r| r == "app" || r == "router") {
+                SeamRole::Provider
+            } else {
+                SeamRole::Consumer
+            };
+            ctx.push_seam(SeamMarkerKind::HttpRoute, arg, owner, role, line);
         }
+    } else if matches!(callee, "it" | "test" | "describe")
+        && ctx.file.is_test_file
+        && let Some(title) = first_string_arg(ctx, args)
+    {
+        let sym_name = title
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        if !sym_name.is_empty() {
+            let sym_idx = ctx.push_symbol(
+                call_node,
+                sym_name,
+                SymKind::Test,
+                format!("{callee}({title})"),
+                None,
+                sym_flags::IS_TEST,
+                Vec::new(),
+            );
+            ctx.scope_stack.push(sym_idx);
+            let mut cursor = args.walk();
+            for ch in args.named_children(&mut cursor) {
+                if ch.kind() == "arrow_function" || ch.kind() == "function_expression" {
+                    walk_js_ts(ctx, ch, false);
+                }
+            }
+            ctx.scope_stack.pop();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1334,7 +1466,9 @@ fn walk_c_cpp(ctx: &mut ParseCtx<'_>, node: Node<'_>, in_extern_c: bool) {
         "preproc_include" => {
             let line = node.start_position().row as u32 + 1;
             if let Some(path) = ctx.field_text(node, "path") {
-                let clean = path.trim_matches(|c| c == '"' || c == '<' || c == '>').to_owned();
+                let clean = path
+                    .trim_matches(|c| c == '"' || c == '<' || c == '>')
+                    .to_owned();
                 ctx.file.imports.push(ExtractedImport {
                     raw_module: clean,
                     imported_names: Vec::new(),
@@ -1380,35 +1514,42 @@ fn walk_c_cpp(ctx: &mut ParseCtx<'_>, node: Node<'_>, in_extern_c: bool) {
         "function_definition" => {
             let line = node.start_position().row as u32 + 1;
             if let Some(decl) = node.child_by_field_name("declarator")
-                && let Some(name) = extract_c_fn_name(ctx, decl) {
-                    let flags = if in_extern_c {
-                        sym_flags::PUBLIC | sym_flags::FFI_EXTERN
+                && let Some(name) = extract_c_fn_name(ctx, decl)
+            {
+                let flags = if in_extern_c {
+                    sym_flags::PUBLIC | sym_flags::FFI_EXTERN
+                } else {
+                    sym_flags::PUBLIC
+                };
+                let sym_idx = ctx.push_symbol(
+                    node,
+                    name.clone(),
+                    if ctx.current_class().is_some() {
+                        SymKind::Method
                     } else {
-                        sym_flags::PUBLIC
-                    };
-                    let sym_idx = ctx.push_symbol(
-                        node,
-                        name.clone(),
-                        if ctx.current_class().is_some() {
-                            SymKind::Method
-                        } else {
-                            SymKind::Fn
-                        },
-                        format!("fn {name}()"),
-                        ctx.current_class(),
-                        flags,
-                        Vec::new(),
+                        SymKind::Fn
+                    },
+                    format!("fn {name}()"),
+                    ctx.current_class(),
+                    flags,
+                    Vec::new(),
+                );
+                if in_extern_c {
+                    ctx.push_seam(
+                        SeamMarkerKind::ExternC,
+                        name,
+                        sym_idx,
+                        SeamRole::Provider,
+                        line,
                     );
-                    if in_extern_c {
-                        ctx.push_seam(SeamMarkerKind::ExternC, name, sym_idx, SeamRole::Provider, line);
-                    }
-                    ctx.scope_stack.push(sym_idx);
-                    if let Some(body) = node.child_by_field_name("body") {
-                        walk_c_cpp(ctx, body, false);
-                    }
-                    ctx.scope_stack.pop();
-                    return;
                 }
+                ctx.scope_stack.push(sym_idx);
+                if let Some(body) = node.child_by_field_name("body") {
+                    walk_c_cpp(ctx, body, false);
+                }
+                ctx.scope_stack.pop();
+                return;
+            }
         }
         "call_expression" => {
             let line = node.start_position().row as u32 + 1;
@@ -1427,7 +1568,10 @@ fn walk_c_cpp(ctx: &mut ParseCtx<'_>, node: Node<'_>, in_extern_c: bool) {
 }
 
 fn extract_c_fn_name(ctx: &ParseCtx<'_>, decl: Node<'_>) -> Option<String> {
-    if matches!(decl.kind(), "identifier" | "field_identifier" | "qualified_identifier") {
+    if matches!(
+        decl.kind(),
+        "identifier" | "field_identifier" | "qualified_identifier"
+    ) {
         let raw = ctx.text(decl);
         return Some(raw.rsplit("::").next().unwrap_or(raw).to_owned());
     }
@@ -1501,8 +1645,13 @@ fn walk_java_cs(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
         "method_declaration" | "constructor_declaration" => {
             if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
                 let txt = ctx.text(node);
-                let is_test = txt.contains("@Test") || txt.contains("[Fact]") || txt.contains("[Test]");
-                let kind = if is_test { SymKind::Test } else { SymKind::Method };
+                let is_test =
+                    txt.contains("@Test") || txt.contains("[Fact]") || txt.contains("[Test]");
+                let kind = if is_test {
+                    SymKind::Test
+                } else {
+                    SymKind::Method
+                };
                 let flags = if is_test { sym_flags::IS_TEST } else { 0 };
                 let sym_idx = ctx.push_symbol(
                     node,
@@ -1605,13 +1754,14 @@ fn walk_ruby(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
             let method = ctx.field_text(node, "method").unwrap_or("").to_owned();
             if method == "require" || method == "require_relative" {
                 if let Some(args) = node.child_by_field_name("arguments")
-                    && let Some(mod_path) = first_string_arg(ctx, args) {
-                        ctx.file.imports.push(ExtractedImport {
-                            raw_module: mod_path,
-                            imported_names: Vec::new(),
-                            line,
-                        });
-                    }
+                    && let Some(mod_path) = first_string_arg(ctx, args)
+                {
+                    ctx.file.imports.push(ExtractedImport {
+                        raw_module: mod_path,
+                        imported_names: Vec::new(),
+                        line,
+                    });
+                }
             } else {
                 let recv = ctx.field_text(node, "receiver").map(str::to_owned);
                 ctx.push_call(method, recv, line, false);
@@ -1754,23 +1904,27 @@ fn walk_json(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
         return;
     }
     if node.kind() == "pair" {
-        let key = ctx.field_text(node, "key").map(unquote_str).unwrap_or_default();
+        let key = ctx
+            .field_text(node, "key")
+            .map(unquote_str)
+            .unwrap_or_default();
         if matches!(key.as_str(), "scripts" | "mcpServers" | "dependencies") {
             if let Some(val) = node.child_by_field_name("value") {
                 let mut cursor = val.walk();
                 for child in val.named_children(&mut cursor) {
                     if child.kind() == "pair"
-                        && let Some(subk) = ctx.field_text(child, "key").map(unquote_str) {
-                            ctx.push_symbol(
-                                child,
-                                subk.clone(),
-                                SymKind::Const,
-                                format!("{key}.{subk}"),
-                                None,
-                                0,
-                                Vec::new(),
-                            );
-                        }
+                        && let Some(subk) = ctx.field_text(child, "key").map(unquote_str)
+                    {
+                        ctx.push_symbol(
+                            child,
+                            subk.clone(),
+                            SymKind::Const,
+                            format!("{key}.{subk}"),
+                            None,
+                            0,
+                            Vec::new(),
+                        );
+                    }
                 }
             }
             return;
@@ -1792,7 +1946,11 @@ fn extract_structural_fallback(ctx: &mut ParseCtx<'_>) {
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = (idx + 1) as u32;
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("//") || line.starts_with('#') || line.starts_with("--") {
+        if line.is_empty()
+            || line.starts_with("//")
+            || line.starts_with('#')
+            || line.starts_with("--")
+        {
             continue;
         }
         match lang {
@@ -1853,7 +2011,8 @@ fn extract_sql_line(ctx: &mut ParseCtx<'_>, line: &str, line_no: u32) {
             idx += 1;
         }
         if idx + 1 < tokens.len()
-            && (tokens[idx].eq_ignore_ascii_case("TABLE") || tokens[idx].eq_ignore_ascii_case("VIEW"))
+            && (tokens[idx].eq_ignore_ascii_case("TABLE")
+                || tokens[idx].eq_ignore_ascii_case("VIEW"))
         {
             idx += 1;
             while idx < tokens.len()
@@ -1872,7 +2031,13 @@ fn extract_sql_line(ctx: &mut ParseCtx<'_>, line: &str, line_no: u32) {
                     .to_owned();
                 if !tbl.is_empty() {
                     let sym_idx = ctx.push_line_sym(tbl.clone(), SymKind::Table, line_no);
-                    ctx.push_seam(SeamMarkerKind::SqlTable, tbl, sym_idx, SeamRole::Provider, line_no);
+                    ctx.push_seam(
+                        SeamMarkerKind::SqlTable,
+                        tbl,
+                        sym_idx,
+                        SeamRole::Provider,
+                        line_no,
+                    );
                 }
             }
         }
@@ -1902,7 +2067,13 @@ fn extract_proto_line(ctx: &mut ParseCtx<'_>, line: &str, line_no: u32) {
                 let name = tokens[1].split('(').next().unwrap_or("").to_owned();
                 if !name.is_empty() {
                     let sym_idx = ctx.push_line_sym(name.clone(), SymKind::Endpoint, line_no);
-                    ctx.push_seam(SeamMarkerKind::RpcMethod, name, sym_idx, SeamRole::Provider, line_no);
+                    ctx.push_seam(
+                        SeamMarkerKind::RpcMethod,
+                        name,
+                        sym_idx,
+                        SeamRole::Provider,
+                        line_no,
+                    );
                 }
             }
             _ => {}
@@ -1938,9 +2109,10 @@ fn extract_generic_code_line(ctx: &mut ParseCtx<'_>, line: &str, line_no: u32) {
 fn extract_quoted_arg(text: &str) -> Option<String> {
     for q in ['"', '\''] {
         if let Some(start) = text.find(q)
-            && let Some(rel_end) = text[start + 1..].find(q) {
-                return Some(text[start + 1..start + 1 + rel_end].to_owned());
-            }
+            && let Some(rel_end) = text[start + 1..].find(q)
+        {
+            return Some(text[start + 1..start + 1 + rel_end].to_owned());
+        }
     }
     None
 }
@@ -1960,7 +2132,11 @@ fn extract_sql_table_refs(sql: &str) -> Vec<String> {
                 .next()
                 .unwrap_or("")
                 .trim_matches(|c| c == '"' || c == '\'' || c == '`');
-            if !cand.is_empty() && cand.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+            if !cand.is_empty()
+                && cand
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            {
                 tables.insert(cand.to_owned());
             }
         }

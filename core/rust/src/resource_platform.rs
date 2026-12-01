@@ -4,9 +4,11 @@
 //! usage, but a caller must construct a platform controller before claiming
 //! kernel-enforced limits.
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use crate::resource::RESOURCE_CONTRACT_SCHEMA_V1;
 use crate::resource::{
-    RESOURCE_CONTRACT_SCHEMA_V1, ResourceControlCapabilities, ResourceController, ResourceError,
-    ResourceLease, ResourceUsageSample,
+    ResourceControlCapabilities, ResourceController, ResourceError, ResourceLease,
+    ResourceUsageSample,
 };
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]

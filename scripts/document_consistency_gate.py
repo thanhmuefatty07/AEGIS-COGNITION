@@ -35,6 +35,7 @@ SKIP_DIRS = {
     ".codex",
     ".venv",
     "target",
+    ".build",
     "artifacts",
     "node_modules",
     ".pytest_cache",

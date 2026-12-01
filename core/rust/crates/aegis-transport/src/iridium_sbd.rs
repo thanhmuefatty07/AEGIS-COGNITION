@@ -58,15 +58,29 @@ impl SbdixResponse {
             .ok_or_else(|| TransportError::InvalidFrame("expected +SBDIX: prefix".to_string()))?;
         let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
         if parts.len() != 6 {
-            return Err(TransportError::InvalidFrame("+SBDIX requires 6 fields".to_string()));
+            return Err(TransportError::InvalidFrame(
+                "+SBDIX requires 6 fields".to_string(),
+            ));
         }
         Ok(Self {
-            mo_status: parts[0].parse().map_err(|_| TransportError::InvalidFrame("invalid mo_status".to_string()))?,
-            momsn: parts[1].parse().map_err(|_| TransportError::InvalidFrame("invalid momsn".to_string()))?,
-            mt_status: parts[2].parse().map_err(|_| TransportError::InvalidFrame("invalid mt_status".to_string()))?,
-            mtmsn: parts[3].parse().map_err(|_| TransportError::InvalidFrame("invalid mtmsn".to_string()))?,
-            mt_length: parts[4].parse().map_err(|_| TransportError::InvalidFrame("invalid mt_length".to_string()))?,
-            mt_queued: parts[5].parse().map_err(|_| TransportError::InvalidFrame("invalid mt_queued".to_string()))?,
+            mo_status: parts[0]
+                .parse()
+                .map_err(|_| TransportError::InvalidFrame("invalid mo_status".to_string()))?,
+            momsn: parts[1]
+                .parse()
+                .map_err(|_| TransportError::InvalidFrame("invalid momsn".to_string()))?,
+            mt_status: parts[2]
+                .parse()
+                .map_err(|_| TransportError::InvalidFrame("invalid mt_status".to_string()))?,
+            mtmsn: parts[3]
+                .parse()
+                .map_err(|_| TransportError::InvalidFrame("invalid mtmsn".to_string()))?,
+            mt_length: parts[4]
+                .parse()
+                .map_err(|_| TransportError::InvalidFrame("invalid mt_length".to_string()))?,
+            mt_queued: parts[5]
+                .parse()
+                .map_err(|_| TransportError::InvalidFrame("invalid mt_queued".to_string()))?,
         })
     }
 
@@ -198,12 +212,16 @@ impl TransportAdapter for IridiumSbdAdapter {
                     let item = self.local_rx.inbox.lock().await.pop_front();
                     if let Some((peer_id, raw_with_cksum)) = item {
                         if raw_with_cksum.len() < 3 {
-                            return Err(TransportError::InvalidFrame("truncated SBDWB frame".to_string()));
+                            return Err(TransportError::InvalidFrame(
+                                "truncated SBDWB frame".to_string(),
+                            ));
                         }
                         let split = raw_with_cksum.len() - 2;
                         let payload = &raw_with_cksum[..split];
                         if sbdwb_checksum(payload) != raw_with_cksum[split..] {
-                            return Err(TransportError::InvalidFrame("SBDWB checksum mismatch".to_string()));
+                            return Err(TransportError::InvalidFrame(
+                                "SBDWB checksum mismatch".to_string(),
+                            ));
                         }
                         return Ok(Some(ReceivedFrame {
                             peer_id,

@@ -666,21 +666,23 @@ pub fn deterministic_quantized_embedding(text: &str) -> Vec<i8> {
         .collect()
 }
 
+fn dot_i8_i64(a: &[i8], b: &[i8]) -> i64 {
+    a.chunks(65_536)
+        .zip(b.chunks(65_536))
+        .map(|(ca, cb)| i64::from(aegis_accel_kernels::dot_i8(ca, cb)))
+        .sum()
+}
+
 fn quantized_cosine_similarity(a: &[i8], b: &[i8]) -> f64 {
     let len = a.len().min(b.len());
     if len == 0 {
         return 0.0;
     }
-    let mut dot = 0i64;
-    let mut norm_a = 0i64;
-    let mut norm_b = 0i64;
-    for i in 0..len {
-        let va = a[i] as i64;
-        let vb = b[i] as i64;
-        dot += va * vb;
-        norm_a += va * va;
-        norm_b += vb * vb;
-    }
+    let sa = &a[..len];
+    let sb = &b[..len];
+    let dot = dot_i8_i64(sa, sb);
+    let norm_a = dot_i8_i64(sa, sa);
+    let norm_b = dot_i8_i64(sb, sb);
     if norm_a == 0 || norm_b == 0 {
         return 0.0;
     }

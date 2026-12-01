@@ -9,13 +9,72 @@ use crate::model::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const BUILTIN_NOISE_CALLS: &[&str] = &[
-    "all", "any", "append", "assert", "clear", "clone", "close", "collect", "contains", "copy",
-    "debug", "default", "ends_with", "err", "error", "expect", "extend", "filter", "find",
-    "flush", "format", "from", "get", "info", "insert", "into", "into_iter", "is_empty", "items",
-    "iter", "join", "keys", "len", "log", "map", "max", "min", "new", "none", "ok", "open", "pop",
-    "print", "println", "push", "read", "remove", "replace", "reverse", "set", "some", "sort",
-    "split", "starts_with", "strip", "sum", "to_owned", "to_string", "trim", "try_from",
-    "try_into", "unwrap", "update", "values", "warn", "write",
+    "all",
+    "any",
+    "append",
+    "assert",
+    "clear",
+    "clone",
+    "close",
+    "collect",
+    "contains",
+    "copy",
+    "debug",
+    "default",
+    "ends_with",
+    "err",
+    "error",
+    "expect",
+    "extend",
+    "filter",
+    "find",
+    "flush",
+    "format",
+    "from",
+    "get",
+    "info",
+    "insert",
+    "into",
+    "into_iter",
+    "is_empty",
+    "items",
+    "iter",
+    "join",
+    "keys",
+    "len",
+    "log",
+    "map",
+    "max",
+    "min",
+    "new",
+    "none",
+    "ok",
+    "open",
+    "pop",
+    "print",
+    "println",
+    "push",
+    "read",
+    "remove",
+    "replace",
+    "reverse",
+    "set",
+    "some",
+    "sort",
+    "split",
+    "starts_with",
+    "strip",
+    "sum",
+    "to_owned",
+    "to_string",
+    "trim",
+    "try_from",
+    "try_into",
+    "unwrap",
+    "update",
+    "values",
+    "warn",
+    "write",
 ];
 
 fn is_builtin_noise(name: &str) -> bool {
@@ -109,12 +168,24 @@ pub fn resolve_intra_language(
             push_edge(file_gid, gid, RelKind::Defines, Provenance::Extracted, 1.0);
             if let Some(p_local) = sym.parent_local_idx {
                 let parent_gid = file_sym_offsets[file_idx] + p_local as u32;
-                push_edge(parent_gid, gid, RelKind::HasMethod, Provenance::Extracted, 1.0);
+                push_edge(
+                    parent_gid,
+                    gid,
+                    RelKind::HasMethod,
+                    Provenance::Extracted,
+                    1.0,
+                );
             }
         }
         for &imp_file_idx in &file_imports[file_idx] {
             let dst_file_gid = file_sym_offsets[imp_file_idx];
-            push_edge(file_gid, dst_file_gid, RelKind::Imports, Provenance::Extracted, 1.0);
+            push_edge(
+                file_gid,
+                dst_file_gid,
+                RelKind::Imports,
+                Provenance::Extracted,
+                1.0,
+            );
         }
     }
 
@@ -144,7 +215,10 @@ pub fn resolve_intra_language(
                     RelKind::Inherits
                 };
                 push_edge(rec.gid, target_gid, rel, Provenance::Extracted, 0.95);
-                inherited_parents.entry(rec.gid).or_default().push(target_gid);
+                inherited_parents
+                    .entry(rec.gid)
+                    .or_default()
+                    .push(target_gid);
             }
         }
     }
@@ -162,28 +236,35 @@ pub fn resolve_intra_language(
 
             // Tier A: `self.method()` / `this.method()` / `Self::method()`
             if call.is_self_or_this
-                && let Some(pgid) = caller_parent_gid {
-                    if let Some(targets) = by_parent_name.get(&(pgid, callee)) {
-                        for &dst in targets {
-                            push_edge(caller_gid, dst, RelKind::Calls, Provenance::Extracted, 0.95);
-                        }
-                        continue;
+                && let Some(pgid) = caller_parent_gid
+            {
+                if let Some(targets) = by_parent_name.get(&(pgid, callee)) {
+                    for &dst in targets {
+                        push_edge(caller_gid, dst, RelKind::Calls, Provenance::Extracted, 0.95);
                     }
-                    if let Some(bases) = inherited_parents.get(&pgid) {
-                        let mut hit = false;
-                        for &base_gid_t in bases {
-                            if let Some(targets) = by_parent_name.get(&(base_gid_t, callee)) {
-                                for &dst in targets {
-                                    push_edge(caller_gid, dst, RelKind::Calls, Provenance::Inferred, 0.85);
-                                    hit = true;
-                                }
+                    continue;
+                }
+                if let Some(bases) = inherited_parents.get(&pgid) {
+                    let mut hit = false;
+                    for &base_gid_t in bases {
+                        if let Some(targets) = by_parent_name.get(&(base_gid_t, callee)) {
+                            for &dst in targets {
+                                push_edge(
+                                    caller_gid,
+                                    dst,
+                                    RelKind::Calls,
+                                    Provenance::Inferred,
+                                    0.85,
+                                );
+                                hit = true;
                             }
                         }
-                        if hit {
-                            continue;
-                        }
+                    }
+                    if hit {
+                        continue;
                     }
                 }
+            }
 
             // Tier B: Explicit receiver hint (`obj.fn()` or `mod::fn()`)
             if let Some(ref recv) = call.receiver_hint {
@@ -192,13 +273,17 @@ pub fn resolve_intra_language(
                 if let Some(cands) = by_family_name.get(&(family, callee)) {
                     for &dst in cands {
                         let dst_rec = &records[dst as usize];
-                        let in_scope = dst_rec.file_idx == file_idx || imports.contains(&dst_rec.file_idx);
+                        let in_scope =
+                            dst_rec.file_idx == file_idx || imports.contains(&dst_rec.file_idx);
                         if !in_scope {
                             continue;
                         }
-                        let parent_matches = dst_rec
-                            .parent_gid
-                            .is_some_and(|pg| records[pg as usize].sym.name.eq_ignore_ascii_case(recv_short));
+                        let parent_matches = dst_rec.parent_gid.is_some_and(|pg| {
+                            records[pg as usize]
+                                .sym
+                                .name
+                                .eq_ignore_ascii_case(recv_short)
+                        });
                         let file_stem_matches = files[dst_rec.file_idx]
                             .rel_path
                             .rsplit('/')
@@ -258,9 +343,19 @@ pub fn resolve_intra_language(
             }
             if let Some(cands) = by_family_name.get(&(family, callee)) {
                 if cands.len() == 1 {
-                    push_edge(caller_gid, cands[0], RelKind::Calls, Provenance::Inferred, 0.70);
+                    push_edge(
+                        caller_gid,
+                        cands[0],
+                        RelKind::Calls,
+                        Provenance::Inferred,
+                        0.70,
+                    );
                 } else if cands.len() <= 3 && call.receiver_hint.is_none() {
-                    let caller_dir = files[file_idx].rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    let caller_dir = files[file_idx]
+                        .rel_path
+                        .rsplit_once('/')
+                        .map(|(d, _)| d)
+                        .unwrap_or("");
                     for &dst in cands {
                         let dst_dir = files[records[dst as usize].file_idx]
                             .rel_path
@@ -306,9 +401,10 @@ fn resolve_scoped_symbol(
     }
     if allow_global_unique
         && let Some(cands) = by_family_name.get(&(family, name))
-            && cands.len() == 1 {
-                return cands.clone();
-            }
+        && cands.len() == 1
+    {
+        return cands.clone();
+    }
     Vec::new()
 }
 
@@ -342,7 +438,10 @@ fn resolve_import_graph(files: &[ExtractedFile]) -> (Vec<Vec<usize>>, Vec<Vec<us
         for start in 1..parts.len() {
             let suffix = parts[start..].join("/");
             by_stem_path.entry(suffix.clone()).or_default().push(idx);
-            by_dotted.entry(suffix.replace('/', ".")).or_default().push(idx);
+            by_dotted
+                .entry(suffix.replace('/', "."))
+                .or_default()
+                .push(idx);
         }
         if let Some(stem) = parts.last() {
             by_filename_stem
@@ -387,7 +486,10 @@ fn resolve_import_graph(files: &[ExtractedFile]) -> (Vec<Vec<usize>>, Vec<Vec<us
                 let dots = raw.chars().take_while(|&c| c == '.').count();
                 let mut base = src_dir.to_owned();
                 for _ in 1..dots {
-                    base = base.rsplit_once('/').map(|(p, _)| p.to_owned()).unwrap_or_default();
+                    base = base
+                        .rsplit_once('/')
+                        .map(|(p, _)| p.to_owned())
+                        .unwrap_or_default();
                 }
                 let rest = raw[dots..].replace('.', "/");
                 if !rest.is_empty() {
@@ -418,26 +520,34 @@ fn resolve_import_graph(files: &[ExtractedFile]) -> (Vec<Vec<usize>>, Vec<Vec<us
             for cand in candidates {
                 let clean = strip_known_ext(cand.trim_end_matches('/'));
                 if let Some(&exact) = by_rel.get(&cand)
-                    && exact != src_idx {
-                        targets.insert(exact);
-                    }
+                    && exact != src_idx
+                {
+                    targets.insert(exact);
+                }
                 if let Some(list) = by_stem_path.get(clean) {
                     for &dst in list {
-                        if dst != src_idx && compatible_import_lang(src_family, files[dst].lang.family()) {
+                        if dst != src_idx
+                            && compatible_import_lang(src_family, files[dst].lang.family())
+                        {
                             targets.insert(dst);
                         }
                     }
                 } else if let Some(list) = by_dotted.get(&clean.replace('/', ".")) {
                     for &dst in list {
-                        if dst != src_idx && compatible_import_lang(src_family, files[dst].lang.family()) {
+                        if dst != src_idx
+                            && compatible_import_lang(src_family, files[dst].lang.family())
+                        {
                             targets.insert(dst);
                         }
                     }
                 } else if !clean.contains('/')
                     && let Some(list) = by_filename_stem.get(clean)
-                        && list.len() == 1 && list[0] != src_idx && compatible_import_lang(src_family, files[list[0]].lang.family()) {
-                            targets.insert(list[0]);
-                        }
+                    && list.len() == 1
+                    && list[0] != src_idx
+                    && compatible_import_lang(src_family, files[list[0]].lang.family())
+                {
+                    targets.insert(list[0]);
+                }
             }
         }
 

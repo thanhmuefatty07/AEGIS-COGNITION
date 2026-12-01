@@ -3,15 +3,14 @@
 use aegis_wire_fec::{
     AEGIS_NOISE_IK_PATTERN, AEGIS_NOISE_XX_PATTERN, AegisNoiseHandshake, AipKind,
     AuditConsensusVerdictFrame, AuditVerdictStatus, AuditVoteFrame, CompactHandle,
-    CompactMetricDelta, CompactTaskFrame, DeterministicRng, FountainBlockCodec,
-    FullEnvelopeRecord, GilbertElliottChannel, HandleKind, HeartbeatFrame, ReplayWindow64,
-    SeededNoiseEntropy, SMS_BINARY_MAX_BYTES, SMS_GSM7_MAX_SEPTETS, StaticKeypair, TaskStatus,
-    TeamBoardDeltaFrame, TeamBoardDeltaTask, WireError, decode_raptorq, encode_raptorq,
-    gsm7_base85_decode, gsm7_base85_encode, gsm7_septet_count, is_gsm7_basic_septet,
-    lora_time_on_air_us, open_and_verify_audit_verdict, open_and_verify_audit_vote,
-    resource_hash_u64, rs_decode_in_place, rs_encode, rs_erasure_encode_shards,
-    rs_erasure_reconstruct_shards, short_id_u16, short_id_u32, sign_and_seal_audit_verdict,
-    sign_and_seal_audit_vote,
+    CompactMetricDelta, CompactTaskFrame, DeterministicRng, FountainBlockCodec, FullEnvelopeRecord,
+    GilbertElliottChannel, HandleKind, HeartbeatFrame, ReplayWindow64, SMS_BINARY_MAX_BYTES,
+    SMS_GSM7_MAX_SEPTETS, SeededNoiseEntropy, StaticKeypair, TaskStatus, TeamBoardDeltaFrame,
+    TeamBoardDeltaTask, WireError, decode_raptorq, encode_raptorq, gsm7_base85_decode,
+    gsm7_base85_encode, gsm7_septet_count, is_gsm7_basic_septet, lora_time_on_air_us,
+    open_and_verify_audit_verdict, open_and_verify_audit_vote, resource_hash_u64,
+    rs_decode_in_place, rs_encode, rs_erasure_encode_shards, rs_erasure_reconstruct_shards,
+    short_id_u16, short_id_u32, sign_and_seal_audit_verdict, sign_and_seal_audit_vote,
 };
 use ed25519_dalek::SigningKey;
 use heapless::Vec as HVec;
@@ -97,7 +96,9 @@ fn handles_cover_all_six_kinds_and_reject_malformed() {
     ];
     for (kind, prefix) in kinds {
         for raw_len in [4usize, 12, 16, 32] {
-            let raw: Vec<u8> = (0..raw_len).map(|i| (i as u8).wrapping_mul(17).wrapping_add(kind as u8)).collect();
+            let raw: Vec<u8> = (0..raw_len)
+                .map(|i| (i as u8).wrapping_mul(17).wrapping_add(kind as u8))
+                .collect();
             let text = format!("{prefix}{}", encode_hex(&raw));
             let parsed = CompactHandle::from_str_handle(&text).expect("valid handle must parse");
             assert_eq!(parsed.kind, kind);
@@ -117,13 +118,16 @@ fn handles_cover_all_six_kinds_and_reject_malformed() {
         "",
         "sym:01234567",
         "@unknown:01234567",
-        "@sym:012345",          // 6 hex (< 8)
-        "@sym:012345678",       // odd hex length
-        "@sym:01234567ABCDEF01", // uppercase hex
+        "@sym:012345",                          // 6 hex (< 8)
+        "@sym:012345678",                       // odd hex length
+        "@sym:01234567ABCDEF01",                // uppercase hex
         &format!("@patch:{}", "ab".repeat(33)), // 66 hex (> 64)
         "@art:0123456z",
     ] {
-        assert_eq!(CompactHandle::from_str_handle(bad), Err(WireError::InvalidHandle));
+        assert_eq!(
+            CompactHandle::from_str_handle(bad),
+            Err(WireError::InvalidHandle)
+        );
     }
 }
 
@@ -153,7 +157,9 @@ fn wire_budget_ceilings_match_specification() {
     let hb_fec_len = rs_encode(&wire[..hb_noise_len], 10, &mut rs_hb).unwrap();
     assert_eq!(hb_fec_len, 51);
     let mut dec_pt = [0u8; 256];
-    let (_flags, dec_len) = sess_r.open_frame(&wire[..hb_noise_len], &mut dec_pt).unwrap();
+    let (_flags, dec_len) = sess_r
+        .open_frame(&wire[..hb_noise_len], &mut dec_pt)
+        .unwrap();
     assert_eq!(HeartbeatFrame::decode(&dec_pt[..dec_len]).unwrap(), hb);
 
     // 2. Task Delegation (2x 12B handles, 1 res hash, 1 metric): <= 54 B plaintext -> <= 80 B Noise -> <= 100 B w/ RS(100,80)
@@ -165,9 +171,15 @@ fn wire_budget_ceilings_match_specification() {
         .push(CompactHandle::from_str_handle("@ev:fedcba9876543210fedcba98").unwrap())
         .unwrap();
     let mut res = HVec::new();
-    res.push(resource_hash_u64("file:core/rust/src/connections.rs")).unwrap();
+    res.push(resource_hash_u64("file:core/rust/src/connections.rs"))
+        .unwrap();
     let mut metrics = HVec::new();
-    metrics.push(CompactMetricDelta { metric_id: 1, delta: 12 }).unwrap();
+    metrics
+        .push(CompactMetricDelta {
+            metric_id: 1,
+            delta: 12,
+        })
+        .unwrap();
 
     let task = CompactTaskFrame {
         aip_kind: AipKind::TaskClaim,
@@ -190,13 +202,18 @@ fn wire_budget_ceilings_match_specification() {
     let mut rs_task = [0u8; 128];
     let task_fec_len = rs_encode(&wire[..task_noise_len], 20, &mut rs_task).unwrap();
     assert!(task_fec_len <= 100, "RS len {task_fec_len} > 100");
-    let (_, dec_len) = sess_r.open_frame(&wire[..task_noise_len], &mut dec_pt).unwrap();
+    let (_, dec_len) = sess_r
+        .open_frame(&wire[..task_noise_len], &mut dec_pt)
+        .unwrap();
     assert_eq!(CompactTaskFrame::decode(&dec_pt[..dec_len]).unwrap(), task);
 
     // Fits inside 1 GSM-7 SMS (<= 160 septets)!
     let mut sms_text = [0u8; 256];
     let sms_len = gsm7_base85_encode(&rs_task[..task_fec_len], &mut sms_text).unwrap();
-    assert!(sms_len <= SMS_GSM7_MAX_SEPTETS, "GSM-7 septets {sms_len} > 160");
+    assert!(
+        sms_len <= SMS_GSM7_MAX_SEPTETS,
+        "GSM-7 septets {sms_len} > 160"
+    );
     assert_eq!(gsm7_septet_count(&sms_text[..sms_len]).unwrap(), sms_len);
 
     // 3. TeamBoardDelta (1 changed task): <= 50 B plaintext -> <= 76 B Noise
@@ -230,11 +247,24 @@ fn wire_budget_ceilings_match_specification() {
         changed_tasks: tasks,
     };
     let delta_pt_len = delta.encode(&mut pt).unwrap();
-    assert!(delta_pt_len <= 50, "TeamBoardDelta plaintext {delta_pt_len} > 50");
-    let delta_noise_len = sess_i.seal_frame(0, &pt[..delta_pt_len], &mut wire).unwrap();
-    assert!(delta_noise_len <= 76, "TeamBoardDelta Noise {delta_noise_len} > 76");
-    let (_, dec_len) = sess_r.open_frame(&wire[..delta_noise_len], &mut dec_pt).unwrap();
-    assert_eq!(TeamBoardDeltaFrame::decode(&dec_pt[..dec_len]).unwrap(), delta);
+    assert!(
+        delta_pt_len <= 50,
+        "TeamBoardDelta plaintext {delta_pt_len} > 50"
+    );
+    let delta_noise_len = sess_i
+        .seal_frame(0, &pt[..delta_pt_len], &mut wire)
+        .unwrap();
+    assert!(
+        delta_noise_len <= 76,
+        "TeamBoardDelta Noise {delta_noise_len} > 76"
+    );
+    let (_, dec_len) = sess_r
+        .open_frame(&wire[..delta_noise_len], &mut dec_pt)
+        .unwrap();
+    assert_eq!(
+        TeamBoardDeltaFrame::decode(&dec_pt[..dec_len]).unwrap(),
+        delta
+    );
 
     // 4. Non-repudiable Ed25519 + Noise AuditVote (129 B) & AuditConsensusVerdict (128 B)
     let signing_key = SigningKey::from_bytes(&[0x42u8; 32]);
@@ -281,26 +311,46 @@ fn official_noise_ik_and_xx_kat_vectors_match_cacophony() {
     // Official cacophony.txt Noise_IK_25519_ChaChaPoly_BLAKE2s KAT (lines 5505-5523)
     let ik_params: snow::params::NoiseParams = AEGIS_NOISE_IK_PATTERN.parse().unwrap();
     let init_prologue = decode_hex("4a6f686e2047616c74");
-    let init_static = decode_hex("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1");
-    let init_ephemeral = decode_hex("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a");
-    let init_remote_static = decode_hex("31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62");
-    let resp_static = decode_hex("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893");
-    let resp_ephemeral = decode_hex("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b");
+    let init_static =
+        decode_hex("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1");
+    let init_ephemeral =
+        decode_hex("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a");
+    let init_remote_static =
+        decode_hex("31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62");
+    let resp_static =
+        decode_hex("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893");
+    let resp_ephemeral =
+        decode_hex("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b");
 
-    let mut hs_i = snow::Builder::new(ik_params.clone())
-        .local_private_key(&init_static).unwrap()
-        .remote_public_key(&init_remote_static).unwrap()
-        .fixed_ephemeral_key_for_testing_only(&init_ephemeral)
-        .prologue(&init_prologue).unwrap()
-        .build_initiator().unwrap();
-    let mut hs_r = snow::Builder::new(ik_params)
-        .local_private_key(&resp_static).unwrap()
-        .fixed_ephemeral_key_for_testing_only(&resp_ephemeral)
-        .prologue(&init_prologue).unwrap()
-        .build_responder().unwrap();
+    let mut hs_i = snow::Builder::with_resolver(
+        ik_params.clone(),
+        aegis_wire_fec::bridged_crypto_resolver(aegis_wire_fec::OsNoiseEntropy),
+    )
+    .local_private_key(&init_static)
+    .unwrap()
+    .remote_public_key(&init_remote_static)
+    .unwrap()
+    .fixed_ephemeral_key_for_testing_only(&init_ephemeral)
+    .prologue(&init_prologue)
+    .unwrap()
+    .build_initiator()
+    .unwrap();
+    let mut hs_r = snow::Builder::with_resolver(
+        ik_params,
+        aegis_wire_fec::bridged_crypto_resolver(aegis_wire_fec::OsNoiseEntropy),
+    )
+    .local_private_key(&resp_static)
+    .unwrap()
+    .fixed_ephemeral_key_for_testing_only(&resp_ephemeral)
+    .prologue(&init_prologue)
+    .unwrap()
+    .build_responder()
+    .unwrap();
 
     let p1 = decode_hex("4c756477696720766f6e204d69736573");
-    let c1_expected = decode_hex("ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79440b03ddc7aac5123d06a1b23b71670e32e76c28239a7ca4ac8f784de7e44c1adbfc6e83fef7352a58d9d56157400c0a737b1d171ce368229c7b752ac25b8faf4eca690f6d896f543be02c996ab2b86b76");
+    let c1_expected = decode_hex(
+        "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79440b03ddc7aac5123d06a1b23b71670e32e76c28239a7ca4ac8f784de7e44c1adbfc6e83fef7352a58d9d56157400c0a737b1d171ce368229c7b752ac25b8faf4eca690f6d896f543be02c996ab2b86b76",
+    );
     let mut buf = [0u8; 512];
     let n1 = hs_i.write_message(&p1, &mut buf).unwrap();
     assert_eq!(&buf[..n1], c1_expected.as_slice());
@@ -309,7 +359,9 @@ fn official_noise_ik_and_xx_kat_vectors_match_cacophony() {
     assert_eq!(&out[..m1], p1.as_slice());
 
     let p2 = decode_hex("4d757272617920526f746862617264");
-    let c2_expected = decode_hex("95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843d9b5a8927f0ac9655ef76833bc7e5561f42e691ac8404efd6fbd6308b6a27c");
+    let c2_expected = decode_hex(
+        "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843d9b5a8927f0ac9655ef76833bc7e5561f42e691ac8404efd6fbd6308b6a27c",
+    );
     let n2 = hs_r.write_message(&p2, &mut buf).unwrap();
     assert_eq!(&buf[..n2], c2_expected.as_slice());
     let m2 = hs_i.read_message(&buf[..n2], &mut out).unwrap();
@@ -321,31 +373,49 @@ fn official_noise_ik_and_xx_kat_vectors_match_cacophony() {
 
     // Official cacophony.txt Noise_XX_25519_ChaChaPoly_BLAKE2s KAT (lines 6088-6108)
     let xx_params: snow::params::NoiseParams = AEGIS_NOISE_XX_PATTERN.parse().unwrap();
-    let mut xx_i = snow::Builder::new(xx_params.clone())
-        .local_private_key(&init_static).unwrap()
-        .fixed_ephemeral_key_for_testing_only(&init_ephemeral)
-        .prologue(&init_prologue).unwrap()
-        .build_initiator().unwrap();
-    let mut xx_r = snow::Builder::new(xx_params)
-        .local_private_key(&resp_static).unwrap()
-        .fixed_ephemeral_key_for_testing_only(&resp_ephemeral)
-        .prologue(&init_prologue).unwrap()
-        .build_responder().unwrap();
+    let mut xx_i = snow::Builder::with_resolver(
+        xx_params.clone(),
+        aegis_wire_fec::bridged_crypto_resolver(aegis_wire_fec::OsNoiseEntropy),
+    )
+    .local_private_key(&init_static)
+    .unwrap()
+    .fixed_ephemeral_key_for_testing_only(&init_ephemeral)
+    .prologue(&init_prologue)
+    .unwrap()
+    .build_initiator()
+    .unwrap();
+    let mut xx_r = snow::Builder::with_resolver(
+        xx_params,
+        aegis_wire_fec::bridged_crypto_resolver(aegis_wire_fec::OsNoiseEntropy),
+    )
+    .local_private_key(&resp_static)
+    .unwrap()
+    .fixed_ephemeral_key_for_testing_only(&resp_ephemeral)
+    .prologue(&init_prologue)
+    .unwrap()
+    .build_responder()
+    .unwrap();
 
-    let xx_c1 = decode_hex("ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573");
+    let xx_c1 = decode_hex(
+        "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573",
+    );
     let xn1 = xx_i.write_message(&p1, &mut buf).unwrap();
     assert_eq!(&buf[..xn1], xx_c1.as_slice());
     let xm1 = xx_r.read_message(&buf[..xn1], &mut out).unwrap();
     assert_eq!(&out[..xm1], p1.as_slice());
 
-    let xx_c2 = decode_hex("95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088437c365eb362a1c991b0557fe8a7fb187d99346765d93ec63db6c1b01504ebeec55a2298d2dbff80eff034d20595153f63a196a6cead1e11b2bb13e336fa13616dd3e8b0a070c882ed3f1a78c7c06c93");
+    let xx_c2 = decode_hex(
+        "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088437c365eb362a1c991b0557fe8a7fb187d99346765d93ec63db6c1b01504ebeec55a2298d2dbff80eff034d20595153f63a196a6cead1e11b2bb13e336fa13616dd3e8b0a070c882ed3f1a78c7c06c93",
+    );
     let xn2 = xx_r.write_message(&p2, &mut buf).unwrap();
     assert_eq!(&buf[..xn2], xx_c2.as_slice());
     let xm2 = xx_i.read_message(&buf[..xn2], &mut out).unwrap();
     assert_eq!(&out[..xm2], p2.as_slice());
 
     let p3 = decode_hex("462e20412e20486179656b");
-    let xx_c3 = decode_hex("46c3307de83b014258717d97781c1f50936d8b7d50c0722a1739654d10392d415b670c114f79b9a4f80541570f77ce88802efa4220cff733e7b5668ba38059ec904b4b8eef9448085faf51");
+    let xx_c3 = decode_hex(
+        "46c3307de83b014258717d97781c1f50936d8b7d50c0722a1739654d10392d415b670c114f79b9a4f80541570f77ce88802efa4220cff733e7b5668ba38059ec904b4b8eef9448085faf51",
+    );
     let xn3 = xx_i.write_message(&p3, &mut buf).unwrap();
     assert_eq!(&buf[..xn3], xx_c3.as_slice());
     let xm3 = xx_r.read_message(&buf[..xn3], &mut out).unwrap();
@@ -488,7 +558,8 @@ fn single_bit_tamper_rejection_is_100_percent_and_replay_window_is_tamper_proof(
         ledger_digest: [0x99u8; 32],
     };
     let mut ver_frame = [0u8; 160];
-    let ver_len = sign_and_seal_audit_verdict(&mut sess_i, &signing_key, &verdict, &mut ver_frame).unwrap();
+    let ver_len =
+        sign_and_seal_audit_verdict(&mut sess_i, &signing_key, &verdict, &mut ver_frame).unwrap();
     assert_eq!(ver_len, 128);
     for byte_idx in 0..ver_len {
         for bit in 0..8 {
@@ -569,13 +640,8 @@ fn reed_solomon_and_raptorq_recover_under_gilbert_elliott_channel_erasures() {
             let mut o1 = [0u8; 32];
             let mut o2 = [0u8; 32];
             let mut o3 = [0u8; 32];
-            rs_erasure_reconstruct_shards(
-                4,
-                2,
-                &recv,
-                &mut [&mut o0, &mut o1, &mut o2, &mut o3],
-            )
-            .unwrap();
+            rs_erasure_reconstruct_shards(4, 2, &recv, &mut [&mut o0, &mut o1, &mut o2, &mut o3])
+                .unwrap();
             assert_eq!(o0, d0);
             assert_eq!(o1, d1);
             assert_eq!(o2, d2);
@@ -595,7 +661,10 @@ fn reed_solomon_and_raptorq_recover_under_gilbert_elliott_channel_erasures() {
         .filter(|_| !ge_fountain.next_erased())
         .collect();
     assert!(kept_fountain.len() >= 64);
-    assert_eq!(FountainBlockCodec::decode(&kept_fountain).unwrap(), patch_payload);
+    assert_eq!(
+        FountainBlockCodec::decode(&kept_fountain).unwrap(),
+        patch_payload
+    );
 
     // RFC 6330 RaptorQ (`raptorq` Apache-2.0) under deterministic 20% + ~15% Gilbert-Elliott loss
     let (rq_cfg, rq_pkts) = encode_raptorq(&patch_payload, 222, 55).unwrap();
@@ -613,9 +682,18 @@ fn reed_solomon_and_raptorq_recover_under_gilbert_elliott_channel_erasures() {
     let toa_sf7_100 = lora_time_on_air_us(7, 125_000, 100).unwrap();
     let toa_sf9_100 = lora_time_on_air_us(9, 125_000, 100).unwrap();
     let toa_sf12_51 = lora_time_on_air_us(12, 125_000, 51).unwrap();
-    assert!((174_000..=175_000).contains(&toa_sf7_100), "SF7 100B = {toa_sf7_100}us");
-    assert!((553_000..=555_000).contains(&toa_sf9_100), "SF9 100B = {toa_sf9_100}us");
-    assert!((2_465_000..=2_467_000).contains(&toa_sf12_51), "SF12 51B = {toa_sf12_51}us");
+    assert!(
+        (174_000..=175_000).contains(&toa_sf7_100),
+        "SF7 100B = {toa_sf7_100}us"
+    );
+    assert!(
+        (553_000..=555_000).contains(&toa_sf9_100),
+        "SF9 100B = {toa_sf9_100}us"
+    );
+    assert!(
+        (2_465_000..=2_467_000).contains(&toa_sf12_51),
+        "SF12 51B = {toa_sf12_51}us"
+    );
 }
 
 proptest! {
@@ -767,7 +845,10 @@ fn full_envelope_record_validates_bounds_and_rejects_corruption() {
 
     let mut trailing = wire.clone();
     trailing.push(0x00);
-    assert_eq!(FullEnvelopeRecord::decode(&trailing), Err(WireError::TrailingBytes));
+    assert_eq!(
+        FullEnvelopeRecord::decode(&trailing),
+        Err(WireError::TrailingBytes)
+    );
 
     let mut bad_dup_handle = base.clone();
     bad_dup_handle.handles.push(h_sym);

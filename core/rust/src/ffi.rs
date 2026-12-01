@@ -67,15 +67,15 @@ pub use lab::{
 };
 pub use learning::{
     aegis_backup_memory_store, aegis_capture_memory, aegis_correct_memory, aegis_forget_memory,
-    aegis_get_learning_stats, aegis_grant_memory_access, aegis_hypergraph_analyze_json,
-    aegis_index_session, aegis_index_session_scoped, aegis_inspect_memory,
-    aegis_link_memory_file_relation, aegis_list_current_memory_file_relations,
-    aegis_list_memory_file_relations, aegis_list_memory_file_relations_page, aegis_purge_memory,
-    aegis_read_session_content, aegis_read_session_content_scoped,
-    aegis_read_session_record_scoped, aegis_record_memory_reflection, aegis_restore_memory,
-    aegis_revoke_memory_access, aegis_search_memories, aegis_search_past_sessions,
-    aegis_search_past_sessions_scoped, aegis_trigger_memory_nudge,
-    aegis_unlink_memory_file_relation, aegis_validate_memory,
+    aegis_get_learning_stats, aegis_grant_memory_access, aegis_graph_core_query_json,
+    aegis_hypergraph_analyze_json, aegis_index_session, aegis_index_session_scoped,
+    aegis_inspect_memory, aegis_link_memory_file_relation,
+    aegis_list_current_memory_file_relations, aegis_list_memory_file_relations,
+    aegis_list_memory_file_relations_page, aegis_purge_memory, aegis_read_session_content,
+    aegis_read_session_content_scoped, aegis_read_session_record_scoped,
+    aegis_record_memory_reflection, aegis_restore_memory, aegis_revoke_memory_access,
+    aegis_search_memories, aegis_search_past_sessions, aegis_search_past_sessions_scoped,
+    aegis_trigger_memory_nudge, aegis_unlink_memory_file_relation, aegis_validate_memory,
 };
 pub use mmap::{
     PyMmapBridgeWriter, aegis_execute_mmap_wasm_bridge_frame, aegis_mmap_bridge_header_bytes,
@@ -464,6 +464,7 @@ pub fn aegis_nerve(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(aegis_read_session_record_scoped, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_search_past_sessions_scoped, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_record_memory_reflection, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_graph_core_query_json, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_hypergraph_analyze_json, m)?)?;
     m.add_class::<PyLabController>()?;
     m.add_function(wrap_pyfunction!(aegis_lab_verify_event_chain, m)?)?;

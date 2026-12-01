@@ -21,7 +21,11 @@ fn write_file(root: &Path, rel: &str, body: &str) {
 
 fn build_polyglot_fixture(root: &Path) {
     write_file(root, ".gitignore", "ignored_secret.py\nbuild_out/\n");
-    write_file(root, "ignored_secret.py", "def secret_fn():\n    return 42\n");
+    write_file(
+        root,
+        "ignored_secret.py",
+        "def secret_fn():\n    return 42\n",
+    );
     write_file(root, "build_out/gen.py", "def generated():\n    pass\n");
 
     // Rust with lifetimes `'a` / `'static`, PyO3 export, Tauri cmd, unsafe, and `append` method (must NOT cross-link with Python!)
@@ -338,7 +342,10 @@ class TokenValidator:
         }
     }
     watcher.stop();
-    assert!(watched_hit, "notify watcher did not dispatch incremental delta");
+    assert!(
+        watched_hit,
+        "notify watcher did not dispatch incremental delta"
+    );
 }
 
 #[test]
@@ -360,12 +367,14 @@ fn scip_wire_parser_and_dynamic_coverage_and_l0_l1_l2_compression() {
                 },
                 ScipOccurrence {
                     range: vec![10, 8, 10, 22], // 0-based line 10 -> 1-based line 11 (`fetch_sessions`)
-                    symbol: "scip-python py auth_service TokenValidator#fetch_sessions().".to_owned(),
+                    symbol: "scip-python py auth_service TokenValidator#fetch_sessions()."
+                        .to_owned(),
                     symbol_roles: 1,
                 },
                 ScipOccurrence {
                     range: vec![6, 10, 6, 20], // call inside validate referencing fetch_sessions
-                    symbol: "scip-python py auth_service TokenValidator#fetch_sessions().".to_owned(),
+                    symbol: "scip-python py auth_service TokenValidator#fetch_sessions()."
+                        .to_owned(),
                     symbol_roles: 0,
                 },
             ],
@@ -373,7 +382,8 @@ fn scip_wire_parser_and_dynamic_coverage_and_l0_l1_l2_compression() {
                 symbol: "scip-python py auth_service TokenValidator#validate().".to_owned(),
                 documentation: vec!["Validates token".to_owned()],
                 relationships: vec![ScipRelationship {
-                    symbol: "scip-python py auth_service TokenValidator#fetch_sessions().".to_owned(),
+                    symbol: "scip-python py auth_service TokenValidator#fetch_sessions()."
+                        .to_owned(),
                     is_reference: true,
                     is_implementation: false,
                     is_type_definition: false,
@@ -444,7 +454,8 @@ fn scip_wire_parser_and_dynamic_coverage_and_l0_l1_l2_compression() {
 
     // 4. L1 hash-verified hydration + fail-closed tamper check
     let first_handle = skeleton
-        .lines().nth(1)
+        .lines()
+        .nth(1)
         .and_then(|l| l.split_whitespace().next())
         .and_then(parse_sym_handle)
         .unwrap();

@@ -70,6 +70,8 @@ def _run_setup(
     )
     os.chmod(docker, 0o755)
     environment = os.environ.copy()
+    environment.pop("BASH_ENV", None)
+    environment.pop("ENV", None)
     environment["PATH"] = os.pathsep.join((str(bin_directory), environment.get("PATH", "")))
     environment["FAKE_DOCKER_LOG"] = str(docker_log)
     if failed_worker is not None:

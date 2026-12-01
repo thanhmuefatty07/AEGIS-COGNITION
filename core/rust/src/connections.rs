@@ -95,7 +95,9 @@ impl PairingMode {
         match value {
             "PINNED_IK" => Ok(Self::PinnedIk),
             "PAIRING_XX" => Ok(Self::PairingXx),
-            _ => Err(ConnectionRepositoryError::InvalidInput("invalid pairing_mode")),
+            _ => Err(ConnectionRepositoryError::InvalidInput(
+                "invalid pairing_mode",
+            )),
         }
     }
 }
@@ -846,14 +848,13 @@ impl ConnectionRepository {
                 let Some(policy) = self.get_transport_link_policy(connection_id)? else {
                     return Ok(false);
                 };
-                if i64::try_from(policy.connection_revision).ok() != Some(current_connection_revision)
+                if i64::try_from(policy.connection_revision).ok()
+                    != Some(current_connection_revision)
                 {
                     return Ok(false);
                 }
                 if policy.pairing_mode == PairingMode::PairingXx
-                    && !policy
-                        .pairing_expires_at_ms
-                        .is_some_and(|exp| exp > now_ms)
+                    && !policy.pairing_expires_at_ms.is_some_and(|exp| exp > now_ms)
                 {
                     return Ok(false);
                 }
@@ -996,8 +997,11 @@ impl ConnectionRepository {
              WHERE connection_id = ?4",
             params![
                 pinned_endpoint,
-                i64::try_from(next_rev).map_err(|_| ConnectionRepositoryError::Conflict("revision out of range"))?,
-                i64::try_from(updated_at_ms).map_err(|_| ConnectionRepositoryError::InvalidInput("timestamp out of range"))?,
+                i64::try_from(next_rev)
+                    .map_err(|_| ConnectionRepositoryError::Conflict("revision out of range"))?,
+                i64::try_from(updated_at_ms).map_err(|_| {
+                    ConnectionRepositoryError::InvalidInput("timestamp out of range")
+                })?,
                 connection_id,
             ],
         )?;
@@ -1119,7 +1123,9 @@ impl ConnectionRepository {
             || req.data_class.trim().is_empty()
             || req.operation.trim().is_empty()
         {
-            return Err(ConnectionRepositoryError::InvalidInput("invalid transport TX request"));
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "invalid transport TX request",
+            ));
         }
         let conn = self
             .get_connection(&req.connection_id)?
@@ -1129,7 +1135,9 @@ impl ConnectionRepository {
             .ok_or(ConnectionRepositoryError::PermissionDenied)?;
 
         if conn.revision != req.expected_connection_revision {
-            return Err(ConnectionRepositoryError::Conflict("connection revision conflict"));
+            return Err(ConnectionRepositoryError::Conflict(
+                "connection revision conflict",
+            ));
         }
         if policy.connection_revision != conn.revision {
             return Err(ConnectionRepositoryError::PermissionDenied);
@@ -1155,7 +1163,11 @@ impl ConnectionRepository {
                 }
             }
         }
-        if !policy.allowed_wire_classes.iter().any(|c| c == &req.data_class) {
+        if !policy
+            .allowed_wire_classes
+            .iter()
+            .any(|c| c == &req.data_class)
+        {
             return Err(ConnectionRepositoryError::PermissionDenied);
         }
         if !self.egress_allowed(
@@ -1306,8 +1318,12 @@ impl ConnectionRepository {
                      VALUES (?1, ?2, ?3, ?4)",
                     params![
                         req.connection_id,
-                        i64::try_from(req.now_ms).map_err(|_| ConnectionRepositoryError::InvalidInput("timestamp out of range"))?,
-                        i64::try_from(req.cost_minor_units).map_err(|_| ConnectionRepositoryError::InvalidInput("cost out of range"))?,
+                        i64::try_from(req.now_ms).map_err(|_| {
+                            ConnectionRepositoryError::InvalidInput("timestamp out of range")
+                        })?,
+                        i64::try_from(req.cost_minor_units).map_err(|_| {
+                            ConnectionRepositoryError::InvalidInput("cost out of range")
+                        })?,
                         i64::from(req.message_units),
                     ],
                 )?;
@@ -1473,16 +1489,7 @@ fn validate_connection_with_pairing(
 pub fn is_beyond_internet_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
-        "ble"
-            | "rfcomm"
-            | "lora"
-            | "rns"
-            | "dtn"
-            | "sms"
-            | "coap+nbiot"
-            | "sbd"
-            | "serial"
-            | "sdr"
+        "ble" | "rfcomm" | "lora" | "rns" | "dtn" | "sms" | "coap+nbiot" | "sbd" | "serial" | "sdr"
     )
 }
 
@@ -1545,13 +1552,17 @@ pub fn validate_endpoint_with_pairing(
         ));
     }
     let segments: Vec<&str> = authority.split('/').collect();
-    if segments.iter().any(|seg| seg.is_empty() || *seg == "." || *seg == "..") {
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
         return Err(ConnectionRepositoryError::InvalidInput(
             "beyond-internet endpoint contains invalid path segments",
         ));
     }
     let last = *segments.last().unwrap_or(&"");
-    let has_valid_key = is_valid_pinned_pubkey_hex(last) || (allow_pairing_xx && last == "pairing-xx");
+    let has_valid_key =
+        is_valid_pinned_pubkey_hex(last) || (allow_pairing_xx && last == "pairing-xx");
     if !has_valid_key {
         return Err(ConnectionRepositoryError::InvalidInput(
             "beyond-internet endpoint requires a pinned 32/64-hex peer static pubkey (unless enrolled in PAIRING_XX)",
@@ -1564,7 +1575,10 @@ pub fn validate_endpoint_with_pairing(
                     "beyond-internet endpoint missing destination or pinned peer pubkey",
                 ));
             }
-            if scheme == "dtn" && segments[0] == "ipn" && (segments.len() < 3 || !segments[1].contains('.')) {
+            if scheme == "dtn"
+                && segments[0] == "ipn"
+                && (segments.len() < 3 || !segments[1].contains('.'))
+            {
                 return Err(ConnectionRepositoryError::InvalidInput(
                     "dtn://ipn endpoint must be dtn://ipn/<node>.<svc>/<pubkey>",
                 ));
@@ -1578,7 +1592,11 @@ pub fn validate_endpoint_with_pairing(
             }
         }
         "rfcomm" => {
-            if segments.len() != 3 || !segments[1].parse::<u8>().is_ok_and(|ch| (1..=30).contains(&ch)) {
+            if segments.len() != 3
+                || !segments[1]
+                    .parse::<u8>()
+                    .is_ok_and(|ch| (1..=30).contains(&ch))
+            {
                 return Err(ConnectionRepositoryError::InvalidInput(
                     "rfcomm endpoint must be rfcomm://<addr>/<1..30>/<pubkey>",
                 ));
@@ -1803,7 +1821,9 @@ fn parse_sql_u64(value: i64, column: usize) -> rusqlite::Result<u64> {
     })
 }
 
-fn ensure_transport_policy_schema(connection: &Connection) -> Result<(), ConnectionRepositoryError> {
+fn ensure_transport_policy_schema(
+    connection: &Connection,
+) -> Result<(), ConnectionRepositoryError> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS transport_link_policies (
              connection_id TEXT PRIMARY KEY NOT NULL,
@@ -2118,19 +2138,28 @@ fn validate_transport_link_policy_input(
         "EU_ETSI_868" => {
             let freq = input.band_freq_khz;
             if (863_000..=865_000).contains(&freq) {
-                if input.duty_cycle_ppm == 0 || input.duty_cycle_ppm > 1_000 || input.max_tx_power_dbm > 14 {
+                if input.duty_cycle_ppm == 0
+                    || input.duty_cycle_ppm > 1_000
+                    || input.max_tx_power_dbm > 14
+                {
                     return Err(ConnectionRepositoryError::RegulatoryBlocked(
                         "EU_ETSI_868 Band K (863-865 MHz) enforces <= 0.1% (1000 ppm) DC and <= 14 dBm",
                     ));
                 }
             } else if (865_001..=868_600).contains(&freq) {
-                if input.duty_cycle_ppm == 0 || input.duty_cycle_ppm > 10_000 || input.max_tx_power_dbm > 14 {
+                if input.duty_cycle_ppm == 0
+                    || input.duty_cycle_ppm > 10_000
+                    || input.max_tx_power_dbm > 14
+                {
                     return Err(ConnectionRepositoryError::RegulatoryBlocked(
                         "EU_ETSI_868 Band L/M (865-868.6 MHz) enforces <= 1.0% (10000 ppm) DC and <= 14 dBm",
                     ));
                 }
             } else if (869_400..=869_650).contains(&freq) {
-                if input.duty_cycle_ppm == 0 || input.duty_cycle_ppm > 100_000 || input.max_tx_power_dbm > 27 {
+                if input.duty_cycle_ppm == 0
+                    || input.duty_cycle_ppm > 100_000
+                    || input.max_tx_power_dbm > 27
+                {
                     return Err(ConnectionRepositoryError::RegulatoryBlocked(
                         "EU_ETSI_868 Band Q (869.4-869.65 MHz) enforces <= 10% (100000 ppm) DC and <= 27 dBm",
                     ));
@@ -2210,23 +2239,39 @@ fn write_transport_policy_row(
              updated_at_ms = excluded.updated_at_ms",
         params![
             input.connection_id,
-            i64::try_from(effective_rev).map_err(|_| ConnectionRepositoryError::Conflict("revision out of range"))?,
+            i64::try_from(effective_rev)
+                .map_err(|_| ConnectionRepositoryError::Conflict("revision out of range"))?,
             input.transport_class,
             input.peer_static_pubkey_hex,
             input.pairing_mode.as_str(),
-            input.pairing_expires_at_ms.map(|v| i64::try_from(v).map_err(|_| ConnectionRepositoryError::InvalidInput("pairing expiry out of range"))).transpose()?,
+            input
+                .pairing_expires_at_ms
+                .map(
+                    |v| i64::try_from(v).map_err(|_| ConnectionRepositoryError::InvalidInput(
+                        "pairing expiry out of range"
+                    ))
+                )
+                .transpose()?,
             input.regulatory_domain,
             i64::from(input.mtu_bytes),
             i64::from(input.max_tx_power_dbm),
             i64::from(input.duty_cycle_ppm),
             i64::from(input.dwell_time_ms_cap),
-            input.tariff_cap_minor_units.map(|v| i64::try_from(v).map_err(|_| ConnectionRepositoryError::InvalidInput("tariff cap out of range"))).transpose()?,
+            input
+                .tariff_cap_minor_units
+                .map(
+                    |v| i64::try_from(v).map_err(|_| ConnectionRepositoryError::InvalidInput(
+                        "tariff cap out of range"
+                    ))
+                )
+                .transpose()?,
             classes_json,
             i64::from(input.band_freq_khz),
             input.tier2_declaration_id,
             i64::from(input.allow_unencrypted_amateur),
             i64::from(input.coax_interlock_confirmed),
-            i64::try_from(input.updated_at_ms).map_err(|_| ConnectionRepositoryError::InvalidInput("timestamp out of range"))?,
+            i64::try_from(input.updated_at_ms)
+                .map_err(|_| ConnectionRepositoryError::InvalidInput("timestamp out of range"))?,
         ],
     )?;
     Ok(())
@@ -2342,7 +2387,8 @@ fn resolve_regulatory_airtime_window(
                         "EU_ETSI_868 Band K (863-865 MHz) caps TX power at <= 14 dBm",
                     ));
                 }
-                let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(1_000))) / 1_000_000;
+                let cap_ms =
+                    (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(1_000))) / 1_000_000;
                 Ok(("ETSI_BAND_K".to_string(), 3_600_000, Some(cap_ms)))
             } else if (865_001..=868_600).contains(&freq_khz) {
                 if tx_power_dbm > 14 {
@@ -2350,7 +2396,8 @@ fn resolve_regulatory_airtime_window(
                         "EU_ETSI_868 Band L/M (865-868.6 MHz) caps TX power at <= 14 dBm",
                     ));
                 }
-                let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(10_000))) / 1_000_000;
+                let cap_ms =
+                    (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(10_000))) / 1_000_000;
                 Ok(("ETSI_BAND_L".to_string(), 3_600_000, Some(cap_ms)))
             } else if (869_400..=869_650).contains(&freq_khz) {
                 if tx_power_dbm > 27 {
@@ -2358,7 +2405,8 @@ fn resolve_regulatory_airtime_window(
                         "EU_ETSI_868 Band Q (869.4-869.65 MHz) caps TX power at <= 27 dBm",
                     ));
                 }
-                let cap_ms = (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(100_000))) / 1_000_000;
+                let cap_ms =
+                    (3_600_000u64 * u64::from(policy.duty_cycle_ppm.min(100_000))) / 1_000_000;
                 Ok(("ETSI_BAND_Q".to_string(), 3_600_000, Some(cap_ms)))
             } else {
                 Err(ConnectionRepositoryError::RegulatoryBlocked(
@@ -2781,7 +2829,10 @@ mod tests {
             format!("serial://COM7/115200/{valid_key_64}"),
             format!("sdr://rtlsdr/rx-only/921400/{valid_key_64}"),
         ] {
-            assert!(validate_endpoint(&ok_uri).is_ok(), "expected valid URI: {ok_uri}");
+            assert!(
+                validate_endpoint(&ok_uri).is_ok(),
+                "expected valid URI: {ok_uri}"
+            );
         }
 
         for bad_uri in [
@@ -2798,7 +2849,10 @@ mod tests {
             "serial://COM7/115200",
             "sdr://rtlsdr/rx-only/921400",
         ] {
-            assert!(validate_endpoint(bad_uri).is_err(), "unpinned URI must be denied: {bad_uri}");
+            assert!(
+                validate_endpoint(bad_uri).is_err(),
+                "unpinned URI must be denied: {bad_uri}"
+            );
         }
 
         // PAIRING_XX enrollment allows transient pairing and finalizes into pinned IK with revision bump.
@@ -2849,9 +2903,30 @@ mod tests {
             1_700_000_000_001,
         )
         .unwrap();
-        assert!(repo.egress_allowed("ws", "owner", "ble-pair", "HANDLE_DELTA", "pair", 1_700_000_000_002).unwrap());
+        assert!(
+            repo.egress_allowed(
+                "ws",
+                "owner",
+                "ble-pair",
+                "HANDLE_DELTA",
+                "pair",
+                1_700_000_000_002
+            )
+            .unwrap()
+        );
         // Expired PAIRING_XX fails closed
-        assert!(!repo.egress_allowed("ws", "owner", "ble-pair", "HANDLE_DELTA", "pair", 1_700_000_060_001).unwrap());
+        assert!(
+            !repo
+                .egress_allowed(
+                    "ws",
+                    "owner",
+                    "ble-pair",
+                    "HANDLE_DELTA",
+                    "pair",
+                    1_700_000_060_001
+                )
+                .unwrap()
+        );
 
         // Finalizing pin bumps revision (2), invalidating prior grant g-pair!
         let (pinned_conn, pinned_pol) = repo
@@ -2865,7 +2940,18 @@ mod tests {
             .unwrap();
         assert_eq!(pinned_conn.revision, 2);
         assert_eq!(pinned_pol.pairing_mode, PairingMode::PinnedIk);
-        assert!(!repo.egress_allowed("ws", "owner", "ble-pair", "HANDLE_DELTA", "pair", 1_700_000_010_001).unwrap());
+        assert!(
+            !repo
+                .egress_allowed(
+                    "ws",
+                    "owner",
+                    "ble-pair",
+                    "HANDLE_DELTA",
+                    "pair",
+                    1_700_000_010_001
+                )
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2879,7 +2965,17 @@ mod tests {
             let mut repo = ConnectionRepository::open(&db_path).unwrap();
             // 1. Vietnam MIC AS923-2 Tier 1: >14 dBm rejected, 1% DC persisted across restart
             let vn_uri = format!("lora://vn-as923-2/921400/{peer_hex}");
-            repo.upsert_connection("vn-lora", "lora-rnode", &vn_uri, "aegis-aip2-bin", None, true, None, now).unwrap();
+            repo.upsert_connection(
+                "vn-lora",
+                "lora-rnode",
+                &vn_uri,
+                "aegis-aip2-bin",
+                None,
+                true,
+                None,
+                now,
+            )
+            .unwrap();
             assert!(
                 repo.upsert_transport_link_policy(TransportLinkPolicyInput {
                     connection_id: "vn-lora".to_string(),
@@ -2924,7 +3020,18 @@ mod tests {
                 updated_at_ms: now,
             })
             .unwrap();
-            repo.grant_egress("ws", "op", "g-vn", "vn-lora", "HANDLE_DELTA", "tx", None, None, now + 1).unwrap();
+            repo.grant_egress(
+                "ws",
+                "op",
+                "g-vn",
+                "vn-lora",
+                "HANDLE_DELTA",
+                "tx",
+                None,
+                None,
+                now + 1,
+            )
+            .unwrap();
 
             // Consume 35,800 ms airtime inside 36,000 ms budget (passes)
             let receipt = repo
@@ -3043,11 +3150,25 @@ mod tests {
             ));
 
             // Blocked for PROJECT_RAW_SOURCE (not in allowed_wire_classes)
-            assert!(!repo.egress_allowed("ws", "op", "vn-lora", "PROJECT_RAW_SOURCE", "tx", now + 200).unwrap());
+            assert!(
+                !repo
+                    .egress_allowed("ws", "op", "vn-lora", "PROJECT_RAW_SOURCE", "tx", now + 200)
+                    .unwrap()
+            );
 
             // 2. US FCC 915: hard-blocks SF11/SF12 @ 125 kHz and >400ms dwell
             let fcc_uri = format!("lora://us-fcc-915/903900/{peer_hex}");
-            repo.upsert_connection("fcc-lora", "lora-rnode", &fcc_uri, "aegis-aip2-bin", None, true, None, now).unwrap();
+            repo.upsert_connection(
+                "fcc-lora",
+                "lora-rnode",
+                &fcc_uri,
+                "aegis-aip2-bin",
+                None,
+                true,
+                None,
+                now,
+            )
+            .unwrap();
             repo.upsert_transport_link_policy(TransportLinkPolicyInput {
                 connection_id: "fcc-lora".to_string(),
                 transport_class: "lora".to_string(),
@@ -3069,7 +3190,18 @@ mod tests {
                 updated_at_ms: now,
             })
             .unwrap();
-            repo.grant_egress("ws", "op", "g-fcc", "fcc-lora", "HANDLE_DELTA", "tx", None, None, now + 1).unwrap();
+            repo.grant_egress(
+                "ws",
+                "op",
+                "g-fcc",
+                "fcc-lora",
+                "HANDLE_DELTA",
+                "tx",
+                None,
+                None,
+                now + 1,
+            )
+            .unwrap();
             assert!(matches!(
                 repo.admit_transport_tx(&TransportTxRequest {
                     workspace_id: "ws".to_string(),
@@ -3095,7 +3227,17 @@ mod tests {
 
             // 3. EU ETSI 868 Band K (0.1% = 3,600 ms/hr) vs Band Q (10% = 360,000 ms/hr)
             let eu_uri = format!("lora://eu-868-k/863500/{peer_hex}");
-            repo.upsert_connection("eu-lora", "lora-rnode", &eu_uri, "aegis-aip2-bin", None, true, None, now).unwrap();
+            repo.upsert_connection(
+                "eu-lora",
+                "lora-rnode",
+                &eu_uri,
+                "aegis-aip2-bin",
+                None,
+                true,
+                None,
+                now,
+            )
+            .unwrap();
             repo.upsert_transport_link_policy(TransportLinkPolicyInput {
                 connection_id: "eu-lora".to_string(),
                 transport_class: "lora".to_string(),
@@ -3117,12 +3259,37 @@ mod tests {
                 updated_at_ms: now,
             })
             .unwrap();
-            repo.grant_egress("ws", "op", "g-eu", "eu-lora", "HANDLE_DELTA", "tx", None, None, now + 1).unwrap();
-            assert_eq!(repo.remaining_airtime_budget_ms("eu-lora", 863_500, now + 2).unwrap(), Some(3_600));
+            repo.grant_egress(
+                "ws",
+                "op",
+                "g-eu",
+                "eu-lora",
+                "HANDLE_DELTA",
+                "tx",
+                None,
+                None,
+                now + 1,
+            )
+            .unwrap();
+            assert_eq!(
+                repo.remaining_airtime_budget_ms("eu-lora", 863_500, now + 2)
+                    .unwrap(),
+                Some(3_600)
+            );
 
             // 4. FCC Part 97 no-encryption rule
             let ham_uri = format!("serial://ttyUSB0/9600/{peer_hex}");
-            repo.upsert_connection("ham-aprs", "serial", &ham_uri, "ax25-clear", None, true, None, now).unwrap();
+            repo.upsert_connection(
+                "ham-aprs",
+                "serial",
+                &ham_uri,
+                "ax25-clear",
+                None,
+                true,
+                None,
+                now,
+            )
+            .unwrap();
             repo.upsert_transport_link_policy(TransportLinkPolicyInput {
                 connection_id: "ham-aprs".to_string(),
                 transport_class: "serial".to_string(),
@@ -3144,7 +3311,18 @@ mod tests {
                 updated_at_ms: now,
             })
             .unwrap();
-            repo.grant_egress("ws", "op", "g-ham", "ham-aprs", "CLEARTEXT_TELEMETRY", "tx", None, None, now + 1).unwrap();
+            repo.grant_egress(
+                "ws",
+                "op",
+                "g-ham",
+                "ham-aprs",
+                "CLEARTEXT_TELEMETRY",
+                "tx",
+                None,
+                None,
+                now + 1,
+            )
+            .unwrap();
             assert!(matches!(
                 repo.admit_transport_tx(&TransportTxRequest {
                     workspace_id: "ws".to_string(),
@@ -3170,7 +3348,8 @@ mod tests {
 
             // 5. SDR RX-only default blocks TX unless LAB_COAX_ONLY + coax interlock + attenuated-tx
             let sdr_rx = format!("sdr://rtlsdr/rx-only/921400/{peer_hex}");
-            repo.upsert_connection("sdr-rx", "sdr", &sdr_rx, "soapy-ipc", None, true, None, now).unwrap();
+            repo.upsert_connection("sdr-rx", "sdr", &sdr_rx, "soapy-ipc", None, true, None, now)
+                .unwrap();
             repo.upsert_transport_link_policy(TransportLinkPolicyInput {
                 connection_id: "sdr-rx".to_string(),
                 transport_class: "sdr".to_string(),
@@ -3192,7 +3371,18 @@ mod tests {
                 updated_at_ms: now,
             })
             .unwrap();
-            repo.grant_egress("ws", "op", "g-sdr", "sdr-rx", "HANDLE_DELTA", "tx", None, None, now + 1).unwrap();
+            repo.grant_egress(
+                "ws",
+                "op",
+                "g-sdr",
+                "sdr-rx",
+                "HANDLE_DELTA",
+                "tx",
+                None,
+                None,
+                now + 1,
+            )
+            .unwrap();
             assert!(matches!(
                 repo.admit_transport_tx(&TransportTxRequest {
                     workspace_id: "ws".to_string(),
@@ -3218,7 +3408,17 @@ mod tests {
 
             // 6. SBD / SMS minor-currency tariff cap
             let sbd_uri = format!("sbd://300234063904190/{peer_hex}");
-            repo.upsert_connection("sat-sbd", "iridium-sbd", &sbd_uri, "aegis-aip2-bin", None, true, None, now).unwrap();
+            repo.upsert_connection(
+                "sat-sbd",
+                "iridium-sbd",
+                &sbd_uri,
+                "aegis-aip2-bin",
+                None,
+                true,
+                None,
+                now,
+            )
+            .unwrap();
             repo.upsert_transport_link_policy(TransportLinkPolicyInput {
                 connection_id: "sat-sbd".to_string(),
                 transport_class: "sbd".to_string(),
@@ -3240,7 +3440,18 @@ mod tests {
                 updated_at_ms: now,
             })
             .unwrap();
-            repo.grant_egress("ws", "op", "g-sbd", "sat-sbd", "HANDLE_DELTA", "tx", None, None, now + 1).unwrap();
+            repo.grant_egress(
+                "ws",
+                "op",
+                "g-sbd",
+                "sat-sbd",
+                "HANDLE_DELTA",
+                "tx",
+                None,
+                None,
+                now + 1,
+            )
+            .unwrap();
             repo.admit_transport_tx(&TransportTxRequest {
                 workspace_id: "ws".to_string(),
                 owner_id: "op".to_string(),
@@ -3267,7 +3478,12 @@ mod tests {
         let mut reopened = ConnectionRepository::open(&db_path).unwrap();
         let vn_uri_reopened = format!("lora://vn-as923-2/921400/{peer_hex}");
         let sbd_uri_reopened = format!("sbd://300234063904190/{peer_hex}");
-        assert_eq!(reopened.remaining_airtime_budget_ms("vn-lora", 921_400, now + 500).unwrap(), Some(200));
+        assert_eq!(
+            reopened
+                .remaining_airtime_budget_ms("vn-lora", 921_400, now + 500)
+                .unwrap(),
+            Some(200)
+        );
         assert!(matches!(
             reopened.admit_transport_tx(&TransportTxRequest {
                 workspace_id: "ws".to_string(),
@@ -3290,7 +3506,12 @@ mod tests {
             }),
             Err(ConnectionRepositoryError::BudgetExceeded(_))
         ));
-        assert_eq!(reopened.remaining_tariff_budget_minor_units("sat-sbd").unwrap(), Some(5));
+        assert_eq!(
+            reopened
+                .remaining_tariff_budget_minor_units("sat-sbd")
+                .unwrap(),
+            Some(5)
+        );
         assert!(matches!(
             reopened.admit_transport_tx(&TransportTxRequest {
                 workspace_id: "ws".to_string(),
@@ -3337,7 +3558,11 @@ mod tests {
                 updated_at_ms: now + 600,
             })
             .unwrap();
-        assert!(!reopened.egress_allowed("ws", "op", "vn-lora", "HANDLE_DELTA", "tx", now + 601).unwrap());
+        assert!(
+            !reopened
+                .egress_allowed("ws", "op", "vn-lora", "HANDLE_DELTA", "tx", now + 601)
+                .unwrap()
+        );
         assert!(matches!(
             reopened.admit_transport_tx(&TransportTxRequest {
                 workspace_id: "ws".to_string(),
@@ -3372,8 +3597,17 @@ mod tests {
 
         // Blocker 1a: Cannot bind transport_class = "lora" to sdr:// RX-only endpoint.
         let sdr_uri = format!("sdr://rtlsdr/rx-only/921400/{peer_hex}");
-        repo.upsert_connection("sdr-mismatch", "sdr", &sdr_uri, "soapy-ipc", None, true, None, now)
-            .unwrap();
+        repo.upsert_connection(
+            "sdr-mismatch",
+            "sdr",
+            &sdr_uri,
+            "soapy-ipc",
+            None,
+            true,
+            None,
+            now,
+        )
+        .unwrap();
         assert!(matches!(
             repo.upsert_transport_link_policy(TransportLinkPolicyInput {
                 connection_id: "sdr-mismatch".to_string(),
@@ -3400,8 +3634,17 @@ mod tests {
 
         // Blocker 1b: Cannot dodge SMS/SBD tariff_cap_minor_units using transport_class = "nbiot".
         let sms_uri = format!("sms://+84901234567/{peer_hex}");
-        repo.upsert_connection("sms-mismatch", "sms", &sms_uri, "at-pdu", None, true, None, now)
-            .unwrap();
+        repo.upsert_connection(
+            "sms-mismatch",
+            "sms",
+            &sms_uri,
+            "at-pdu",
+            None,
+            true,
+            None,
+            now,
+        )
+        .unwrap();
         assert!(matches!(
             repo.upsert_transport_link_policy(TransportLinkPolicyInput {
                 connection_id: "sms-mismatch".to_string(),
@@ -3448,8 +3691,18 @@ mod tests {
             updated_at_ms: now,
         })
         .unwrap();
-        repo.grant_egress("ws", "op", "g-sdr-tamper", "sdr-mismatch", "HANDLE_DELTA", "tx", None, None, now + 1)
-            .unwrap();
+        repo.grant_egress(
+            "ws",
+            "op",
+            "g-sdr-tamper",
+            "sdr-mismatch",
+            "HANDLE_DELTA",
+            "tx",
+            None,
+            None,
+            now + 1,
+        )
+        .unwrap();
         repo.connection
             .execute(
                 "UPDATE transport_link_policies SET transport_class = 'lora' WHERE connection_id = 'sdr-mismatch'",
@@ -3481,8 +3734,17 @@ mod tests {
 
         // Blocker 2: EU_ETSI_868 Band Q policy (869.5 MHz, 27 dBm) must reject Band K/L/M freq overrides and Band K/L/M > 14 dBm!
         let etsi_q_uri = format!("lora://eu-868-q/869500/{peer_hex}");
-        repo.upsert_connection("etsi-q", "lora-rnode", &etsi_q_uri, "aegis-aip2-bin", None, true, None, now)
-            .unwrap();
+        repo.upsert_connection(
+            "etsi-q",
+            "lora-rnode",
+            &etsi_q_uri,
+            "aegis-aip2-bin",
+            None,
+            true,
+            None,
+            now,
+        )
+        .unwrap();
         repo.upsert_transport_link_policy(TransportLinkPolicyInput {
             connection_id: "etsi-q".to_string(),
             transport_class: "lora".to_string(),
@@ -3504,8 +3766,18 @@ mod tests {
             updated_at_ms: now,
         })
         .unwrap();
-        repo.grant_egress("ws", "op", "g-etsi-q", "etsi-q", "HANDLE_DELTA", "tx", None, None, now + 1)
-            .unwrap();
+        repo.grant_egress(
+            "ws",
+            "op",
+            "g-etsi-q",
+            "etsi-q",
+            "HANDLE_DELTA",
+            "tx",
+            None,
+            None,
+            now + 1,
+        )
+        .unwrap();
 
         // Legitimate Band Q 869.5 MHz @ 27 dBm succeeds
         repo.admit_transport_tx(&TransportTxRequest {

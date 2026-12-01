@@ -6,8 +6,6 @@ rust-version = "1.99"
 publish = false
 license = "MIT OR Apache-2.0"
 
-[workspace]
-
 [dependencies]
 arc-swap = "1.9"
 blake3 = "1.8"

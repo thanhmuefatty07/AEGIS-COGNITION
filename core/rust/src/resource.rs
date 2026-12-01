@@ -177,9 +177,9 @@ fn detect_cache_line_bytes() -> usize {
     }
     #[cfg(all(target_os = "linux", not(miri)))]
     {
-        if let Ok(raw) = std::fs::read_to_string(
-            "/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size",
-        ) && let Ok(parsed) = raw.trim().parse::<usize>()
+        if let Ok(raw) =
+            std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size")
+            && let Ok(parsed) = raw.trim().parse::<usize>()
             && parsed >= 32
             && parsed.is_power_of_two()
         {
@@ -221,10 +221,7 @@ fn detect_cache_line_bytes() -> usize {
         }
         default_cache_line_bytes()
     }
-    #[cfg(all(
-        not(miri),
-        not(any(target_os = "macos", target_os = "linux", windows))
-    ))]
+    #[cfg(all(not(miri), not(any(target_os = "macos", target_os = "linux", windows))))]
     {
         default_cache_line_bytes()
     }

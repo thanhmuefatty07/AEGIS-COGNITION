@@ -149,7 +149,9 @@ impl SandboxPolicy {
             }
             for ident in extract_identifiers_outside_strings(&trimmed) {
                 if is_blocked_identifier(ident.as_str()) {
-                    return Err(SandboxError::Policy(format!("blocked identifier `{ident}`")));
+                    return Err(SandboxError::Policy(format!(
+                        "blocked identifier `{ident}`"
+                    )));
                 }
             }
         }
@@ -641,8 +643,8 @@ impl SandboxStateStore {
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
             }
-            let metadata = fs::metadata(&path)
-                .map_err(|error| SandboxError::StateIo(error.to_string()))?;
+            let metadata =
+                fs::metadata(&path).map_err(|error| SandboxError::StateIo(error.to_string()))?;
             let modified = metadata
                 .modified()
                 .map_err(|error| SandboxError::StateIo(error.to_string()))?;
@@ -651,8 +653,7 @@ impl SandboxStateStore {
                     .duration_since(modified)
                     .is_ok_and(|elapsed| elapsed >= age);
             if expired {
-                fs::remove_file(&path)
-                    .map_err(|error| SandboxError::StateIo(error.to_string()))?;
+                fs::remove_file(&path).map_err(|error| SandboxError::StateIo(error.to_string()))?;
                 removed += 1;
             }
         }
@@ -685,10 +686,18 @@ mod tests {
         assert!(policy.validate_code("open('secret')").is_err());
         assert!(policy.validate_code("x = 1; import shutil").is_err());
         assert!(policy.validate_code("eval ('1+1')").is_err());
-        assert!(policy.validate_code("from math import sqrt\ngetattr({}, 'get')").is_err());
+        assert!(
+            policy
+                .validate_code("from math import sqrt\ngetattr({}, 'get')")
+                .is_err()
+        );
         assert!(policy.validate_code("im\\\nport os").is_err());
         assert!(policy.validate_code("x = 'eval(1)'").is_err());
-        assert!(policy.validate_code("import json # benign\nx = {'ok': 1}").is_ok());
+        assert!(
+            policy
+                .validate_code("import json # benign\nx = {'ok': 1}")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -703,7 +712,10 @@ mod tests {
         assert_eq!(store.list_states().unwrap(), vec!["turn_state".to_string()]);
         assert!(store.save_state("../escape", &value).is_err());
 
-        assert_eq!(store.cleanup_older_than(Duration::from_secs(3600)).unwrap(), 0);
+        assert_eq!(
+            store.cleanup_older_than(Duration::from_secs(3600)).unwrap(),
+            0
+        );
         assert_eq!(store.cleanup_older_than(Duration::ZERO).unwrap(), 1);
         assert!(store.list_states().unwrap().is_empty());
     }
@@ -733,7 +745,10 @@ mod tests {
                 entrypoint: None,
             })
             .unwrap_err();
-        assert!(matches!(verified_err, SandboxError::ExecutionUnsupported(_)));
+        assert!(matches!(
+            verified_err,
+            SandboxError::ExecutionUnsupported(_)
+        ));
         let serialized = serde_json::to_value(&report).unwrap();
         assert_eq!(
             serialized.get("code_executed"),

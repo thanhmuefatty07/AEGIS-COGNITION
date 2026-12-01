@@ -154,20 +154,26 @@ def test_gsm7_base85_alphabet_uses_strictly_single_septet_chars() -> None:
 
 
 def test_rust_crates_supply_chain_nostd_and_zero_gpl_contracts() -> None:
-    """Verify standalone workspace Cargo manifests, #![no_std], serial2-tokio, and zero GPL."""
+    """Verify integrated workspace Cargo manifests, #![no_std], serial2-tokio, and zero GPL."""
     deny_cfg = tomllib.loads((ROOT / "deny.toml").read_text(encoding="utf-8"))
     allowed_licenses = set(deny_cfg["licenses"]["allow"])
     assert "MPL-2.0" not in allowed_licenses
     assert "GPL-3.0" not in allowed_licenses
 
+    root_ws = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    assert "core/rust/crates/aegis-wire-fec" in root_ws["members"]
+    assert "core/rust/crates/aegis-wire-fec" in root_ws["default-members"]
+    assert "core/rust/crates/aegis-transport" in root_ws["members"]
+    assert "core/rust/crates/aegis-transport" in root_ws["default-members"]
+
     wire_toml = tomllib.loads((WIRE_FEC_DIR / "Cargo.toml").read_text(encoding="utf-8"))
-    assert "workspace" in wire_toml
+    assert "workspace" not in wire_toml
     assert wire_toml["package"]["license"] in {"MIT OR Apache-2.0", "Apache-2.0", "MIT"}
     wire_lib = (WIRE_FEC_DIR / "src" / "lib.rs").read_text(encoding="utf-8")
     assert "#![no_std]" in wire_lib
 
     trans_toml = tomllib.loads((TRANSPORT_DIR / "Cargo.toml").read_text(encoding="utf-8"))
-    assert "workspace" in trans_toml
+    assert "workspace" not in trans_toml
     deps = trans_toml["dependencies"]
     assert "serial2-tokio" in deps
     assert "ciborium" in deps

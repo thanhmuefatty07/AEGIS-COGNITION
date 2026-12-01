@@ -37,9 +37,15 @@ pub fn encode_sms_submit_binary_pdu(
     }
     let digits_str = recipient_e164.strip_prefix('+').unwrap_or(recipient_e164);
     if !(3..=16).contains(&digits_str.len()) || !digits_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(TransportError::InvalidEndpoint("invalid E.164 SMS destination".to_string()));
+        return Err(TransportError::InvalidEndpoint(
+            "invalid E.164 SMS destination".to_string(),
+        ));
     }
-    let ton_npi = if recipient_e164.starts_with('+') { 0x91u8 } else { 0x81u8 };
+    let ton_npi = if recipient_e164.starts_with('+') {
+        0x91u8
+    } else {
+        0x81u8
+    };
 
     let mut tpdu = Vec::with_capacity(10 + digits_str.len().div_ceil(2) + payload.len());
     tpdu.push(0x01); // TP-MTI = SMS-SUBMIT, no UDH
@@ -76,7 +82,9 @@ pub fn encode_sms_submit_binary_pdu(
 /// Decodes a 3GPP TS 23.040 SMS-SUBMIT binary PDU (`DCS=0x04`) back into `(recipient, payload)`.
 pub fn decode_sms_submit_binary_pdu(pdu_hex: &str) -> Result<(String, Vec<u8>), TransportError> {
     if !pdu_hex.len().is_multiple_of(2) || pdu_hex.len() < 16 {
-        return Err(TransportError::InvalidFrame("SMS PDU hex length invalid".to_string()));
+        return Err(TransportError::InvalidFrame(
+            "SMS PDU hex length invalid".to_string(),
+        ));
     }
     let bytes: Vec<u8> = (0..pdu_hex.len())
         .step_by(2)
@@ -88,7 +96,9 @@ pub fn decode_sms_submit_binary_pdu(pdu_hex: &str) -> Result<(String, Vec<u8>), 
     let sca_len = bytes[0] as usize;
     let mut idx = 1 + sca_len;
     if idx + 4 >= bytes.len() {
-        return Err(TransportError::InvalidFrame("truncated SMS TPDU".to_string()));
+        return Err(TransportError::InvalidFrame(
+            "truncated SMS TPDU".to_string(),
+        ));
     }
     let _mti = bytes[idx];
     let _mr = bytes[idx + 1];
@@ -97,7 +107,9 @@ pub fn decode_sms_submit_binary_pdu(pdu_hex: &str) -> Result<(String, Vec<u8>), 
     idx += 4;
     let da_octets = da_digits.div_ceil(2);
     if idx + da_octets + 3 > bytes.len() {
-        return Err(TransportError::InvalidFrame("truncated SMS destination address".to_string()));
+        return Err(TransportError::InvalidFrame(
+            "truncated SMS destination address".to_string(),
+        ));
     }
     let mut addr = String::new();
     if ton_npi == 0x91 {
@@ -117,12 +129,16 @@ pub fn decode_sms_submit_binary_pdu(pdu_hex: &str) -> Result<(String, Vec<u8>), 
     let _pid = bytes[idx];
     let dcs = bytes[idx + 1];
     if dcs != 0x04 {
-        return Err(TransportError::InvalidFrame(format!("expected DCS=0x04, got 0x{dcs:02X}")));
+        return Err(TransportError::InvalidFrame(format!(
+            "expected DCS=0x04, got 0x{dcs:02X}"
+        )));
     }
     let udl = bytes[idx + 2] as usize;
     idx += 3;
     if idx + udl != bytes.len() {
-        return Err(TransportError::InvalidFrame("SMS TP-UDL mismatch".to_string()));
+        return Err(TransportError::InvalidFrame(
+            "SMS TP-UDL mismatch".to_string(),
+        ));
     }
     Ok((addr, bytes[idx..].to_vec()))
 }
@@ -227,7 +243,9 @@ impl TransportAdapter for CellularSmsAdapter {
                 .uri
                 .strip_prefix("sms://")
                 .and_then(|rest| rest.split('/').next())
-                .ok_or_else(|| TransportError::InvalidEndpoint("expected sms://<e164>/<pubkey>".to_string()))?;
+                .ok_or_else(|| {
+                    TransportError::InvalidEndpoint("expected sms://<e164>/<pubkey>".to_string())
+                })?;
             let wire_payload = match self.mode {
                 SmsEncodingMode::BinaryPduDcs04 => {
                     let (_tpdu_len, pdu_hex) = encode_sms_submit_binary_pdu(e164, frame)?;
@@ -258,11 +276,11 @@ impl TransportAdapter for CellularSmsAdapter {
                 self.cost_per_sms_minor,
                 now_ms,
             )?;
-            self.remote_tx
-                .inbox
-                .lock()
-                .await
-                .push_back((peer.peer_id.clone(), self.mode, wire_payload));
+            self.remote_tx.inbox.lock().await.push_back((
+                peer.peer_id.clone(),
+                self.mode,
+                wire_payload,
+            ));
             self.remote_tx.notify.notify_one();
             Ok(SendReceipt {
                 adapter_id: self.adapter_id.clone(),

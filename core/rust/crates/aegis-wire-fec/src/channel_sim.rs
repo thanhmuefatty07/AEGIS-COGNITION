@@ -121,7 +121,11 @@ pub fn lora_time_on_air_us(sf: u8, bw_hz: u32, payload_bytes: usize) -> Option<u
     let t_sym_us_x100 = (symbols_per_sec_num * 100_000_000) / u64::from(bw_hz);
     let t_preamble_us_x100 = (t_sym_us_x100 * 1225) / 100; // (8 + 4.25) * T_sym
 
-    let de = if bw_hz <= 125_000 && sf >= 11 { 1i64 } else { 0i64 };
+    let de = if bw_hz <= 125_000 && sf >= 11 {
+        1i64
+    } else {
+        0i64
+    };
     let pl = payload_bytes as i64;
     let sf_i = i64::from(sf_u32);
     let num = 8 * pl - 4 * sf_i + 28 + 16; // IH=0, CRC=1

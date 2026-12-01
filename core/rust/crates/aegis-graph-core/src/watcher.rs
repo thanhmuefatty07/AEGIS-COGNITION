@@ -101,8 +101,7 @@ fn run_debounce_loop(engine: &GraphEngine, rx: &mpsc::Receiver<WatcherMsg>) {
                 last_event = Some(Instant::now());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if !pending.is_empty()
-                    && last_event.is_some_and(|t| t.elapsed() >= DEBOUNCE_WINDOW)
+                if !pending.is_empty() && last_event.is_some_and(|t| t.elapsed() >= DEBOUNCE_WINDOW)
                 {
                     let batch: Vec<String> = pending.iter().cloned().collect();
                     pending.clear();

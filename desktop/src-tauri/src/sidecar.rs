@@ -622,12 +622,13 @@ impl AsyncSidecarClient {
             {
                 return;
             }
-            let priv_dir = temp_root.join(format!("aegis-desktop-uds-{}", std::process::id()));
-            if let Ok(meta) = std::fs::symlink_metadata(&priv_dir) {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return;
-                }
-            } else if std::fs::DirBuilder::new()
+            let token_suffix: String = self.daemon_auth_token.chars().take(12).collect();
+            let priv_dir = temp_root.join(format!(
+                "aegis-desktop-uds-{}-{}",
+                std::process::id(),
+                token_suffix
+            ));
+            if std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&priv_dir)
                 .is_err()

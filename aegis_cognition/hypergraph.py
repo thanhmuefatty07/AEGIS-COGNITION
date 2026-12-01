@@ -3234,6 +3234,63 @@ def refresh_workspace_hypergraph(
     return engine
 
 
+def native_graph_core_query(
+    workspace_root: Path,
+    query: str,
+    *,
+    top_k: int = 12,
+) -> dict[str, Any]:
+    """Query the Rust `aegis-graph-core` engine directly when available, else Python hypergraph."""
+    resolved = workspace_root.expanduser().resolve()
+    bounded_k = max(1, min(256, int(top_k)))
+    try:
+        try:
+            import aegis_nerve  # type: ignore[import-not-found]
+        except ImportError:
+            from . import aegis_nerve  # type: ignore[attr-defined]
+        fn = getattr(cast(object, aegis_nerve), "aegis_graph_core_query_json", None)
+        if callable(fn):
+            raw = fn(str(resolved), str(query), bounded_k)
+            if isinstance(raw, (str, bytes, bytearray)):
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return {"backend": "aegis-graph-core", **cast(dict[str, Any], parsed)}
+    except Exception:
+        pass
+    engine = build_workspace_hypergraph(resolved)
+    report = engine.analyze(
+        deduplicate=False,
+        cluster_leiden=False,
+        query=query,
+        top_k=bounded_k,
+        prefer_native=False,
+    )
+    raw_hits = report.get("retrieval_hits", ())
+    hits: list[dict[str, Any]] = []
+    if isinstance(raw_hits, list):
+        for item in cast(list[dict[str, Any]], raw_hits):
+            raw_nid = item.get("node_id")
+            nid = int(raw_nid) if isinstance(raw_nid, int) else -1
+            node = engine.nodes.get(nid)
+            hits.append(
+                {
+                    "sym_id": nid,
+                    "qualname": str(item.get("label", "")),
+                    "file_path": (node.source_file or "") if node is not None else "",
+                    "fused_score": float(item.get("fused_score", 0.0)),
+                }
+            )
+    return {
+        "backend": "python-hypergraph-fallback",
+        "status": {
+            "file_count": sum(1 for n in engine.nodes.values() if n.kind == "file"),
+            "symbol_count": sum(1 for n in engine.nodes.values() if n.kind != "file"),
+            "edge_count": len(engine.hyperedges),
+        },
+        "hits": hits,
+    }
+
+
 __all__ = [
     "COMMUNITY_BOOST",
     "ENTROPY_THRESHOLD",
@@ -3252,6 +3309,7 @@ __all__ = [
     "evaluate_experiential_reflect",
     "is_variant_pair",
     "jaro_winkler_score_100",
+    "native_graph_core_query",
     "normalize_entity_label",
     "normalize_repo_relative_path",
     "numeric_tokens_differ",

@@ -6,7 +6,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 /// Pinned future alias enabling dyn-compatible async `TransportAdapter` dispatch (`Box<dyn TransportAdapter>` / `Arc<dyn TransportAdapter>`).
-pub type TransportFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, TransportError>> + Send + 'a>>;
+pub type TransportFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, TransportError>> + Send + 'a>>;
 
 /// Coarse physical latency regime for routing decisions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -103,10 +104,18 @@ impl PeerEndpoint {
     /// unless explicitly marked `pairing_xx_enrolled = true`.
     pub fn validate_pinning(&self) -> Result<(), TransportError> {
         let Some((scheme, authority)) = self.uri.split_once("://") else {
-            return Err(TransportError::InvalidEndpoint("missing URI scheme".to_string()));
+            return Err(TransportError::InvalidEndpoint(
+                "missing URI scheme".to_string(),
+            ));
         };
-        if authority.is_empty() || authority.contains('?') || authority.contains('#') || authority.contains('@') {
-            return Err(TransportError::InvalidEndpoint("disallowed URI authority/query/fragment".to_string()));
+        if authority.is_empty()
+            || authority.contains('?')
+            || authority.contains('#')
+            || authority.contains('@')
+        {
+            return Err(TransportError::InvalidEndpoint(
+                "disallowed URI authority/query/fragment".to_string(),
+            ));
         }
         if matches!(scheme, "http" | "https") {
             return Ok(());
@@ -121,7 +130,9 @@ impl PeerEndpoint {
             && valid_hex
             && pinned != last
         {
-            return Err(TransportError::InvalidEndpoint("pinned_pubkey_hex mismatch with URI".to_string()));
+            return Err(TransportError::InvalidEndpoint(
+                "pinned_pubkey_hex mismatch with URI".to_string(),
+            ));
         }
         Ok(())
     }

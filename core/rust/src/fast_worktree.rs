@@ -10,9 +10,9 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
-use std::fs::{self, Metadata};
 #[cfg(target_os = "linux")]
 use std::fs::File;
+use std::fs::{self, Metadata};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -92,7 +92,11 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn validate_identifier(value: &str, label: &str, max_len: usize) -> Result<String, FastWorktreeError> {
+fn validate_identifier(
+    value: &str,
+    label: &str,
+    max_len: usize,
+) -> Result<String, FastWorktreeError> {
     let trimmed = value.trim();
     if trimmed.is_empty()
         || trimmed.len() > max_len
@@ -255,7 +259,11 @@ pub fn cow_clone_file(src: &Path, dst: &Path, policy: ClonePolicy) -> io::Result
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
-            fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+            fn clonefile(
+                src: *const libc::c_char,
+                dst: *const libc::c_char,
+                flags: u32,
+            ) -> libc::c_int;
         }
         if let (Ok(c_src), Ok(c_dst)) = (
             CString::new(src.as_os_str().to_string_lossy().as_bytes()),
@@ -283,7 +291,8 @@ pub fn cow_clone_file(src: &Path, dst: &Path, policy: ClonePolicy) -> io::Result
                 .truncate(true)
                 .open(dst)
             {
-                let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+                let rc =
+                    unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
                 if rc == 0 {
                     let _ = dst_file.set_permissions(meta.permissions());
                     return Ok(CloneBackend::Ficlone);
@@ -320,7 +329,12 @@ fn parse_worktreeinclude(repo_root: &Path) -> io::Result<Vec<String>> {
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
             continue;
         }
-        patterns.push(trimmed.replace('\\', "/").trim_start_matches("./").to_owned());
+        patterns.push(
+            trimmed
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned(),
+        );
     }
     Ok(patterns)
 }
@@ -392,7 +406,11 @@ fn run_git(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, FastWorktreeError
     Ok(output.stdout)
 }
 
-fn run_git_with_stdin(repo_root: &Path, args: &[&str], stdin_bytes: &[u8]) -> Result<Vec<u8>, FastWorktreeError> {
+fn run_git_with_stdin(
+    repo_root: &Path,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> Result<Vec<u8>, FastWorktreeError> {
     let mut child = Command::new("git")
         .args(args)
         .current_dir(repo_root)
@@ -458,7 +476,10 @@ pub struct FastWorktreeManager {
 }
 
 impl FastWorktreeManager {
-    pub fn new(repo_root: impl AsRef<Path>, scratch_root: Option<PathBuf>) -> Result<Self, FastWorktreeError> {
+    pub fn new(
+        repo_root: impl AsRef<Path>,
+        scratch_root: Option<PathBuf>,
+    ) -> Result<Self, FastWorktreeError> {
         let raw_repo = canonicalize_clean(repo_root.as_ref())
             .map_err(|e| FastWorktreeError::InvalidRepository(e.to_string()))?;
         let top_bytes = run_git(&raw_repo, &["rev-parse", "--show-toplevel"])?;
@@ -518,7 +539,10 @@ impl FastWorktreeManager {
     }
 
     fn is_worktree_clean(&self, wt_path: &Path) -> Result<bool, FastWorktreeError> {
-        let status = run_git(wt_path, &["status", "--porcelain", "-z", "--untracked-files=all"])?;
+        let status = run_git(
+            wt_path,
+            &["status", "--porcelain", "-z", "--untracked-files=all"],
+        )?;
         if status.is_empty() {
             return Ok(true);
         }
@@ -575,7 +599,10 @@ impl FastWorktreeManager {
                     continue;
                 };
                 if is_symlink_or_reparse(&meta) {
-                    if patterns.iter().any(|p| pattern_matches_relative_path(p, &rel)) {
+                    if patterns
+                        .iter()
+                        .any(|p| pattern_matches_relative_path(p, &rel))
+                    {
                         blocked += 1;
                     }
                     continue;
@@ -583,12 +610,19 @@ impl FastWorktreeManager {
                 if meta.is_dir() {
                     if is_worktree_path_allowed(&rel) {
                         stack.push((path, rel));
-                    } else if patterns.iter().any(|p| pattern_matches_relative_path(p, &rel)) {
+                    } else if patterns
+                        .iter()
+                        .any(|p| pattern_matches_relative_path(p, &rel))
+                    {
                         blocked += 1;
                     }
                     continue;
                 }
-                if meta.is_file() && patterns.iter().any(|p| pattern_matches_relative_path(p, &rel)) {
+                if meta.is_file()
+                    && patterns
+                        .iter()
+                        .any(|p| pattern_matches_relative_path(p, &rel))
+                {
                     if !is_worktree_path_allowed(&rel) {
                         blocked += 1;
                         continue;
@@ -612,12 +646,19 @@ impl FastWorktreeManager {
     ) -> Result<FastWorktreeHandle, FastWorktreeError> {
         let valid_ref = validate_git_ref(base_ref)?;
         let valid_lease = validate_identifier(lease_id, "lease_id", 40)?;
-        let lock_reason = format!("{FAST_WORKTREE_LOCK_REASON_PREFIX}{valid_lease}:{}", reason.trim());
+        let lock_reason = format!(
+            "{FAST_WORKTREE_LOCK_REASON_PREFIX}{valid_lease}:{}",
+            reason.trim()
+        );
 
         // Fast path: reuse clean unlocked pooled worktree matching the same base_ref.
         if let Some(pos) = self.idle_pool.iter().position(|p| p.base_ref == valid_ref) {
             if let Some(pooled) = self.idle_pool.remove(pos) {
-                if pooled.worktree_path.exists() && self.is_worktree_clean(&pooled.worktree_path).unwrap_or(false) {
+                if pooled.worktree_path.exists()
+                    && self
+                        .is_worktree_clean(&pooled.worktree_path)
+                        .unwrap_or(false)
+                {
                     let wt_arg = pooled.worktree_path.to_string_lossy().into_owned();
                     run_git(
                         &self.repo_root,
@@ -634,7 +675,8 @@ impl FastWorktreeManager {
                         created_at_ms: now_epoch_ms(),
                         stats,
                     };
-                    self.active_leases.insert(handle.worktree_path.clone(), handle.clone());
+                    self.active_leases
+                        .insert(handle.worktree_path.clone(), handle.clone());
                     return Ok(handle);
                 }
                 let _ = self.force_remove_path(&pooled.worktree_path);
@@ -654,10 +696,18 @@ impl FastWorktreeManager {
         let wt_str = wt_path.to_string_lossy().into_owned();
         run_git(
             &self.repo_root,
-            &["worktree", "add", "--no-checkout", "--detach", &wt_str, &valid_ref],
+            &[
+                "worktree",
+                "add",
+                "--no-checkout",
+                "--detach",
+                &wt_str,
+                &valid_ref,
+            ],
         )?;
 
-        if let Err(err) = self.populate_locked_worktree(&wt_path, &wt_str, &valid_ref, &lock_reason) {
+        if let Err(err) = self.populate_locked_worktree(&wt_path, &wt_str, &valid_ref, &lock_reason)
+        {
             let _ = self.force_remove_path(&wt_path);
             return Err(err);
         }
@@ -673,7 +723,8 @@ impl FastWorktreeManager {
             created_at_ms: now_epoch_ms(),
             stats,
         };
-        self.active_leases.insert(handle.worktree_path.clone(), handle.clone());
+        self.active_leases
+            .insert(handle.worktree_path.clone(), handle.clone());
         Ok(handle)
     }
 
@@ -722,11 +773,15 @@ impl FastWorktreeManager {
         let matches_head = head_oid.is_some() && head_oid == ref_oid;
 
         let tree_spec = format!("{base_ref}^{{tree}}");
-        let tracked_raw = if run_git(&self.repo_root, &["rev-parse", "--verify", &tree_spec]).is_ok() {
-            run_git(&self.repo_root, &["ls-tree", "-r", "-z", "--name-only", base_ref])?
-        } else {
-            Vec::new()
-        };
+        let tracked_raw =
+            if run_git(&self.repo_root, &["rev-parse", "--verify", &tree_spec]).is_ok() {
+                run_git(
+                    &self.repo_root,
+                    &["ls-tree", "-r", "-z", "--name-only", base_ref],
+                )?
+            } else {
+                Vec::new()
+            };
         let mut tracked_paths: Vec<String> = Vec::new();
         let mut blocked_paths: Vec<String> = Vec::new();
         let mut tracked_set: BTreeSet<String> = BTreeSet::new();
@@ -752,7 +807,9 @@ impl FastWorktreeManager {
                 if let Ok(meta) = fs::symlink_metadata(&src) {
                     if !is_symlink_or_reparse(&meta) && meta.is_file() {
                         match cow_clone_file(&src, &dst, self.tracked_clone_policy)? {
-                            CloneBackend::Clonefile | CloneBackend::Ficlone => stats.cow_cloned_files += 1,
+                            CloneBackend::Clonefile | CloneBackend::Ficlone => {
+                                stats.cow_cloned_files += 1
+                            }
                             CloneBackend::Hardlink => stats.hardlinked_files += 1,
                             CloneBackend::Copy => stats.copied_files += 1,
                         }
@@ -772,7 +829,11 @@ impl FastWorktreeManager {
                 stdin_bytes.extend_from_slice(rel.as_bytes());
                 stdin_bytes.push(0);
             }
-            run_git_with_stdin(wt_path, &["checkout-index", "-q", "-f", "-z", "--stdin"], &stdin_bytes)?;
+            run_git_with_stdin(
+                wt_path,
+                &["checkout-index", "-q", "-f", "-z", "--stdin"],
+                &stdin_bytes,
+            )?;
             stats.tracked_files += fallback_paths.len();
         }
         if !blocked_paths.is_empty() {
@@ -797,7 +858,8 @@ impl FastWorktreeManager {
                 }
             }
         }
-        let (include_paths, blocked_includes) = self.collect_include_candidates(&patterns, &include_skip_set)?;
+        let (include_paths, blocked_includes) =
+            self.collect_include_candidates(&patterns, &include_skip_set)?;
         stats.blocked_files += blocked_includes;
         let mut inc_set = BTreeSet::new();
         for rel in include_paths {
@@ -816,7 +878,11 @@ impl FastWorktreeManager {
         Ok(stats)
     }
 
-    pub fn release(&mut self, handle: &FastWorktreeHandle, pool_reclaim: bool) -> Result<(), FastWorktreeError> {
+    pub fn release(
+        &mut self,
+        handle: &FastWorktreeHandle,
+        pool_reclaim: bool,
+    ) -> Result<(), FastWorktreeError> {
         self.active_leases.remove(&handle.worktree_path);
         let wt_arg = handle.worktree_path.to_string_lossy().into_owned();
         if handle.locked {
@@ -825,7 +891,9 @@ impl FastWorktreeManager {
         if pool_reclaim
             && self.idle_pool.len() < self.max_pool_size
             && handle.worktree_path.exists()
-            && self.is_worktree_clean(&handle.worktree_path).unwrap_or(false)
+            && self
+                .is_worktree_clean(&handle.worktree_path)
+                .unwrap_or(false)
         {
             self.idle_pool.push_back(PooledWorktree {
                 base_ref: handle.base_ref.clone(),
@@ -839,7 +907,11 @@ impl FastWorktreeManager {
     }
 
     /// Reclaim idle unlocked pool entries older than `max_idle_ms` without ever touching locked active leases.
-    pub fn gc_idle_pool(&mut self, max_idle_ms: u64, now_ms: Option<u64>) -> Result<usize, FastWorktreeError> {
+    pub fn gc_idle_pool(
+        &mut self,
+        max_idle_ms: u64,
+        now_ms: Option<u64>,
+    ) -> Result<usize, FastWorktreeError> {
         let now = now_ms.unwrap_or_else(now_epoch_ms);
         let mut retained = VecDeque::new();
         let mut removed = 0usize;
@@ -905,7 +977,8 @@ mod tests {
 
     fn make_temp_git_repo() -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("aegis_fast_wt_test_{}_{}", std::process::id(), id));
+        let dir =
+            std::env::temp_dir().join(format!("aegis_fast_wt_test_{}_{}", std::process::id(), id));
         if dir.exists() {
             let _ = fs::remove_dir_all(&dir);
         }
@@ -913,7 +986,8 @@ mod tests {
         run_git(&dir, &["init"]).expect("git init");
         run_git(&dir, &["config", "user.name", "Test Bot"]).expect("git config name");
         run_git(&dir, &["config", "user.email", "test@aegis.local"]).expect("git config email");
-        fs::write(dir.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").expect("write tracked file");
+        fs::write(dir.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n")
+            .expect("write tracked file");
         run_git(&dir, &["add", "src/lib.rs"]).expect("git add");
         run_git(&dir, &["commit", "-m", "init"]).expect("git commit");
         dir
@@ -949,7 +1023,11 @@ mod tests {
     #[test]
     fn fast_worktree_blocks_env_wildcards_and_non_head_ref_tracked_secrets() {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let repo = std::env::temp_dir().join(format!("aegis_fast_wt_ref_test_{}_{}", std::process::id(), id));
+        let repo = std::env::temp_dir().join(format!(
+            "aegis_fast_wt_ref_test_{}_{}",
+            std::process::id(),
+            id
+        ));
         if repo.exists() {
             let _ = fs::remove_dir_all(&repo);
         }
@@ -967,7 +1045,11 @@ mod tests {
         run_git(&repo, &["commit", "-m", "c2"]).expect("git commit c2");
 
         // Adversarial .worktreeinclude with wildcards trying to pull .env* and keys
-        fs::write(repo.join(".worktreeinclude"), "*\n.env*\nkeys/**\n.ssh/**\n").expect("write include");
+        fs::write(
+            repo.join(".worktreeinclude"),
+            "*\n.env*\nkeys/**\n.ssh/**\n",
+        )
+        .expect("write include");
         fs::write(repo.join(".env"), "DB_PASS=secret\n").expect("write .env");
         fs::write(repo.join(".env.local"), "LOCAL_SECRET=1\n").expect("write .env.local");
         fs::write(repo.join(".env.example"), "PORT=8080\n").expect("write .env.example");
@@ -975,7 +1057,9 @@ mod tests {
         fs::write(repo.join(".env.template"), "LOG=info\n").expect("write .env.template");
 
         let mut manager = FastWorktreeManager::new(&repo, None).expect("manager");
-        let head_wt = manager.acquire("HEAD", "worker-head", "env-test").expect("acquire HEAD");
+        let head_wt = manager
+            .acquire("HEAD", "worker-head", "env-test")
+            .expect("acquire HEAD");
         assert!(head_wt.worktree_path.join("src/v2.rs").is_file());
         assert!(head_wt.worktree_path.join(".env.example").is_file());
         assert!(head_wt.worktree_path.join(".env.sample").is_file());
@@ -985,12 +1069,18 @@ mod tests {
         assert!(!head_wt.worktree_path.join("deploy.pem").exists());
 
         // Non-HEAD ref (`HEAD~1`) must NEVER invoke `checkout-index -a` or extract tracked `deploy.pem`
-        let c1_wt = manager.acquire("HEAD~1", "worker-c1", "non-head-test").expect("acquire c1");
+        let c1_wt = manager
+            .acquire("HEAD~1", "worker-c1", "non-head-test")
+            .expect("acquire c1");
         assert!(c1_wt.worktree_path.join("src/app.rs").is_file());
         assert!(!c1_wt.worktree_path.join("src/v2.rs").exists());
         assert!(!c1_wt.worktree_path.join("deploy.pem").exists());
         assert!(c1_wt.stats.blocked_files >= 1);
-        assert!(manager.is_worktree_clean(&c1_wt.worktree_path).expect("clean check"));
+        assert!(
+            manager
+                .is_worktree_clean(&c1_wt.worktree_path)
+                .expect("clean check")
+        );
 
         drop(manager);
         let _ = fs::remove_dir_all(&repo);
@@ -999,7 +1089,11 @@ mod tests {
     #[test]
     fn fast_worktree_acquire_lock_include_isolation_pool_and_gc() {
         let repo = make_temp_git_repo();
-        fs::write(repo.join(".worktreeinclude"), ".tool-versions\n.env.secret\nauth/credentials.json\n").expect("include");
+        fs::write(
+            repo.join(".worktreeinclude"),
+            ".tool-versions\n.env.secret\nauth/credentials.json\n",
+        )
+        .expect("include");
         fs::write(repo.join(".tool-versions"), "rust 1.90\n").expect("tool-versions");
         fs::write(repo.join(".env.secret"), "API_KEY=do_not_copy\n").expect("secret");
         fs::create_dir_all(repo.join("auth")).expect("auth dir");
@@ -1024,7 +1118,11 @@ mod tests {
         assert!(list_out.contains("locked"));
 
         // Edits inside worktree must NOT mutate primary repo!
-        fs::write(handle.worktree_path.join("src/lib.rs"), "pub fn answer() -> u32 { 99 }\n").expect("edit wt");
+        fs::write(
+            handle.worktree_path.join("src/lib.rs"),
+            "pub fn answer() -> u32 { 99 }\n",
+        )
+        .expect("edit wt");
         assert_eq!(
             fs::read_to_string(repo.join("src/lib.rs")).expect("read primary"),
             "pub fn answer() -> u32 { 42 }\n"
@@ -1034,13 +1132,17 @@ mod tests {
         assert_eq!(manager.idle_pool_len(), 0);
 
         // Clean worktree IS pooled and reused as a pool hit, then GC'd when expired!
-        let clean_handle = manager.acquire("HEAD", "worker-2", "pool-test").expect("acquire 2");
+        let clean_handle = manager
+            .acquire("HEAD", "worker-2", "pool-test")
+            .expect("acquire 2");
         assert!(!clean_handle.stats.pool_hit);
         let first_path = clean_handle.worktree_path.clone();
         manager.release(&clean_handle, true).expect("pool release");
         assert_eq!(manager.idle_pool_len(), 1);
 
-        let reused = manager.acquire("HEAD", "worker-3", "reuse-test").expect("acquire 3");
+        let reused = manager
+            .acquire("HEAD", "worker-3", "reuse-test")
+            .expect("acquire 3");
         assert!(reused.stats.pool_hit);
         assert_eq!(reused.worktree_path, first_path);
         manager.release(&reused, true).expect("re-pool");

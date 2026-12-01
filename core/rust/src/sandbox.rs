@@ -1123,7 +1123,9 @@ mod tests {
 
         sandbox.cached_wasm_pre(&mod_one).expect("wasm pre 1");
         assert_eq!(sandbox.cached_wasm_pre_count_for_tests(), 1);
-        sandbox.cached_wasm_pre(&mod_one).expect("wasm pre 1 repeat");
+        sandbox
+            .cached_wasm_pre(&mod_one)
+            .expect("wasm pre 1 repeat");
         assert_eq!(sandbox.cached_wasm_pre_count_for_tests(), 1);
         sandbox.cached_wasm_pre(&mod_two).expect("wasm pre 2");
         assert_eq!(sandbox.cached_wasm_pre_count_for_tests(), 2);
@@ -1148,7 +1150,10 @@ mod tests {
                 .cached_quickjs_bridge_pre(&payload)
                 .expect("fill quickjs pre");
         }
-        assert_eq!(sandbox.cached_module_count_for_tests(), MAX_CACHED_WASM_MODULES);
+        assert_eq!(
+            sandbox.cached_module_count_for_tests(),
+            MAX_CACHED_WASM_MODULES
+        );
         assert_eq!(
             sandbox.cached_wasm_pre_count_for_tests(),
             MAX_CACHED_WASM_MODULES
@@ -1159,11 +1164,16 @@ mod tests {
         );
 
         let overflow = valid_wasm_with_tag(9999);
-        sandbox.cached_wasm_pre(&overflow).expect("overflow wasm pre");
+        sandbox
+            .cached_wasm_pre(&overflow)
+            .expect("overflow wasm pre");
         sandbox
             .cached_quickjs_bridge_pre(&overflow)
             .expect("overflow quickjs pre");
-        assert_eq!(sandbox.cached_module_count_for_tests(), MAX_CACHED_WASM_MODULES);
+        assert_eq!(
+            sandbox.cached_module_count_for_tests(),
+            MAX_CACHED_WASM_MODULES
+        );
         assert_eq!(
             sandbox.cached_wasm_pre_count_for_tests(),
             MAX_CACHED_WASM_MODULES
@@ -1188,8 +1198,14 @@ mod tests {
 
         let bogus_bytes = b"NOT_VALID_WASM_BYTES";
         let bogus_key = crate::physical::blake3_digest(bogus_bytes);
-        sandbox.module_cache.write().insert(bogus_key, compiled_mod.clone());
-        sandbox.wasm_pre_cache.write().insert(bogus_key, compiled_pre.clone());
+        sandbox
+            .module_cache
+            .write()
+            .insert(bogus_key, compiled_mod.clone());
+        sandbox
+            .wasm_pre_cache
+            .write()
+            .insert(bogus_key, compiled_pre.clone());
         sandbox
             .quickjs_bridge_pre_cache
             .write()
@@ -1222,7 +1238,9 @@ mod tests {
         let before_pre = sandbox.cached_wasm_pre_count_for_tests();
         let before_qjs = sandbox.cached_quickjs_bridge_pre_count();
         assert!(before_mod > MAX_CACHED_WASM_MODULES);
-        sandbox.cached_wasm_pre(&extra).expect("evict overcap wasm pre");
+        sandbox
+            .cached_wasm_pre(&extra)
+            .expect("evict overcap wasm pre");
         sandbox
             .cached_quickjs_bridge_pre(&extra)
             .expect("evict overcap qjs pre");

@@ -4299,7 +4299,7 @@ def test_rag_manager():
     assert "[CANDIDATE REFERENCES ONLY — NOT MODEL CONTEXT]" in context
     assert "[QUALITY GUARANTEES]" not in context
     assert "[RETRIEVAL STRATEGY]" in context
-    assert "Nguồn dữ liệu: Past Session Transcripts, Evidence Index, AST Signatures" in context
+    assert "Data sources: Past Session Transcripts, Evidence Index, AST Signatures" in context
     assert "aabbcc" in context
     assert "Session Segment: 101" in context
     assert "Match Tier: ColdVectorExpansion" in context

@@ -77,17 +77,21 @@ pub fn encode_optical_raptorq_qr_frames(
 pub fn decode_optical_raptorq_qr_frames(qr_frames: &[String]) -> Result<Vec<u8>, TransportError> {
     let mut symbols = Vec::with_capacity(qr_frames.len());
     for frame in qr_frames {
-        let body = frame
-            .strip_prefix("AGQ1:")
-            .ok_or_else(|| TransportError::InvalidFrame("missing AGQ1: optical header".to_string()))?;
+        let body = frame.strip_prefix("AGQ1:").ok_or_else(|| {
+            TransportError::InvalidFrame("missing AGQ1: optical header".to_string())
+        })?;
         let raw = gsm7_unarmor_vec(body.as_bytes())?;
         if raw.len() < 16 {
-            return Err(TransportError::InvalidFrame("truncated optical QR frame".to_string()));
+            return Err(TransportError::InvalidFrame(
+                "truncated optical QR frame".to_string(),
+            ));
         }
         let split = raw.len() - 4;
         let expected_hash = blake3::hash(&raw[..split]);
         if raw[split..] != expected_hash.as_bytes()[..4] {
-            return Err(TransportError::InvalidFrame("optical QR BLAKE3-32 tag mismatch".to_string()));
+            return Err(TransportError::InvalidFrame(
+                "optical QR BLAKE3-32 tag mismatch".to_string(),
+            ));
         }
         symbols.push(FountainSymbol::from_bytes(&raw[..split])?);
     }
@@ -102,7 +106,11 @@ pub struct Rs232SerialAdapter {
 }
 
 impl Rs232SerialAdapter {
-    pub fn open(adapter_id: impl Into<String>, port_path: &str, baud: u32) -> Result<Self, TransportError> {
+    pub fn open(
+        adapter_id: impl Into<String>,
+        port_path: &str,
+        baud: u32,
+    ) -> Result<Self, TransportError> {
         let port = SerialPort::open(port_path, baud)?;
         Ok(Self {
             adapter_id: adapter_id.into(),
@@ -169,12 +177,16 @@ impl TransportAdapter for Rs232SerialAdapter {
         Box::pin(async move {
             let mut len_buf = [0u8; 4];
             let dur = tokio::time::Duration::from_millis(timeout_ms.max(1));
-            let Ok(Ok(())) = tokio::time::timeout(dur, read_port_exact(&self.port, &mut len_buf)).await else {
+            let Ok(Ok(())) =
+                tokio::time::timeout(dur, read_port_exact(&self.port, &mut len_buf)).await
+            else {
                 return Ok(None);
             };
             let len = u32::from_be_bytes(len_buf) as usize;
             if len == 0 || len > self.caps.mtu_bytes {
-                return Err(TransportError::InvalidFrame("invalid RS-232 frame length".to_string()));
+                return Err(TransportError::InvalidFrame(
+                    "invalid RS-232 frame length".to_string(),
+                ));
             }
             let mut payload = vec![0u8; len];
             read_port_exact(&self.port, &mut payload).await?;

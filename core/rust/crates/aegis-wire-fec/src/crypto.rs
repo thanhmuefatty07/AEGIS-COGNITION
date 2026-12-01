@@ -10,8 +10,10 @@
 
 use crate::codec::{AuditConsensusVerdictFrame, AuditVoteFrame};
 use crate::error::WireError;
+use blake2::{Blake2s256, Digest as BlakeDigest};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInPlace};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use snow::resolvers::{CryptoResolver, DefaultResolver};
+use snow::resolvers::CryptoResolver;
 use snow::types::{Cipher, Dh, Hash, Random};
 use snow::{Builder, HandshakeState, StatelessTransportState};
 use zeroize::Zeroize;
@@ -56,17 +58,13 @@ pub trait NoiseEntropy: Send + Sync {
 
 #[cfg(feature = "std")]
 #[derive(Clone, Copy, Default)]
-/// Host OS CSPRNG entropy backed by `snow`'s `DefaultResolver` (`getrandom`).
+/// Host OS CSPRNG entropy backed directly by `getrandom`.
 pub struct OsNoiseEntropy;
 
 #[cfg(feature = "std")]
 impl NoiseEntropy for OsNoiseEntropy {
     fn fill_entropy(&mut self, dest: &mut [u8]) -> Result<(), WireError> {
-        let mut rng = DefaultResolver
-            .resolve_rng()
-            .ok_or(WireError::RngUnavailable)?;
-        rng.try_fill_bytes(dest)
-            .map_err(|_| WireError::RngUnavailable)
+        getrandom::fill(dest).map_err(|_| WireError::RngUnavailable)
     }
 }
 
@@ -108,13 +106,169 @@ impl NoiseEntropy for SeededNoiseEntropy {
     }
 }
 
+#[derive(Default)]
+struct PatchedDh25519 {
+    privkey: [u8; 32],
+    pubkey: [u8; 32],
+}
+
+impl Drop for PatchedDh25519 {
+    fn drop(&mut self) {
+        self.privkey.zeroize();
+        self.pubkey.zeroize();
+    }
+}
+
+impl Dh for PatchedDh25519 {
+    fn name(&self) -> &'static str {
+        "25519"
+    }
+
+    fn pub_len(&self) -> usize {
+        32
+    }
+
+    fn priv_len(&self) -> usize {
+        32
+    }
+
+    fn set(&mut self, privkey: &[u8]) {
+        self.privkey.copy_from_slice(privkey);
+        let secret = x25519_dalek::StaticSecret::from(self.privkey);
+        self.pubkey = *x25519_dalek::PublicKey::from(&secret).as_bytes();
+    }
+
+    fn generate(&mut self, rng: &mut dyn Random) -> Result<(), snow::Error> {
+        let mut seed = [0u8; 32];
+        rng.try_fill_bytes(&mut seed)?;
+        self.set(&seed);
+        seed.zeroize();
+        Ok(())
+    }
+
+    fn pubkey(&self) -> &[u8] {
+        &self.pubkey
+    }
+
+    fn privkey(&self) -> &[u8] {
+        &self.privkey
+    }
+
+    fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), snow::Error> {
+        if pubkey.len() < 32 || out.len() < 32 {
+            return Err(snow::Error::Dh);
+        }
+        let mut peer_bytes = [0u8; 32];
+        peer_bytes.copy_from_slice(&pubkey[..32]);
+        let secret = x25519_dalek::StaticSecret::from(self.privkey);
+        let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer_bytes));
+        if !shared.was_contributory() {
+            return Err(snow::Error::Dh);
+        }
+        out[..32].copy_from_slice(shared.as_bytes());
+        Ok(())
+    }
+}
+
+const SNOW_TAGLEN: usize = 16;
+
+#[derive(Default)]
+struct PatchedChaChaPoly {
+    key: [u8; 32],
+}
+
+impl Drop for PatchedChaChaPoly {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Cipher for PatchedChaChaPoly {
+    fn name(&self) -> &'static str {
+        "ChaChaPoly"
+    }
+
+    fn set(&mut self, key: &[u8; 32]) {
+        self.key.copy_from_slice(key);
+    }
+
+    fn encrypt(&self, nonce: u64, authtext: &[u8], plaintext: &[u8], out: &mut [u8]) -> usize {
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[4..].copy_from_slice(&nonce.to_le_bytes());
+        out[..plaintext.len()].copy_from_slice(plaintext);
+        let tag = ChaCha20Poly1305::new(&self.key.into())
+            .encrypt_in_place_detached(&nonce_bytes.into(), authtext, &mut out[..plaintext.len()])
+            .expect("ChaCha20Poly1305 encrypt within Noise payload bounds");
+        out[plaintext.len()..plaintext.len() + tag.len()].copy_from_slice(&tag);
+        plaintext.len() + tag.len()
+    }
+
+    fn decrypt(
+        &self,
+        nonce: u64,
+        authtext: &[u8],
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, snow::Error> {
+        if ciphertext.len() < SNOW_TAGLEN {
+            return Err(snow::Error::Decrypt);
+        }
+        let message_len = ciphertext.len() - SNOW_TAGLEN;
+        if out.len() < message_len {
+            return Err(snow::Error::Decrypt);
+        }
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[4..].copy_from_slice(&nonce.to_le_bytes());
+        out[..message_len].copy_from_slice(&ciphertext[..message_len]);
+        ChaCha20Poly1305::new(&self.key.into())
+            .decrypt_in_place_detached(
+                &nonce_bytes.into(),
+                authtext,
+                &mut out[..message_len],
+                ciphertext[message_len..].into(),
+            )
+            .map_err(|_| snow::Error::Decrypt)?;
+        Ok(message_len)
+    }
+}
+
+#[derive(Default)]
+struct PatchedBlake2s {
+    hasher: Blake2s256,
+}
+
+impl Hash for PatchedBlake2s {
+    fn name(&self) -> &'static str {
+        "BLAKE2s"
+    }
+
+    fn block_len(&self) -> usize {
+        64
+    }
+
+    fn hash_len(&self) -> usize {
+        32
+    }
+
+    fn reset(&mut self) {
+        self.hasher = Blake2s256::default();
+    }
+
+    fn input(&mut self, data: &[u8]) {
+        BlakeDigest::update(&mut self.hasher, data);
+    }
+
+    fn result(&mut self, out: &mut [u8]) {
+        let digest = BlakeDigest::finalize_reset(&mut self.hasher);
+        out[..32].copy_from_slice(&digest);
+    }
+}
+
 struct BridgedRandom<E: NoiseEntropy>(E);
 
 impl<E: NoiseEntropy> Random for BridgedRandom<E> {
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), snow::Error> {
-        self.0
-            .fill_entropy(dest)
-            .map_err(|_| snow::Error::Rng)
+        self.0.fill_entropy(dest).map_err(|_| snow::Error::Rng)
     }
 }
 
@@ -128,16 +282,34 @@ impl<E: NoiseEntropy + Clone + 'static> CryptoResolver for BridgedResolver<E> {
     }
 
     fn resolve_dh(&self, choice: &snow::params::DHChoice) -> Option<Box<dyn Dh>> {
-        DefaultResolver.resolve_dh(choice)
+        match choice {
+            snow::params::DHChoice::Curve25519 => Some(Box::new(PatchedDh25519::default())),
+            _ => None,
+        }
     }
 
     fn resolve_hash(&self, choice: &snow::params::HashChoice) -> Option<Box<dyn Hash>> {
-        DefaultResolver.resolve_hash(choice)
+        match choice {
+            snow::params::HashChoice::Blake2s => Some(Box::new(PatchedBlake2s::default())),
+            _ => None,
+        }
     }
 
     fn resolve_cipher(&self, choice: &snow::params::CipherChoice) -> Option<Box<dyn Cipher>> {
-        DefaultResolver.resolve_cipher(choice)
+        match choice {
+            snow::params::CipherChoice::ChaChaPoly => Some(Box::new(PatchedChaChaPoly::default())),
+            _ => None,
+        }
     }
+}
+
+/// Constructs a custom `snow` cryptographic resolver backed by patched `x25519-dalek 3.0`,
+/// `ChaCha20Poly1305`, `BLAKE2s`, and the supplied `NoiseEntropy` source.
+#[cfg(feature = "alloc")]
+pub fn bridged_crypto_resolver<E: NoiseEntropy + Clone + 'static>(
+    entropy: E,
+) -> snow::resolvers::BoxedCryptoResolver {
+    alloc::boxed::Box::new(BridgedResolver { entropy })
 }
 
 /// 64-bit sliding anti-replay window (`O(1)` time, 17 bytes RAM, WireGuard RFC 6479 model).
@@ -595,8 +767,8 @@ impl AegisNoiseSession {
             return Err(WireError::BufferTooSmall);
         }
 
-        let clean_flags = (flags & (FLAG_FEC | FLAG_FRAG))
-            | if ext { FLAG_EXTENDED_LEN } else { 0 };
+        let clean_flags =
+            (flags & (FLAG_FEC | FLAG_FRAG)) | if ext { FLAG_EXTENDED_LEN } else { 0 };
         let counter = self.tx_nonce;
         let aead_nonce = Self::compute_aead_nonce(clean_flags, counter);
         let hdr = WireFrameHeader {
@@ -613,7 +785,10 @@ impl AegisNoiseSession {
         if ct_len != plaintext.len() + AEAD_TAG_LEN {
             return Err(WireError::NoiseHandshakeFailed);
         }
-        self.tx_nonce = self.tx_nonce.checked_add(1).ok_or(WireError::NonceExhausted)?;
+        self.tx_nonce = self
+            .tx_nonce
+            .checked_add(1)
+            .ok_or(WireError::NonceExhausted)?;
         Ok(hdr_len + ct_len)
     }
 

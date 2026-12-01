@@ -33,7 +33,10 @@ pub fn frame_rfcomm_chunks(payload: &[u8]) -> Result<Vec<Vec<u8>>, TransportErro
     let mut framed = Vec::with_capacity(4 + payload.len());
     framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     framed.extend_from_slice(payload);
-    Ok(framed.chunks(RFCOMM_DEFAULT_MTU).map(|c| c.to_vec()).collect())
+    Ok(framed
+        .chunks(RFCOMM_DEFAULT_MTU)
+        .map(|c| c.to_vec())
+        .collect())
 }
 
 /// Streaming reassembler for chunked RFCOMM SPP frames.
@@ -47,10 +50,13 @@ impl RfcommStreamReassembler {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         while self.buf.len() >= 4 {
-            let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+            let len =
+                u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
             if len == 0 || len > RFCOMM_MAX_STREAM_BYTES {
                 self.buf.clear();
-                return Err(TransportError::InvalidFrame("invalid RFCOMM frame length prefix".to_string()));
+                return Err(TransportError::InvalidFrame(
+                    "invalid RFCOMM frame length prefix".to_string(),
+                ));
             }
             if self.buf.len() < 4 + len {
                 break;

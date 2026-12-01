@@ -10,14 +10,26 @@ use rayon::prelude::*;
 
 /// Pluggable language extraction contract.
 pub trait LanguageExtractor: Send + Sync {
-    fn extract(&self, rel_path: &str, lang: Lang, blake3_hash: [u8; 32], text: &str) -> ExtractedFile;
+    fn extract(
+        &self,
+        rel_path: &str,
+        lang: Lang,
+        blake3_hash: [u8; 32],
+        text: &str,
+    ) -> ExtractedFile;
 }
 
 /// Default Tier-1 extractor combining in-process C-ABI tree-sitter with structural fallbacks.
 pub struct Tier1Extractor;
 
 impl LanguageExtractor for Tier1Extractor {
-    fn extract(&self, rel_path: &str, lang: Lang, blake3_hash: [u8; 32], text: &str) -> ExtractedFile {
+    fn extract(
+        &self,
+        rel_path: &str,
+        lang: Lang,
+        blake3_hash: [u8; 32],
+        text: &str,
+    ) -> ExtractedFile {
         treesitter::extract_file(rel_path, lang, blake3_hash, text)
     }
 }

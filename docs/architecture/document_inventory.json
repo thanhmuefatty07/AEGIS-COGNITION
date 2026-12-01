@@ -53,6 +53,7 @@
     "docs/integrations/aegis-plugins.md",
     "docs/integrations/chatgpt-web.md",
     "fuzz/README.md",
+    "macos/aegis-bt-helper/README.md",
     "quality/registry/README.md"
   ]
 }

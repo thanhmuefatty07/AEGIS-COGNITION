@@ -59,20 +59,24 @@ pub fn render_l0_skeleton(
                     break;
                 }
                 let rel = meta.rel_kind();
-                if (rel == RelKind::Calls || rel.is_seam()) && seen_sids.insert(dst)
-                    && snapshot.sym(dst).is_some_and(|s| s.kind != SymKind::File) {
-                        ordered_sids.push(dst);
-                    }
+                if (rel == RelKind::Calls || rel.is_seam())
+                    && seen_sids.insert(dst)
+                    && snapshot.sym(dst).is_some_and(|s| s.kind != SymKind::File)
+                {
+                    ordered_sids.push(dst);
+                }
             }
             for (src, meta) in snapshot.rev_edges(hit.sym_id) {
                 if ordered_sids.len() >= seed_cap * 2 {
                     break;
                 }
                 let rel = meta.rel_kind();
-                if (rel == RelKind::Calls || rel.is_seam()) && seen_sids.insert(src)
-                    && snapshot.sym(src).is_some_and(|s| s.kind != SymKind::File) {
-                        ordered_sids.push(src);
-                    }
+                if (rel == RelKind::Calls || rel.is_seam())
+                    && seen_sids.insert(src)
+                    && snapshot.sym(src).is_some_and(|s| s.kind != SymKind::File)
+                {
+                    ordered_sids.push(src);
+                }
             }
         }
     }
@@ -136,10 +140,14 @@ pub fn render_l0_skeleton(
             for (dst, meta) in snapshot.fwd_edges(sid) {
                 if matches!(meta.rel_kind(), RelKind::TestedBy | RelKind::DynamicCovered)
                     && let Some(tsv) = snapshot.sym(dst)
-                        && (tsv.kind == SymKind::Test || (tsv.flags & sym_flags::IS_TEST) != 0) {
-                            let tf_idx = register_file(tsv.file_id);
-                            tests_by_file.entry(tf_idx).or_default().push(tsv.start_line);
-                        }
+                    && (tsv.kind == SymKind::Test || (tsv.flags & sym_flags::IS_TEST) != 0)
+                {
+                    let tf_idx = register_file(tsv.file_id);
+                    tests_by_file
+                        .entry(tf_idx)
+                        .or_default()
+                        .push(tsv.start_line);
+                }
             }
         }
 
@@ -165,7 +173,8 @@ pub fn render_l0_skeleton(
                 .map(|(tf, mut lns)| {
                     lns.sort_unstable();
                     lns.dedup();
-                    let lstr: Vec<String> = lns.into_iter().take(4).map(|l| l.to_string()).collect();
+                    let lstr: Vec<String> =
+                        lns.into_iter().take(4).map(|l| l.to_string()).collect();
                     format!("f{tf}:L{}", lstr.join("/"))
                 })
                 .collect();
@@ -260,7 +269,8 @@ pub fn hydrate_handles(
             continue;
         };
         if let std::collections::btree_map::Entry::Vacant(e) = cached_files.entry(sym.file_id) {
-            let contained = read_contained_file(workspace_root, &file_rec.rel_path, 4 * 1024 * 1024)?;
+            let contained =
+                read_contained_file(workspace_root, &file_rec.rel_path, 4 * 1024 * 1024)?;
             // Verify disk bytes match snapshot BLAKE3 hash (fail-closed against stale reads)
             if contained.blake3_hash != file_rec.blake3_hash {
                 return Err(ContainmentError::UnsupportedContent);
@@ -323,7 +333,13 @@ pub fn render_l2_blast_radius(
     include_seams: bool,
     include_tests: bool,
 ) -> (BlastRadiusResult, String) {
-    let blast = compute_blast_radius(snapshot, changed_paths, max_hops, include_seams, include_tests);
+    let blast = compute_blast_radius(
+        snapshot,
+        changed_paths,
+        max_hops,
+        include_seams,
+        include_tests,
+    );
     let mut lines = Vec::new();
     lines.push(format!("CHANGED {}", blast.changed_files.join(",")));
 

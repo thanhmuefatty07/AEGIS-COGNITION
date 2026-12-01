@@ -28,7 +28,9 @@ pub fn tokenize_identifier_aware(raw: &str) -> Vec<String> {
             if idx > 0 && ch.is_uppercase() {
                 let prev = chars[idx - 1];
                 let next_lower = chars.get(idx + 1).is_some_and(|c| c.is_lowercase());
-                if (prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower))
+                if (prev.is_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_uppercase() && next_lower))
                     && !cur.is_empty()
                 {
                     out.push(cur.to_ascii_lowercase());
@@ -120,7 +122,10 @@ pub fn hybrid_retrieve(
 
     for s in &syms {
         let path_str = file_paths.get(&s.file_id).map(String::as_str).unwrap_or("");
-        let doc_str = format!("{} {} {} {}", s.short_name, s.qualname, s.signature, path_str);
+        let doc_str = format!(
+            "{} {} {} {}",
+            s.short_name, s.qualname, s.signature, path_str
+        );
         let toks = tokenize_identifier_aware(&doc_str);
         let mut tf: BTreeMap<String, usize> = BTreeMap::new();
         for t in &toks {
@@ -175,7 +180,8 @@ pub fn hybrid_retrieve(
         .iter()
         .filter_map(|s| {
             let idx = s.sym_id as usize;
-            let seed = 0.45 * exact_scores[idx] + 0.45 * bm25_scores[idx] + 0.10 * trigram_scores[idx];
+            let seed =
+                0.45 * exact_scores[idx] + 0.45 * bm25_scores[idx] + 0.10 * trigram_scores[idx];
             if seed > 0.08 {
                 Some((s.sym_id, seed))
             } else {
@@ -201,7 +207,12 @@ pub fn hybrid_retrieve(
         }
         let kind_weight = match s.kind {
             SymKind::File => 0.45,
-            SymKind::Fn | SymKind::Method | SymKind::Class | SymKind::Struct | SymKind::Trait | SymKind::Endpoint => 1.05,
+            SymKind::Fn
+            | SymKind::Method
+            | SymKind::Class
+            | SymKind::Struct
+            | SymKind::Trait
+            | SymKind::Endpoint => 1.05,
             _ => 1.0,
         };
         let mut fused = (0.35 * e + 0.35 * bm + 0.10 * tg + 0.25 * pp) * kind_weight;

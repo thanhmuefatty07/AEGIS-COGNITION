@@ -385,7 +385,10 @@ mod tests {
         } else {
             64
         };
-        assert_eq!(core::mem::align_of::<CachePaddedAtomicUsize>(), expected_align);
+        assert_eq!(
+            core::mem::align_of::<CachePaddedAtomicUsize>(),
+            expected_align
+        );
         assert_eq!(core::mem::align_of::<MpmcSlot>(), expected_align);
 
         let ring = MpmcFrameRing::with_capacity(8).expect("ring");

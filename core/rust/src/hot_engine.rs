@@ -780,7 +780,9 @@ fn encode_wal_record(request: &ShadowSealRequest, out: &mut Vec<u8>) {
 
 /// Recover the longest intact prefix of WAL records across segments in `directory`,
 /// stopping cleanly at any truncated or corrupted tail record caused by an unclean crash.
-pub fn recover_shadow_wal(directory: impl AsRef<Path>) -> Result<Vec<RecoveredWalRecord>, HotEngineError> {
+pub fn recover_shadow_wal(
+    directory: impl AsRef<Path>,
+) -> Result<Vec<RecoveredWalRecord>, HotEngineError> {
     let segments = list_wal_segments(directory.as_ref())?;
     let mut recovered = Vec::new();
     let mut buf = Vec::new();
@@ -818,7 +820,10 @@ pub fn recover_shadow_wal(directory: impl AsRef<Path>) -> Result<Vec<RecoveredWa
                     break;
                 }
             };
-            if payload_len == 0 || payload_len > DEFAULT_MAX_ARTIFACT_BYTES || buf.len() - cursor < record_len {
+            if payload_len == 0
+                || payload_len > DEFAULT_MAX_ARTIFACT_BYTES
+                || buf.len() - cursor < record_len
+            {
                 segment_hit_torn_tail = true;
                 break;
             }
@@ -1265,8 +1270,14 @@ mod tests {
                 let payload = vec![0x40 + i as u8; 128];
                 let handle = arena.commit(&payload).expect("commit");
                 let arc_payload = arena.payload_arc(&handle).expect("payload");
-                wal.append_batch_synced(&[ShadowSealRequest { handle, payload: arc_payload }], &mut staging)
-                    .expect("append");
+                wal.append_batch_synced(
+                    &[ShadowSealRequest {
+                        handle,
+                        payload: arc_payload,
+                    }],
+                    &mut staging,
+                )
+                .expect("append");
             }
         }
         let seg_path = list_wal_segments(&corrupt_dir).expect("list")[0].1.clone();

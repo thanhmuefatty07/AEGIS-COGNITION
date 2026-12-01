@@ -42,14 +42,18 @@ pub fn detect_communities(
     for (u_idx, &u_sid) in syms.iter().enumerate() {
         for (v_sid, meta) in snapshot.fwd_edges(u_sid) {
             if let Some(&v_idx) = idx_by_sid.get(&v_sid)
-                && u_idx != v_idx {
-                    let w = f64::from(meta.effective_weight());
-                    *adj_map[u_idx].entry(v_idx).or_insert(0.0) += w;
-                    *adj_map[v_idx].entry(u_idx).or_insert(0.0) += w;
-                }
+                && u_idx != v_idx
+            {
+                let w = f64::from(meta.effective_weight());
+                *adj_map[u_idx].entry(v_idx).or_insert(0.0) += w;
+                *adj_map[v_idx].entry(u_idx).or_insert(0.0) += w;
+            }
         }
     }
-    let adj: Vec<Vec<(usize, f64)>> = adj_map.into_iter().map(|m| m.into_iter().collect()).collect();
+    let adj: Vec<Vec<(usize, f64)>> = adj_map
+        .into_iter()
+        .map(|m| m.into_iter().collect())
+        .collect();
     let degrees: Vec<f64> = adj
         .iter()
         .map(|nbrs| nbrs.iter().map(|(_, w)| *w).sum())
@@ -256,8 +260,16 @@ fn bisect(members: &[usize], adj: &[Vec<(usize, f64)>]) -> (Vec<usize>, Vec<usiz
         if u == seed_a || u == seed_b {
             continue;
         }
-        let wa: f64 = adj[u].iter().filter(|(v, _)| a.contains(v)).map(|(_, w)| *w).sum();
-        let wb: f64 = adj[u].iter().filter(|(v, _)| b.contains(v)).map(|(_, w)| *w).sum();
+        let wa: f64 = adj[u]
+            .iter()
+            .filter(|(v, _)| a.contains(v))
+            .map(|(_, w)| *w)
+            .sum();
+        let wb: f64 = adj[u]
+            .iter()
+            .filter(|(v, _)| b.contains(v))
+            .map(|(_, w)| *w)
+            .sum();
         if wa > wb || ((wa - wb).abs() <= 1e-12 && a.len() <= b.len()) {
             a.insert(u);
         } else {

@@ -87,7 +87,11 @@ pub fn build_legacy_adv_pdu(short_name: &str) -> Result<Vec<u8>, TransportError>
     let name_bytes = short_name.as_bytes();
     // Flags: [2, 0x01, 0x06] (3B) + 128-bit UUID complete: [17, 0x07, <16B UUID>] (18B) = 21B
     let base_len = 21usize;
-    let name_ad_len = if name_bytes.is_empty() { 0 } else { 2 + name_bytes.len() };
+    let name_ad_len = if name_bytes.is_empty() {
+        0
+    } else {
+        2 + name_bytes.len()
+    };
     if base_len + name_ad_len > BLE_LEGACY_ADV_MAX_BYTES {
         return Err(TransportError::MtuExceeded {
             len: base_len + name_ad_len,
@@ -156,19 +160,23 @@ impl MacBtUdsBridge {
         })
     }
 
-    pub async fn send_request(&self, req: &MacHelperRequest) -> Result<MacHelperResponse, TransportError> {
-        let mut line = serde_json::to_string(req)
-            .map_err(|e| TransportError::InvalidFrame(e.to_string()))?;
+    pub async fn send_request(
+        &self,
+        req: &MacHelperRequest,
+    ) -> Result<MacHelperResponse, TransportError> {
+        let mut line =
+            serde_json::to_string(req).map_err(|e| TransportError::InvalidFrame(e.to_string()))?;
         line.push('\n');
         let mut guard = self.stream.lock().await;
         guard.get_mut().write_all(line.as_bytes()).await?;
         let mut resp_line = String::new();
         let n = guard.read_line(&mut resp_line).await?;
         if n == 0 {
-            return Err(TransportError::Unavailable("macOS BT helper EOF".to_string()));
+            return Err(TransportError::Unavailable(
+                "macOS BT helper EOF".to_string(),
+            ));
         }
-        serde_json::from_str(&resp_line)
-            .map_err(|e| TransportError::InvalidFrame(e.to_string()))
+        serde_json::from_str(&resp_line).map_err(|e| TransportError::InvalidFrame(e.to_string()))
     }
 }
 

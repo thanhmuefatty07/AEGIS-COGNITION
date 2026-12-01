@@ -265,15 +265,16 @@ impl EvidenceStore {
             return Err(EvidenceError::InvalidBinding);
         }
         let evidence_ref_hash = binding.evidence_ref_hash;
-        let next_audit = self.next_audit_record(
-            evidence_ref_hash,
-            "bind",
-            EvidenceLifecycleState::Bound,
-        );
+        let next_audit =
+            self.next_audit_record(evidence_ref_hash, "bind", EvidenceLifecycleState::Bound);
         if let Some(wal_path) = &self.wal_path {
             let mut batch = Vec::new();
             append_wal_frame(&mut batch, WAL_TAG_BINDING, &encode_binding(&binding));
-            append_wal_frame(&mut batch, WAL_TAG_AUDIT, &encode_audit_record(&next_audit)?);
+            append_wal_frame(
+                &mut batch,
+                WAL_TAG_AUDIT,
+                &encode_audit_record(&next_audit)?,
+            );
             append_bytes_to_wal(wal_path, &batch)?;
         }
         self.bindings.insert(evidence_ref_hash, binding);
@@ -294,7 +295,11 @@ impl EvidenceStore {
         );
         if let Some(wal_path) = &self.wal_path {
             let mut batch = Vec::new();
-            append_wal_frame(&mut batch, WAL_TAG_AUDIT, &encode_audit_record(&next_audit)?);
+            append_wal_frame(
+                &mut batch,
+                WAL_TAG_AUDIT,
+                &encode_audit_record(&next_audit)?,
+            );
             append_bytes_to_wal(wal_path, &batch)?;
         }
         self.audit.push(next_audit);
@@ -370,7 +375,9 @@ fn append_bytes_to_wal(wal_path: &Path, batch: &[u8]) -> Result<(), EvidenceErro
 
 fn decode_wal_frame(bytes: &[u8]) -> Result<(u8, &[u8], usize), EvidenceError> {
     if bytes.len() < 5 + 32 {
-        return Err(EvidenceError::CorruptWal("truncated frame header".to_string()));
+        return Err(EvidenceError::CorruptWal(
+            "truncated frame header".to_string(),
+        ));
     }
     let tag = bytes[0];
     let payload_len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
@@ -381,7 +388,9 @@ fn decode_wal_frame(bytes: &[u8]) -> Result<(u8, &[u8], usize), EvidenceError> {
         .checked_add(32)
         .ok_or_else(|| EvidenceError::CorruptWal("frame length overflow".to_string()))?;
     if total_len > bytes.len() {
-        return Err(EvidenceError::CorruptWal("truncated frame payload".to_string()));
+        return Err(EvidenceError::CorruptWal(
+            "truncated frame payload".to_string(),
+        ));
     }
     let payload = &bytes[5..payload_end];
     let stored_mac = &bytes[payload_end..total_len];
@@ -403,7 +412,9 @@ fn encode_binding(binding: &EvidenceBinding) -> [u8; 136] {
 
 fn decode_binding(payload: &[u8]) -> Result<EvidenceBinding, EvidenceError> {
     if payload.len() != 136 {
-        return Err(EvidenceError::CorruptWal("invalid binding payload length".to_string()));
+        return Err(EvidenceError::CorruptWal(
+            "invalid binding payload length".to_string(),
+        ));
     }
     let mut evidence_ref_hash = [0u8; 32];
     let mut artifact_hash = [0u8; 32];
@@ -441,7 +452,9 @@ fn encode_audit_record(record: &AuditRecord) -> Result<Vec<u8>, EvidenceError> {
 fn decode_audit_record(payload: &[u8]) -> Result<AuditRecord, EvidenceError> {
     const HEADER_LEN: usize = 8 + 32 + 1 + 32 + 32 + 4;
     if payload.len() < HEADER_LEN {
-        return Err(EvidenceError::CorruptWal("truncated audit payload".to_string()));
+        return Err(EvidenceError::CorruptWal(
+            "truncated audit payload".to_string(),
+        ));
     }
     let sequence = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0u8; 8]));
     let mut evidence_ref_hash = [0u8; 32];
@@ -451,9 +464,12 @@ fn decode_audit_record(payload: &[u8]) -> Result<AuditRecord, EvidenceError> {
     previous_hash.copy_from_slice(&payload[41..73]);
     let mut record_hash = [0u8; 32];
     record_hash.copy_from_slice(&payload[73..105]);
-    let op_len = u32::from_le_bytes([payload[105], payload[106], payload[107], payload[108]]) as usize;
+    let op_len =
+        u32::from_le_bytes([payload[105], payload[106], payload[107], payload[108]]) as usize;
     if payload.len() != HEADER_LEN + op_len {
-        return Err(EvidenceError::CorruptWal("mismatched audit op length".to_string()));
+        return Err(EvidenceError::CorruptWal(
+            "mismatched audit op length".to_string(),
+        ));
     }
     let operation = std::str::from_utf8(&payload[HEADER_LEN..])
         .map_err(|_| EvidenceError::CorruptWal("invalid utf8 operation".to_string()))?

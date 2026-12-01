@@ -758,9 +758,8 @@ impl NativeProcessReactor {
             add_fd(fd);
         }
         // SAFETY: `SYS_pidfd_open` is safe for any child PID; negative result is handled cleanly.
-        let pidfd =
-            unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) }
-                as libc::c_int;
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) }
+            as libc::c_int;
         if pidfd >= 0 {
             add_fd(pidfd);
         }
@@ -910,11 +909,12 @@ fn capture_contained_process(
         }
         let mut progressed = false;
         if failure.is_none() {
-            let drained = drain_process_pipe(&mut stdout_pipe, &mut stdout, &mut total, &mut scratch)
-                .and_then(|first| {
-                    drain_process_pipe(&mut stderr_pipe, &mut stderr, &mut total, &mut scratch)
-                        .map(|second| first || second)
-                });
+            let drained =
+                drain_process_pipe(&mut stdout_pipe, &mut stdout, &mut total, &mut scratch)
+                    .and_then(|first| {
+                        drain_process_pipe(&mut stderr_pipe, &mut stderr, &mut total, &mut scratch)
+                            .map(|second| first || second)
+                    });
             match drained {
                 Ok(value) => progressed = value,
                 Err(error) => failure = Some(error),
@@ -1011,10 +1011,7 @@ fn capture_contained_process(
                     std::thread::sleep(wait_budget.min(Duration::from_millis(1)));
                 }
             }
-            #[cfg(all(
-                not(miri),
-                not(any(target_os = "macos", target_os = "linux", windows))
-            ))]
+            #[cfg(all(not(miri), not(any(target_os = "macos", target_os = "linux", windows))))]
             {
                 std::thread::sleep(wait_budget.min(Duration::from_millis(2)));
             }

@@ -128,6 +128,7 @@ def test_unix_installer_success_builds_with_project_toolchain_from_external_cwd(
         "\n".join(
             [
                 "#!/usr/bin/env bash",
+                "unset BASH_ENV ENV",
                 f"export HOME={shlex.quote(posix_home)}",
                 f"export WP02_SHIM_LOG={shlex.quote(posix_log)}",
                 f"export WP02_SOURCE_TOOLCHAIN={shlex.quote(posix_toolchain)}",
