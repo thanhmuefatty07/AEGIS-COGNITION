@@ -4,7 +4,8 @@
 //! and never drops common imported user functions at an arbitrary `len(targets) > 4` cliff.
 
 use crate::model::{
-    ExtractedFile, ExtractedSymbol, PackedEdgeMeta, Provenance, RelKind, ResolvedEdge, SymKind,
+    ExtractedFile, ExtractedSymbol, ImportBindingKind, PackedEdgeMeta, Provenance, RelKind,
+    ResolvedEdge, SymKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -140,9 +141,17 @@ pub fn resolve_intra_language(
         }
     }
 
-    let (file_imports, reverse_importers) = resolve_import_graph(files);
+    let import_graph = resolve_import_graph(files);
     let mut seen: BTreeSet<(u32, u32, u8)> = BTreeSet::new();
     let mut edges = Vec::with_capacity(total_syms * 2);
+
+    let res_ctx = ResolutionCtx {
+        files,
+        file_sym_offsets,
+        by_file_name: &by_file_name,
+        by_parent_name: &by_parent_name,
+        import_graph: &import_graph,
+    };
 
     let mut push_edge = |src: u32, dst: u32, rel: RelKind, prov: Provenance, conf: f32| {
         if src == dst {
@@ -177,7 +186,7 @@ pub fn resolve_intra_language(
                 );
             }
         }
-        for &imp_file_idx in &file_imports[file_idx] {
+        for &imp_file_idx in &import_graph.file_imports[file_idx] {
             let dst_file_gid = file_sym_offsets[imp_file_idx];
             push_edge(
                 file_gid,
@@ -189,23 +198,29 @@ pub fn resolve_intra_language(
         }
     }
 
-    // 2. Inherits & Implements (scoped to language family)
+    // 2. Inherits & Implements (scoped to language family, import-binding & re-export aware)
     let mut inherited_parents: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for rec in &records {
         for base in &rec.sym.base_names {
             let short = base.rsplit(['.', ':', '/']).next().unwrap_or(base);
-            if let Some(target_gid) = resolve_scoped_symbol(
-                rec.file_idx,
-                rec.family,
-                short,
-                &file_imports[rec.file_idx],
-                &by_file_name,
-                &by_family_name,
-                true,
-            )
-            .into_iter()
-            .next()
-            {
+            let target_opt = res_ctx
+                .resolve_ident_in_file(rec.file_idx, short, 0, &mut BTreeSet::new())
+                .into_iter()
+                .next()
+                .or_else(|| {
+                    resolve_scoped_symbol(
+                        rec.file_idx,
+                        rec.family,
+                        short,
+                        &import_graph.file_imports[rec.file_idx],
+                        &by_file_name,
+                        &by_family_name,
+                        true,
+                    )
+                    .into_iter()
+                    .next()
+                });
+            if let Some(target_gid) = target_opt {
                 let target_rec = &records[target_gid as usize];
                 let rel = if target_rec.sym.kind == SymKind::Trait
                     || target_rec.sym.kind == SymKind::Interface
@@ -227,12 +242,49 @@ pub fn resolve_intra_language(
     for (file_idx, file) in files.iter().enumerate() {
         let base_gid = file_sym_offsets[file_idx];
         let family = file.lang.family();
-        let imports = &file_imports[file_idx];
+        let imports = &import_graph.file_imports[file_idx];
 
         for call in &file.calls {
             let caller_gid = base_gid + call.caller_local_idx as u32;
             let caller_parent_gid = records[caller_gid as usize].parent_gid;
             let callee = call.callee_name.as_str();
+
+            // Tier 0: Exact import binding, default export, barrel re-export, namespace, and local alias resolution
+            if !call.is_self_or_this {
+                if let Some(ref recv) = call.receiver_hint {
+                    let ns =
+                        res_ctx.resolve_namespace_target(file_idx, recv, 0, &mut BTreeSet::new());
+                    let mut bound_hits = Vec::new();
+                    for tf in ns.files {
+                        bound_hits.extend(res_ctx.resolve_exported_symbol(
+                            tf,
+                            callee,
+                            0,
+                            &mut BTreeSet::new(),
+                        ));
+                    }
+                    for ts in ns.syms {
+                        if let Some(methods) = by_parent_name.get(&(ts, callee)) {
+                            bound_hits.extend_from_slice(methods);
+                        }
+                    }
+                    if !bound_hits.is_empty() {
+                        for dst in bound_hits.into_iter().take(4) {
+                            push_edge(caller_gid, dst, RelKind::Calls, Provenance::Extracted, 0.94);
+                        }
+                        continue;
+                    }
+                } else {
+                    let bound_hits =
+                        res_ctx.resolve_ident_in_file(file_idx, callee, 0, &mut BTreeSet::new());
+                    if !bound_hits.is_empty() {
+                        for dst in bound_hits.into_iter().take(4) {
+                            push_edge(caller_gid, dst, RelKind::Calls, Provenance::Extracted, 0.95);
+                        }
+                        continue;
+                    }
+                }
+            }
 
             // Tier A: `self.method()` / `this.method()` / `Self::method()`
             if call.is_self_or_this
@@ -313,7 +365,7 @@ pub fn resolve_intra_language(
                 }
             }
 
-            // Tier D: Imported files in same language (never gated by `len > 4`!)
+            // Tier D: Imported files (including transitive barrel re-exports) in same language
             let mut imported_hits = Vec::new();
             for &imp_file in imports {
                 if files[imp_file].lang.family() != family {
@@ -321,10 +373,14 @@ pub fn resolve_intra_language(
                 }
                 if let Some(cands) = by_file_name.get(&(imp_file, callee)) {
                     imported_hits.extend_from_slice(cands);
+                } else {
+                    let reexp =
+                        res_ctx.resolve_exported_symbol(imp_file, callee, 0, &mut BTreeSet::new());
+                    imported_hits.extend(reexp);
                 }
             }
             if !imported_hits.is_empty() {
-                // If an imported file explicitly defines `callee`, prefer top-level/free symbols or matching alias
+                // If an imported file explicitly defines or re-exports `callee`, link directly
                 let conf = if imported_hits.len() == 1 { 0.90 } else { 0.78 };
                 let prov = if imported_hits.len() == 1 {
                     Provenance::Extracted
@@ -373,8 +429,420 @@ pub fn resolve_intra_language(
 
     ResolutionOutput {
         edges,
-        file_imports,
-        reverse_importers,
+        file_imports: import_graph.file_imports,
+        reverse_importers: import_graph.reverse_importers,
+    }
+}
+
+#[derive(Default)]
+struct NamespaceTarget {
+    files: Vec<usize>,
+    syms: Vec<u32>,
+}
+
+struct ResolutionCtx<'a> {
+    files: &'a [ExtractedFile],
+    file_sym_offsets: &'a [u32],
+    by_file_name: &'a BTreeMap<(usize, &'a str), Vec<u32>>,
+    by_parent_name: &'a BTreeMap<(u32, &'a str), Vec<u32>>,
+    import_graph: &'a ImportGraph<'a>,
+}
+
+impl<'a> ResolutionCtx<'a> {
+    /// Resolve a local identifier in `file_idx` through local destructuring/aliases and import bindings.
+    fn resolve_ident_in_file(
+        &self,
+        file_idx: usize,
+        ident: &str,
+        depth: u8,
+        visited: &mut BTreeSet<(usize, String)>,
+    ) -> Vec<u32> {
+        if depth > 8 || !visited.insert((file_idx, format!("ident:{ident}"))) {
+            return Vec::new();
+        }
+        let file = &self.files[file_idx];
+
+        // 1. Local destructuring/alias (`const { group, indent: ind } = builders;` or `const fnAlias = imported;`)
+        for alias in &file.local_aliases {
+            if alias.local_name != ident {
+                continue;
+            }
+            if let Some(ref prop) = alias.property {
+                let ns = self.resolve_namespace_target(
+                    file_idx,
+                    &alias.source_chain,
+                    depth + 1,
+                    visited,
+                );
+                let mut hits = Vec::new();
+                for tf in ns.files {
+                    hits.extend(self.resolve_exported_symbol(tf, prop, depth + 1, visited));
+                }
+                for ts in ns.syms {
+                    if let Some(methods) = self.by_parent_name.get(&(ts, prop.as_str())) {
+                        hits.extend_from_slice(methods);
+                    }
+                }
+                if !hits.is_empty() {
+                    return hits;
+                }
+            } else if let Some((recv, prop)) = alias.source_chain.rsplit_once('.') {
+                let ns = self.resolve_namespace_target(file_idx, recv, depth + 1, visited);
+                let mut hits = Vec::new();
+                for tf in ns.files {
+                    hits.extend(self.resolve_exported_symbol(tf, prop, depth + 1, visited));
+                }
+                for ts in ns.syms {
+                    if let Some(methods) = self.by_parent_name.get(&(ts, prop)) {
+                        hits.extend_from_slice(methods);
+                    }
+                }
+                if !hits.is_empty() {
+                    return hits;
+                }
+            } else {
+                let direct =
+                    self.resolve_ident_in_file(file_idx, &alias.source_chain, depth + 1, visited);
+                if !direct.is_empty() {
+                    return direct;
+                }
+                if let Some(local) = self
+                    .by_file_name
+                    .get(&(file_idx, alias.source_chain.as_str()))
+                {
+                    return local.clone();
+                }
+            }
+        }
+
+        // 2. Direct import binding (`import foo from ...`, `import { orig as foo } from ...`, `require(...)`)
+        let mut hits = Vec::new();
+        for (imp_idx, imp) in file.imports.iter().enumerate() {
+            let targets = &self.import_graph.per_import_targets[file_idx][imp_idx];
+            if targets.is_empty() {
+                continue;
+            }
+            for binding in &imp.bindings {
+                if binding.local_name != ident {
+                    continue;
+                }
+                match binding.kind {
+                    ImportBindingKind::Named => {
+                        if let Some(ref orig) = binding.imported_name {
+                            for &tf in targets {
+                                hits.extend(self.resolve_exported_symbol(
+                                    tf,
+                                    orig,
+                                    depth + 1,
+                                    visited,
+                                ));
+                            }
+                        }
+                    }
+                    ImportBindingKind::Default => {
+                        for &tf in targets {
+                            hits.extend(self.resolve_exported_symbol(
+                                tf,
+                                "default",
+                                depth + 1,
+                                visited,
+                            ));
+                        }
+                    }
+                    ImportBindingKind::Namespace => {}
+                }
+            }
+        }
+        hits
+    }
+
+    /// Resolve a receiver expression chain (`doc`, `doc.builders`, `utils`) to target module files and/or object/class symbols.
+    fn resolve_namespace_target(
+        &self,
+        file_idx: usize,
+        chain: &str,
+        depth: u8,
+        visited: &mut BTreeSet<(usize, String)>,
+    ) -> NamespaceTarget {
+        if depth > 8 || chain.is_empty() || !visited.insert((file_idx, format!("ns:{chain}"))) {
+            return NamespaceTarget::default();
+        }
+        let mut parts = chain.split('.');
+        let Some(head) = parts.next() else {
+            return NamespaceTarget::default();
+        };
+        let rest: Vec<&str> = parts.collect();
+        let file = &self.files[file_idx];
+
+        let mut cur = NamespaceTarget::default();
+
+        // Check local aliases for `head` (e.g. `const { builders } = doc;` or `const b = doc.builders;`)
+        for alias in &file.local_aliases {
+            if alias.local_name != head {
+                continue;
+            }
+            let expanded = match &alias.property {
+                Some(prop) => format!("{}.{prop}", alias.source_chain),
+                None => alias.source_chain.clone(),
+            };
+            let sub = self.resolve_namespace_target(file_idx, &expanded, depth + 1, visited);
+            cur.files.extend(sub.files);
+            cur.syms.extend(sub.syms);
+        }
+
+        // Check import bindings for `head`
+        for (imp_idx, imp) in file.imports.iter().enumerate() {
+            let targets = &self.import_graph.per_import_targets[file_idx][imp_idx];
+            if targets.is_empty() {
+                continue;
+            }
+            for binding in &imp.bindings {
+                if binding.local_name != head {
+                    continue;
+                }
+                match binding.kind {
+                    ImportBindingKind::Namespace | ImportBindingKind::Default => {
+                        for &tf in targets {
+                            if !cur.files.contains(&tf) {
+                                cur.files.push(tf);
+                            }
+                            if binding.kind == ImportBindingKind::Default {
+                                for sym_id in
+                                    self.resolve_exported_symbol(tf, "default", depth + 1, visited)
+                                {
+                                    if !cur.syms.contains(&sym_id) {
+                                        cur.syms.push(sym_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ImportBindingKind::Named => {
+                        if let Some(ref orig) = binding.imported_name {
+                            for &tf in targets {
+                                for ns_file in self.resolve_exported_namespace_files(
+                                    tf,
+                                    orig,
+                                    depth + 1,
+                                    visited,
+                                ) {
+                                    if !cur.files.contains(&ns_file) {
+                                        cur.files.push(ns_file);
+                                    }
+                                }
+                                for sym_id in
+                                    self.resolve_exported_symbol(tf, orig, depth + 1, visited)
+                                {
+                                    if !cur.syms.contains(&sym_id) {
+                                        cur.syms.push(sym_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Local module-level object or class symbol matching `head`
+        if cur.files.is_empty()
+            && cur.syms.is_empty()
+            && let Some(local_syms) = self.by_file_name.get(&(file_idx, head))
+        {
+            cur.syms.extend_from_slice(local_syms);
+        }
+
+        // Walk remaining `.seg` components (`doc.builders.xxx`)
+        for seg in rest {
+            let mut next = NamespaceTarget::default();
+            for tf in &cur.files {
+                for ns_file in self.resolve_exported_namespace_files(*tf, seg, depth + 1, visited) {
+                    if !next.files.contains(&ns_file) {
+                        next.files.push(ns_file);
+                    }
+                }
+                for sym_id in self.resolve_exported_symbol(*tf, seg, depth + 1, visited) {
+                    if !next.syms.contains(&sym_id) {
+                        next.syms.push(sym_id);
+                    }
+                }
+            }
+            for ts in &cur.syms {
+                if let Some(children) = self.by_parent_name.get(&(*ts, seg)) {
+                    for &c in children {
+                        if !next.syms.contains(&c) {
+                            next.syms.push(c);
+                        }
+                    }
+                }
+            }
+            cur = next;
+            if cur.files.is_empty() && cur.syms.is_empty() {
+                break;
+            }
+        }
+
+        cur
+    }
+
+    /// Resolve a namespace export (e.g. `export * as builders from "./builders.js"` or `import * as builders from ...; export { builders };`).
+    fn resolve_exported_namespace_files(
+        &self,
+        target_file: usize,
+        exported_name: &str,
+        depth: u8,
+        visited: &mut BTreeSet<(usize, String)>,
+    ) -> Vec<usize> {
+        if depth > 8 || !visited.insert((target_file, format!("exp_ns:{exported_name}"))) {
+            return Vec::new();
+        }
+        let file = &self.files[target_file];
+        let mut out = Vec::new();
+        for exp in &file.exports {
+            if exp.exported_name == exported_name {
+                if let Some(ref reexp_mod) = exp.reexport_module {
+                    if let Some(reexp_targets) =
+                        self.import_graph.by_module_spec[target_file].get(reexp_mod.as_str())
+                    {
+                        if exp.is_namespace {
+                            for &rf in reexp_targets {
+                                if !out.contains(&rf) {
+                                    out.push(rf);
+                                }
+                            }
+                        } else {
+                            for &rf in reexp_targets {
+                                for sub in self.resolve_exported_namespace_files(
+                                    rf,
+                                    &exp.local_name,
+                                    depth + 1,
+                                    visited,
+                                ) {
+                                    if !out.contains(&sub) {
+                                        out.push(sub);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Local export of an imported namespace (`import * as builders from "./builders.js"; export { builders };`)
+                    let ns = self.resolve_namespace_target(
+                        target_file,
+                        &exp.local_name,
+                        depth + 1,
+                        visited,
+                    );
+                    for rf in ns.files {
+                        if !out.contains(&rf) {
+                            out.push(rf);
+                        }
+                    }
+                }
+            } else if exp.exported_name == "*"
+                && !exp.is_namespace
+                && let Some(ref reexp_mod) = exp.reexport_module
+                && let Some(reexp_targets) =
+                    self.import_graph.by_module_spec[target_file].get(reexp_mod.as_str())
+            {
+                for &rf in reexp_targets {
+                    for sub in
+                        self.resolve_exported_namespace_files(rf, exported_name, depth + 1, visited)
+                    {
+                        if !out.contains(&sub) {
+                            out.push(sub);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve a named or `"default"` export from `target_file`, transparently following barrel re-exports and local export aliases.
+    fn resolve_exported_symbol(
+        &self,
+        target_file: usize,
+        exported_name: &str,
+        depth: u8,
+        visited: &mut BTreeSet<(usize, String)>,
+    ) -> Vec<u32> {
+        if depth > 8 || !visited.insert((target_file, format!("exp:{exported_name}"))) {
+            return Vec::new();
+        }
+        let file = &self.files[target_file];
+        let base_gid = self.file_sym_offsets[target_file];
+        let mut hits = Vec::new();
+
+        // 1. Explicit export / re-export declarations matching `exported_name`
+        for exp in &file.exports {
+            if exp.exported_name != exported_name {
+                continue;
+            }
+            if let Some(ref reexp_mod) = exp.reexport_module {
+                if !exp.is_namespace
+                    && let Some(reexp_targets) =
+                        self.import_graph.by_module_spec[target_file].get(reexp_mod.as_str())
+                {
+                    for &rf in reexp_targets {
+                        hits.extend(self.resolve_exported_symbol(
+                            rf,
+                            &exp.local_name,
+                            depth + 1,
+                            visited,
+                        ));
+                    }
+                }
+            } else if let Some(lidx) = exp.target_local_idx {
+                hits.push(base_gid + lidx as u32);
+            } else if let Some(local) = self
+                .by_file_name
+                .get(&(target_file, exp.local_name.as_str()))
+            {
+                hits.extend_from_slice(local);
+            } else {
+                // Re-export via local import binding (`import foo from "./foo.js"; export default foo;`)
+                hits.extend(self.resolve_ident_in_file(
+                    target_file,
+                    &exp.local_name,
+                    depth + 1,
+                    visited,
+                ));
+            }
+        }
+        if !hits.is_empty() {
+            return hits;
+        }
+
+        // 2. Direct definition in `target_file` for non-default named exports
+        if exported_name != "default"
+            && let Some(local) = self.by_file_name.get(&(target_file, exported_name))
+        {
+            return local.clone();
+        }
+
+        // 3. Wildcard re-exports (`export * from "./sub.js"`) for non-default named exports
+        if exported_name != "default" {
+            for exp in &file.exports {
+                if exp.exported_name == "*"
+                    && !exp.is_namespace
+                    && let Some(ref reexp_mod) = exp.reexport_module
+                    && let Some(reexp_targets) =
+                        self.import_graph.by_module_spec[target_file].get(reexp_mod.as_str())
+                {
+                    for &rf in reexp_targets {
+                        hits.extend(self.resolve_exported_symbol(
+                            rf,
+                            exported_name,
+                            depth + 1,
+                            visited,
+                        ));
+                    }
+                }
+            }
+        }
+
+        hits
     }
 }
 
@@ -408,9 +876,17 @@ fn resolve_scoped_symbol(
     Vec::new()
 }
 
-fn resolve_import_graph(files: &[ExtractedFile]) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+struct ImportGraph<'a> {
+    file_imports: Vec<Vec<usize>>,
+    reverse_importers: Vec<Vec<usize>>,
+    per_import_targets: Vec<Vec<Vec<usize>>>,
+    by_module_spec: Vec<BTreeMap<&'a str, Vec<usize>>>,
+}
+
+fn resolve_import_graph<'a>(files: &'a [ExtractedFile]) -> ImportGraph<'a> {
     let mut by_rel: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_stem_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut by_full_stem: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut by_suffix_stem: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut by_dotted: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut by_filename_stem: BTreeMap<String, Vec<usize>> = BTreeMap::new();
 
@@ -419,25 +895,25 @@ fn resolve_import_graph(files: &[ExtractedFile]) -> (Vec<Vec<usize>>, Vec<Vec<us
         by_rel.insert(rel.clone(), idx);
 
         let no_ext = strip_known_ext(&rel);
-        by_stem_path.entry(no_ext.to_owned()).or_default().push(idx);
+        by_full_stem.entry(no_ext.to_owned()).or_default().push(idx);
         let trimmed_init = no_ext
             .strip_suffix("/__init__")
             .or_else(|| no_ext.strip_suffix("/mod"))
             .or_else(|| no_ext.strip_suffix("/index"))
             .unwrap_or(no_ext);
         if trimmed_init != no_ext {
-            by_stem_path
+            by_full_stem
                 .entry(trimmed_init.to_owned())
                 .or_default()
                 .push(idx);
         }
         let dotted = trimmed_init.replace('/', ".");
-        by_dotted.entry(dotted.clone()).or_default().push(idx);
-        // Also index trailing module segments so subdirectory crates/packages resolve cleanly
+        by_dotted.entry(dotted).or_default().push(idx);
+        // Index trailing module segments separately so relative imports never collide with unrelated directories
         let parts: Vec<&str> = trimmed_init.split('/').collect();
         for start in 1..parts.len() {
             let suffix = parts[start..].join("/");
-            by_stem_path.entry(suffix.clone()).or_default().push(idx);
+            by_suffix_stem.entry(suffix.clone()).or_default().push(idx);
             by_dotted
                 .entry(suffix.replace('/', "."))
                 .or_default()
@@ -453,115 +929,236 @@ fn resolve_import_graph(files: &[ExtractedFile]) -> (Vec<Vec<usize>>, Vec<Vec<us
 
     let mut file_imports: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
     let mut rev_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); files.len()];
+    let mut per_import_targets: Vec<Vec<Vec<usize>>> = Vec::with_capacity(files.len());
+    let mut by_module_spec: Vec<BTreeMap<&'a str, Vec<usize>>> = Vec::with_capacity(files.len());
 
     for (src_idx, file) in files.iter().enumerate() {
         let src_dir = file.rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        let mut targets: BTreeSet<usize> = BTreeSet::new();
+        let mut file_targets: BTreeSet<usize> = BTreeSet::new();
         let src_family = file.lang.family();
+        let is_js_ts = src_family == 3;
+
+        let mut imp_targets_vec: Vec<Vec<usize>> = Vec::with_capacity(file.imports.len());
+        let mut spec_map: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
 
         for imp in &file.imports {
             let raw = imp.raw_module.trim();
             if raw.is_empty() {
+                imp_targets_vec.push(Vec::new());
                 continue;
             }
-            // Relative path imports (JS/TS `./foo`, `../bar`, Python `.foo`, Rust `super::foo`/`self::foo`)
-            let mut candidates: Vec<String> = Vec::new();
-            if raw.starts_with("./") || raw.starts_with("../") {
+            let mut single_targets: BTreeSet<usize> = BTreeSet::new();
+
+            // 1. Strict relative path imports (`./foo`, `../bar`, `.`, `..`)
+            let is_posix_rel =
+                raw == "." || raw == ".." || raw.starts_with("./") || raw.starts_with("../");
+            if is_posix_rel {
                 if let Some(joined) = join_rel(src_dir, raw) {
-                    candidates.push(joined);
-                }
-            } else if raw.starts_with("super::") {
-                if let Some((parent_dir, _)) = src_dir.rsplit_once('/') {
-                    let rest = raw.trim_start_matches("super::").replace("::", "/");
-                    if let Some(joined) = join_rel(parent_dir, &rest) {
-                        candidates.push(joined);
+                    if joined.is_empty() {
+                        if let Some(list) = by_full_stem.get("index") {
+                            for &dst in list {
+                                if dst != src_idx
+                                    && compatible_import_lang(src_family, files[dst].lang.family())
+                                {
+                                    single_targets.insert(dst);
+                                }
+                            }
+                        }
+                    } else {
+                        if let Some(&exact) = by_rel.get(&joined)
+                            && exact != src_idx
+                            && compatible_import_lang(src_family, files[exact].lang.family())
+                        {
+                            single_targets.insert(exact);
+                        }
+                        if single_targets.is_empty() {
+                            let clean = strip_known_ext(joined.trim_end_matches('/'));
+                            if let Some(list) = by_full_stem.get(clean) {
+                                for &dst in list {
+                                    if dst != src_idx
+                                        && compatible_import_lang(
+                                            src_family,
+                                            files[dst].lang.family(),
+                                        )
+                                    {
+                                        single_targets.insert(dst);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            } else if let Some(rest) = raw.strip_prefix("self::") {
-                let rel_mod = rest.replace("::", "/");
-                if let Some(joined) = join_rel(src_dir, &rel_mod) {
-                    candidates.push(joined);
+            } else if is_js_ts {
+                // 2. Non-relative JS/TS imports: subpath `#foo/bar.js`, tsconfig alias `@/foo`, `~/foo`, self-package `pkg/sub`
+                // NEVER replace `.` with `/` on JS/TS module paths (that destroys `.js`/`.ts`/`.mjs`/`.cjs` extensions!).
+                let mut candidates: Vec<String> = Vec::new();
+                let cleaned_raw = raw
+                    .strip_prefix("#/")
+                    .or_else(|| raw.strip_prefix('#'))
+                    .or_else(|| raw.strip_prefix("@/"))
+                    .or_else(|| raw.strip_prefix("~/"))
+                    .unwrap_or(raw);
+                candidates.push(cleaned_raw.to_owned());
+                if let Some((_, tail)) = cleaned_raw.split_once('/') {
+                    candidates.push(tail.to_owned());
                 }
-            } else if raw.starts_with('.') {
-                let dots = raw.chars().take_while(|&c| c == '.').count();
-                let mut base = src_dir.to_owned();
-                for _ in 1..dots {
-                    base = base
-                        .rsplit_once('/')
-                        .map(|(p, _)| p.to_owned())
-                        .unwrap_or_default();
+                for cand in candidates {
+                    if let Some(&exact) = by_rel.get(&cand)
+                        && exact != src_idx
+                        && compatible_import_lang(src_family, files[exact].lang.family())
+                    {
+                        single_targets.insert(exact);
+                        break;
+                    }
+                    let clean = strip_known_ext(cand.trim_end_matches('/'));
+                    if let Some(list) = by_full_stem.get(clean) {
+                        for &dst in list {
+                            if dst != src_idx
+                                && compatible_import_lang(src_family, files[dst].lang.family())
+                            {
+                                single_targets.insert(dst);
+                            }
+                        }
+                        if !single_targets.is_empty() {
+                            break;
+                        }
+                    }
+                    if let Some(list) = by_suffix_stem.get(clean) {
+                        for &dst in list {
+                            if dst != src_idx
+                                && compatible_import_lang(src_family, files[dst].lang.family())
+                            {
+                                single_targets.insert(dst);
+                            }
+                        }
+                        if !single_targets.is_empty() {
+                            break;
+                        }
+                    }
                 }
-                let rest = raw[dots..].replace('.', "/");
-                if !rest.is_empty() {
-                    if let Some(joined) = join_rel(&base, &rest) {
+            } else {
+                // 3. Python, Rust, Go, C/C++, Java, Ruby, Bash, Proto module resolution
+                let mut candidates: Vec<String> = Vec::new();
+                if raw.starts_with("super::") {
+                    if let Some((parent_dir, _)) = src_dir.rsplit_once('/') {
+                        let rest = raw.trim_start_matches("super::").replace("::", "/");
+                        if let Some(joined) = join_rel(parent_dir, &rest) {
+                            candidates.push(joined);
+                        }
+                    }
+                } else if let Some(rest) = raw.strip_prefix("self::") {
+                    let rel_mod = rest.replace("::", "/");
+                    if let Some(joined) = join_rel(src_dir, &rel_mod) {
                         candidates.push(joined);
                     }
-                } else if !base.is_empty() {
-                    candidates.push(base);
+                } else if raw.starts_with('.') {
+                    let dots = raw.chars().take_while(|&c| c == '.').count();
+                    let mut base = src_dir.to_owned();
+                    for _ in 1..dots {
+                        base = base
+                            .rsplit_once('/')
+                            .map(|(p, _)| p.to_owned())
+                            .unwrap_or_default();
+                    }
+                    let rest = raw[dots..].replace('.', "/");
+                    if !rest.is_empty() {
+                        if let Some(joined) = join_rel(&base, &rest) {
+                            candidates.push(joined);
+                        }
+                    } else if !base.is_empty() {
+                        candidates.push(base);
+                    }
+                }
+
+                let normalized = raw
+                    .trim_start_matches("crate::")
+                    .replace("::", "/")
+                    .replace('.', "/");
+                candidates.push(normalized.clone());
+                // Also try prefixing individual imported names (`from pkg import mod_a`)
+                for name in &imp.imported_names {
+                    if !name.is_empty() && name != "*" {
+                        candidates.push(format!("{normalized}/{name}"));
+                    }
+                }
+                // If crate-prefixed / package-prefixed, also try stripping first segment (`my_crate/foo/bar` -> `foo/bar`)
+                if let Some((_, tail)) = normalized.split_once('/') {
+                    candidates.push(tail.to_owned());
+                }
+
+                for cand in candidates {
+                    let clean = strip_known_ext(cand.trim_end_matches('/'));
+                    if let Some(&exact) = by_rel.get(&cand)
+                        && exact != src_idx
+                    {
+                        single_targets.insert(exact);
+                    }
+                    if let Some(list) = by_full_stem.get(clean) {
+                        for &dst in list {
+                            if dst != src_idx
+                                && compatible_import_lang(src_family, files[dst].lang.family())
+                            {
+                                single_targets.insert(dst);
+                            }
+                        }
+                    } else if let Some(list) = by_suffix_stem.get(clean) {
+                        for &dst in list {
+                            if dst != src_idx
+                                && compatible_import_lang(src_family, files[dst].lang.family())
+                            {
+                                single_targets.insert(dst);
+                            }
+                        }
+                    } else if let Some(list) = by_dotted.get(&clean.replace('/', ".")) {
+                        for &dst in list {
+                            if dst != src_idx
+                                && compatible_import_lang(src_family, files[dst].lang.family())
+                            {
+                                single_targets.insert(dst);
+                            }
+                        }
+                    } else if !clean.contains('/')
+                        && let Some(list) = by_filename_stem.get(clean)
+                        && list.len() == 1
+                        && list[0] != src_idx
+                        && compatible_import_lang(src_family, files[list[0]].lang.family())
+                    {
+                        single_targets.insert(list[0]);
+                    }
                 }
             }
 
-            let normalized = raw
-                .trim_start_matches("crate::")
-                .replace("::", "/")
-                .replace('.', "/");
-            candidates.push(normalized.clone());
-            // Also try prefixing individual imported names (`from pkg import mod_a`)
-            for name in &imp.imported_names {
-                if !name.is_empty() && name != "*" {
-                    candidates.push(format!("{normalized}/{name}"));
-                }
-            }
-            // If crate-prefixed / package-prefixed, also try stripping first segment (e.g. `my_crate/foo/bar` -> `foo/bar`)
-            if let Some((_, tail)) = normalized.split_once('/') {
-                candidates.push(tail.to_owned());
-            }
-
-            for cand in candidates {
-                let clean = strip_known_ext(cand.trim_end_matches('/'));
-                if let Some(&exact) = by_rel.get(&cand)
-                    && exact != src_idx
-                {
-                    targets.insert(exact);
-                }
-                if let Some(list) = by_stem_path.get(clean) {
-                    for &dst in list {
-                        if dst != src_idx
-                            && compatible_import_lang(src_family, files[dst].lang.family())
-                        {
-                            targets.insert(dst);
-                        }
+            let resolved_vec: Vec<usize> = single_targets.iter().copied().collect();
+            if !resolved_vec.is_empty() {
+                file_targets.extend(&resolved_vec);
+                let entry = spec_map.entry(imp.raw_module.as_str()).or_default();
+                for &dst in &resolved_vec {
+                    if !entry.contains(&dst) {
+                        entry.push(dst);
                     }
-                } else if let Some(list) = by_dotted.get(&clean.replace('/', ".")) {
-                    for &dst in list {
-                        if dst != src_idx
-                            && compatible_import_lang(src_family, files[dst].lang.family())
-                        {
-                            targets.insert(dst);
-                        }
-                    }
-                } else if !clean.contains('/')
-                    && let Some(list) = by_filename_stem.get(clean)
-                    && list.len() == 1
-                    && list[0] != src_idx
-                    && compatible_import_lang(src_family, files[list[0]].lang.family())
-                {
-                    targets.insert(list[0]);
                 }
             }
+            imp_targets_vec.push(resolved_vec);
         }
 
-        for &dst in &targets {
+        for &dst in &file_targets {
             rev_sets[dst].insert(src_idx);
         }
-        file_imports[src_idx] = targets.into_iter().collect();
+        file_imports[src_idx] = file_targets.into_iter().collect();
+        per_import_targets.push(imp_targets_vec);
+        by_module_spec.push(spec_map);
     }
 
     let reverse_importers = rev_sets
         .into_iter()
         .map(|s| s.into_iter().collect())
         .collect();
-    (file_imports, reverse_importers)
+    ImportGraph {
+        file_imports,
+        reverse_importers,
+        per_import_targets,
+        by_module_spec,
+    }
 }
 
 fn compatible_import_lang(src_family: u8, dst_family: u8) -> bool {

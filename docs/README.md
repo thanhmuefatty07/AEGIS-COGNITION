@@ -6,6 +6,9 @@ repository entry point.
 
 ## Current authority
 
+- [`architecture/AGENT_CONTEXT_BRIEFING.md`](architecture/AGENT_CONTEXT_BRIEFING.md):
+  mandatory pre-flight project state, ownership map, Graphify workflow, and
+  conflict-prevention briefing for agents and contributors.
 - [`architecture/`](architecture/): implementation baseline, contracts, evidence,
   verification, and deployment-readiness status.
 - [`architecture/VERIFICATION_INDEX.md`](architecture/VERIFICATION_INDEX.md):

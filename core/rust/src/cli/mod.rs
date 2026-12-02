@@ -499,6 +499,32 @@ pub fn run() {
             }
             return;
         }
+        if command == "bench-lint" {
+            let Some(target) = args.next() else {
+                eprintln!("usage: aegis-nerve-cli bench-lint <rust-bench-path>");
+                std::process::exit(2);
+            };
+            match std::fs::read_to_string(&target) {
+                Ok(src) => {
+                    let findings = crate::security::lint_rust_bench_source_ast(&src, &target);
+                    match serde_json::to_string(&findings) {
+                        Ok(json) => println!("{json}"),
+                        Err(err) => {
+                            eprintln!("failed to serialize bench-lint findings: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                    if !findings.is_empty() {
+                        std::process::exit(1);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("failed to read {target}: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         if command == "replay-chaos-scorecard" {
             let output = args
                 .next()

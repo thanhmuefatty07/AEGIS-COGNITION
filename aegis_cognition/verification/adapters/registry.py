@@ -73,6 +73,13 @@ _DEFAULT_ADAPTERS = _make_adapters()
 _DESCRIPTORS = _build_descriptors(_DEFAULT_ADAPTERS)
 
 
+_IMPLEMENTED_CONFORMANCE_LEVELS: dict[str, tuple[str, str]] = {
+    "python-pytest": ("L1", "BOUNDED_COMMAND_WITH_STRUCTURED_COUNTS"),
+    "rust-cargo": ("L1", "BOUNDED_COMMAND_WITH_STRUCTURED_COUNTS"),
+    "custom": ("L1", "BOUNDED_COMMAND_ONLY"),
+}
+
+
 class AdapterRegistry:
     """Select L2/L3 manifest-driven adapters without executing subprocesses."""
 
@@ -82,6 +89,23 @@ class AdapterRegistry:
 
     def descriptors(self) -> tuple[AdapterDescriptor, ...]:
         return self._descriptors
+
+    def implemented_descriptor(self, name: str) -> AdapterDescriptor:
+        """Return the descriptor synchronized with implemented L1 vertical-slice evidence."""
+
+        for descriptor in self._descriptors:
+            if descriptor.name == name:
+                override = _IMPLEMENTED_CONFORMANCE_LEVELS.get(name)
+                if override is None:
+                    return descriptor
+                return AdapterDescriptor(
+                    name=descriptor.name,
+                    languages=descriptor.languages,
+                    frameworks=descriptor.frameworks,
+                    level=override[0],
+                    status=override[1],
+                )
+        raise KeyError("adapter is not registered")
 
     def detect(self, *, languages: tuple[str, ...], frameworks: tuple[str, ...]) -> tuple[AdapterDescriptor, ...]:
         language_set = set(languages)

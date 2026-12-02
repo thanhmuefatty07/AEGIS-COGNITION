@@ -19,13 +19,14 @@ import subprocess
 import sys
 import tomllib
 from collections import deque
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final, cast
 
-if __package__:
+try:
     from scripts import aese_claim_graph as _claim_graph
     from scripts import aese_inventory as _inventory
-else:  # Direct ``python scripts/aese_affected_closure.py`` from repository root.
+except ImportError:  # Direct ``python scripts/aese_affected_closure.py`` from repository root.
     import aese_claim_graph as _claim_graph
     import aese_inventory as _inventory
 
@@ -1072,8 +1073,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--path", action="append", default=[], help="changed repository path (repeatable)")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="write the closure plan JSON")
+    parser.add_argument(
+        "--ast-backed",
+        action="store_true",
+        help="build the AST-backed affected closure (IMPORT/CALL/TEST with fail-closed widening on DYNAMIC/FFI/CONFIG/UNKNOWN)",
+    )
     args = parser.parse_args()
-    plan = build_closure(args.path)
+    plan = build_ast_backed_closure(args.path) if args.ast_backed else build_closure(args.path)
     output = args.output if args.output.is_absolute() else ROOT / args.output
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1091,6 +1097,892 @@ def main() -> int:
         )
     )
     return 0
+
+
+# ── Phase P2 AST-Backed Affected Closure (IMPORT/CALL/TEST + Fail-Closed Widening) ──
+
+AST_CLOSURE_SCHEMA: Final[str] = "aese-ast-affected-closure-v2"
+_WIDEN_ALWAYS_CATEGORIES: Final[frozenset[str]] = frozenset(
+    {"DYNAMIC", "FFI", "CONFIG", "WORKFLOW", "SCHEMA", "CARGO_FEATURE", "PACKAGE", "SYNTAX_ERROR", "UNKNOWN"}
+)
+_RUST_USE_STMT_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|[;\n{}])\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([^;]+);",
+    flags=re.MULTILINE,
+)
+_RUST_MOD_RE: Final[re.Pattern[str]] = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+_RUST_PATH_ATTR_RE: Final[re.Pattern[str]] = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+_RUST_BLOCK_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"/\*.*?\*/", flags=re.DOTALL)
+_RUST_LINE_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"//[^\n]*")
+_RUST_FFI_MARKERS: Final[tuple[str, ...]] = (
+    "#[pyfunction]",
+    "#[pymodule]",
+    "#[pymethods]",
+    "#[pyclass]",
+    'extern "C"',
+    "#[no_mangle]",
+    "PyResult<",
+)
+_PY_FFI_MODULES: Final[frozenset[str]] = frozenset({"aegis_nerve", "ctypes", "cffi"})
+_AST_SCAN_IGNORED_DIRS: Final[frozenset[str]] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "target",
+        "node_modules",
+        ".local",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        "artifacts",
+    }
+)
+
+
+def _classify_non_code_widen_category(rel_path: str) -> str | None:
+    norm = _normalize(rel_path)
+    lower = norm.casefold()
+    if lower.startswith(".github/workflows/") or lower.endswith((".yml", ".yaml")):
+        return "WORKFLOW" if ".github/workflows/" in lower else "CONFIG"
+    if lower.endswith("cargo.toml") or lower.endswith("cargo.lock"):
+        return "CARGO_FEATURE" if lower.endswith("cargo.toml") else "PACKAGE"
+    if lower in {"pyproject.toml", "setup.py", "setup.cfg", "package.json", "package-lock.json", "uv.lock"}:
+        return "PACKAGE"
+    if lower.endswith((".toml", ".ini", ".cfg", ".env")):
+        return "CONFIG"
+    if "schema" in lower and lower.endswith(".json"):
+        return "SCHEMA"
+    if lower.endswith(".json"):
+        return "CONFIG"
+    return None
+
+
+def _is_ast_test_or_bench_path(rel_path: str) -> bool:
+    norm = _normalize(rel_path).casefold()
+    parts = norm.split("/")
+    name = parts[-1] if parts else ""
+    if any(seg in {"tests", "test", "benches", "fuzz"} for seg in parts[:-1]):
+        return True
+    return name.startswith("test_") or name.endswith(("_test.py", "_tests.py", "_test.rs", "_bench.rs"))
+
+
+def _iter_workspace_source_files(root: Path, *, max_files: int = 1200) -> tuple[list[str], bool]:
+    """Deterministically enumerate repository Python and Rust files under `root`.
+
+    Returns `(sorted_relative_paths, truncated)` so callers fail closed if `max_files` is hit.
+    """
+
+    resolved_root = root.resolve()
+    collected: list[str] = []
+    truncated = False
+    stack: list[Path] = [resolved_root]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        dirs_to_visit: list[Path] = []
+        for entry in entries:
+            if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+                continue
+            if entry.is_dir():
+                if entry.name in _AST_SCAN_IGNORED_DIRS or entry.name.startswith("."):
+                    continue
+                dirs_to_visit.append(entry)
+            elif entry.is_file() and entry.suffix.casefold() in {".py", ".rs"}:
+                if len(collected) >= max_files:
+                    truncated = True
+                    return sorted(collected), True
+                rel = _normalize(entry.relative_to(resolved_root).as_posix())
+                collected.append(rel)
+        stack.extend(reversed(dirs_to_visit))
+    return sorted(collected), truncated
+
+
+def _resolve_python_module_to_file(
+    module_name: str,
+    *,
+    importer_rel: str,
+    level: int,
+    py_file_set: set[str],
+    module_index: dict[str, str],
+) -> str | None:
+    """Resolve an import target (absolute or relative) to an existing repo-relative `.py` file."""
+
+    candidates: list[str] = []
+    if level > 0:
+        importer_parts = _normalize(importer_rel).split("/")
+        # Package directory parts of importer
+        pkg_parts = importer_parts[:-1]
+        up = level - 1
+        if up > len(pkg_parts):
+            return None
+        base_parts = pkg_parts[: len(pkg_parts) - up] if up > 0 else list(pkg_parts)
+        rel_parts = [seg for seg in module_name.split(".") if seg] if module_name else []
+        full_parts = [*base_parts, *rel_parts]
+        if full_parts:
+            joined = "/".join(full_parts)
+            candidates.extend((f"{joined}.py", f"{joined}/__init__.py"))
+            if len(full_parts) >= 2:
+                parent_joined = "/".join(full_parts[:-1])
+                candidates.extend((f"{parent_joined}.py", f"{parent_joined}/__init__.py"))
+    else:
+        clean = module_name.strip(".")
+        if not clean:
+            return None
+        if clean in module_index:
+            return module_index[clean]
+        # Walk prefixes (e.g., `aegis_cognition.verification.gate.verify_change_gate` -> `.../gate.py`)
+        parts = clean.split(".")
+        for end in range(len(parts), 0, -1):
+            prefix = ".".join(parts[:end])
+            if prefix in module_index:
+                return module_index[prefix]
+            slash = "/".join(parts[:end])
+            candidates.extend(
+                (
+                    f"{slash}.py",
+                    f"{slash}/__init__.py",
+                    f"core/python/{slash}.py",
+                    f"core/python/{slash}/__init__.py",
+                    f"scripts/{slash}.py",
+                )
+            )
+    for cand in candidates:
+        norm_cand = _normalize(cand)
+        if norm_cand in py_file_set:
+            return norm_cand
+    return None
+
+
+def _build_python_module_index(py_files: Sequence[str]) -> dict[str, str]:
+    index: dict[str, str] = {}
+    for rel in py_files:
+        norm = _normalize(rel)
+        if not norm.endswith(".py"):
+            continue
+        no_ext = norm[:-3]
+        if no_ext.endswith("/__init__"):
+            mod_dotted = no_ext[: -len("/__init__")].replace("/", ".")
+        else:
+            mod_dotted = no_ext.replace("/", ".")
+        if mod_dotted:
+            index[mod_dotted] = norm
+        if norm.startswith("core/python/"):
+            sub = norm[len("core/python/") : -3]
+            sub_mod = sub[: -len("/__init__")].replace("/", ".") if sub.endswith("/__init__") else sub.replace("/", ".")
+            if sub_mod:
+                index.setdefault(sub_mod, norm)
+        if norm.startswith("scripts/") and "/" not in norm[len("scripts/") :]:
+            script_stem = norm[len("scripts/") : -3]
+            if script_stem:
+                index.setdefault(f"scripts.{script_stem}", norm)
+                index.setdefault(script_stem, norm)
+    return index
+
+
+def _strip_rust_comments(text: str) -> str:
+    no_block = _RUST_BLOCK_COMMENT_RE.sub(" ", text)
+    return _RUST_LINE_COMMENT_RE.sub("", no_block)
+
+
+def _split_top_level_commas(expr: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in expr:
+        if ch == "{":
+            depth += 1
+            buf.append(ch)
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _expand_rust_use_tree(expr: str) -> list[list[str]]:
+    """Recursively expand multi-line Rust `use` trees (`a::{b, c::{d, e as f}}`) into segment paths."""
+
+    cleaned = " ".join(expr.split())
+    if not cleaned:
+        return []
+    brace_open = cleaned.find("{")
+    if brace_open == -1:
+        no_alias = cleaned.split(" as ", 1)[0].strip()
+        segs = [s.strip() for s in no_alias.split("::") if s.strip()]
+        return [segs] if segs else []
+    brace_close = cleaned.rfind("}")
+    if brace_close <= brace_open:
+        prefix = cleaned[:brace_open].rstrip(":").strip()
+        segs = [s.strip() for s in prefix.split("::") if s.strip()]
+        return [segs] if segs else []
+    prefix_raw = cleaned[:brace_open].rstrip(":").strip()
+    prefix_segs = [s.strip() for s in prefix_raw.split("::") if s.strip()]
+    inner = cleaned[brace_open + 1 : brace_close]
+    expanded: list[list[str]] = []
+    for child in _split_top_level_commas(inner):
+        expanded.extend([*prefix_segs, *child_segs] for child_segs in _expand_rust_use_tree(child))
+    return expanded
+
+
+def _discover_rust_crate_roots(rs_files: Sequence[str]) -> dict[str, str]:
+    roots: dict[str, str] = {
+        "aegis_nerve": "core/rust/src",
+        "aegis_bench": "aegis-plugins/aegis-bench/src",
+    }
+    for rel in rs_files:
+        norm = _normalize(rel)
+        if "/src/" in norm:
+            crate_dir = norm.split("/src/", 1)[0]
+            crate_slug = crate_dir.rsplit("/", 1)[-1].replace("-", "_")
+            if crate_slug:
+                roots.setdefault(crate_slug, f"{crate_dir}/src")
+    return roots
+
+
+def _resolve_rust_module_to_file(
+    crate_root_prefix: str,
+    segments: Sequence[str],
+    *,
+    current_rel: str,
+    origin: str,
+    rs_file_set: set[str],
+    crate_roots: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve `use crate::foo::bar`, `use super::...`, `use local_mod::...`, or workspace crate paths."""
+
+    cleaned = [s for s in segments if s and s not in {"*", "self"}]
+    if origin == "super":
+        cur_parts = _normalize(current_rel).split("/")
+        base_dir = cur_parts[:-2] if len(cur_parts) >= 2 else []
+        target_parts = [*base_dir, *cleaned]
+        for end in range(len(target_parts), 0, -1):
+            joined = "/".join(target_parts[:end])
+            for cand in (f"{joined}.rs", f"{joined}/mod.rs"):
+                if cand in rs_file_set:
+                    return cand
+        return None
+    if origin == "self":
+        cur_parts = _normalize(current_rel).split("/")
+        base_dir = cur_parts[:-1]
+        if cur_parts and cur_parts[-1] not in {"mod.rs", "lib.rs", "main.rs"}:
+            base_dir = [*base_dir, cur_parts[-1][:-3]]
+        target_parts = [*base_dir, *cleaned]
+        for end in range(len(target_parts), 0, -1):
+            joined = "/".join(target_parts[:end])
+            for cand in (f"{joined}.rs", f"{joined}/mod.rs"):
+                if cand in rs_file_set:
+                    return cand
+        return None
+    if origin == "crate":
+        prefix = crate_root_prefix
+    elif crate_roots and origin in crate_roots:
+        prefix = crate_roots[origin]
+    else:
+        # Try sibling/local module inside the same crate (valid in Rust 2018+ e.g. `use stats::...;` inside lib.rs)
+        local_segs = [origin, *cleaned]
+        for end in range(len(local_segs), 0, -1):
+            joined = "/".join(local_segs[:end])
+            for cand in (
+                f"{crate_root_prefix}/{joined}.rs" if crate_root_prefix else f"{joined}.rs",
+                f"{crate_root_prefix}/{joined}/mod.rs" if crate_root_prefix else f"{joined}/mod.rs",
+            ):
+                norm_c = _normalize(cand)
+                if norm_c in rs_file_set:
+                    return norm_c
+        return None
+    for end in range(len(cleaned), 0, -1):
+        joined = "/".join(cleaned[:end])
+        for cand in (
+            f"{prefix}/{joined}.rs" if prefix else f"{joined}.rs",
+            f"{prefix}/{joined}/mod.rs" if prefix else f"{joined}/mod.rs",
+        ):
+            norm_c = _normalize(cand)
+            if norm_c in rs_file_set:
+                return norm_c
+    lib_cand = _normalize(f"{prefix}/lib.rs" if prefix else "lib.rs")
+    if lib_cand in rs_file_set:
+        return lib_cand
+    return None
+
+
+def _rust_crate_src_prefix(rel_path: str) -> str:
+    norm = _normalize(rel_path)
+    if "/src/" in norm:
+        return norm.split("/src/", 1)[0] + "/src"
+    if norm.startswith("core/rust/"):
+        return "core/rust/src"
+    if norm.startswith("fuzz/"):
+        return "core/rust/src"
+    return norm.rsplit("/", 1)[0] if "/" in norm else ""
+
+
+_AST_CLOSURE_CACHE: dict[
+    tuple[str, int, tuple[tuple[str, int, int], ...]],
+    tuple[list[dict[str, str]], dict[str, str], dict[str, object]],
+] = {}
+
+
+def _source_files_stat_key(root: Path, rel_paths: Sequence[str]) -> tuple[tuple[str, int, int], ...]:
+    stats: list[tuple[str, int, int]] = []
+    for rel in rel_paths:
+        try:
+            st = (root / rel).stat()
+            stats.append((rel, int(st.st_size), int(st.st_mtime_ns)))
+        except OSError:
+            stats.append((rel, -1, -1))
+    return tuple(stats)
+
+
+def extract_ast_closure_edges(
+    root: Path = ROOT,
+    *,
+    max_files: int = 1200,
+) -> tuple[list[dict[str, str]], dict[str, str], dict[str, object]]:
+    """Extract canonical `IMPORT`, `CALL`, and `TEST` edges from real Python/Rust AST + HypergraphEngine.
+
+    Returns `(edges, path_hazards, stats)` where `path_hazards` maps paths with
+    `DYNAMIC`, `FFI`, or `SYNTAX_ERROR` hazards so callers always widen fail-closed.
+    """
+
+    resolved_root = root.resolve()
+    source_files, scan_truncated = _iter_workspace_source_files(resolved_root, max_files=max_files)
+    cache_key = (str(resolved_root), max_files, _source_files_stat_key(resolved_root, source_files))
+    cached = _AST_CLOSURE_CACHE.get(cache_key)
+    if cached is not None:
+        cached_edges, cached_hazards, cached_stats = cached
+        return [dict(e) for e in cached_edges], dict(cached_hazards), dict(cached_stats)
+    py_files = [p for p in source_files if p.endswith(".py")]
+    rs_files = [p for p in source_files if p.endswith(".rs")]
+    py_file_set = set(py_files)
+    rs_file_set = set(rs_files)
+    rust_crate_roots = _discover_rust_crate_roots(rs_files)
+    module_index = _build_python_module_index(py_files)
+
+    edges: list[dict[str, str]] = []
+    path_hazards: dict[str, str] = {}
+    py_defined_symbols: dict[str, set[str]] = {}
+    py_imported_symbols: dict[str, dict[str, str]] = {}
+    py_raw_calls: dict[str, set[tuple[str, str | None]]] = {}
+
+    # 1. Optional HypergraphEngine cross-check (only EXTRACTED edges to avoid speculative name collisions)
+    hypergraph_edges_added = 0
+    hypergraph_backend = "python_ast_extractor"
+    try:
+        from aegis_cognition.hypergraph import build_workspace_hypergraph
+
+        hg = build_workspace_hypergraph(
+            resolved_root,
+            include_globs=("aegis_cognition/**/*.py", "core/python/**/*.py", "core/rust/src/**/*.rs"),
+            max_files=min(max_files, 400),
+        )
+        hypergraph_backend = "hypergraph_engine_ast_v1"
+        for hedge in hg.hyperedges.values():
+            if hedge.relation not in {"imports", "calls"} or hedge.provenance != "EXTRACTED":
+                continue
+            canonical_type = "IMPORT" if hedge.relation == "imports" else "CALL"
+            for src_id in hedge.sources:
+                src_node = hg.nodes.get(src_id)
+                if src_node is None or not src_node.source_file:
+                    continue
+                src_file = _normalize(src_node.source_file)
+                for tgt_id in hedge.targets:
+                    tgt_node = hg.nodes.get(tgt_id)
+                    if tgt_node is None or not tgt_node.source_file:
+                        continue
+                    tgt_file = _normalize(tgt_node.source_file)
+                    if src_file == tgt_file:
+                        continue
+                    if canonical_type == "IMPORT":
+                        edges.append(_edge(tgt_file, src_file, "IMPORT", f"hypergraph:{hedge.relation}"))
+                    else:
+                        edges.append(_edge(tgt_file, src_file, "CALL", f"hypergraph:{tgt_node.label}"))
+                    hypergraph_edges_added += 1
+        del hg
+    except Exception:
+        hypergraph_backend = "python_ast_extractor_only"
+
+    # 2. Streaming Python AST pass across aegis_cognition/, core/python/, scripts/, tests/
+    #    (never retains parsed ast.Module trees across files to keep peak RAM bounded)
+    for rel in py_files:
+        abs_path = resolved_root / rel
+        try:
+            text = abs_path.read_text(encoding="utf-8")
+        except OSError, UnicodeError:
+            path_hazards[rel] = "SYNTAX_ERROR"
+            continue
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError:
+            path_hazards[rel] = "SYNTAX_ERROR"
+            continue
+        defined: set[str] = set()
+        imported_syms: dict[str, str] = {}
+        raw_calls: set[tuple[str, str | None]] = set()
+        has_dynamic = False
+        has_ffi = False
+        is_test_file = _is_ast_test_or_bench_path(rel)
+
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined.add(node.name)
+        py_defined_symbols[rel] = defined
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_mod = alias.name.split(".", 1)[0]
+                    if top_mod in _PY_FFI_MODULES:
+                        has_ffi = True
+                    target = _resolve_python_module_to_file(
+                        alias.name,
+                        importer_rel=rel,
+                        level=0,
+                        py_file_set=py_file_set,
+                        module_index=module_index,
+                    )
+                    if target is not None and target != rel:
+                        # Direction: change in `target` (dependency) affects `rel` (dependent/test).
+                        edge_kind = "TEST" if is_test_file else "IMPORT"
+                        edges.append(_edge(target, rel, edge_kind, f"py_ast:import {alias.name}"))
+                        bind_name = alias.asname or alias.name.split(".", 1)[0]
+                        imported_syms[bind_name] = target
+            elif isinstance(node, ast.ImportFrom):
+                mod_name = node.module or ""
+                top_mod = mod_name.split(".", 1)[0] if mod_name else ""
+                if top_mod in _PY_FFI_MODULES:
+                    has_ffi = True
+                if mod_name == "importlib" and any(a.name == "import_module" for a in node.names):
+                    has_dynamic = True
+                base_target = _resolve_python_module_to_file(
+                    mod_name,
+                    importer_rel=rel,
+                    level=node.level,
+                    py_file_set=py_file_set,
+                    module_index=module_index,
+                )
+                for alias in node.names:
+                    # Handle `from pkg import submodule` as well as `from pkg.mod import symbol`.
+                    sub_mod = f"{mod_name}.{alias.name}" if mod_name else alias.name
+                    sub_target = (
+                        _resolve_python_module_to_file(
+                            sub_mod,
+                            importer_rel=rel,
+                            level=node.level,
+                            py_file_set=py_file_set,
+                            module_index=module_index,
+                        )
+                        if alias.name != "*"
+                        else None
+                    )
+                    resolved_target = sub_target or base_target
+                    if resolved_target is not None and resolved_target != rel:
+                        edge_kind = "TEST" if is_test_file else "IMPORT"
+                        edges.append(
+                            _edge(resolved_target, rel, edge_kind, f"py_ast:from {mod_name or '.'} import {alias.name}")
+                        )
+                        if alias.name != "*":
+                            imported_syms[alias.asname or alias.name] = resolved_target
+                    elif alias.name == "*" and resolved_target is None:
+                        # Unresolved star-import hides transitive bindings -> widen fail-closed.
+                        has_dynamic = True
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Name):
+                    raw_calls.add((fn.id, None))
+                elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                    raw_calls.add((fn.value.id, fn.attr))
+                if (isinstance(fn, ast.Name) and fn.id in {"__import__", "eval", "exec"}) or (
+                    isinstance(fn, ast.Attribute) and fn.attr in {"import_module", "spec_from_file_location"}
+                ):
+                    has_dynamic = True
+        py_imported_symbols[rel] = imported_syms
+        if raw_calls:
+            py_raw_calls[rel] = raw_calls
+        del tree
+        del text
+
+        if has_dynamic:
+            path_hazards[rel] = "DYNAMIC"
+        elif has_ffi and not is_test_file:
+            path_hazards[rel] = "FFI"
+
+        # If a test file defines pytest tests, record self-TEST anchor so test-only edits map cleanly.
+        if is_test_file and any(name.startswith("test_") for name in defined):
+            edges.append(_edge(rel, rel, "TEST", "py_ast:def test_*"))
+
+    # Second pass: concrete AST CALL edges only for resolved imported symbols (no blind global name matching).
+    for rel, raw_calls in py_raw_calls.items():
+        imported_syms = py_imported_symbols.get(rel, {})
+        if not imported_syms:
+            continue
+        is_test_file = _is_ast_test_or_bench_path(rel)
+        seen_calls: set[tuple[str, str]] = set()
+        for base_name, attr_name in raw_calls:
+            if attr_name is None:
+                if base_name in imported_syms:
+                    target = imported_syms[base_name]
+                    if target != rel and (target, base_name) not in seen_calls:
+                        seen_calls.add((target, base_name))
+                        edges.append(_edge(target, rel, "CALL", f"py_ast:call {base_name}"))
+                        if is_test_file:
+                            edges.append(_edge(target, rel, "TEST", f"py_ast:test_call {base_name}"))
+            elif base_name in imported_syms:
+                target = imported_syms[base_name]
+                if (
+                    target != rel
+                    and attr_name in py_defined_symbols.get(target, set())
+                    and (target, attr_name) not in seen_calls
+                ):
+                    seen_calls.add((target, attr_name))
+                    edges.append(_edge(target, rel, "CALL", f"py_ast:call {base_name}.{attr_name}"))
+                    if is_test_file:
+                        edges.append(_edge(target, rel, "TEST", f"py_ast:test_call {base_name}.{attr_name}"))
+
+    # 3. Rust structural AST/use/mod/test extraction across core/rust, fuzz, aegis-plugins
+    for rel in rs_files:
+        abs_path = resolved_root / rel
+        try:
+            text = abs_path.read_text(encoding="utf-8")
+        except OSError, UnicodeError:
+            path_hazards[rel] = "SYNTAX_ERROR"
+            continue
+        is_test_or_bench = _is_ast_test_or_bench_path(rel)
+        is_ffi_path = "/ffi/" in rel or rel.endswith("/ffi.rs") or any(m in text for m in _RUST_FFI_MARKERS)
+        is_dynamic = "libloading::" in text or "dlopen(" in text
+        if is_dynamic:
+            path_hazards[rel] = "DYNAMIC"
+        elif is_ffi_path and not is_test_or_bench:
+            path_hazards[rel] = "FFI"
+
+        crate_prefix = _rust_crate_src_prefix(rel)
+        has_inline_tests = "#[test]" in text or "#[cfg(test)]" in text
+        if has_inline_tests or is_test_or_bench:
+            edges.append(_edge(rel, rel, "TEST", "rs_ast:colocated_or_target_test"))
+
+        stripped_rs = _strip_rust_comments(text)
+        parent_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+
+        # Resolve #[path = "..."] module attributes (or fail-closed DYNAMIC if target unresolved)
+        for pm in _RUST_PATH_ATTR_RE.finditer(stripped_rs):
+            raw_attr_path = pm.group(1).strip().replace("\\", "/")
+            joined_attr = _normalize(f"{parent_dir}/{raw_attr_path}" if parent_dir else raw_attr_path)
+            if joined_attr in rs_file_set and joined_attr != rel:
+                edge_kind = "TEST" if is_test_or_bench else "IMPORT"
+                edges.append(_edge(joined_attr, rel, edge_kind, f"rs_ast:#[path={raw_attr_path}]"))
+            else:
+                path_hazards[rel] = "DYNAMIC"
+
+        # Multi-line Rust `use` statements with recursive brace expansion
+        for um in _RUST_USE_STMT_RE.finditer(stripped_rs):
+            raw_tree = um.group(1).strip()
+            for expanded_segs in _expand_rust_use_tree(raw_tree):
+                if not expanded_segs:
+                    continue
+                origin = expanded_segs[0]
+                tail_segs = expanded_segs[1:]
+                target = _resolve_rust_module_to_file(
+                    crate_prefix,
+                    tail_segs,
+                    current_rel=rel,
+                    origin=origin,
+                    rs_file_set=rs_file_set,
+                    crate_roots=rust_crate_roots,
+                )
+                if target is not None and target != rel:
+                    edge_kind = "TEST" if is_test_or_bench else "IMPORT"
+                    evidence_tail = "::".join(expanded_segs)[:56]
+                    edges.append(_edge(target, rel, edge_kind, f"rs_ast:use {evidence_tail}"))
+
+        for line in stripped_rs.splitlines():
+            mm = _RUST_MOD_RE.match(line)
+            if mm:
+                mod_name = mm.group(1)
+                stem = rel.rsplit("/", 1)[-1][:-3]
+                mod_candidates = [
+                    f"{parent_dir}/{mod_name}.rs" if parent_dir else f"{mod_name}.rs",
+                    f"{parent_dir}/{mod_name}/mod.rs" if parent_dir else f"{mod_name}/mod.rs",
+                ]
+                if stem not in {"lib", "main", "mod"}:
+                    mod_candidates.extend(
+                        [
+                            f"{parent_dir}/{stem}/{mod_name}.rs" if parent_dir else f"{stem}/{mod_name}.rs",
+                            f"{parent_dir}/{stem}/{mod_name}/mod.rs" if parent_dir else f"{stem}/{mod_name}/mod.rs",
+                        ]
+                    )
+                for cand in mod_candidates:
+                    norm_c = _normalize(cand)
+                    if norm_c in rs_file_set and norm_c != rel:
+                        edges.append(_edge(norm_c, rel, "IMPORT", f"rs_ast:mod {mod_name}"))
+                        break
+
+    dedup = {(e["from"], e["to"], e["type"], e["evidence"]): e for e in edges}
+    unique_edges = [dedup[k] for k in sorted(dedup)]
+    edge_counts_by_type: dict[str, int] = {}
+    for edge in unique_edges:
+        edge_counts_by_type[edge["type"]] = edge_counts_by_type.get(edge["type"], 0) + 1
+    stats: dict[str, object] = {
+        "extractor_backend": hypergraph_backend,
+        "python_files_parsed": len(py_defined_symbols),
+        "rust_files_parsed": len(rs_files),
+        "scan_truncated": scan_truncated,
+        "hypergraph_edges_added": hypergraph_edges_added,
+        "total_ast_edges": len(unique_edges),
+        "edge_counts_by_type": edge_counts_by_type,
+        "hazard_counts": {
+            kind: sum(1 for v in path_hazards.values() if v == kind) for kind in sorted(set(path_hazards.values()))
+        },
+    }
+    if len(_AST_CLOSURE_CACHE) >= 4:
+        _AST_CLOSURE_CACHE.clear()
+    _AST_CLOSURE_CACHE[cache_key] = ([dict(e) for e in unique_edges], dict(path_hazards), dict(stats))
+    return unique_edges, path_hazards, stats
+
+
+def ast_affected_tests_for_paths(
+    changed_paths: Sequence[str],
+    *,
+    root: Path = ROOT,
+    max_files: int = 1200,
+) -> dict[str, object]:
+    """Compute AST-backed affected tests for arbitrary workspace `root` with fail-closed widening."""
+
+    resolved_root = root.resolve()
+    paths = sorted({_normalize(p) for p in changed_paths if p.strip()})
+    ast_edges, path_hazards, stats = extract_ast_closure_edges(resolved_root, max_files=max_files)
+    adjacency = _adjacency(ast_edges)
+    connected_paths = {e["from"] for e in ast_edges} | {e["to"] for e in ast_edges}
+    self_test_anchors = {e["from"] for e in ast_edges if e["from"] == e["to"] and e["type"] == "TEST"}
+
+    path_states: dict[str, str] = {}
+    widening_reasons: list[str] = []
+    if bool(stats.get("scan_truncated", False)):
+        widening_reasons.append("SCAN_TRUNCATED_MAX_FILES")
+    for path in paths:
+        non_code_cat = _classify_non_code_widen_category(path)
+        if non_code_cat is not None:
+            path_states[path] = non_code_cat
+            widening_reasons.append(f"{non_code_cat}:{path}")
+            continue
+        if path in path_hazards:
+            hazard = path_hazards[path]
+            path_states[path] = hazard
+            widening_reasons.append(f"{hazard}:{path}")
+            continue
+        abs_p = resolved_root / path
+        if not abs_p.is_file():
+            path_states[path] = "UNKNOWN"
+            widening_reasons.append(f"UNKNOWN:{path}")
+            continue
+        if path in connected_paths:
+            path_states[path] = "AST_MAPPED"
+        else:
+            path_states[path] = "UNKNOWN"
+            widening_reasons.append(f"UNKNOWN:{path}")
+
+    reached, traversed = _reach(paths, adjacency)
+    # Also widen if any traversed edge hits a DYNAMIC or FFI boundary path.
+    for rp in reached:
+        if rp in path_hazards and path_hazards[rp] in {"DYNAMIC", "FFI", "SYNTAX_ERROR"}:
+            reason = f"{path_hazards[rp]}:{rp}"
+            if reason not in widening_reasons:
+                widening_reasons.append(reason)
+
+    plan_widened = bool(widening_reasons or not paths)
+    affected_tests = sorted(p for p in reached if _is_ast_test_or_bench_path(p) or p in self_test_anchors)
+    return {
+        "schema": AST_CLOSURE_SCHEMA,
+        "changed_paths": paths,
+        "plan_widened": plan_widened,
+        "closure_status": "WIDENED_FAIL_CLOSED" if plan_widened else "AST_EXACT_CLOSURE",
+        "widening_reasons": sorted(set(widening_reasons)),
+        "path_states": path_states,
+        "affected_test_paths": affected_tests,
+        "traversed_edge_count": len(traversed),
+        "extractor_stats": stats,
+    }
+
+
+def build_ast_backed_closure(
+    changed_paths: list[str] | tuple[str, ...] = (),
+    *,
+    root: Path = ROOT,
+    mapping_path: Path = DEFAULT_MAPPING,
+    inventory: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Build AST-backed affected closure sharply reducing S2's 260/275 UNKNOWN surfaces while failing closed.
+
+    Preserves `build_closure()` untouched for S3 artifact compatibility, and layers
+    real Python/Rust AST + HypergraphEngine `IMPORT`/`CALL`/`TEST` edges on top of
+    declared S2 contract edges. Any `DYNAMIC`, `FFI`, `CONFIG`, `WORKFLOW`, `SCHEMA`,
+    `CARGO_FEATURE`, `PACKAGE`, `SYNTAX_ERROR`, or `UNKNOWN` path still strictly widens.
+    """
+
+    inventory = _inventory.build_inventory() if inventory is None else inventory
+    graph = _claim_graph.build_graph(inventory=inventory)
+    mapping = _load_json(mapping_path)
+    declared = _declared_edges(mapping)
+    ast_edges, path_hazards, ast_stats = extract_ast_closure_edges(root)
+
+    combined_dedup = {(e["from"], e["to"], e["type"], e["evidence"]): e for e in (*declared, *ast_edges)}
+    edges = [combined_dedup[k] for k in sorted(combined_dedup)]
+    known_paths, retained_paths = _path_set(inventory, graph, edges)
+    path_to_ids, s2_mapped_ids, s2_unknown_ids, _ = _surface_dependency_snapshot(inventory, mapping)
+
+    ast_connected_paths = {e["from"] for e in ast_edges} | {e["to"] for e in ast_edges}
+    ast_resolved_surface_ids: set[str] = set()
+    remaining_unknown_surface_ids: set[str] = set()
+    surface_resolution_by_id: dict[str, str] = {}
+
+    for path, surface_ids in path_to_ids.items():
+        non_code_cat = _classify_non_code_widen_category(path)
+        hazard = path_hazards.get(path)
+        for sid in surface_ids:
+            if sid in s2_mapped_ids:
+                surface_resolution_by_id[sid] = "S2_VERIFIED"
+                continue
+            if non_code_cat is not None:
+                surface_resolution_by_id[sid] = non_code_cat
+                remaining_unknown_surface_ids.add(sid)
+            elif hazard is not None:
+                surface_resolution_by_id[sid] = hazard
+                remaining_unknown_surface_ids.add(sid)
+            elif path in ast_connected_paths:
+                surface_resolution_by_id[sid] = "AST_MAPPED"
+                ast_resolved_surface_ids.add(sid)
+            else:
+                surface_resolution_by_id[sid] = "UNKNOWN"
+                remaining_unknown_surface_ids.add(sid)
+
+    paths = sorted({_normalize(path) for path in changed_paths if path.strip()})
+    dynamic_paths = sorted(set(_dynamic_edge_paths(paths)) | {p for p in paths if path_hazards.get(p) == "DYNAMIC"})
+    widening_reasons: list[str] = []
+    if bool(ast_stats.get("scan_truncated", False)):
+        widening_reasons.append("SCAN_TRUNCATED_MAX_FILES")
+    path_dependency_states: dict[str, str] = {}
+
+    for path in paths:
+        non_code_cat = _classify_non_code_widen_category(path)
+        if non_code_cat is not None:
+            path_dependency_states[path] = non_code_cat
+            widening_reasons.append(f"{non_code_cat}:{path}")
+            continue
+        if path in dynamic_paths:
+            path_dependency_states[path] = "DYNAMIC"
+            widening_reasons.append(f"DYNAMIC:{path}")
+            continue
+        if path in path_hazards:
+            hz = path_hazards[path]
+            path_dependency_states[path] = hz
+            widening_reasons.append(f"{hz}:{path}")
+            continue
+        surface_ids = set(path_to_ids.get(path, []))
+        if surface_ids:
+            if surface_ids & remaining_unknown_surface_ids:
+                path_dependency_states[path] = (
+                    "PARTIALLY_MAPPED" if (surface_ids - remaining_unknown_surface_ids) else "UNKNOWN"
+                )
+                widening_reasons.append(f"UNKNOWN:{path}")
+            elif surface_ids <= s2_mapped_ids:
+                path_dependency_states[path] = "S2_VERIFIED"
+            else:
+                path_dependency_states[path] = "AST_MAPPED"
+        elif path in ast_connected_paths:
+            path_dependency_states[path] = "AST_MAPPED"
+        else:
+            path_dependency_states[path] = "UNKNOWN"
+            widening_reasons.append(f"UNKNOWN:{path}")
+
+    adjacency = _adjacency(edges)
+    reached_paths, traversed_edges = _reach(paths, adjacency)
+    for edge in traversed_edges:
+        if edge["type"] in {"FFI", "CONFIG", "WORKFLOW", "SCHEMA", "CARGO_FEATURE", "PACKAGE"}:
+            reason = f"{edge['type']}:{edge['to']}"
+            if reason not in widening_reasons:
+                widening_reasons.append(reason)
+    for rp in reached_paths:
+        if rp in path_hazards and path_hazards[rp] in {"DYNAMIC", "FFI", "SYNTAX_ERROR"}:
+            reason = f"{path_hazards[rp]}:{rp}"
+            if reason not in widening_reasons:
+                widening_reasons.append(reason)
+
+    widened = bool(widening_reasons or not paths)
+    if widened:
+        closure_paths = sorted(retained_paths)
+        closure_status = "WIDENED_ALL_RETAINED"
+    else:
+        closure_paths = sorted(set(reached_paths) & known_paths)
+        closure_status = "AST_BACKED_EXACT_CLOSURE"
+
+    critical_audit = _critical_audit(mapping, adjacency)
+    test_paths = sorted(
+        p
+        for p in closure_paths
+        if p.startswith("tests/") or "/tests/" in p or "/benches/" in p or p.startswith("core/rust/src/")
+    )
+    s2_unknown_count = len(s2_unknown_ids)
+    ast_resolved_count = len(ast_resolved_surface_ids)
+    remaining_unknown_count = len(remaining_unknown_surface_ids)
+    reduction_pct = round((100.0 * ast_resolved_count / s2_unknown_count), 2) if s2_unknown_count else 0.0
+
+    payload: dict[str, object] = {
+        "schema": AST_CLOSURE_SCHEMA,
+        "phase": "PHASE_P2_AST_BACKED_AFFECTED_CLOSURE",
+        "mode": MODE,
+        "status": "AST_AFFECTED_CLOSURE_PLAN_ONLY",
+        "source_head": str(inventory["source_head"]),
+        "source_tree_sha256": str(graph["source_tree_sha256"]),
+        "changed_paths": paths,
+        "path_dependency_states": path_dependency_states,
+        "dynamic_edge_paths": dynamic_paths,
+        "widening_reasons": sorted(set(widening_reasons)),
+        "closure_status": closure_status,
+        "unknown_dependency_policy": UNKNOWN_POLICY,
+        "plan_widened": widened,
+        "closure_paths": closure_paths,
+        "affected_test_paths": test_paths,
+        "traversed_edges": traversed_edges,
+        "edge_types": sorted({e["type"] for e in edges}),
+        "critical_audit": critical_audit,
+        "surface_coverage_metrics": {
+            "total_inventory_surfaces": len(s2_mapped_ids) + s2_unknown_count,
+            "s2_verified_surface_count": len(s2_mapped_ids),
+            "s2_unknown_surface_count": s2_unknown_count,
+            "ast_resolved_surface_count": ast_resolved_count,
+            "remaining_unknown_surface_count": remaining_unknown_count,
+            "unknown_surface_reduction_pct": reduction_pct,
+        },
+        "ast_resolved_surface_ids": sorted(ast_resolved_surface_ids),
+        "remaining_unknown_surface_ids": sorted(remaining_unknown_surface_ids),
+        "extractor_stats": ast_stats,
+    }
+    payload["reproducible_hash"] = _stable_hash(
+        {
+            "source_tree_sha256": payload["source_tree_sha256"],
+            "changed_paths": paths,
+            "closure_status": closure_status,
+            "closure_paths": closure_paths,
+            "widening_reasons": payload["widening_reasons"],
+            "surface_coverage_metrics": payload["surface_coverage_metrics"],
+        }
+    )
+    payload["artifact_hash"] = _stable_hash({k: v for k, v in payload.items() if k != "artifact_hash"})
+    return payload
 
 
 if __name__ == "__main__":

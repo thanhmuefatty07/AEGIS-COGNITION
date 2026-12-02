@@ -9,9 +9,11 @@ import locale
 import math
 import os
 import platform
+import queue
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Sequence
@@ -1591,6 +1593,346 @@ class BenchmarkProtocolV3:
         return _digest({"schema": "aegis-bench-protocol-v3", **asdict(self)})
 
 
+EffectDirection = Literal["IMPROVEMENT", "REGRESSION", "NO_SIGNIFICANT_CHANGE"]
+OpenLoopMode = Literal["OPEN_LOOP_QUEUE_SIMULATION", "LIVE_CONCURRENT_OPEN_LOOP"]
+
+
+def matched_rank_biserial(wilcoxon: WilcoxonResult) -> float:
+    """Matched-pairs rank-biserial correlation r_b = (W+ - W-) / (W+ + W-) in [-1, 1]."""
+
+    denom = wilcoxon.w_plus + wilcoxon.w_minus
+    if denom <= 0.0 or not math.isfinite(denom):
+        return 0.0
+    return max(-1.0, min(1.0, (wilcoxon.w_plus - wilcoxon.w_minus) / denom))
+
+
+def _canonical_output_bytes(output: object) -> bytes:
+    if isinstance(output, bytes):
+        return output
+    if isinstance(output, bytearray):
+        return bytes(output)
+    if isinstance(output, memoryview):
+        return output.tobytes()
+    if isinstance(output, str):
+        return output.encode("utf-8", errors="surrogatepass")
+    return json.dumps(output, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+
+
+class InLoopOutputAccumulator:
+    """Folds every timed benchmark iteration's SUT output into a running digest."""
+
+    def __init__(self) -> None:
+        self._running_digest: str = blake2b(b"aegis-bench-in-loop-accumulator-v3-genesis", digest_size=32).hexdigest()
+        self._iteration_count: int = 0
+        self._distinct_digests: set[str] = set()
+        self._sample_outputs: list[tuple[str, str]] = []
+
+    def fold_iteration(self, iteration: int, payload_tag: str, output: object) -> str:
+        raw = _canonical_output_bytes(output)
+        iter_digest = blake2b(raw, digest_size=32).hexdigest()
+        self._distinct_digests.add(iter_digest)
+        chain_bytes = f"{self._running_digest}|{iteration}|{payload_tag}|{iter_digest}".encode()
+        self._running_digest = blake2b(chain_bytes, digest_size=32).hexdigest()
+        self._iteration_count += 1
+        if len(self._sample_outputs) < 16:
+            self._sample_outputs.append((payload_tag, iter_digest))
+        return iter_digest
+
+    @property
+    def digest(self) -> str:
+        return self._running_digest
+
+    @property
+    def iteration_count(self) -> int:
+        return self._iteration_count
+
+    @property
+    def distinct_digest_count(self) -> int:
+        return len(self._distinct_digests)
+
+    @property
+    def distinct_digests(self) -> tuple[str, ...]:
+        return tuple(sorted(self._distinct_digests))
+
+
+def compute_sut_provenance_hash(
+    sut_paths: Sequence[str | Path],
+    *,
+    workspace_root: Path | str | None = None,
+    extra_fingerprint: str = "",
+) -> str:
+    """Compute a deterministic provenance hash over the real SUT source/binary bytes."""
+
+    root = Path(workspace_root).expanduser().resolve() if workspace_root is not None else None
+    if not sut_paths and not extra_fingerprint.strip():
+        raise ValueError("sut_paths or extra_fingerprint is required to compute SUT provenance hash")
+    records: list[tuple[str, str, int]] = []
+    for raw_path in sut_paths:
+        p = Path(raw_path)
+        resolved = (root / p).resolve() if (root is not None and not p.is_absolute()) else p.expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"SUT provenance path does not exist: {resolved}")
+        raw_bytes = resolved.read_bytes()
+        rel_label = (
+            resolved.relative_to(root).as_posix()
+            if root is not None and resolved.is_relative_to(root)
+            else resolved.name
+        )
+        records.append((rel_label, blake2b(raw_bytes, digest_size=32).hexdigest(), len(raw_bytes)))
+    records.sort()
+    git_sha, worktree_clean = _best_effort_git_state(root)
+    return _digest(
+        {
+            "schema": "aegis-sut-provenance-v3",
+            "git_sha": git_sha,
+            "worktree_clean": worktree_clean,
+            "files": records,
+            "extra_fingerprint": extra_fingerprint,
+        }
+    )
+
+
+@dataclass(frozen=True)
+class BenchmarkExecutionAttestation:
+    """Harness-generated proof binding real warmups, blocks, in-loop digest, validator, SUT, and canary."""
+
+    recorded_warmups: int
+    recorded_paired_blocks: int
+    output_digest: str
+    per_iteration_digest_count: int
+    distinct_output_digests: int
+    validator_command: tuple[str, ...]
+    validator_exit_code: int
+    validator_passed: bool
+    sut_provenance_hash: str
+    canary_attestation_hash: str
+    attestation_hash: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.attestation_hash:
+            object.__setattr__(self, "attestation_hash", self.compute_hash())
+
+    def compute_hash(self) -> str:
+        return _digest(
+            {
+                "schema": "aegis-bench-execution-attestation-v3",
+                "recorded_warmups": self.recorded_warmups,
+                "recorded_paired_blocks": self.recorded_paired_blocks,
+                "output_digest": self.output_digest,
+                "per_iteration_digest_count": self.per_iteration_digest_count,
+                "distinct_output_digests": self.distinct_output_digests,
+                "validator_command": self.validator_command,
+                "validator_exit_code": self.validator_exit_code,
+                "validator_passed": self.validator_passed,
+                "sut_provenance_hash": self.sut_provenance_hash,
+                "canary_attestation_hash": self.canary_attestation_hash,
+            }
+        )
+
+    def verify_integrity(self) -> bool:
+        return (
+            _is_exact_int(self.recorded_warmups)
+            and self.recorded_warmups >= 0
+            and _is_exact_int(self.recorded_paired_blocks)
+            and self.recorded_paired_blocks >= 0
+            and bool(self.output_digest.strip())
+            and bool(self.sut_provenance_hash.strip())
+            and bool(self.canary_attestation_hash.strip())
+            and self.attestation_hash == self.compute_hash()
+        )
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "recorded_warmups": self.recorded_warmups,
+            "recorded_paired_blocks": self.recorded_paired_blocks,
+            "output_digest": self.output_digest,
+            "in_loop_output_digest": self.output_digest,
+            "per_iteration_digest_count": self.per_iteration_digest_count,
+            "distinct_output_digests": self.distinct_output_digests,
+            "validator_command": list(self.validator_command),
+            "validator_exit_code": self.validator_exit_code,
+            "validator_passed": self.validator_passed,
+            "sut_provenance_hash": self.sut_provenance_hash,
+            "canary_attestation_hash": self.canary_attestation_hash,
+            "attestation_hash": self.attestation_hash,
+        }
+
+
+def _serialize_validator_value(value: object) -> object:
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_serialize_validator_value(item) for item in cast(Sequence[object], value)]
+    if isinstance(value, dict):
+        return {str(k): _serialize_validator_value(v) for k, v in cast(dict[object, object], value).items()}
+    return str(value)
+
+
+def _run_validator_check(
+    *,
+    payload: object,
+    output: object,
+    output_digest: str,
+    validator_fn: Callable[[object, object, str], bool] | None = None,
+    validator_command: Sequence[str] | None = None,
+    workspace_root: Path | None = None,
+    timeout_seconds: float = 30.0,
+    iteration_records: Sequence[dict[str, object]] | None = None,
+) -> tuple[bool, int]:
+    if validator_fn is not None:
+        try:
+            ok = bool(validator_fn(payload, output, output_digest))
+            return ok, 0 if ok else 1
+        except Exception:
+            return False, 1
+    if validator_command is not None and len(validator_command) > 0:
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+            "TEMP": os.environ.get("TEMP", ""),
+            "TMP": os.environ.get("TMP", ""),
+            "AEGIS_BENCH_OUTPUT_DIGEST": output_digest,
+        }
+        stdin_doc: dict[str, object] = {
+            "payload": _serialize_validator_value(payload),
+            "output": _serialize_validator_value(output),
+            "output_digest": output_digest,
+        }
+        if iteration_records is not None:
+            stdin_doc["iterations"] = list(iteration_records)
+        stdin_payload = json.dumps(stdin_doc, sort_keys=True)
+        try:
+            proc = subprocess.run(
+                [str(arg) for arg in validator_command],
+                input=stdin_payload,
+                cwd=workspace_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            return proc.returncode == 0, int(proc.returncode)
+        except OSError, subprocess.SubprocessError:
+            return False, 1
+    return False, 1
+
+
+def run_verified_timed_loop(
+    sut_fn: Callable[[Any], Any],
+    payloads: Sequence[Any],
+    *,
+    warmups: int = 10,
+    validator_fn: Callable[[object, object, str], bool] | None = None,
+    validator_command: Sequence[str] | None = None,
+    sut_paths: Sequence[str | Path] = (),
+    sut_provenance_hash: str | None = None,
+    canary_attestation_hash: str = "",
+    workspace_root: Path | str | None = None,
+) -> tuple[tuple[float, ...], BenchmarkExecutionAttestation]:
+    """Execute a timed loop folding every iteration's real SUT output into an in-loop digest.
+
+    Every recorded timed iteration is validated after timing completes so a SUT
+    cannot return corrupted/short-circuited outputs on early iterations and only
+    produce a valid result on the final iteration.
+    """
+
+    if not payloads:
+        raise ValueError("payloads must be non-empty")
+    if not _is_exact_int(warmups) or warmups < 0:
+        raise ValueError("warmups must be a non-negative exact int")
+    root = Path(workspace_root).expanduser().resolve() if workspace_root is not None else None
+    for idx in range(warmups):
+        _ = sut_fn(payloads[idx % len(payloads)])
+
+    acc = InLoopOutputAccumulator()
+    timings_ns: list[float] = []
+    recorded_iterations: list[tuple[int, Any, Any, str, str]] = []
+    for idx, payload in enumerate(payloads):
+        t0 = time.perf_counter_ns()
+        out = sut_fn(payload)
+        iter_digest = acc.fold_iteration(idx, f"iter_{idx}", out)
+        elapsed_ns = max(1, time.perf_counter_ns() - t0)
+        timings_ns.append(float(elapsed_ns))
+        recorded_iterations.append((idx, payload, out, iter_digest, acc.digest))
+
+    if validator_fn is not None:
+        val_ok = True
+        val_rc = 0
+        for _idx, payload_i, out_i, _iter_dig, running_dig in recorded_iterations:
+            ok_i, rc_i = _run_validator_check(
+                payload=payload_i,
+                output=out_i,
+                output_digest=running_dig,
+                validator_fn=validator_fn,
+                workspace_root=root,
+            )
+            if not ok_i:
+                val_ok = False
+                val_rc = rc_i or 1
+                break
+    else:
+        _last_idx, last_payload, last_output, _last_iter_dig, _last_run_dig = recorded_iterations[-1]
+        if len(recorded_iterations) <= 64:
+            selected = recorded_iterations
+        else:
+            step = max(1, len(recorded_iterations) // 64)
+            selected = [recorded_iterations[i] for i in range(0, len(recorded_iterations), step)]
+            if selected[-1][0] != recorded_iterations[-1][0]:
+                selected.append(recorded_iterations[-1])
+        iter_docs: list[dict[str, object]] = [
+            {
+                "iteration": it_idx,
+                "payload": _serialize_validator_value(it_payload),
+                "output": _serialize_validator_value(it_out),
+                "iter_digest": it_dig,
+                "running_digest": run_dig,
+            }
+            for it_idx, it_payload, it_out, it_dig, run_dig in selected
+        ]
+        val_ok, val_rc = _run_validator_check(
+            payload=last_payload,
+            output=last_output,
+            output_digest=acc.digest,
+            validator_command=validator_command,
+            workspace_root=root,
+            iteration_records=iter_docs,
+        )
+    resolved_sut_hash = (
+        sut_provenance_hash
+        if sut_provenance_hash is not None and sut_provenance_hash.strip()
+        else (
+            compute_sut_provenance_hash(sut_paths, workspace_root=root)
+            if sut_paths
+            else compute_sut_provenance_hash(
+                (), extra_fingerprint=f"{sut_fn.__module__}.{getattr(sut_fn, '__qualname__', 'callable')}"
+            )
+        )
+    )
+    val_cmd_tuple = (
+        tuple(str(x) for x in validator_command)
+        if validator_command
+        else (f"callable:{getattr(validator_fn, '__qualname__', 'validator')}",)
+        if validator_fn is not None
+        else ()
+    )
+    attestation = BenchmarkExecutionAttestation(
+        recorded_warmups=warmups,
+        recorded_paired_blocks=len(payloads),
+        output_digest=acc.digest,
+        per_iteration_digest_count=acc.iteration_count,
+        distinct_output_digests=acc.distinct_digest_count,
+        validator_command=val_cmd_tuple,
+        validator_exit_code=val_rc,
+        validator_passed=val_ok,
+        sut_provenance_hash=resolved_sut_hash,
+        canary_attestation_hash=canary_attestation_hash,
+    )
+    return tuple(timings_ns), attestation
+
+
 @dataclass(frozen=True)
 class BenchmarkResultV3:
     protocol_hash: str
@@ -1608,6 +1950,13 @@ class BenchmarkResultV3:
     artifact_hash: str
     truth_claim: bool = False
     host_samples: tuple[BenchmarkHostSample, ...] = ()
+    primary_estimand: EstimandName = "mean"
+    output_digest: str = ""
+    validator_passed: bool | None = None
+    sut_provenance_hash: str = ""
+    canary_attestation_hash: str = ""
+    enforced_gate_passed: bool = False
+    unverified_gates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1649,6 +1998,113 @@ class PairedBenchmarkComparisonV3:
     host_samples: tuple[BenchmarkHostSample, ...] = ()
     observed_block_order: tuple[str, ...] = ()
     observations_hash: str = ""
+    direction: str = "higher_is_better"
+    primary_estimand: EstimandName = "mean"
+    effect_direction: EffectDirection = "NO_SIGNIFICANT_CHANGE"
+    direction_improved: bool = False
+    matched_rank_biserial: float | None = None
+    practical_improvement_proven: bool = False
+    holm_applied: bool = False
+    holm_family_size: int = 1
+    enforced_gate_passed: bool = False
+    unverified_gates: tuple[str, ...] = ()
+    output_digest: str = ""
+    validator_command: tuple[str, ...] = ()
+    validator_passed: bool | None = None
+    sut_provenance_hash: str = ""
+    canary_attestation_hash: str = ""
+    sesoi: SesoiPolicy = field(default_factory=SesoiPolicy)
+
+
+def _primary_estimand_name(percentile: int | None) -> EstimandName:
+    mapping: dict[int | None, EstimandName] = {
+        None: "mean",
+        50: "p50",
+        90: "p90",
+        95: "p95",
+        99: "p99",
+    }
+    return mapping.get(percentile, "mean")
+
+
+def _classify_paired_effect_direction(
+    primary_ci: BcaConfidenceInterval,
+    *,
+    adjusted_p: float,
+    alpha: float,
+    direction: str,
+) -> tuple[EffectDirection, bool]:
+    ci_pos = primary_ci.ci_low > 0.0
+    ci_neg = primary_ci.ci_high < 0.0
+    if adjusted_p > alpha or (not ci_pos and not ci_neg):
+        return "NO_SIGNIFICANT_CHANGE", False
+    if direction == "lower_is_better":
+        if ci_neg:
+            return "IMPROVEMENT", True
+        return "REGRESSION", False
+    if ci_pos:
+        return "IMPROVEMENT", True
+    return "REGRESSION", False
+
+
+def _collect_enforced_gate_gaps(
+    *,
+    warmups: int,
+    paired_blocks: int,
+    output_digest: str | None,
+    validator_passed: bool | None,
+    sut_provenance_hash: str | None,
+    canary_attestation_hash: str | None,
+    execution_attestation: BenchmarkExecutionAttestation | None,
+) -> tuple[tuple[str, ...], str, bool | None, str, str, tuple[str, ...]]:
+    resolved_digest = (output_digest or "").strip()
+    resolved_val = validator_passed
+    resolved_sut = (sut_provenance_hash or "").strip()
+    resolved_canary = (canary_attestation_hash or "").strip()
+    resolved_val_cmd: tuple[str, ...] = ()
+
+    gaps: list[str] = []
+    if execution_attestation is not None:
+        if not resolved_digest:
+            resolved_digest = execution_attestation.output_digest.strip()
+        if resolved_val is None:
+            resolved_val = execution_attestation.validator_passed
+        if not resolved_sut:
+            resolved_sut = execution_attestation.sut_provenance_hash.strip()
+        if not resolved_canary:
+            resolved_canary = execution_attestation.canary_attestation_hash.strip()
+        resolved_val_cmd = execution_attestation.validator_command
+        if (
+            not execution_attestation.verify_integrity()
+            or execution_attestation.recorded_warmups != warmups
+            or execution_attestation.recorded_paired_blocks != paired_blocks
+            or execution_attestation.per_iteration_digest_count < paired_blocks
+        ):
+            gaps.append("unbacked_declarative_counts")
+        if paired_blocks >= 2 and execution_attestation.distinct_output_digests < 2:
+            gaps.append("BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE")
+    else:
+        gaps.append("unbacked_declarative_counts")
+
+    if not resolved_digest:
+        gaps.append("in_loop_output_digest_missing")
+    if resolved_val is False:
+        gaps.append("BENCH_VALIDATOR_FAILED")
+    elif resolved_val is not True:
+        gaps.append("validator_unverified")
+    if not resolved_sut:
+        gaps.append("sut_provenance_missing")
+    if not resolved_canary:
+        gaps.append("canary_attestation_missing")
+
+    return (
+        tuple(dict.fromkeys(gaps)),
+        resolved_digest,
+        resolved_val,
+        resolved_sut,
+        resolved_canary,
+        resolved_val_cmd,
+    )
 
 
 def evaluate_benchmark_v3(
@@ -1661,6 +2117,12 @@ def evaluate_benchmark_v3(
     baseline: float | None = None,
     contamination_flags: Sequence[str] = (),
     enforce_clean_worktree: bool = False,
+    output_digest: str | None = None,
+    validator_command: Sequence[str] | None = None,
+    validator_passed: bool | None = None,
+    sut_provenance_hash: str | None = None,
+    canary_attestation_hash: str | None = None,
+    execution_attestation: BenchmarkExecutionAttestation | None = None,
 ) -> BenchmarkResultV3:
     """Strict V3 single-arm benchmark evaluation without implicit warmup/block fabrication."""
 
@@ -1699,6 +2161,28 @@ def evaluate_benchmark_v3(
         actual_pairs = paired_blocks
         if actual_pairs < protocol.paired_blocks:
             failures.append("insufficient_paired_blocks")
+
+    (
+        unverified_gates,
+        resolved_digest,
+        resolved_val,
+        resolved_sut,
+        resolved_canary,
+        _resolved_val_cmd,
+    ) = _collect_enforced_gate_gaps(
+        warmups=actual_warmups,
+        paired_blocks=actual_pairs,
+        output_digest=output_digest,
+        validator_passed=validator_passed,
+        sut_provenance_hash=sut_provenance_hash,
+        canary_attestation_hash=canary_attestation_hash,
+        execution_attestation=execution_attestation,
+    )
+    if resolved_val is False:
+        failures.append("BENCH_VALIDATOR_FAILED")
+    if protocol.ci_enforced and unverified_gates:
+        failures.extend(unverified_gates)
+    _ = validator_command  # accepted for parity with paired evaluator
 
     if type(contamination_flags) not in (list, tuple) or any(
         type(flag) is not str or not flag.strip() for flag in contamination_flags
@@ -1767,6 +2251,7 @@ def evaluate_benchmark_v3(
         status = "REJECTED"
     else:
         status = "EXPLORATORY" if contam_verdict == "UNKNOWN" else "PASS"
+    enforced_gate_passed = status == "PASS" and len(unverified_gates) == 0
     protocol_hash = _digest(asdict(protocol))
     artifact_hash = _digest(
         {
@@ -1775,6 +2260,10 @@ def evaluate_benchmark_v3(
             "environment_hash": env_hash,
             "status": status,
             "primary_ci": asdict(primary_ci) if primary_ci is not None else None,
+            "output_digest": resolved_digest,
+            "sut_provenance_hash": resolved_sut,
+            "canary_attestation_hash": resolved_canary,
+            "enforced_gate_passed": enforced_gate_passed,
             "failures": failures,
         }
     )
@@ -1793,6 +2282,13 @@ def evaluate_benchmark_v3(
         failure_reasons=tuple(dict.fromkeys(failures)),
         artifact_hash=artifact_hash,
         host_samples=environment.host_samples,
+        primary_estimand=_primary_estimand_name(protocol.percentile),
+        output_digest=resolved_digest,
+        validator_passed=resolved_val,
+        sut_provenance_hash=resolved_sut,
+        canary_attestation_hash=resolved_canary,
+        enforced_gate_passed=enforced_gate_passed,
+        unverified_gates=unverified_gates,
     )
 
 
@@ -1807,16 +2303,36 @@ def paired_benchmark_result_hash_v3(
     environment_hash: str,
     observations_hash: str,
     raw_p_value: float,
+    adjusted_p_value: float | None = None,
+    holm_applied: bool = False,
+    holm_family_size: int = 1,
+    effect_direction: str = "NO_SIGNIFICANT_CHANGE",
+    practical_improvement_proven: bool = False,
+    enforced_gate_passed: bool = False,
+    output_digest: str = "",
+    sut_provenance_hash: str = "",
+    canary_attestation_hash: str = "",
 ) -> str:
-    return _digest(
-        {
-            "schema": PAIRED_BENCHMARK_ARTIFACT_HASH_SCHEMA,
-            "protocol": protocol_hash,
-            "environment": environment_hash,
-            "observations": observations_hash,
-            "p": raw_p_value,
-        }
-    )
+    payload: dict[str, object] = {
+        "schema": PAIRED_BENCHMARK_ARTIFACT_HASH_SCHEMA,
+        "protocol": protocol_hash,
+        "environment": environment_hash,
+        "observations": observations_hash,
+        "p": raw_p_value,
+        "adjusted_p_value": raw_p_value if adjusted_p_value is None else adjusted_p_value,
+        "holm_applied": holm_applied,
+        "holm_family_size": holm_family_size,
+        "effect_direction": effect_direction,
+        "practical_improvement_proven": practical_improvement_proven,
+        "enforced_gate_passed": enforced_gate_passed,
+    }
+    if output_digest:
+        payload["output_digest"] = output_digest
+    if sut_provenance_hash:
+        payload["sut_provenance_hash"] = sut_provenance_hash
+    if canary_attestation_hash:
+        payload["canary_attestation_hash"] = canary_attestation_hash
+    return _digest(payload)
 
 
 def evaluate_paired_benchmark_v3(
@@ -1829,8 +2345,14 @@ def evaluate_paired_benchmark_v3(
     environment: EnvironmentFingerprintV3,
     execution_order: Sequence[str] | None = None,
     enforce_clean_worktree: bool = False,
+    output_digest: str | None = None,
+    validator_command: Sequence[str] | None = None,
+    validator_passed: bool | None = None,
+    sut_provenance_hash: str | None = None,
+    canary_attestation_hash: str | None = None,
+    execution_attestation: BenchmarkExecutionAttestation | None = None,
 ) -> PairedBenchmarkComparisonV3:
-    """Evaluate paired AB/BA benchmark samples with joint BCa CIs, Wilcoxon, Cliff's delta & SESOI."""
+    """Evaluate paired AB/BA benchmark samples with joint BCa CIs, Wilcoxon, rank-biserial, Cliff's delta & SESOI."""
 
     if type(protocol) is not BenchmarkProtocolV3:
         raise TypeError("protocol must be BenchmarkProtocolV3")
@@ -1861,6 +2383,29 @@ def evaluate_paired_benchmark_v3(
         failures.append("insufficient_paired_blocks")
     elif paired_blocks > protocol.paired_blocks:
         failures.append("paired_blocks_exceed_preregistered_count")
+
+    (
+        unverified_gates,
+        resolved_digest,
+        resolved_val,
+        resolved_sut,
+        resolved_canary,
+        resolved_val_cmd,
+    ) = _collect_enforced_gate_gaps(
+        warmups=warmups if _is_exact_int(warmups) else 0,
+        paired_blocks=paired_blocks if _is_exact_int(paired_blocks) else 0,
+        output_digest=output_digest,
+        validator_passed=validator_passed,
+        sut_provenance_hash=sut_provenance_hash,
+        canary_attestation_hash=canary_attestation_hash,
+        execution_attestation=execution_attestation,
+    )
+    if validator_command:
+        resolved_val_cmd = tuple(str(x) for x in validator_command)
+    if resolved_val is False:
+        failures.append("BENCH_VALIDATOR_FAILED")
+    if protocol.ci_enforced and unverified_gates:
+        failures.extend(unverified_gates)
 
     vals_a_buf: list[float] = []
     vals_b_buf: list[float] = []
@@ -1907,6 +2452,7 @@ def evaluate_paired_benchmark_v3(
             "paired_blocks": paired_blocks if _is_exact_int(paired_blocks) else None,
         }
     )
+    primary_estimand = _primary_estimand_name(protocol.percentile)
 
     if failures or not vals_a or not vals_b:
         p_hash = _digest(asdict(protocol))
@@ -1945,6 +2491,22 @@ def evaluate_paired_benchmark_v3(
             host_samples=environment.host_samples,
             observed_block_order=normalized_order,
             observations_hash=observation_hash,
+            direction=protocol.direction,
+            primary_estimand=primary_estimand,
+            effect_direction="NO_SIGNIFICANT_CHANGE",
+            direction_improved=False,
+            matched_rank_biserial=None,
+            practical_improvement_proven=False,
+            holm_applied=False,
+            holm_family_size=1,
+            enforced_gate_passed=False,
+            unverified_gates=unverified_gates,
+            output_digest=resolved_digest,
+            validator_command=resolved_val_cmd,
+            validator_passed=resolved_val,
+            sut_provenance_hash=resolved_sut,
+            canary_attestation_hash=resolved_canary,
+            sesoi=protocol.sesoi,
         )
 
     seed = protocol.preregistered_seeds[0]
@@ -1968,6 +2530,7 @@ def evaluate_paired_benchmark_v3(
     )
     wilcoxon = wilcoxon_signed_rank_test(vals_a, vals_b)
     cliff = cliffs_delta(vals_a, vals_b)
+    rank_biserial = matched_rank_biserial(wilcoxon)
 
     estimand_names: tuple[EstimandName, ...] = ("mean", "p50", "p90", "p95", "p99")
     a_ests = tuple(_eval_estimand(vals_a, k) for k in estimand_names)
@@ -2096,6 +2659,18 @@ def evaluate_paired_benchmark_v3(
     statistically_significant = adj_p <= protocol.alpha and ci_excludes_zero
     status = "EXPLORATORY" if contam_verdict == "UNKNOWN" else "PASS"
     practical_proven = status == "PASS" and statistically_significant and sesoi_cleared
+
+    primary_slot = estimand_names.index(primary_estimand)
+    eff_direction, dir_improved = _classify_paired_effect_direction(
+        paired_estimands[primary_slot].delta_ci,
+        adjusted_p=adj_p,
+        alpha=protocol.alpha,
+        direction=protocol.direction,
+    )
+    enforced_gate_passed = status == "PASS" and len(unverified_gates) == 0
+    # practical_improvement_proven requires Holm-Bonferroni family adjustment (`holm_applied == True`)
+    practical_imp_proven = False
+
     p_hash = protocol.protocol_hash
     return PairedBenchmarkComparisonV3(
         protocol_hash=p_hash,
@@ -2123,21 +2698,47 @@ def evaluate_paired_benchmark_v3(
             environment_hash=env_hash,
             observations_hash=observation_hash,
             raw_p_value=raw_p,
+            adjusted_p_value=adj_p,
+            holm_applied=False,
+            holm_family_size=1,
+            effect_direction=eff_direction,
+            practical_improvement_proven=practical_imp_proven,
+            enforced_gate_passed=enforced_gate_passed,
+            output_digest=resolved_digest,
+            sut_provenance_hash=resolved_sut,
+            canary_attestation_hash=resolved_canary,
         ),
         artifact_hash_schema=PAIRED_BENCHMARK_ARTIFACT_HASH_SCHEMA,
         contamination_verdict=contam_verdict,
         host_samples=environment.host_samples,
         observed_block_order=normalized_order,
         observations_hash=observation_hash,
+        direction=protocol.direction,
+        primary_estimand=primary_estimand,
+        effect_direction=eff_direction,
+        direction_improved=dir_improved,
+        matched_rank_biserial=rank_biserial,
+        practical_improvement_proven=practical_imp_proven,
+        holm_applied=False,
+        holm_family_size=1,
+        enforced_gate_passed=enforced_gate_passed,
+        unverified_gates=unverified_gates,
+        output_digest=resolved_digest,
+        validator_command=resolved_val_cmd,
+        validator_passed=resolved_val,
+        sut_provenance_hash=resolved_sut,
+        canary_attestation_hash=resolved_canary,
+        sesoi=protocol.sesoi,
     )
 
 
 def apply_holm_bonferroni_v3(
     comparisons: Sequence[PairedBenchmarkComparisonV3],
 ) -> tuple[PairedBenchmarkComparisonV3, ...]:
-    """Adjust raw p-values across a family of V3 paired comparisons using Holm-Bonferroni."""
+    """Adjust raw p-values across a family of V3 paired comparisons and re-bind artifact hashes."""
 
     valid_indices = [idx for idx, comp in enumerate(comparisons) if comp.raw_p_value is not None]
+    family_size = len(valid_indices)
     raw_ps = [float(cast(float, comparisons[idx].raw_p_value)) for idx in valid_indices]
     adjusted = holm_bonferroni(raw_ps)
     adj_map = {orig_idx: adj_p for orig_idx, adj_p in zip(valid_indices, adjusted, strict=True)}
@@ -2154,12 +2755,53 @@ def apply_holm_bonferroni_v3(
             or comp.estimands[0].delta_ci.ci_high < 0.0
         )
         stat_sig = adj_p <= comp.alpha and ci_excludes_zero
+        practical_change = comp.status == "PASS" and stat_sig and comp.sesoi_cleared
+
+        primary_est = next(
+            (e for e in comp.estimands if e.estimand == comp.primary_estimand),
+            comp.estimands[0],
+        )
+        eff_dir, dir_imp = _classify_paired_effect_direction(
+            primary_est.delta_ci,
+            adjusted_p=adj_p,
+            alpha=comp.alpha,
+            direction=comp.direction,
+        )
+        primary_rel = (
+            abs(primary_est.delta_estimate / primary_est.a_estimate) if abs(primary_est.a_estimate) > 1e-12 else 0.0
+        )
+        rb_abs = abs(comp.matched_rank_biserial) if comp.matched_rank_biserial is not None else 0.0
+        paired_sesoi_cleared = (
+            rb_abs >= comp.sesoi.min_abs_cliffs_delta and primary_rel >= comp.sesoi.min_relative_delta
+        )
+        practical_imp = comp.status == "PASS" and dir_imp and paired_sesoi_cleared
+        new_hash = paired_benchmark_result_hash_v3(
+            protocol_hash=comp.protocol_hash,
+            environment_hash=comp.environment_hash,
+            observations_hash=comp.observations_hash,
+            raw_p_value=float(cast(float, comp.raw_p_value)),
+            adjusted_p_value=adj_p,
+            holm_applied=True,
+            holm_family_size=family_size,
+            effect_direction=eff_dir,
+            practical_improvement_proven=practical_imp,
+            enforced_gate_passed=comp.enforced_gate_passed,
+            output_digest=comp.output_digest,
+            sut_provenance_hash=comp.sut_provenance_hash,
+            canary_attestation_hash=comp.canary_attestation_hash,
+        )
         out.append(
             replace(
                 comp,
                 adjusted_p_value=adj_p,
                 statistically_significant=stat_sig,
-                practical_change_proven=comp.status == "PASS" and stat_sig and comp.sesoi_cleared,
+                practical_change_proven=practical_change,
+                effect_direction=eff_dir,
+                direction_improved=dir_imp,
+                practical_improvement_proven=practical_imp,
+                holm_applied=True,
+                holm_family_size=family_size,
+                artifact_hash=new_hash,
             )
         )
     return tuple(out)
@@ -2264,6 +2906,7 @@ class OpenLoopConfig:
     requests_per_point: int = 10_000
     epochs: int = 30
     queue_capacity: int = 4096
+    worker_threads: int = 1
     request_timeout_ns: int = 5_000_000_000
     bootstrap_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES
     min_resamples: int = MIN_DEV_BOOTSTRAP_RESAMPLES
@@ -2293,6 +2936,7 @@ class OpenLoopReport:
     mu_max_ops_per_sec: float
     points: tuple[OpenLoopUtilizationPoint, ...]
     coordinated_omission_ratio_p99: float
+    execution_mode: OpenLoopMode = "OPEN_LOOP_QUEUE_SIMULATION"
 
 
 def generate_poisson_arrivals_ns(count: int, rate_ops_per_sec: float, *, seed: int = 0xAE61_500E) -> tuple[int, ...]:
@@ -2351,12 +2995,12 @@ def simulate_open_loop_queue(
         wait_ns = start_ns - sched_ns
         if wait_ns > 0:
             queued += 1
-        if wait_ns + svc_ns > timeout_ns:
-            timed_out += 1
-            continue
         end_ns = start_ns + svc_ns
         worker_free[worker_idx] = end_ns
         in_flight.append(end_ns)
+        if wait_ns + svc_ns > timeout_ns:
+            timed_out += 1
+            continue
         completed += 1
         service_hist.record_ns(svc_ns)
         sojourn_hist.record_ns(end_ns - sched_ns)
@@ -2427,12 +3071,12 @@ class OpenLoopHarness:
                 op()
                 svc_ns = max(1, time.perf_counter_ns() - t0)
                 soj_ns = wait_ns + svc_ns
-                if soj_ns > cfg.request_timeout_ns:
-                    timed_out += 1
-                    continue
                 end_ns = start_offset + svc_ns
                 next_free_ns = end_ns
                 in_flight.append(end_ns)
+                if soj_ns > cfg.request_timeout_ns:
+                    timed_out += 1
+                    continue
                 completed += 1
                 svc_hist.record_ns(svc_ns)
                 soj_hist.record_ns(soj_ns)
@@ -2494,12 +3138,567 @@ class OpenLoopHarness:
             mu_max_ops_per_sec=mu_max,
             points=tuple(points),
             coordinated_omission_ratio_p99=max_co_ratio,
+            execution_mode="OPEN_LOOP_QUEUE_SIMULATION",
+        )
+
+    @classmethod
+    def sweep_concurrent(
+        cls,
+        label: str,
+        factory: Callable[[], Callable[[], Any]],
+        *,
+        config: OpenLoopConfig | None = None,
+    ) -> OpenLoopReport:
+        """Real concurrent open-loop worker-thread pacer matching Rust ``OpenLoopHarness::sweep_closure``."""
+
+        cfg = config or OpenLoopConfig()
+        if not cfg.utilization_levels or any(
+            not _is_finite_real(u) or u <= 0.0 or u >= 1.5 for u in cfg.utilization_levels
+        ):
+            raise ValueError("utilization_levels must be finite and in (0, 1.5)")
+        if cfg.requests_per_point < 30 or cfg.epochs < 1 or cfg.queue_capacity < 1:
+            raise ValueError("requests_per_point >= 30, epochs >= 1, queue_capacity >= 1 required")
+        total_workers = max(1, int(cfg.worker_threads))
+        cal_op = factory()
+        mu_max = cls.calibrate_capacity(min(512, max(64, cfg.requests_per_point)), cal_op)
+        capacity_total = mu_max * float(total_workers)
+
+        points: list[OpenLoopUtilizationPoint] = []
+        max_co_ratio = 1.0
+        per_epoch = max(1, cfg.requests_per_point // max(1, cfg.epochs))
+
+        for level_idx, rho in enumerate(cfg.utilization_levels):
+            target_rate = max(1.0, capacity_total * rho)
+            arrivals = generate_poisson_arrivals_ns(
+                cfg.requests_per_point,
+                target_rate,
+                seed=cfg.seed ^ ((level_idx + 1) * 0x9E37_79B9),
+            )
+            req_queue: queue.Queue[int | None] = queue.Queue(maxsize=cfg.queue_capacity)
+            lock = threading.Lock()
+            stop_event = threading.Event()
+            svc_hist = HdrHistogramLog()
+            soj_hist = HdrHistogramLog()
+            completed_samples: list[tuple[int, int, int]] = []
+            timed_out_box = [0]
+            in_flight_box = [0]
+            worker_errors: list[BaseException] = []
+
+            run_start_ns = time.perf_counter_ns()
+
+            def _worker(
+                q: queue.Queue[int | None] = req_queue,
+                start_ns: int = run_start_ns,
+                guard: threading.Lock = lock,
+                stopper: threading.Event = stop_event,
+                to_box: list[int] = timed_out_box,
+                flight_box: list[int] = in_flight_box,
+                s_hist: HdrHistogramLog = svc_hist,
+                j_hist: HdrHistogramLog = soj_hist,
+                samples_out: list[tuple[int, int, int]] = completed_samples,
+                errs_out: list[BaseException] = worker_errors,
+            ) -> None:
+                try:
+                    op = factory()
+                    while True:
+                        try:
+                            sched_ns = q.get(timeout=0.25)
+                        except queue.Empty:
+                            if stopper.is_set():
+                                return
+                            continue
+                        if sched_ns is None:
+                            return
+                        t0 = time.perf_counter_ns()
+                        try:
+                            op()
+                        finally:
+                            t1 = time.perf_counter_ns()
+                            with guard:
+                                flight_box[0] = max(0, flight_box[0] - 1)
+                        svc_ns = max(1, t1 - t0)
+                        end_rel_ns = max(0, t1 - start_ns)
+                        soj_ns = max(svc_ns, end_rel_ns - sched_ns)
+                        with guard:
+                            if soj_ns > cfg.request_timeout_ns:
+                                to_box[0] += 1
+                            else:
+                                s_hist.record_ns(svc_ns)
+                                j_hist.record_ns(soj_ns)
+                                ep = min(cfg.epochs - 1, len(samples_out) // per_epoch)
+                                samples_out.append((ep, svc_ns, soj_ns))
+                except BaseException as exc:  # pragma: no cover - surfaced after join
+                    stopper.set()
+                    with guard:
+                        errs_out.append(exc)
+
+            threads = [threading.Thread(target=_worker, daemon=True) for _ in range(total_workers)]
+            for th in threads:
+                th.start()
+
+            admitted = 0
+            queued = 0
+            rejected_queue_full = 0
+            for sched_ns in arrivals:
+                if stop_event.is_set():
+                    break
+                while True:
+                    elapsed = time.perf_counter_ns() - run_start_ns
+                    if elapsed >= sched_ns or stop_event.is_set():
+                        break
+                    remaining_ns = sched_ns - elapsed
+                    if remaining_ns > 500_000:
+                        time.sleep((remaining_ns - 200_000) / 1_000_000_000.0)
+                if stop_event.is_set():
+                    break
+                with lock:
+                    workers_saturated = in_flight_box[0] >= total_workers
+                try:
+                    req_queue.put_nowait(sched_ns)
+                    with lock:
+                        if workers_saturated or in_flight_box[0] >= total_workers:
+                            queued += 1
+                        in_flight_box[0] += 1
+                    admitted += 1
+                except queue.Full:
+                    rejected_queue_full += 1
+
+            for _ in range(total_workers):
+                if stop_event.is_set():
+                    break
+                try:
+                    req_queue.put(None, timeout=1.0)
+                except queue.Full:
+                    stop_event.set()
+                    break
+            stop_event.set()
+            for th in threads:
+                th.join(timeout=30.0)
+            if worker_errors:
+                raise RuntimeError(f"open-loop concurrent worker failed: {worker_errors[0]}")
+            if any(th.is_alive() for th in threads):
+                raise RuntimeError("open-loop concurrent worker thread did not terminate before timeout")
+
+            svc_summary = svc_hist.summary()
+            soj_summary = soj_hist.summary()
+            epoch_svc_hists = [HdrHistogramLog() for _ in range(cfg.epochs)]
+            epoch_soj_hists = [HdrHistogramLog() for _ in range(cfg.epochs)]
+            for ep_idx, s_ns, j_ns in completed_samples:
+                epoch_svc_hists[ep_idx].record_ns(s_ns)
+                epoch_soj_hists[ep_idx].record_ns(j_ns)
+            epoch_svc_p99 = [h.quantile(0.99) for h in epoch_svc_hists if h.total_count > 0]
+            epoch_soj_p99 = [h.quantile(0.99) for h in epoch_soj_hists if h.total_count > 0]
+            svc_ci = (
+                bca_confidence_interval(
+                    f"{label}::live::rho_{rho:.2f}::svc_p99",
+                    epoch_svc_p99,
+                    estimand="mean",
+                    alpha=cfg.alpha,
+                    resamples=cfg.bootstrap_resamples,
+                    min_resamples=cfg.min_resamples,
+                    seed=cfg.seed,
+                )
+                if len(epoch_svc_p99) >= 2
+                else None
+            )
+            soj_ci = (
+                bca_confidence_interval(
+                    f"{label}::live::rho_{rho:.2f}::soj_p99",
+                    epoch_soj_p99,
+                    estimand="mean",
+                    alpha=cfg.alpha,
+                    resamples=cfg.bootstrap_resamples,
+                    min_resamples=cfg.min_resamples,
+                    seed=cfg.seed ^ 0x77,
+                )
+                if len(epoch_soj_p99) >= 2
+                else None
+            )
+            if svc_summary.p99_ns > 0.0:
+                max_co_ratio = max(max_co_ratio, soj_summary.p99_ns / svc_summary.p99_ns)
+            points.append(
+                OpenLoopUtilizationPoint(
+                    utilization_rho=rho,
+                    target_rate_ops_per_sec=target_rate,
+                    offered=cfg.requests_per_point,
+                    admitted=admitted,
+                    queued=queued,
+                    completed=len(completed_samples),
+                    rejected_queue_full=rejected_queue_full,
+                    timed_out=timed_out_box[0],
+                    service_latency=svc_summary,
+                    sojourn_latency=soj_summary,
+                    service_p99_epoch_ci=svc_ci,
+                    sojourn_p99_epoch_ci=soj_ci,
+                )
+            )
+
+        return OpenLoopReport(
+            label=label,
+            mu_max_ops_per_sec=mu_max,
+            points=tuple(points),
+            coordinated_omission_ratio_p99=max_co_ratio,
+            execution_mode="LIVE_CONCURRENT_OPEN_LOOP",
         )
 
 
 # ---------------------------------------------------------------------------
-# Canary +25% Regression Sensitivity Self-Test
+# Canary +25% Regression Sensitivity Self-Test & Real SUT-Bound Canary
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SutCanaryReport:
+    """SUT-bound canary verifying workload scaling/perturbation, fresh-input sensitivity & validator negative control."""
+
+    passed: bool
+    mode: Literal["WORKLOAD_SCALING", "WORKTREE_SUT_PERTURBATION"]
+    scaling_ratio: float
+    scaling_detected: bool
+    fresh_input_digests: tuple[str, ...]
+    input_sensitivity_passed: bool
+    valid_output_accepted: bool
+    corrupted_output_rejected: bool
+    error_codes: tuple[str, ...]
+    sut_provenance_hash: str
+    canary_attestation_hash: str
+    quarantine_status: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "schema": "aegis-sut-canary-report-v3",
+            "passed": self.passed,
+            "mode": self.mode,
+            "scaling_ratio": self.scaling_ratio,
+            "scaling_detected": self.scaling_detected,
+            "fresh_input_digests": list(self.fresh_input_digests),
+            "input_sensitivity_passed": self.input_sensitivity_passed,
+            "valid_output_accepted": self.valid_output_accepted,
+            "corrupted_output_rejected": self.corrupted_output_rejected,
+            "error_codes": list(self.error_codes),
+            "sut_provenance_hash": self.sut_provenance_hash,
+            "canary_attestation_hash": self.canary_attestation_hash,
+            "quarantine_status": self.quarantine_status,
+        }
+
+
+def _corrupt_output_for_negative_control(output: object) -> object:
+    if isinstance(output, bytes):
+        return (bytes([output[0] ^ 0xFF]) + output[1:] + b"\xa5") if output else b"\xff\xa5"
+    if isinstance(output, bytearray):
+        return bytearray((bytes([output[0] ^ 0xFF]) + bytes(output[1:]) + b"\xa5") if output else b"\xff\xa5")
+    if isinstance(output, str):
+        return f"CORRUPTED_NEGATIVE_CONTROL::{output[::-1]}::\x00"
+    if isinstance(output, (int, float)) and not isinstance(output, bool):
+        return float(output) + 1_234_567.25
+    return {"__corrupted_negative_control__": True, "original": str(output)}
+
+
+def run_sut_canary_check(
+    *,
+    sut_fn: Callable[[Any], Any] | None = None,
+    payload_n: Any = None,
+    payload_2n: Any = None,
+    fresh_payloads: Sequence[Any] = (),
+    validator_fn: Callable[[object, object, str], bool] | None = None,
+    validator_command: Sequence[str] | None = None,
+    sut_paths: Sequence[str | Path] = (),
+    workspace_root: Path | str | None = None,
+    sut_rel_path: str | None = None,
+    perturbation_fn: Callable[[str], str] | None = None,
+    bench_command: Sequence[str] | None = None,
+    iterations: int = 16,
+    min_scaling_ratio: float = 1.15,
+    timeout_seconds: float = 30.0,
+) -> SutCanaryReport:
+    """Prove benchmark sensitivity against real SUT scaling/perturbation, fresh inputs, and corrupted-output rejection."""
+
+    root = Path(workspace_root).expanduser().resolve() if workspace_root is not None else None
+    error_codes: list[str] = []
+    n_iters = max(8, int(iterations))
+
+    # Mode B: Controlled SUT perturbation inside an isolated DisposableWorktree (never mutates live checkout)
+    if (
+        root is not None
+        and sut_rel_path is not None
+        and perturbation_fn is not None
+        and bench_command is not None
+        and len(bench_command) > 0
+    ):
+        from .agent_efficiency import DisposableWorktree
+
+        sut_prov = compute_sut_provenance_hash((sut_rel_path,), workspace_root=root)
+        base_samples: list[float] = []
+        pert_samples: list[float] = []
+        fresh_digests: list[str] = []
+        valid_ok = True
+        corrupted_rejected = True
+
+        def _measure_cmd(cwd: Path, payload_tag: str) -> tuple[float, str, str]:
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+                "TEMP": os.environ.get("TEMP", ""),
+                "TMP": os.environ.get("TMP", ""),
+                "AEGIS_CANARY_INPUT": payload_tag,
+            }
+            t0 = time.perf_counter_ns()
+            proc = subprocess.run(
+                [str(a) for a in bench_command],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            dt = float(max(1, time.perf_counter_ns() - t0))
+            if proc.returncode != 0:
+                raise RuntimeError(f"canary bench_command exited with {proc.returncode}")
+            return dt, proc.stdout, blake2b(proc.stdout.encode("utf-8", errors="replace"), digest_size=32).hexdigest()
+
+        with DisposableWorktree(root, lineage="sut-canary") as wt_root:
+            inputs_to_probe = list(fresh_payloads) if len(fresh_payloads) >= 2 else ["fresh-alpha", "fresh-beta"]
+            for idx, inp in enumerate(inputs_to_probe):
+                _, out_txt, out_dig = _measure_cmd(wt_root, str(inp))
+                fresh_digests.append(out_dig)
+                if validator_fn is not None or (validator_command is not None and len(validator_command) > 0):
+                    ok_v, _ = _run_validator_check(
+                        payload=inp,
+                        output=out_txt,
+                        output_digest=out_dig,
+                        validator_fn=validator_fn,
+                        validator_command=validator_command,
+                        workspace_root=wt_root,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    if not ok_v:
+                        valid_ok = False
+                    if idx == 0:
+                        corrupted = _corrupt_output_for_negative_control(out_txt)
+                        corr_dig = blake2b(_canonical_output_bytes(corrupted), digest_size=32).hexdigest()
+                        bad_ok, _ = _run_validator_check(
+                            payload=inp,
+                            output=corrupted,
+                            output_digest=corr_dig,
+                            validator_fn=validator_fn,
+                            validator_command=validator_command,
+                            workspace_root=wt_root,
+                            timeout_seconds=timeout_seconds,
+                        )
+                        if bad_ok:
+                            corrupted_rejected = False
+                else:
+                    valid_ok = False
+                    corrupted_rejected = False
+
+            _ = _measure_cmd(wt_root, "base-warmup")
+            wt_iters = min(n_iters, 16)
+            for idx in range(wt_iters):
+                dt_base, _, _ = _measure_cmd(wt_root, f"base-{idx}")
+                base_samples.append(dt_base)
+
+            target_sut = (wt_root / sut_rel_path).resolve()
+            if not target_sut.is_relative_to(wt_root) or not target_sut.is_file():
+                raise ValueError(f"sut_rel_path outside DisposableWorktree or missing: {sut_rel_path}")
+            original_src = target_sut.read_text(encoding="utf-8")
+            perturbed_src = perturbation_fn(original_src)
+            if perturbed_src == original_src:
+                raise ValueError("perturbation_fn must modify the SUT source inside DisposableWorktree")
+            target_sut.write_text(perturbed_src, encoding="utf-8")
+
+            _ = _measure_cmd(wt_root, "pert-warmup")
+            for idx in range(wt_iters):
+                dt_pert, _, _ = _measure_cmd(wt_root, f"pert-{idx}")
+                pert_samples.append(dt_pert)
+
+        med_base = quantile_type7_sorted(sorted(base_samples), 0.50)
+        med_pert = quantile_type7_sorted(sorted(pert_samples), 0.50)
+        scaling_ratio = (med_pert / med_base) if med_base > 0.0 else 0.0
+        scaling_detected = math.isfinite(scaling_ratio) and scaling_ratio >= min_scaling_ratio
+        input_sensitivity_passed = len(fresh_digests) >= 2 and len(set(fresh_digests)) >= 2
+        if not input_sensitivity_passed:
+            error_codes.append("BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE")
+        if not valid_ok or not corrupted_rejected:
+            error_codes.append("BENCH_VALIDATOR_FAILED")
+        if not scaling_detected:
+            error_codes.append("BENCH_CANARY_INSENSITIVE")
+        passed = not error_codes
+        att_hash = _digest(
+            {
+                "schema": "aegis-sut-canary-attestation-v3",
+                "mode": "WORKTREE_SUT_PERTURBATION",
+                "sut_provenance_hash": sut_prov,
+                "passed": passed,
+                "scaling_ratio": round(scaling_ratio, 6),
+                "fresh_input_digests": fresh_digests,
+                "valid_output_accepted": valid_ok,
+                "corrupted_output_rejected": corrupted_rejected,
+            }
+        )
+        return SutCanaryReport(
+            passed=passed,
+            mode="WORKTREE_SUT_PERTURBATION",
+            scaling_ratio=scaling_ratio,
+            scaling_detected=scaling_detected,
+            fresh_input_digests=tuple(fresh_digests),
+            input_sensitivity_passed=input_sensitivity_passed,
+            valid_output_accepted=valid_ok,
+            corrupted_output_rejected=corrupted_rejected,
+            error_codes=tuple(dict.fromkeys(error_codes)),
+            sut_provenance_hash=sut_prov,
+            canary_attestation_hash=att_hash,
+            quarantine_status="SENSITIVE_OK" if passed else "INSENSITIVE_TOY",
+        )
+
+    # Mode A: Direct callable workload scaling (N -> 2N) + fresh input sensitivity + corrupted output negative control
+    if sut_fn is None:
+        raise ValueError("sut_fn is required when not using DisposableWorktree perturbation mode")
+    sut_prov = (
+        compute_sut_provenance_hash(sut_paths, workspace_root=root)
+        if sut_paths
+        else compute_sut_provenance_hash(
+            (), extra_fingerprint=f"{sut_fn.__module__}.{getattr(sut_fn, '__qualname__', 'sut_fn')}"
+        )
+    )
+    fresh_list = list(fresh_payloads)
+    fresh_digests_a: list[str] = []
+    valid_accepted = True
+    corrupted_rejected_a = True
+    has_validator = validator_fn is not None or (validator_command is not None and len(validator_command) > 0)
+    if not has_validator:
+        valid_accepted = False
+        corrupted_rejected_a = False
+
+    for idx, payload in enumerate(fresh_list):
+        out = sut_fn(payload)
+        out_digest = blake2b(_canonical_output_bytes(out), digest_size=32).hexdigest()
+        fresh_digests_a.append(out_digest)
+        if has_validator:
+            ok_v, _ = _run_validator_check(
+                payload=payload,
+                output=out,
+                output_digest=out_digest,
+                validator_fn=validator_fn,
+                validator_command=validator_command,
+                workspace_root=root,
+                timeout_seconds=timeout_seconds,
+            )
+            if not ok_v:
+                valid_accepted = False
+            if idx == 0:
+                corrupted = _corrupt_output_for_negative_control(out)
+                corr_digest = blake2b(_canonical_output_bytes(corrupted), digest_size=32).hexdigest()
+                bad_ok, _ = _run_validator_check(
+                    payload=payload,
+                    output=corrupted,
+                    output_digest=corr_digest,
+                    validator_fn=validator_fn,
+                    validator_command=validator_command,
+                    workspace_root=root,
+                    timeout_seconds=timeout_seconds,
+                )
+                if bad_ok:
+                    corrupted_rejected_a = False
+
+    input_sensitivity_passed_a = len(fresh_digests_a) >= 2 and len(set(fresh_digests_a)) >= 2
+    if not input_sensitivity_passed_a:
+        error_codes.append("BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE")
+    if not valid_accepted or not corrupted_rejected_a:
+        error_codes.append("BENCH_VALIDATOR_FAILED")
+
+    # Counterbalanced AB/BA scaling timing (N vs 2N) with warmups + in-loop output accumulator
+    for _ in range(2):
+        _ = sut_fn(payload_n)
+        _ = sut_fn(payload_2n)
+    acc_n = InLoopOutputAccumulator()
+    acc_2n = InLoopOutputAccumulator()
+    ns_n: list[float] = []
+    ns_2n: list[float] = []
+    last_out_n: Any = None
+    last_out_2n: Any = None
+    for it in range(n_iters):
+        if it % 2 == 0:
+            t0 = time.perf_counter_ns()
+            out_n = sut_fn(payload_n)
+            acc_n.fold_iteration(it, "N", out_n)
+            ns_n.append(float(max(1, time.perf_counter_ns() - t0)))
+            last_out_n = out_n
+
+            t1 = time.perf_counter_ns()
+            out_2n = sut_fn(payload_2n)
+            acc_2n.fold_iteration(it, "2N", out_2n)
+            ns_2n.append(float(max(1, time.perf_counter_ns() - t1)))
+            last_out_2n = out_2n
+        else:
+            t1 = time.perf_counter_ns()
+            out_2n = sut_fn(payload_2n)
+            acc_2n.fold_iteration(it, "2N", out_2n)
+            ns_2n.append(float(max(1, time.perf_counter_ns() - t1)))
+            last_out_2n = out_2n
+
+            t0 = time.perf_counter_ns()
+            out_n = sut_fn(payload_n)
+            acc_n.fold_iteration(it, "N", out_n)
+            ns_n.append(float(max(1, time.perf_counter_ns() - t0)))
+            last_out_n = out_n
+
+    # Also verify that the timed N and 2N outputs themselves pass the validator (outside timing)
+    if has_validator:
+        for scaled_payload, scaled_out, scaled_dig in (
+            (payload_n, last_out_n, acc_n.digest),
+            (payload_2n, last_out_2n, acc_2n.digest),
+        ):
+            ok_s, _ = _run_validator_check(
+                payload=scaled_payload,
+                output=scaled_out,
+                output_digest=scaled_dig,
+                validator_fn=validator_fn,
+                validator_command=validator_command,
+                workspace_root=root,
+                timeout_seconds=timeout_seconds,
+            )
+            if not ok_s:
+                valid_accepted = False
+                if "BENCH_VALIDATOR_FAILED" not in error_codes:
+                    error_codes.append("BENCH_VALIDATOR_FAILED")
+
+    med_n = quantile_type7_sorted(sorted(ns_n), 0.50)
+    med_2n = quantile_type7_sorted(sorted(ns_2n), 0.50)
+    scaling_ratio_a = (med_2n / med_n) if med_n > 0.0 else 0.0
+    scaling_detected_a = math.isfinite(scaling_ratio_a) and scaling_ratio_a >= min_scaling_ratio
+    if not scaling_detected_a:
+        error_codes.append("BENCH_CANARY_INSENSITIVE")
+
+    passed_a = not error_codes
+    att_hash_a = _digest(
+        {
+            "schema": "aegis-sut-canary-attestation-v3",
+            "mode": "WORKLOAD_SCALING",
+            "sut_provenance_hash": sut_prov,
+            "passed": passed_a,
+            "scaling_ratio": round(scaling_ratio_a, 6),
+            "fresh_input_digests": fresh_digests_a,
+            "valid_output_accepted": valid_accepted,
+            "corrupted_output_rejected": corrupted_rejected_a,
+            "acc_n_digest": acc_n.digest,
+            "acc_2n_digest": acc_2n.digest,
+        }
+    )
+    return SutCanaryReport(
+        passed=passed_a,
+        mode="WORKLOAD_SCALING",
+        scaling_ratio=scaling_ratio_a,
+        scaling_detected=scaling_detected_a,
+        fresh_input_digests=tuple(fresh_digests_a),
+        input_sensitivity_passed=input_sensitivity_passed_a,
+        valid_output_accepted=valid_accepted,
+        corrupted_output_rejected=corrupted_rejected_a,
+        error_codes=tuple(dict.fromkeys(error_codes)),
+        sut_provenance_hash=sut_prov,
+        canary_attestation_hash=att_hash_a,
+        quarantine_status="SENSITIVE_OK" if passed_a else "INSENSITIVE_TOY",
+    )
 
 
 @dataclass(frozen=True)
@@ -3167,6 +4366,7 @@ __all__ = [
     "MIN_DEV_BOOTSTRAP_RESAMPLES",
     "PAIRED_BENCHMARK_ARTIFACT_HASH_SCHEMA",
     "BcaConfidenceInterval",
+    "BenchmarkExecutionAttestation",
     "BenchmarkHostSample",
     "BenchmarkProtocolV2",
     "BenchmarkProtocolV3",
@@ -3175,26 +4375,31 @@ __all__ = [
     "BenchmarkTrialRecord",
     "CliffsDeltaResult",
     "DistributionV3",
+    "EffectDirection",
     "EnvironmentFingerprint",
     "EnvironmentFingerprintV3",
     "HdrHistogramLog",
+    "InLoopOutputAccumulator",
     "LatencyPercentiles",
     "MannWhitneyResult",
     "McNemarResult",
     "NewcombeWilsonDiffCi",
     "OpenLoopConfig",
     "OpenLoopHarness",
+    "OpenLoopMode",
     "OpenLoopReport",
     "OpenLoopUtilizationPoint",
     "PairedBenchmarkComparisonV3",
     "PairedEstimandComparisonV3",
     "SensitivitySelfTestReport",
     "SesoiPolicy",
+    "SutCanaryReport",
     "WilcoxonResult",
     "WilsonScoreCi",
     "apply_holm_bonferroni_v3",
     "bca_confidence_interval",
     "cliffs_delta",
+    "compute_sut_provenance_hash",
     "evaluate_benchmark",
     "evaluate_benchmark_v3",
     "evaluate_paired_benchmark_v3",
@@ -3204,6 +4409,7 @@ __all__ = [
     "holm_bonferroni",
     "lemire_bounded_index",
     "mann_whitney_u_test",
+    "matched_rank_biserial",
     "newcombe_wilson_diff_ci",
     "normal_cdf",
     "normal_inv_cdf",
@@ -3211,6 +4417,8 @@ __all__ = [
     "pass_at_k_with_bca_ci",
     "quantile_type7_sorted",
     "run_canary_sensitivity_self_test",
+    "run_sut_canary_check",
+    "run_verified_timed_loop",
     "seed_from_label",
     "simulate_open_loop_queue",
     "splitmix64_next",

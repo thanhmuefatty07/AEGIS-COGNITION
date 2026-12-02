@@ -8904,11 +8904,20 @@ def _process_execution_worker(
 class _WindowsCellJob:
     """Windows Job Object ensuring ProcessExecutionCell children and descendants terminate on close."""
 
+    _JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+    _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
-    _PROCESS_ACCESS = 0x0001 | 0x0100  # PROCESS_TERMINATE | PROCESS_SET_QUOTA
+    _PROCESS_ACCESS = (
+        0x0001 | 0x0100 | 0x1000
+    )  # PROCESS_TERMINATE | PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        memory_limit_bytes: int | None = None,
+        active_process_limit: int | None = None,
+    ) -> None:
         import ctypes
         from ctypes import wintypes
 
@@ -8967,6 +8976,12 @@ class _WindowsCellJob:
         self._kernel32.OpenProcess.restype = wintypes.HANDLE
         self._kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         self._kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        self._kernel32.IsProcessInJob.argtypes = [
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        self._kernel32.IsProcessInJob.restype = wintypes.BOOL
         self._kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         self._kernel32.TerminateJobObject.restype = wintypes.BOOL
         self._kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -8980,7 +8995,14 @@ class _WindowsCellJob:
         self._handle = handle
 
         limits = ExtendedLimitInformation()
-        limits.BasicLimitInformation.LimitFlags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        limit_flags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if type(memory_limit_bytes) is int and memory_limit_bytes > 0:
+            limit_flags |= self._JOB_OBJECT_LIMIT_JOB_MEMORY
+            limits.JobMemoryLimit = memory_limit_bytes
+        if type(active_process_limit) is int and active_process_limit > 0:
+            limit_flags |= self._JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            limits.BasicLimitInformation.ActiveProcessLimit = active_process_limit
+        limits.BasicLimitInformation.LimitFlags = limit_flags
         if not self._kernel32.SetInformationJobObject(
             self._handle,
             self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -8999,6 +9021,22 @@ class _WindowsCellJob:
             return False
         try:
             return bool(self._kernel32.AssignProcessToJobObject(self._handle, process_handle))
+        finally:
+            self._kernel32.CloseHandle(process_handle)
+
+    def is_process_in_job(self, pid: int) -> bool:
+        if self._handle is None or type(pid) is not int or pid <= 0:
+            return False
+        from ctypes import wintypes
+
+        process_handle = self._kernel32.OpenProcess(0x1000, False, pid)
+        if not process_handle:
+            return False
+        try:
+            in_job = wintypes.BOOL(0)
+            if not self._kernel32.IsProcessInJob(process_handle, self._handle, self._ctypes.byref(in_job)):
+                return False
+            return bool(in_job.value)
         finally:
             self._kernel32.CloseHandle(process_handle)
 
@@ -9034,6 +9072,8 @@ class ProcessExecutionCell:
         *,
         timeout_seconds: float = 30.0,
         start_method: str = "spawn",
+        memory_limit_bytes: int | None = None,
+        active_process_limit: int | None = None,
     ) -> None:
         if not callable(runner):
             raise TypeError("process execution runner must be callable")
@@ -9049,11 +9089,24 @@ class ProcessExecutionCell:
         available_methods = multiprocessing.get_all_start_methods()
         if type(start_method) is not str or start_method not in available_methods:
             raise ValueError("process execution start method is unavailable")
+        if memory_limit_bytes is not None and (type(memory_limit_bytes) is not int or memory_limit_bytes <= 0):
+            raise ValueError("process execution memory_limit_bytes must be a positive integer")
+        if active_process_limit is not None and (type(active_process_limit) is not int or active_process_limit <= 0):
+            raise ValueError("process execution active_process_limit must be a positive integer")
         self.runner = runner
         self.timeout_seconds = float(timeout_seconds)
         self.start_method = start_method
+        self.memory_limit_bytes = memory_limit_bytes
+        self.active_process_limit = active_process_limit
         self._active_process: Any | None = None
         self._active_job: Any | None = None
+        self._last_isolation_level: str = "LOCAL_TRUSTED_RUNNER_ONLY"
+
+    @property
+    def isolation_level(self) -> str:
+        """Honest isolation tier observed on the most recent execution (never overclaims OS_SANDBOX_ENFORCED)."""
+
+        return self._last_isolation_level
 
     @property
     def active_pid(self) -> int | None:
@@ -9149,7 +9202,10 @@ class ProcessExecutionCell:
         job: Any | None = None
         if os.name == "nt":
             with contextlib.suppress(Exception):
-                job = _WindowsCellJob()
+                job = _WindowsCellJob(
+                    memory_limit_bytes=self.memory_limit_bytes,
+                    active_process_limit=self.active_process_limit,
+                )
                 self._active_job = job
         if os.name != "nt":
             # BaseProcess.start() calls _cleanup(), which polls tracked Popen
@@ -9159,6 +9215,7 @@ class ProcessExecutionCell:
             process._Popen = _process_execution_cell_popen
         started = False
         self._active_process = process
+        self._last_isolation_level = "LOCAL_TRUSTED_RUNNER_ONLY"
         try:
             if time.monotonic() >= deadline:
                 raise TimeoutError("process execution cell timed out")
@@ -9168,7 +9225,9 @@ class ProcessExecutionCell:
             child.close()
             if job is not None and getattr(process, "pid", None):
                 with contextlib.suppress(Exception):
-                    job.assign_process(process.pid)
+                    assigned = bool(job.assign_process(process.pid))
+                    if assigned and bool(job.is_process_in_job(process.pid)):
+                        self._last_isolation_level = "PROCESS_TREE_CONFINED"
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -9183,6 +9242,17 @@ class ProcessExecutionCell:
                     if message == ("READY",):
                         if os.name != "nt":
                             process._aegis_group_leader = True
+                            self._last_isolation_level = "PROCESS_TREE_CONFINED"
+                        elif (
+                            job is not None
+                            and getattr(process, "pid", None)
+                            and self._last_isolation_level != "PROCESS_TREE_CONFINED"
+                        ):
+                            # Retry containment before releasing the worker's ACK barrier so runner()
+                            # executes inside the Job Object even if the initial assign raced startup.
+                            with contextlib.suppress(Exception):
+                                if bool(job.assign_process(process.pid)) and bool(job.is_process_in_job(process.pid)):
+                                    self._last_isolation_level = "PROCESS_TREE_CONFINED"
                         parent.send(("ACK",))
                         continue
                     if message and message[0] == "SUCCESS":

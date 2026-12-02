@@ -37,6 +37,7 @@ SKIP_DIRS = {
     "target",
     ".build",
     "artifacts",
+    "graphify-out",
     "node_modules",
     ".pytest_cache",
     "test-results",

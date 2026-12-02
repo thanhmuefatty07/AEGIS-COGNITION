@@ -1,5 +1,7 @@
 use crate::BenchError;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::time::Instant;
 
 pub const DEFAULT_BOOTSTRAP_RESAMPLES: usize = 10_000;
 pub const MIN_DEV_BOOTSTRAP_RESAMPLES: usize = 2_000;
@@ -162,6 +164,100 @@ impl Default for SesoiPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricDirection {
+    LowerIsBetter,
+    HigherIsBetter,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EffectDirection {
+    Improvement,
+    Regression,
+    NoSignificantChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnforcedBenchAttestation {
+    pub recorded_warmups: usize,
+    pub recorded_paired_blocks: usize,
+    pub output_digest: String,
+    pub per_iteration_digest_count: usize,
+    pub distinct_output_digests: usize,
+    pub validator_passed: bool,
+    pub sut_provenance_hash: String,
+    pub canary_attestation_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SutCanaryReport {
+    pub passed: bool,
+    pub scaling_ratio: f64,
+    pub scaling_detected: bool,
+    pub fresh_input_digests: Vec<String>,
+    pub input_sensitivity_passed: bool,
+    pub valid_output_accepted: bool,
+    pub corrupted_output_rejected: bool,
+    pub error_codes: Vec<String>,
+    pub sut_provenance_hash: String,
+    pub canary_attestation_hash: String,
+    pub quarantine_status: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InLoopOutputAccumulator {
+    count: usize,
+    running_digest: String,
+    distinct_output_digests: BTreeSet<String>,
+}
+
+impl InLoopOutputAccumulator {
+    pub fn new() -> Self {
+        Self {
+            count: 0,
+            running_digest: sha256_hex(b"aegis-bench-in-loop-accumulator-v3-genesis"),
+            distinct_output_digests: BTreeSet::new(),
+        }
+    }
+
+    pub fn fold_iteration(
+        &mut self,
+        iteration: usize,
+        payload_tag: &str,
+        output_bytes: &[u8],
+    ) -> String {
+        let iter_digest = sha256_hex(output_bytes);
+        self.distinct_output_digests.insert(iter_digest.clone());
+        let mut chain_input = Vec::with_capacity(
+            self.running_digest.len() + payload_tag.len() + iter_digest.len() + 32,
+        );
+        chain_input.extend_from_slice(self.running_digest.as_bytes());
+        chain_input.push(b'|');
+        chain_input.extend_from_slice(iteration.to_string().as_bytes());
+        chain_input.push(b'|');
+        chain_input.extend_from_slice(payload_tag.as_bytes());
+        chain_input.push(b'|');
+        chain_input.extend_from_slice(iter_digest.as_bytes());
+        self.running_digest = sha256_hex(&chain_input);
+        self.count += 1;
+        iter_digest
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.running_digest
+    }
+
+    pub fn iteration_count(&self) -> usize {
+        self.count
+    }
+
+    pub fn distinct_digest_count(&self) -> usize {
+        self.distinct_output_digests.len()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PairedComparisonV3 {
     pub metric_name: String,
@@ -178,6 +274,25 @@ pub struct PairedComparisonV3 {
     pub sesoi_cleared: bool,
     pub statistically_significant: bool,
     pub practical_change_proven: bool,
+    pub primary_estimand: String,
+    pub direction: MetricDirection,
+    pub effect_direction: EffectDirection,
+    pub direction_improved: bool,
+    pub matched_rank_biserial: f64,
+    pub practical_improvement_proven: bool,
+    pub holm_applied: bool,
+    pub holm_family_size: usize,
+    pub enforced_gate_passed: bool,
+    pub unverified_gates: Vec<String>,
+    #[serde(default)]
+    pub sesoi: SesoiPolicy,
+    #[serde(default)]
+    pub output_digest: String,
+    #[serde(default)]
+    pub sut_provenance_hash: String,
+    #[serde(default)]
+    pub canary_attestation_hash: String,
+    pub artifact_hash: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1342,6 +1457,270 @@ pub fn holm_bonferroni(p_values: &[f64]) -> Result<Vec<f64>, BenchError> {
     Ok(adjusted)
 }
 
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.as_chunks::<64>().0 {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        for byte in word.to_be_bytes() {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn matched_rank_biserial(wilcoxon: &WilcoxonResult) -> f64 {
+    let denom = wilcoxon.w_plus + wilcoxon.w_minus;
+    if denom <= 0.0 || !denom.is_finite() {
+        0.0
+    } else {
+        ((wilcoxon.w_plus - wilcoxon.w_minus) / denom).clamp(-1.0, 1.0)
+    }
+}
+
+fn primary_estimand_slot(kind: EstimandKind) -> usize {
+    match kind {
+        EstimandKind::Mean => 0,
+        EstimandKind::P50 => 1,
+        EstimandKind::P90 => 2,
+        EstimandKind::P95 => 3,
+        EstimandKind::P99 => 4,
+    }
+}
+
+fn primary_estimand_slot_from_name(name: &str) -> usize {
+    match name {
+        "p50" => 1,
+        "p90" => 2,
+        "p95" => 3,
+        "p99" => 4,
+        _ => 0,
+    }
+}
+
+fn classify_effect_direction(
+    primary_ci: &BcaConfidenceInterval,
+    adjusted_p: f64,
+    alpha: f64,
+    direction: MetricDirection,
+) -> (EffectDirection, bool) {
+    let ci_pos = primary_ci.ci_low > 0.0;
+    let ci_neg = primary_ci.ci_high < 0.0;
+    if adjusted_p > alpha || (!ci_pos && !ci_neg) {
+        return (EffectDirection::NoSignificantChange, false);
+    }
+    match direction {
+        MetricDirection::LowerIsBetter => {
+            if ci_neg {
+                (EffectDirection::Improvement, true)
+            } else {
+                (EffectDirection::Regression, false)
+            }
+        }
+        MetricDirection::HigherIsBetter => {
+            if ci_pos {
+                (EffectDirection::Improvement, true)
+            } else {
+                (EffectDirection::Regression, false)
+            }
+        }
+    }
+}
+
+fn compute_paired_comparison_artifact_hash(comp: &PairedComparisonV3) -> String {
+    let payload = format!(
+        "aegis-paired-v3|{}|{}|{:?}|{}|{:.17e}|{:.17e}|{}|{}|{:.17e}|{:?}|{}|{}|{:.17e}|{:.17e}|{}|{}|{}|{}",
+        comp.metric_name,
+        comp.primary_estimand,
+        comp.direction,
+        comp.paired_blocks,
+        comp.raw_p_value,
+        comp.adjusted_p_value,
+        comp.holm_applied,
+        comp.holm_family_size,
+        comp.matched_rank_biserial,
+        comp.effect_direction,
+        comp.practical_improvement_proven,
+        comp.enforced_gate_passed,
+        comp.arm_a.mean_ns,
+        comp.arm_b.mean_ns,
+        comp.unverified_gates.join(","),
+        comp.output_digest,
+        comp.sut_provenance_hash,
+        comp.canary_attestation_hash,
+    );
+    sha256_hex(payload.as_bytes())
+}
+
+fn collect_unverified_gates(
+    attestation: Option<&EnforcedBenchAttestation>,
+    expected_paired_blocks: usize,
+) -> Vec<String> {
+    let Some(att) = attestation else {
+        return vec![
+            "in_loop_output_digest_missing".to_string(),
+            "validator_unverified".to_string(),
+            "sut_provenance_missing".to_string(),
+            "canary_attestation_missing".to_string(),
+            "unbacked_declarative_counts".to_string(),
+        ];
+    };
+    let mut missing = Vec::new();
+    if att.output_digest.trim().is_empty()
+        || att.per_iteration_digest_count < expected_paired_blocks
+    {
+        missing.push("in_loop_output_digest_missing".to_string());
+    }
+    if expected_paired_blocks >= 2 && att.distinct_output_digests < 2 {
+        missing.push("BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE".to_string());
+    }
+    if !att.validator_passed {
+        missing.push("BENCH_VALIDATOR_FAILED".to_string());
+    }
+    if att.sut_provenance_hash.trim().is_empty() {
+        missing.push("sut_provenance_missing".to_string());
+    }
+    if att.canary_attestation_hash.trim().is_empty() {
+        missing.push("canary_attestation_missing".to_string());
+    }
+    if att.recorded_paired_blocks != expected_paired_blocks || att.recorded_warmups == 0 {
+        missing.push("unbacked_declarative_counts".to_string());
+    }
+    missing
+}
+
 pub fn evaluate_paired_comparison_v3(
     metric_name: &str,
     arm_a_samples: &[f64],
@@ -1350,6 +1729,63 @@ pub fn evaluate_paired_comparison_v3(
     resamples: usize,
     sesoi: &SesoiPolicy,
     seed: u64,
+) -> Result<PairedComparisonV3, BenchError> {
+    evaluate_paired_comparison_v3_configured(
+        metric_name,
+        arm_a_samples,
+        arm_b_samples,
+        alpha,
+        resamples,
+        sesoi,
+        seed,
+        EstimandKind::Mean,
+        MetricDirection::LowerIsBetter,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_paired_comparison_v3_enforced(
+    metric_name: &str,
+    arm_a_samples: &[f64],
+    arm_b_samples: &[f64],
+    alpha: f64,
+    resamples: usize,
+    sesoi: &SesoiPolicy,
+    seed: u64,
+    primary_estimand: EstimandKind,
+    direction: MetricDirection,
+    attestation: &EnforcedBenchAttestation,
+) -> Result<PairedComparisonV3, BenchError> {
+    evaluate_paired_comparison_v3_configured(
+        metric_name,
+        arm_a_samples,
+        arm_b_samples,
+        alpha,
+        resamples,
+        sesoi,
+        seed,
+        primary_estimand,
+        direction,
+        Some(attestation),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_paired_comparison_v3_configured(
+    metric_name: &str,
+    arm_a_samples: &[f64],
+    arm_b_samples: &[f64],
+    alpha: f64,
+    resamples: usize,
+    sesoi: &SesoiPolicy,
+    seed: u64,
+    primary_estimand: EstimandKind,
+    direction: MetricDirection,
+    attestation: Option<&EnforcedBenchAttestation>,
+    ci_enforced: bool,
 ) -> Result<PairedComparisonV3, BenchError> {
     if arm_a_samples.len() != arm_b_samples.len() {
         return Err(BenchError::InvalidParameter(
@@ -1363,6 +1799,15 @@ pub fn evaluate_paired_comparison_v3(
     }
     if resamples < MIN_DEV_BOOTSTRAP_RESAMPLES {
         return Err(BenchError::InvalidParameter("resamples must be >= 2000"));
+    }
+    let unverified_gates = collect_unverified_gates(attestation, arm_a_samples.len());
+    if let Some(att) = attestation
+        && !att.validator_passed
+    {
+        return Err(BenchError::GateFailed("BENCH_VALIDATOR_FAILED".to_string()));
+    }
+    if ci_enforced && !unverified_gates.is_empty() {
+        return Err(BenchError::GateFailed(unverified_gates.join(",")));
     }
 
     let n = arm_a_samples.len();
@@ -1557,6 +2002,7 @@ pub fn evaluate_paired_comparison_v3(
 
     let raw_p = wilcoxon.p_value;
     let adjusted_p = raw_p;
+    let rank_biserial = matched_rank_biserial(&wilcoxon);
     let p50_rel = if a_ests[1].abs() > 1e-12 {
         (delta_ests[1] / a_ests[1]).abs()
     } else {
@@ -1576,7 +2022,14 @@ pub fn evaluate_paired_comparison_v3(
     let statistically_significant = adjusted_p <= alpha && median_ci_excludes_zero;
     let practical_change_proven = statistically_significant && sesoi_cleared;
 
-    Ok(PairedComparisonV3 {
+    let p_slot = primary_estimand_slot(primary_estimand);
+    let (effect_direction, direction_improved) =
+        classify_effect_direction(&estimands[p_slot].delta_ci, adjusted_p, alpha, direction);
+    let enforced_gate_passed = unverified_gates.is_empty();
+    // practical_improvement_proven requires Holm-Bonferroni family correction first (`holm_applied == true`).
+    let practical_improvement_proven = false;
+
+    let mut result = PairedComparisonV3 {
         metric_name: metric_name.to_string(),
         alpha,
         resamples,
@@ -1591,24 +2044,211 @@ pub fn evaluate_paired_comparison_v3(
         sesoi_cleared,
         statistically_significant,
         practical_change_proven,
-    })
+        primary_estimand: primary_estimand.as_str().to_string(),
+        direction,
+        effect_direction,
+        direction_improved,
+        matched_rank_biserial: rank_biserial,
+        practical_improvement_proven,
+        holm_applied: false,
+        holm_family_size: 1,
+        enforced_gate_passed,
+        unverified_gates,
+        sesoi: sesoi.clone(),
+        output_digest: attestation
+            .map(|a| a.output_digest.trim().to_string())
+            .unwrap_or_default(),
+        sut_provenance_hash: attestation
+            .map(|a| a.sut_provenance_hash.trim().to_string())
+            .unwrap_or_default(),
+        canary_attestation_hash: attestation
+            .map(|a| a.canary_attestation_hash.trim().to_string())
+            .unwrap_or_default(),
+        artifact_hash: String::new(),
+    };
+    result.artifact_hash = compute_paired_comparison_artifact_hash(&result);
+    Ok(result)
 }
 
 pub fn apply_holm_bonferroni_to_comparisons(
     comparisons: &mut [PairedComparisonV3],
 ) -> Result<(), BenchError> {
+    let family_size = comparisons.len();
     let raw: Vec<f64> = comparisons.iter().map(|c| c.raw_p_value).collect();
     let adjusted = holm_bonferroni(&raw)?;
     for (comp, adj_p) in comparisons.iter_mut().zip(adjusted) {
         comp.adjusted_p_value = adj_p;
+        comp.holm_applied = true;
+        comp.holm_family_size = family_size;
         let ci_excludes_zero = comp.estimands[1].delta_ci.ci_low > 0.0
             || comp.estimands[1].delta_ci.ci_high < 0.0
             || comp.estimands[0].delta_ci.ci_low > 0.0
             || comp.estimands[0].delta_ci.ci_high < 0.0;
         comp.statistically_significant = adj_p <= comp.alpha && ci_excludes_zero;
         comp.practical_change_proven = comp.statistically_significant && comp.sesoi_cleared;
+
+        let p_slot = primary_estimand_slot_from_name(&comp.primary_estimand);
+        let primary = &comp.estimands[p_slot];
+        let (eff_dir, dir_imp) =
+            classify_effect_direction(&primary.delta_ci, adj_p, comp.alpha, comp.direction);
+        comp.effect_direction = eff_dir;
+        comp.direction_improved = dir_imp;
+        let primary_rel = if primary.a_estimate.abs() > 1e-12 {
+            (primary.delta_estimate / primary.a_estimate).abs()
+        } else {
+            0.0
+        };
+        let paired_sesoi_cleared = comp.matched_rank_biserial.abs()
+            >= comp.sesoi.min_abs_cliffs_delta
+            && primary_rel >= comp.sesoi.min_relative_delta;
+        comp.practical_improvement_proven =
+            comp.holm_applied && comp.direction_improved && paired_sesoi_cleared;
+        comp.artifact_hash = compute_paired_comparison_artifact_hash(comp);
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_sut_canary_check<F, V>(
+    sut_provenance_bytes: &[u8],
+    payload_n: &[u8],
+    payload_2n: &[u8],
+    fresh_payloads: &[&[u8]],
+    iterations: usize,
+    min_scaling_ratio: f64,
+    mut sut_fn: F,
+    mut validator_fn: V,
+) -> Result<SutCanaryReport, BenchError>
+where
+    F: FnMut(&[u8]) -> Vec<u8>,
+    V: FnMut(&[u8], &[u8], &str) -> bool,
+{
+    let n_iters = iterations.max(10);
+    let sut_provenance_hash = sha256_hex(sut_provenance_bytes);
+    let mut error_codes: Vec<String> = Vec::new();
+
+    // 1. Fresh/varied input payload anti-memoization check
+    let mut fresh_digests: Vec<String> = Vec::with_capacity(fresh_payloads.len());
+    let mut distinct_fresh: BTreeSet<String> = BTreeSet::new();
+    let mut valid_output_accepted = true;
+    let mut corrupted_output_rejected = true;
+    for (idx, payload) in fresh_payloads.iter().enumerate() {
+        let out = sut_fn(payload);
+        let d = sha256_hex(&out);
+        if !validator_fn(payload, &out, &d) {
+            valid_output_accepted = false;
+        }
+        // Corrupted-output negative control: flip bytes and ensure validator rejects!
+        let mut corrupted = out.clone();
+        if corrupted.is_empty() {
+            corrupted.push(0xFF);
+        } else {
+            corrupted[0] ^= 0xFF;
+            corrupted.push(0xA5);
+        }
+        let corrupted_digest = sha256_hex(&corrupted);
+        if idx == 0 && validator_fn(payload, &corrupted, &corrupted_digest) {
+            corrupted_output_rejected = false;
+        }
+        distinct_fresh.insert(d.clone());
+        fresh_digests.push(d);
+    }
+    let input_sensitivity_passed = fresh_payloads.len() >= 2 && distinct_fresh.len() >= 2;
+    if !input_sensitivity_passed {
+        error_codes.push("BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE".to_string());
+    }
+    if !valid_output_accepted || !corrupted_output_rejected {
+        error_codes.push("BENCH_VALIDATOR_FAILED".to_string());
+    }
+
+    // 2. Workload scaling N -> 2N timing sensitivity with warmups + in-loop output accumulator
+    for _ in 0..2 {
+        let _ = std::hint::black_box(sut_fn(payload_n));
+        let _ = std::hint::black_box(sut_fn(payload_2n));
+    }
+    let mut acc_n = InLoopOutputAccumulator::new();
+    let mut acc_2n = InLoopOutputAccumulator::new();
+    let mut ns_n: Vec<f64> = Vec::with_capacity(n_iters);
+    let mut ns_2n: Vec<f64> = Vec::with_capacity(n_iters);
+    let mut last_out_n: Vec<u8> = Vec::new();
+    let mut last_out_2n: Vec<u8> = Vec::new();
+    for iter in 0..n_iters {
+        if iter % 2 == 0 {
+            let t0 = Instant::now();
+            let out_a = std::hint::black_box(sut_fn(payload_n));
+            acc_n.fold_iteration(iter, "N", &out_a);
+            ns_n.push(t0.elapsed().as_nanos().max(1) as f64);
+            last_out_n = out_a;
+
+            let t1 = Instant::now();
+            let out_b = std::hint::black_box(sut_fn(payload_2n));
+            acc_2n.fold_iteration(iter, "2N", &out_b);
+            ns_2n.push(t1.elapsed().as_nanos().max(1) as f64);
+            last_out_2n = out_b;
+        } else {
+            let t1 = Instant::now();
+            let out_b = std::hint::black_box(sut_fn(payload_2n));
+            acc_2n.fold_iteration(iter, "2N", &out_b);
+            ns_2n.push(t1.elapsed().as_nanos().max(1) as f64);
+            last_out_2n = out_b;
+
+            let t0 = Instant::now();
+            let out_a = std::hint::black_box(sut_fn(payload_n));
+            acc_n.fold_iteration(iter, "N", &out_a);
+            ns_n.push(t0.elapsed().as_nanos().max(1) as f64);
+            last_out_n = out_a;
+        }
+    }
+    if !validator_fn(payload_n, &last_out_n, acc_n.digest())
+        || !validator_fn(payload_2n, &last_out_2n, acc_2n.digest())
+    {
+        valid_output_accepted = false;
+        if !error_codes.iter().any(|c| c == "BENCH_VALIDATOR_FAILED") {
+            error_codes.push("BENCH_VALIDATOR_FAILED".to_string());
+        }
+    }
+    ns_n.sort_by(|a, b| a.total_cmp(b));
+    ns_2n.sort_by(|a, b| a.total_cmp(b));
+    let med_n = quantile_type7_sorted(&ns_n, 0.50);
+    let med_2n = quantile_type7_sorted(&ns_2n, 0.50);
+    let scaling_ratio = if med_n > 0.0 { med_2n / med_n } else { 0.0 };
+    let scaling_detected = scaling_ratio.is_finite() && scaling_ratio >= min_scaling_ratio;
+    if !scaling_detected {
+        error_codes.push("BENCH_CANARY_INSENSITIVE".to_string());
+    }
+
+    let passed = error_codes.is_empty();
+    let canary_attestation_hash = sha256_hex(
+        format!(
+            "sut-canary-v3|{}|{}|{:.6}|{}|{}|{}|{}|{}",
+            sut_provenance_hash,
+            passed,
+            scaling_ratio,
+            input_sensitivity_passed,
+            valid_output_accepted,
+            corrupted_output_rejected,
+            acc_n.digest(),
+            acc_2n.digest(),
+        )
+        .as_bytes(),
+    );
+    Ok(SutCanaryReport {
+        passed,
+        scaling_ratio,
+        scaling_detected,
+        fresh_input_digests: fresh_digests,
+        input_sensitivity_passed,
+        valid_output_accepted,
+        corrupted_output_rejected,
+        error_codes,
+        sut_provenance_hash,
+        canary_attestation_hash,
+        quarantine_status: if passed {
+            "SENSITIVE_OK".to_string()
+        } else {
+            "INSENSITIVE_TOY".to_string()
+        },
+    })
 }
 
 pub fn run_canary_sensitivity_self_test() -> Result<SensitivitySelfTestReport, BenchError> {

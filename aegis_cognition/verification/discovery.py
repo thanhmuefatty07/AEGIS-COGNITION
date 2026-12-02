@@ -11,7 +11,18 @@ from collections.abc import Iterable
 from .contracts import ProjectProfile, UNKNOWN, canonical_hash
 
 
-_IGNORED_DIRECTORIES = {".git", ".venv", "venv", "node_modules", "target", "__pycache__", ".local"}
+_IGNORED_DIRECTORIES = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".local",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+}
 _MAX_FILES = 20_000
 _MAX_FINGERPRINT_BYTES = 4 * 1024 * 1024
 
@@ -33,6 +44,25 @@ def _iter_files(root: Path) -> Iterable[Path]:
                 yield path
 
 
+def _git_toplevel(root: Path) -> Path | None:
+    try:
+        top = subprocess.run(
+            ("git", "rev-parse", "--show-toplevel"),
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=2.0,
+            check=False,
+        )
+    except OSError, subprocess.SubprocessError:
+        return None
+    if top.returncode != 0 or not top.stdout.strip():
+        return None
+    return Path(top.stdout.strip()).resolve()
+
+
 def _source_revision(root: Path, files: tuple[Path, ...]) -> tuple[str, bool]:
     try:
         result = subprocess.run(
@@ -44,29 +74,23 @@ def _source_revision(root: Path, files: tuple[Path, ...]) -> tuple[str, bool]:
             check=False,
         )
         if result.returncode == 0 and result.stdout.strip():
-            dirty = (
-                subprocess.run(
-                    ("git", "status", "--porcelain", "--untracked-files=no"),
-                    cwd=root,
-                    capture_output=True,
-                    text=True,
-                    timeout=2.0,
-                    check=False,
-                ).stdout.strip()
-                != ""
-            )
             head = result.stdout.strip()
-            if not dirty:
-                return head, False
+            git_root = _git_toplevel(root) or root.resolve()
             status = subprocess.run(
-                ("git", "status", "--porcelain=v1", "--untracked-files=all"),
+                ("git", "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"),
                 cwd=root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="surrogateescape",
                 timeout=2.0,
                 check=False,
             )
-            fingerprint = _dirty_workspace_fingerprint(root, status.stdout if status.returncode == 0 else "")
+            if status.returncode != 0:
+                return UNKNOWN, True
+            if not status.stdout:
+                return head, False
+            fingerprint = _dirty_workspace_fingerprint(git_root, status.stdout)
             if fingerprint is None:
                 return UNKNOWN, True
             return f"{head}+WORKTREE:{fingerprint}", True
@@ -89,42 +113,110 @@ def _source_revision(root: Path, files: tuple[Path, ...]) -> tuple[str, bool]:
     return f"WORKSPACE:{digest.hexdigest()}", True
 
 
-def _status_paths(status: str) -> tuple[str, ...]:
-    paths: set[str] = set()
+def _status_entries(status: str) -> tuple[tuple[str, str, str | None], ...]:
+    """Parse porcelain-v1 status output (`-z` NUL-delimited or line-delimited) into sorted entries."""
+
+    entries: dict[str, tuple[str, str | None]] = {}
+    if "\x00" in status:
+        tokens = status.split("\x00")
+        idx = 0
+        while idx < len(tokens):
+            token = tokens[idx]
+            idx += 1
+            if len(token) < 4:
+                continue
+            xy = token[:2]
+            raw_path = token[3:]
+            renamed_from: str | None = None
+            if ("R" in xy or "C" in xy) and idx < len(tokens):
+                old_raw = tokens[idx]
+                idx += 1
+                old_norm = old_raw.replace("\\", "/")
+                if old_norm:
+                    renamed_from = old_norm
+            normalized = raw_path.replace("\\", "/")
+            if normalized:
+                entries[normalized] = (xy, renamed_from)
+        return tuple((entries[path][0], path, entries[path][1]) for path in sorted(entries))
+
     for line in status.splitlines():
         if len(line) < 4:
             continue
+        xy = line[:2]
         raw_path = line[3:]
+        renamed_from = None
         if " -> " in raw_path:
-            raw_path = raw_path.rsplit(" -> ", 1)[-1]
-        normalized = raw_path.strip().replace("\\", "/")
+            old_part, new_part = raw_path.rsplit(" -> ", 1)
+            old_norm = old_part.strip().strip('"').replace("\\", "/")
+            if old_norm:
+                renamed_from = old_norm
+            raw_path = new_part
+        normalized = raw_path.strip().strip('"').replace("\\", "/")
         if normalized:
-            paths.add(normalized)
-    return tuple(sorted(paths))
+            entries[normalized] = (xy, renamed_from)
+    return tuple((entries[path][0], path, entries[path][1]) for path in sorted(entries))
+
+
+def _status_paths(status: str) -> tuple[str, ...]:
+    return tuple(path for _, path, _ in _status_entries(status))
 
 
 def _dirty_workspace_fingerprint(root: Path, status: str) -> str | None:
-    """Hash the exact dirty files so HEAD cannot certify a worktree change."""
+    """Hash the exact dirty, untracked, and deleted worktree entries so HEAD cannot certify changes."""
 
-    paths = _status_paths(status)
-    if not paths:
+    entries = _status_entries(status)
+    if not entries:
         return None
+    resolved_root = root.resolve()
     digest = hashlib.sha256()
     total = 0
-    for relative in paths:
-        candidate = (root / relative).resolve()
+    for xy, relative, renamed_from in entries:
+        raw_candidate = resolved_root / relative
+        candidate = raw_candidate.resolve(strict=False)
         try:
-            _safe_relative(candidate, root)
+            _safe_relative(candidate, resolved_root)
         except ValueError:
             return None
+        if renamed_from is not None:
+            digest.update(b"RENAMED_FROM\0")
+            digest.update(renamed_from.encode("utf-8", errors="surrogatepass"))
+            digest.update(b"\0")
+        if raw_candidate.is_symlink():
+            return None
+        if not raw_candidate.exists():
+            digest.update(b"DELETED\0")
+            digest.update(xy.encode("ascii", errors="replace"))
+            digest.update(b"\0")
+            digest.update(relative.encode("utf-8", errors="surrogatepass"))
+            digest.update(b"\0")
+            continue
+        if raw_candidate.is_dir():
+            digest.update(b"DIR\0")
+            digest.update(xy.encode("ascii", errors="replace"))
+            digest.update(b"\0")
+            digest.update(relative.encode("utf-8", errors="surrogatepass"))
+            digest.update(b"\0")
+            continue
         try:
             data = candidate.read_bytes()
+        except FileNotFoundError:
+            digest.update(b"DELETED\0")
+            digest.update(xy.encode("ascii", errors="replace"))
+            digest.update(b"\0")
+            digest.update(relative.encode("utf-8", errors="surrogatepass"))
+            digest.update(b"\0")
+            continue
         except OSError:
             return None
         total += len(data)
         if total > _MAX_FINGERPRINT_BYTES:
             return None
-        digest.update(relative.encode("utf-8"))
+        digest.update(b"FILE\0")
+        digest.update(xy.encode("ascii", errors="replace"))
+        digest.update(b"\0")
+        digest.update(relative.encode("utf-8", errors="surrogatepass"))
+        digest.update(b"\0")
+        digest.update(str(len(data)).encode("ascii"))
         digest.update(b"\0")
         digest.update(data)
         digest.update(b"\0")
@@ -137,10 +229,12 @@ def workspace_change_paths(root: Path) -> tuple[str, ...]:
     resolved = root.expanduser().resolve()
     try:
         result = subprocess.run(
-            ("git", "status", "--porcelain=v1", "--untracked-files=all"),
+            ("git", "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"),
             cwd=resolved,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             timeout=2.0,
             check=False,
         )

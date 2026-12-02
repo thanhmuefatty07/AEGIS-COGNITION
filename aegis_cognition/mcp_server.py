@@ -60,6 +60,14 @@ from .team_protocol import (
     make_compact_handle,
     validate_compact_handle,
 )
+from .verification.gate import (
+    check_security_boundaries,
+    evaluate_closure_status,
+    plan_verification_obligations,
+    run_benchmark_gate,
+    verify_change_gate,
+)
+from .verification.store import default_verification_db_path
 
 
 AEGIS_MCP_SERVER_NAME = "aegis-cognition-mcp"
@@ -901,8 +909,14 @@ class AegisMcpServer:
         audit_coverage: AuditCoverageLedger | None = None,
         delegation_adapter: HarnessDelegationAdapter | None = None,
         catalog_mode: Literal["full", "hot-cold"] = "hot-cold",
+        verification_db_path: Path | None = None,
     ) -> None:
         self.workspace_root = (workspace_root or Path.cwd()).resolve()
+        self.verification_db_path = (
+            verification_db_path.expanduser().resolve()
+            if verification_db_path is not None
+            else default_verification_db_path(self.workspace_root)
+        )
         self.hypergraph = hypergraph or HypergraphEngine()
         self.task_board = task_board or SharedTaskDeltaBoard()
         self.goal_driver = goal_driver or GoalRoundDriver(
@@ -1527,6 +1541,113 @@ class AegisMcpServer:
             handler=self._tool_delegate_harness,
         )
         # 5 AESE Mechanical Enforcement Gateway Tools (ENFORCED by default, compact schemas <= 13 KiB)
+        self.catalog.register(
+            name="aese_plan_obligations",
+            description="Create a durable AESE verification session and plan semantic + security obligations for changed files.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "task_description": {"type": "string", "minLength": 1, "maxLength": 2048},
+                    "expected_behavior": {"type": "string", "minLength": 1, "maxLength": 2048},
+                    "changed_files": {"type": "array", "items": {"type": "string"}},
+                    "test_files": {"type": "array", "items": {"type": "string"}},
+                    "enforcement_mode": {"type": "string", "enum": ["ENFORCED", "SHADOW"]},
+                },
+                "required": ["task_description", "expected_behavior"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=False,
+            handler=self._tool_aese_plan_obligations,
+        )
+        self.catalog.register(
+            name="aese_verify_change",
+            description="Run pipe-bound SUT coverage, zero-skip, delta-mutation, optional Red-Green & JUnit parity, and persist proofs.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "task_description": {"type": "string"},
+                    "expected_behavior": {"type": "string"},
+                    "changed_files": {"type": "array", "items": {"type": "string"}},
+                    "test_targets": {"type": "array", "items": {"type": "string"}},
+                    "changed_lines": {
+                        "type": "object",
+                        "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                    },
+                    "run_mutation_gate": {"type": "boolean"},
+                    "run_red_green": {"type": "boolean"},
+                    "run_rust_coverage": {"type": "boolean"},
+                    "cargo_args": {"type": "array", "items": {"type": "string"}},
+                    "base_ref": {"type": "string"},
+                    "baseline_junit_xml": {"type": "string"},
+                    "max_mutants": {"type": "integer", "minimum": 1, "maximum": 15},
+                    "timeout_seconds": {"type": "number", "minimum": 1.0, "maximum": 600.0},
+                    "enforcement_mode": {"type": "string", "enum": ["ENFORCED", "SHADOW"]},
+                },
+                "required": ["changed_files", "test_targets"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=False,
+            handler=self._tool_aese_verify_change,
+        )
+        self.catalog.register(
+            name="aese_benchmark_gate",
+            description="Run anti-toy Python/Rust benchmark linter plus Benchmark Protocol V3 paired/validator/SUT-canary checks.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "target_paths": {"type": "array", "items": {"type": "string"}},
+                    "validator_exit_code": {"type": "integer"},
+                    "canary_ratio": {"type": "number"},
+                    "output_digests": {"type": "array", "items": {"type": "string"}},
+                    "v3_evidence_path": {"type": "string"},
+                    "v3_evidence": {"type": "object"},
+                    "require_v3_evidence": {"type": "boolean"},
+                    "run_canary_self_test": {"type": "boolean"},
+                },
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            handler=self._tool_aese_benchmark_gate,
+        )
+        self.catalog.register(
+            name="aese_closure_status",
+            description="Verify durable SQLite WAL ledger hash chain and fail-closed requirement/obligation closure for a session.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "minLength": 1},
+                    "require_enforced": {"type": "boolean"},
+                },
+                "required": ["session_id"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            handler=self._tool_aese_closure_status,
+        )
+        self.catalog.register(
+            name="aese_security_boundary_check",
+            description="Check changed files for security boundaries, offline adversarial vectors, canary leak guard, Cargo hijacks, and paired tests.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "changed_files": {"type": "array", "items": {"type": "string"}},
+                    "test_files": {"type": "array", "items": {"type": "string"}},
+                    "check_cargo_config": {"type": "boolean"},
+                    "run_adversarial_corpus": {"type": "boolean"},
+                    "run_canary_leak_guard": {"type": "boolean"},
+                },
+                "required": ["changed_files"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            handler=self._tool_aese_security_boundary_check,
+        )
 
     def _tool_discover(self, args: Mapping[str, Any], session: _McpSessionState) -> dict[str, Any]:
         query = str(args.get("query", ""))
@@ -2280,7 +2401,6 @@ class AegisMcpServer:
             cast(set[str], sub["voter_sessions"]).add(session.session_id)
         return {
             "submission_id": submission_id,
-
             "status": verdict.status,
             "admitted": verdict.admitted,
             "required_quorum": verdict.required_quorum,
@@ -2309,7 +2429,9 @@ class AegisMcpServer:
                 raise AgentCoordinationError("each vote entry must be a JSON object")
             vote_map = cast(Mapping[str, Any], raw_vote)
             vote_scope_raw = vote_map.get("scope_id")
-            vote_scope = str(vote_scope_raw).strip() if vote_scope_raw is not None and str(vote_scope_raw).strip() else None
+            vote_scope = (
+                str(vote_scope_raw).strip() if vote_scope_raw is not None and str(vote_scope_raw).strip() else None
+            )
             findings: list[ChallengeFinding] = []
             scoped_findings: list[tuple[str | None, ChallengeFinding]] = []
             fatal_ce = str(vote_map.get("fatal_counterexample", "")).strip()
@@ -2343,9 +2465,7 @@ class AegisMcpServer:
                     verdict_val = None
                 f_scope_raw = fmap.get("scope_id")
                 f_scope = (
-                    str(f_scope_raw).strip()
-                    if f_scope_raw is not None and str(f_scope_raw).strip()
-                    else vote_scope
+                    str(f_scope_raw).strip() if f_scope_raw is not None and str(f_scope_raw).strip() else vote_scope
                 )
                 finding_obj = ChallengeFinding(
                     severity=sev,
@@ -2456,6 +2576,109 @@ class AegisMcpServer:
         )
         return outcome.as_dict()
 
+    def _tool_aese_plan_obligations(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        raw_mode = str(args.get("enforcement_mode", "ENFORCED")).strip().upper()
+        mode: Literal["SHADOW", "ENFORCED"] = "SHADOW" if raw_mode == "SHADOW" else "ENFORCED"
+        return plan_verification_obligations(
+            self.workspace_root,
+            task_description=str(args["task_description"]),
+            expected_behavior=str(args["expected_behavior"]),
+            changed_files=[str(p) for p in cast(Sequence[object], args.get("changed_files", ()))],
+            test_files=[str(p) for p in cast(Sequence[object], args.get("test_files", ()))],
+            enforcement_mode=mode,
+            db_path=self.verification_db_path,
+        )
+
+    def _tool_aese_verify_change(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        raw_mode = str(args.get("enforcement_mode", "ENFORCED")).strip().upper()
+        mode: Literal["SHADOW", "ENFORCED"] = "SHADOW" if raw_mode == "SHADOW" else "ENFORCED"
+        raw_lines = args.get("changed_lines")
+        changed_lines_map: dict[str, tuple[int, ...]] | None = None
+        if isinstance(raw_lines, Mapping):
+            changed_lines_map = {
+                str(k): tuple(int(x) for x in cast(Sequence[int], v))
+                for k, v in cast(Mapping[object, object], raw_lines).items()
+                if isinstance(v, (list, tuple))
+            }
+        raw_sid = args.get("session_id")
+        session_id = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+        raw_baseline = args.get("baseline_junit_xml")
+        baseline_xml = str(raw_baseline) if isinstance(raw_baseline, str) and raw_baseline.strip() else None
+        return verify_change_gate(
+            self.workspace_root,
+            changed_files=[str(p) for p in cast(Sequence[object], args["changed_files"])],
+            test_targets=[str(t) for t in cast(Sequence[object], args["test_targets"])],
+            changed_lines=changed_lines_map,
+            session_id=session_id,
+            task_description=str(args.get("task_description", "verify changed code behavior")),
+            expected_behavior=str(
+                args.get(
+                    "expected_behavior",
+                    "tests execute changed SUT lines, kill delta mutants, and pass with zero skips",
+                )
+            ),
+            run_mutation_gate=bool(args.get("run_mutation_gate", True)),
+            run_red_green=bool(args.get("run_red_green", False)),
+            run_rust_coverage=bool(args.get("run_rust_coverage", False)),
+            cargo_args=[str(a) for a in cast(Sequence[object], args.get("cargo_args", ()))],
+            base_ref=str(args.get("base_ref", "HEAD")),
+            baseline_junit_xml=baseline_xml,
+            max_mutants=int(args.get("max_mutants", 12)),
+            timeout_seconds=float(args.get("timeout_seconds", 60.0)),
+            enforcement_mode=mode,
+            db_path=self.verification_db_path,
+        )
+
+    def _tool_aese_benchmark_gate(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        raw_targets = args.get("target_paths")
+        targets = (
+            [str(p) for p in cast(Sequence[object], raw_targets)]
+            if isinstance(raw_targets, (list, tuple)) and len(cast(Sequence[object], raw_targets)) > 0
+            else None
+        )
+        raw_val_rc = args.get("validator_exit_code")
+        val_rc = int(raw_val_rc) if isinstance(raw_val_rc, int) and not isinstance(raw_val_rc, bool) else None
+        raw_canary = args.get("canary_ratio")
+        canary_ratio = (
+            float(raw_canary) if isinstance(raw_canary, (int, float)) and not isinstance(raw_canary, bool) else None
+        )
+        raw_digests = args.get("output_digests")
+        digests = (
+            [str(d) for d in cast(Sequence[object], raw_digests)] if isinstance(raw_digests, (list, tuple)) else None
+        )
+        raw_v3_path = args.get("v3_evidence_path")
+        v3_path = str(raw_v3_path).strip() if isinstance(raw_v3_path, str) and raw_v3_path.strip() else None
+        raw_v3_doc = args.get("v3_evidence")
+        v3_doc = cast(Mapping[str, object], raw_v3_doc) if isinstance(raw_v3_doc, Mapping) else None
+        return run_benchmark_gate(
+            self.workspace_root,
+            target_paths=targets,
+            validator_exit_code=val_rc,
+            canary_ratio=canary_ratio,
+            output_digests=digests,
+            v3_evidence_path=v3_path,
+            v3_evidence=v3_doc,
+            require_v3_evidence=bool(args.get("require_v3_evidence", False)),
+            run_canary_self_test=bool(args.get("run_canary_self_test", False)),
+        )
+
+    def _tool_aese_closure_status(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        return evaluate_closure_status(
+            str(args["session_id"]),
+            workspace_root=self.workspace_root,
+            db_path=self.verification_db_path,
+            require_enforced=bool(args.get("require_enforced", True)),
+        )
+
+    def _tool_aese_security_boundary_check(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        return check_security_boundaries(
+            self.workspace_root,
+            changed_files=[str(p) for p in cast(Sequence[object], args["changed_files"])],
+            test_files=[str(p) for p in cast(Sequence[object], args.get("test_files", ()))],
+            check_cargo_config=bool(args.get("check_cargo_config", True)),
+            run_adversarial_corpus=bool(args.get("run_adversarial_corpus", True)),
+            run_canary_leak_guard=bool(args.get("run_canary_leak_guard", True)),
+        )
 
     def handle_jsonrpc_message(
         self,

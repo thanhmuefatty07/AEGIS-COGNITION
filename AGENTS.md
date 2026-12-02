@@ -1,5 +1,23 @@
 # Agent operating rules
 
+## Mandatory startup briefing (read before any work)
+
+- **STOP AND READ FIRST:** Before planning, editing, refactoring, deleting files,
+  or delegating subagent work, every agent MUST read
+  [`docs/architecture/AGENT_CONTEXT_BRIEFING.md`](docs/architecture/AGENT_CONTEXT_BRIEFING.md)
+  to load the current 4-layer architecture (`L0`–`L3`), canonical subsystem owners,
+  active workstreams, open `NV-*` blockers, generated-file regeneration order, and
+  conflict-prevention rules.
+- **Use Graphify for codebase navigation:** When `graphify-out/graph.json` exists,
+  query it first (`graphify query`, `graphify section`, `graphify explain`,
+  `graphify path`, `graphify affected`, `graphify god-nodes`) before broad grep
+  sweeps or edits to high-connectivity hubs. After code or doc edits, refresh
+  with `graphify update .` (deterministic local AST + Markdown + manifest build,
+  no API cost; never pass `--code-only`, which disables Markdown/section indexing).
+  If `graphify-out/graph.json` is absent, rebuild using the commands in
+  `docs/architecture/AGENT_CONTEXT_BRIEFING.md` (Section 5). Keep `graphify-out/`
+  and `.agents/` untracked/ignored.
+
 ## Authority and scope
 
 - Follow the user's current instructions and all higher-priority platform rules.

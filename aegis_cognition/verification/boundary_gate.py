@@ -8,7 +8,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from .closure_ledger import ClosurePathSafetyError, validate_safe_fs_path
 from .contracts import canonical_hash
+from .os_isolation import (
+    DEFAULT_ARTIFACT_MAX_BYTES,
+    ArtifactSealResult,
+    NegativeControlProbeReport,
+    OsIsolationProbeResult,
+    probe_os_isolation,
+    promote_scratch_artifact,
+)
 
 ALLOWED_STAGING_EVIDENCE_KINDS = frozenset(
     {
@@ -93,11 +102,17 @@ class BoundaryGateReceipt:
 
 
 def validate_artifact_relative_path(raw: str) -> tuple[bool, str]:
-    """Enforce cross-platform fail-closed path safety matching core/rust/src/artifact_promotion.rs."""
+    """Enforce cross-platform fail-closed path safety via security_harness.validate_path_boundary."""
+    from .security_harness import SecurityBoundaryError, validate_path_boundary
+
     if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
         return False, "INVALID_ARTIFACT_PATH_SYNTAX"
     if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
         return False, "DRIVE_PREFIX_FORBIDDEN"
+    try:
+        validate_path_boundary(raw)
+    except SecurityBoundaryError as exc:
+        return False, f"SECURITY_PATH_BOUNDARY_REJECTED:{exc}"
     parts = PurePosixPath(raw).parts
     if not parts:
         return False, "EMPTY_ARTIFACT_PATH"
@@ -116,7 +131,10 @@ def validate_staging_artifact_paths(
 ) -> tuple[bool, tuple[str, ...]]:
     """Verify staged artifacts exist, are regular non-reparse/non-symlink single-link files."""
     reasons: list[str] = []
-    resolved_root = scratch_root.expanduser().resolve()
+    try:
+        resolved_root = validate_safe_fs_path(scratch_root)
+    except ClosurePathSafetyError as exc:
+        return False, (f"SCRATCH_ROOT_UNSAFE:{exc}",)
     if not resolved_root.is_dir():
         return False, ("SCRATCH_ROOT_MISSING",)
     for rel in declared_paths:
@@ -142,6 +160,11 @@ def validate_staging_artifact_paths(
                 break
         if reparse_blocked:
             continue
+        try:
+            validate_safe_fs_path(cursor, root=resolved_root)
+        except ClosurePathSafetyError:
+            reasons.append(f"SYMLINK_OR_REPARSE_REJECTED:{rel}")
+            continue
         if not cursor.is_file():
             reasons.append(f"NON_REGULAR_ARTIFACT:{rel}")
             continue
@@ -151,8 +174,32 @@ def validate_staging_artifact_paths(
     return not reasons, tuple(reasons)
 
 
-def inspect_containment_profile(sandbox_report: Mapping[str, object] | None = None) -> dict[str, object]:
-    """Summarize OS containment metadata and reject unexecuted PolicyOnly overclaims."""
+def promote_and_validate_artifact(
+    scratch_root: Path,
+    artifacts_root: Path,
+    rel_path: str,
+    *,
+    allowed_rel_paths: Sequence[str] | None = None,
+    max_bytes: int = DEFAULT_ARTIFACT_MAX_BYTES,
+) -> ArtifactSealResult:
+    """Delegate race-safe TOCTOU-hardened artifact sealing to os_isolation.promote_scratch_artifact."""
+    allowlist = tuple(allowed_rel_paths) if allowed_rel_paths is not None else (rel_path,)
+    return promote_scratch_artifact(
+        scratch_root,
+        artifacts_root,
+        rel_path,
+        allowed_rel_paths=allowlist,
+        max_bytes=max_bytes,
+    )
+
+
+def inspect_containment_profile(
+    sandbox_report: Mapping[str, object] | None = None,
+    *,
+    os_probe: OsIsolationProbeResult | None = None,
+    scratch_root: Path | None = None,
+) -> dict[str, object]:
+    """Summarize OS containment metadata honestly using os_isolation probes and reject PolicyOnly overclaims."""
     sys_name = platform.system().lower()
     mechanism = (
         "win32_job_object_restricted_token"
@@ -161,15 +208,24 @@ def inspect_containment_profile(sandbox_report: Mapping[str, object] | None = No
         if sys_name == "darwin"
         else "linux_seccomp_rlimit_unshare"
     )
+    probe: OsIsolationProbeResult | None = os_probe
+    if probe is None and scratch_root is not None:
+        try:
+            probe = probe_os_isolation(scratch_root)
+        except Exception:
+            probe = None
     policy_overclaim = False
     if sandbox_report is not None:
         code_exec = sandbox_report.get("code_executed")
         accepted = sandbox_report.get("accepted")
         if code_exec is False and accepted is True:
             policy_overclaim = True
+    isolation_level: str = probe.isolation_level if probe is not None else "UNPROBED"
     return {
         "os": sys_name,
         "mechanism": mechanism,
+        "isolation_level": isolation_level,
+        "kernel_enforced": isolation_level == "OS_SANDBOX_ENFORCED",
         "policy_overclaim_detected": policy_overclaim,
         "code_executed": None if sandbox_report is None else sandbox_report.get("code_executed"),
     }
@@ -181,6 +237,8 @@ def evaluate_boundary_gate(
     scratch_root: Path | None = None,
     declared_artifacts: Sequence[str] = (),
     sandbox_report: Mapping[str, object] | None = None,
+    os_probe: OsIsolationProbeResult | None = None,
+    negative_control_report: NegativeControlProbeReport | None = None,
 ) -> BoundaryGateReceipt:
     """Enforce Gate 3 fail-closed execution boundary, artifact promotion safety, and containment."""
     reasons: list[str] = []
@@ -196,6 +254,9 @@ def evaluate_boundary_gate(
     ):
         reasons.append("SANDBOX_REPORT_NOT_EXECUTED_OR_REJECTED")
 
+    if negative_control_report is not None and not negative_control_report.all_negative_controls_denied:
+        reasons.append("NEGATIVE_CONTROL_SANDBOX_PROBE_FAILED")
+
     promoted: tuple[str, ...] = tuple(declared_artifacts)
     if scratch_root is not None and declared_artifacts:
         ok_paths, path_reasons = validate_staging_artifact_paths(scratch_root, declared_artifacts)
@@ -203,7 +264,7 @@ def evaluate_boundary_gate(
             reasons.extend(path_reasons)
             promoted = ()
 
-    containment = inspect_containment_profile(sandbox_report)
+    containment = inspect_containment_profile(sandbox_report, os_probe=os_probe)
     if containment["policy_overclaim_detected"]:
         reasons.append("POLICY_ONLY_OVERCLAIM")
 
@@ -231,6 +292,7 @@ __all__ = [
     "StagingEvidenceItem",
     "evaluate_boundary_gate",
     "inspect_containment_profile",
+    "promote_and_validate_artifact",
     "validate_artifact_relative_path",
     "validate_staging_artifact_paths",
 ]

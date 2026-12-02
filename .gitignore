@@ -56,6 +56,7 @@ Thumbs.db
 .local/
 brain/
 artifacts/
+graphify-out/
 node_modules/
 desktop/test-results/
 desktop/node_modules/

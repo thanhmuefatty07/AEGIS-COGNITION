@@ -85,7 +85,14 @@ def validate_change_paths(paths: Iterable[str]) -> tuple[str, ...]:
         if type(raw) is not str or not raw.strip():
             raise VerificationSessionError("changed path must be a non-empty string")
         value = raw.replace("\\", "/").strip()
-        if value.startswith("/") or value.startswith("../") or "/../" in f"/{value}/" or value == "..":
+        if (
+            "\x00" in value
+            or value.startswith("/")
+            or value.startswith("../")
+            or "/../" in f"/{value}/"
+            or value == ".."
+            or (len(value) >= 2 and value[1] == ":" and value[0].isalpha())
+        ):
             raise VerificationSessionError("changed path escapes the workspace")
         normalized.add(value)
     return tuple(sorted(normalized))

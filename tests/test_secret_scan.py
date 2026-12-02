@@ -64,7 +64,7 @@ def test_secret_scan_checks_binary_content_for_secret_shapes() -> None:
     assert secret_scan.scan_bytes(b"\0" + gh_token) == [("github_token", 1)]
 
 
-@pytest.mark.parametrize("private_root", (".local", ".LOCAL", ".Agents", ".Aegis"))
+@pytest.mark.parametrize("private_root", (".local", ".LOCAL", ".Agents", ".Aegis", "graphify-out", "GRAPHIFY-OUT"))
 def test_secret_scan_rejects_private_worktree_paths_case_insensitively(private_root: str) -> None:
     path = f"{private_root}/private-evidence.json"
 
@@ -115,6 +115,7 @@ def test_secret_scan_covers_force_added_ignored_private_files(
         ".codex/session.json",
         ".cursorrules",
         "core/python/.agents/session.json",
+        "graphify-out/GRAPH_REPORT.md",
     ),
 )
 def test_secret_scan_rejects_force_added_local_agent_state(
@@ -126,7 +127,7 @@ def test_secret_scan_rejects_force_added_local_agent_state(
     repository = tmp_path / "repository"
     repository.mkdir()
     subprocess.run(["git", "init", "--initial-branch=main", str(repository)], check=True, capture_output=True)
-    (repository / ".gitignore").write_text(".codex/\n.cursorrules\n.agents/\n", encoding="utf-8")
+    (repository / ".gitignore").write_text(".codex/\n.cursorrules\n.agents/\ngraphify-out/\n", encoding="utf-8")
     target = repository / private_path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"synthetic local agent state\n")

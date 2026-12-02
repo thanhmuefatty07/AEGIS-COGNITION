@@ -8,13 +8,14 @@ cross-hardware prediction refuses missing or out-of-domain inputs.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
 import statistics
 from dataclasses import asdict, dataclass
 from statistics import NormalDist
-from typing import Any, Final, cast
+from typing import Any, Final, Literal, cast
 from collections.abc import Mapping, Sequence
 
 
@@ -94,6 +95,33 @@ _WORKLOAD_INTENSITY_FIELDS: Final[tuple[str, ...]] = (
 )
 _SCHEMA_VERSION: Final[str] = "aegis-aese-primitives-v1"
 _INTERVAL_METHOD: Final[str] = "student_t_cornish_fisher_bonferroni_peek_v1"
+_LAN_DEMETS_INTERVAL_METHOD: Final[str] = "lan_demets_obf_student_t_v2"
+_ALWAYS_VALID_CS_METHOD: Final[str] = "waudby_smith_ramdas_asymptotic_cs_v1"
+_QUANTILE_LAN_DEMETS_METHOD: Final[str] = "bca_bootstrap"
+_QUANTILE_ALWAYS_VALID_CS_METHOD: Final[str] = "bca_quantile_always_valid_cs_v2"
+_QUANTILE_BONFERRONI_METHOD: Final[str] = "bca_quantile_bonferroni_v2"
+_VALID_INTERVAL_METHODS: Final[frozenset[str]] = frozenset(
+    {
+        _INTERVAL_METHOD,
+        _LAN_DEMETS_INTERVAL_METHOD,
+        _ALWAYS_VALID_CS_METHOD,
+        _QUANTILE_LAN_DEMETS_METHOD,
+        "bca_quantile_lan_demets_obf_v2",
+        _QUANTILE_ALWAYS_VALID_CS_METHOD,
+        _QUANTILE_BONFERRONI_METHOD,
+        "bca_bootstrap",
+        "wilson_score",
+        "mann_whitney_u",
+    }
+)
+SUPPORTED_ESTIMANDS: Final[frozenset[str]] = frozenset(
+    {"mean", "p50", "p90", "p95", "p99", "ratio", "kill_rate", "closure_rate"}
+)
+SEQUENTIAL_METHODS: Final[frozenset[str]] = frozenset({"lan_demets_obf", "always_valid_cs", "bonferroni"})
+_STANDARD_NORMAL: Final[NormalDist] = NormalDist()
+_STABILITY_LAG_Z: Final[float] = 3.70
+_STABILITY_DRIFT_ALPHA: Final[float] = 2e-4
+_QUANTILE_LEVELS: Final[dict[str, float]] = {"p50": 0.50, "p90": 0.90, "p95": 0.95, "p99": 0.99}
 
 
 def _is_finite(value: object) -> bool:
@@ -157,7 +185,7 @@ def _normal_critical(alpha: float, degrees_of_freedom: int) -> float:
     calibration or independent replication.
     """
 
-    z = NormalDist().inv_cdf(1.0 - alpha / 2.0)
+    z = _STANDARD_NORMAL.inv_cdf(1.0 - alpha / 2.0)
     if degrees_of_freedom <= 0:
         return math.inf
     inverse = 1.0 / degrees_of_freedom
@@ -171,6 +199,198 @@ def _normal_critical(alpha: float, degrees_of_freedom: int) -> float:
         + (5.0 * z5 + 16.0 * z3 + 3.0 * z) * inverse**2 / 96.0
         + (3.0 * z7 + 19.0 * z5 + 17.0 * z3 - 15.0 * z) * inverse**3 / 384.0
     )
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Evaluate Lentz's continued fraction for the regularized incomplete beta."""
+
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < 1e-30:
+        d = 1e-30
+    d = 1.0 / d
+    h = d
+    for m in range(1, 200):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-13:
+            break
+    return h
+
+
+def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+@functools.lru_cache(maxsize=2048)
+def _student_t_critical_cached(alpha_rounded: float, degrees_of_freedom: int) -> float:
+    """Exact two-sided Student-t critical value via regularized incomplete beta."""
+
+    if degrees_of_freedom <= 0:
+        return math.inf
+    z = _STANDARD_NORMAL.inv_cdf(1.0 - alpha_rounded / 2.0)
+    if degrees_of_freedom > 10_000:
+        return z
+    lo = 0.0
+    hi = max(10.0, z * 4.0)
+    half_df = degrees_of_freedom * 0.5
+    while (
+        _regularized_incomplete_beta(half_df, 0.5, degrees_of_freedom / (degrees_of_freedom + hi * hi)) > alpha_rounded
+    ):
+        hi *= 2.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        two_sided_tail = _regularized_incomplete_beta(
+            half_df, 0.5, degrees_of_freedom / (degrees_of_freedom + mid * mid)
+        )
+        if two_sided_tail > alpha_rounded:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _student_t_critical(alpha: float, degrees_of_freedom: int) -> float:
+    clamped_alpha = min(1.0 - 1e-12, max(1e-12, float(alpha)))
+    return _student_t_critical_cached(round(clamped_alpha, 12), int(degrees_of_freedom))
+
+
+def lan_demets_obf_alpha_spent(info_fraction: float, alpha: float) -> float:
+    """Lan-DeMets O'Brien-Fleming cumulative alpha-spending function alpha*(t)."""
+
+    if not _is_finite(alpha) or not 0.0 < float(alpha) < 1.0:
+        raise ValueError("alpha must be finite and in (0, 1)")
+    t = float(info_fraction)
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return float(alpha)
+    z_half = _STANDARD_NORMAL.inv_cdf(1.0 - float(alpha) / 2.0)
+    spent = 2.0 * (1.0 - _STANDARD_NORMAL.cdf(z_half / math.sqrt(t)))
+    return min(float(alpha), max(0.0, spent))
+
+
+def lan_demets_obf_incremental_alpha(
+    current_n: int,
+    *,
+    min_observations: int,
+    block_size: int,
+    max_observations: int,
+    alpha: float,
+) -> tuple[float, int]:
+    """Return `(incremental_alpha, planned_looks)` summing to `alpha` across finite looks."""
+
+    if block_size <= 0 or max_observations <= 0:
+        return max(1e-12, float(alpha)), 1
+    n_max_complete = max_observations - (max_observations % block_size)
+    n_min_complete = ((max(min_observations, block_size) + block_size - 1) // block_size) * block_size
+    if n_max_complete <= n_min_complete:
+        return float(alpha), 1
+    planned_looks = ((n_max_complete - n_min_complete) // block_size) + 1
+    if planned_looks <= 1:
+        return float(alpha), 1
+    n_clamped = min(max(current_n, block_size), n_max_complete)
+    t_curr = n_clamped / float(n_max_complete)
+    t_prev = 0.0 if n_clamped <= n_min_complete else (n_clamped - block_size) / float(n_max_complete)
+    delta_alpha = lan_demets_obf_alpha_spent(t_curr, alpha) - lan_demets_obf_alpha_spent(t_prev, alpha)
+    return max(1e-12, min(float(alpha), delta_alpha)), planned_looks
+
+
+def _sample_skewness(values: Sequence[float]) -> float:
+    n = len(values)
+    if n < 3:
+        return 0.0
+    mean_v = statistics.fmean(values)
+    m2 = 0.0
+    m3 = 0.0
+    for v in values:
+        d = v - mean_v
+        d2 = d * d
+        m2 += d2
+        m3 += d2 * d
+    m2 /= float(n)
+    if m2 <= 0.0 or not math.isfinite(m2):
+        return 0.0
+    m3 /= float(n)
+    skew = m3 / (m2**1.5)
+    return skew if math.isfinite(skew) else 0.0
+
+
+def _skewness_safeguard_factor(values: Sequence[float], critical_value: float) -> float:
+    """Finite-sample Johnson/Hall skewness coverage safeguard (shrinks O(1/sqrt(n)))."""
+
+    n = len(values)
+    if n < 4 or not math.isfinite(critical_value):
+        return 1.0
+    abs_skew = abs(_sample_skewness(values))
+    if abs_skew <= 0.25:
+        return 1.0
+    inflation = (abs_skew / (6.0 * math.sqrt(float(n)))) * min(critical_value, 3.0)
+    return 1.0 + min(0.35, inflation)
+
+
+def waudby_smith_ramdas_asymptotic_cs_margin(
+    values: Sequence[float],
+    *,
+    alpha: float,
+    target_n: int | None = None,
+) -> float:
+    """Waudby-Smith & Ramdas (2024 Annals of Statistics) Asymptotic Confidence Sequence margin.
+
+    Implements Theorem 2.5's self-normalized normal-mixture boundary valid under
+    continuous arbitrary peeking for any finite-variance distribution, with optimal
+    mixing parameter ``rho*`` tuned to ``target_n`` and finite-sample variance/skewness
+    safeguards.
+    """
+
+    n = len(values)
+    if n < 2:
+        return 0.0
+    if not _is_finite(alpha) or not 0.0 < float(alpha) < 1.0:
+        raise ValueError("alpha must be finite and in (0, 1)")
+    sigma_hat = statistics.stdev(values)
+    if sigma_hat == 0.0:
+        return 0.0
+    n_star = max(2, int(target_n if target_n is not None else max(n, 30)))
+    neg_two_ln_alpha = -2.0 * math.log(float(alpha))
+    rho_sq = (neg_two_ln_alpha + math.log(neg_two_ln_alpha + 1.0)) / float(n_star)
+    n_rho_sq_plus_1 = float(n) * rho_sq + 1.0
+    # Ville/Robbins normal-mixture radius divided by n:
+    radius_factor = math.sqrt(
+        (2.0 * n_rho_sq_plus_1) / (float(n) * float(n) * rho_sq) * math.log(math.sqrt(n_rho_sq_plus_1) / float(alpha))
+    )
+    finite_sample_adj = math.sqrt(1.0 + 2.0 / float(n))
+    z_equiv = radius_factor * math.sqrt(float(n))
+    skew_adj = _skewness_safeguard_factor(values, z_equiv)
+    return sigma_hat * radius_factor * finite_sample_adj * skew_adj
 
 
 def _lag_one(values: Sequence[float]) -> float | None:
@@ -204,6 +424,109 @@ def _drift_ratio(values: Sequence[float]) -> float | None:
     return abs(right - left) / scale
 
 
+def _two_half_welch_t_and_df(values: Sequence[float]) -> tuple[float, int] | None:
+    """Welch two-half shift t-statistic and Welch-Satterthwaite degrees of freedom."""
+
+    if len(values) < 4:
+        return None
+    midpoint = len(values) // 2
+    left = values[:midpoint]
+    right = values[midpoint:]
+    n_l = float(len(left))
+    n_r = float(len(right))
+    diff = abs(statistics.fmean(right) - statistics.fmean(left))
+    var_left = statistics.variance(left) if len(left) >= 2 else 0.0
+    var_right = statistics.variance(right) if len(right) >= 2 else 0.0
+    s_l = var_left / n_l
+    s_r = var_right / n_r
+    se_sq = s_l + s_r
+    if se_sq == 0.0:
+        return (math.inf if diff > 0.0 else 0.0), max(1, len(values) - 2)
+    denom = 0.0
+    if s_l > 0.0 and len(left) > 1:
+        denom += (s_l * s_l) / float(len(left) - 1)
+    if s_r > 0.0 and len(right) > 1:
+        denom += (s_r * s_r) / float(len(right) - 1)
+    df = max(1, round((se_sq * se_sq) / denom)) if denom > 0.0 else max(1, len(values) - 2)
+    return diff / math.sqrt(se_sq), df
+
+
+def _check_series_stability(
+    values: Sequence[float],
+    *,
+    max_lag1_autocorrelation: float,
+    max_drift_ratio: float,
+) -> tuple[float | None, float | None, list[str]]:
+    """Return `(lag1, drift_ratio, instability_reasons)` with exact Welch-Satterthwaite df."""
+
+    instability: list[str] = []
+    lag = _lag_one(values)
+    drift = _drift_ratio(values)
+    welch_info = _two_half_welch_t_and_df(values)
+    lag_stat_floor = _STABILITY_LAG_Z / math.sqrt(float(len(values))) if len(values) >= 3 else 0.0
+    if lag is not None and abs(lag) > max_lag1_autocorrelation and abs(lag) > lag_stat_floor:
+        instability.append("autocorrelation_exceeds_bound")
+    if drift is not None and drift > max_drift_ratio and welch_info is not None:
+        welch_t, welch_df = welch_info
+        drift_crit = _student_t_critical(_STABILITY_DRIFT_ALPHA, welch_df)
+        if welch_t > drift_crit:
+            instability.append("drift_exceeds_bound")
+    return lag, drift, instability
+
+
+def _min_tail_samples_for_quantile(estimand: str, alpha: float) -> int:
+    """Exact distribution-free sample floor so P(X_(n) < q_p) <= alpha/2 and P(X_(1) > q_p) <= alpha/2."""
+
+    q = _QUANTILE_LEVELS.get(estimand)
+    if q is None:
+        return 0
+    tail_prob = max(q, 1.0 - q)
+    half_alpha = max(1e-12, min(0.25, float(alpha) / 2.0))
+    return max(2, math.ceil(math.log(half_alpha) / math.log(tail_prob)))
+
+
+def _binomial_quantile_bounds(ordered: Sequence[float], q: float, alpha: float) -> tuple[float, float] | None:
+    """Exact distribution-free Binomial order-statistic CI for quantile `q` (Conover/Thompson)."""
+
+    n = len(ordered)
+    if n < 2 or not (0.0 < q < 1.0) or not (0.0 < alpha < 1.0):
+        return None
+    half_alpha = alpha * 0.5
+    if (1.0 - q) ** n > half_alpha or (q**n) > half_alpha:
+        return None
+    log_q = math.log(q)
+    log_1mq = math.log(1.0 - q)
+    lgamma_n1 = math.lgamma(n + 1)
+
+    def _pmf(k: int) -> float:
+        return math.exp(lgamma_n1 - math.lgamma(k + 1) - math.lgamma(n - k + 1) + k * log_q + (n - k) * log_1mq)
+
+    # Lower 1-based index l: largest l >= 1 with P(K <= l - 1) <= alpha/2
+    cum_low = 0.0
+    lower_idx = 0
+    for k in range(n):
+        p_k = _pmf(k)
+        if cum_low + p_k <= half_alpha:
+            cum_low += p_k
+            lower_idx = k + 1
+        else:
+            break
+    lower_idx = min(lower_idx, n - 1)
+
+    # Upper 1-based index u: smallest u <= n with P(K >= u) <= alpha/2
+    cum_high = 0.0
+    upper_idx = n - 1
+    for k in range(n, 0, -1):
+        p_k = _pmf(k)
+        if cum_high + p_k <= half_alpha:
+            cum_high += p_k
+            upper_idx = k - 1
+        else:
+            break
+    upper_idx = max(lower_idx, min(upper_idx, n - 1))
+    return float(ordered[lower_idx]), float(ordered[upper_idx])
+
+
 @dataclass(frozen=True)
 class AdaptiveMeasurementSpec:
     """Pre-registered stopping rule for one scalar benchmark estimand."""
@@ -220,6 +543,7 @@ class AdaptiveMeasurementSpec:
     absolute_precision: float | None = None
     max_lag1_autocorrelation: float = 0.2
     max_drift_ratio: float = 0.1
+    sequential_method: str = "lan_demets_obf"
 
     def as_dict(self) -> dict[str, object]:
         self.validate()
@@ -238,7 +562,7 @@ class AdaptiveMeasurementSpec:
         # JSON payloads are runtime-validated below; Any models the dynamic
         # field lookup without weakening the dataclass field contracts.
         payload = cast(dict[str, Any], value)
-        expected_keys = {
+        base_keys = {
             "schema",
             "metric",
             "estimand",
@@ -254,7 +578,9 @@ class AdaptiveMeasurementSpec:
             "max_drift_ratio",
             "protocol_hash",
         }
-        if set(payload) != expected_keys:
+        expected_keys = base_keys | {"sequential_method"}
+        is_legacy = set(payload) == base_keys
+        if not is_legacy and set(payload) != expected_keys:
             raise ValueError("measurement spec schema keys are invalid")
         if payload["schema"] != f"{_SCHEMA_VERSION}-measurement-spec":
             raise ValueError("measurement spec schema is invalid")
@@ -271,27 +597,28 @@ class AdaptiveMeasurementSpec:
             absolute_precision=payload["absolute_precision"],
             max_lag1_autocorrelation=payload["max_lag1_autocorrelation"],
             max_drift_ratio=payload["max_drift_ratio"],
+            sequential_method="bonferroni" if is_legacy else payload["sequential_method"],
         )
         spec.validate()
         protocol_hash = payload["protocol_hash"]
-        if type(protocol_hash) is not str or protocol_hash != spec.protocol_hash:
+        expected_hash = (
+            _hash({key: payload[key] for key in base_keys if key != "protocol_hash"})
+            if is_legacy
+            else spec.protocol_hash
+        )
+        if type(protocol_hash) is not str or protocol_hash != expected_hash:
             raise ValueError("measurement spec protocol hash mismatch")
         return spec
 
     def validate(self) -> None:
-        if _invalid_string(self.metric) or self.estimand not in {
-            "mean",
-            "p50",
-            "p90",
-            "p95",
-            "p99",
-            "ratio",
-            "kill_rate",
-            "closure_rate",
-        }:
-            raise ValueError("AESE currently requires a valid named estimand")
+        if _invalid_string(self.metric) or self.estimand not in SUPPORTED_ESTIMANDS:
+            raise ValueError(
+                "AESE requires a named supported estimand (mean, p50, p90, p95, p99, ratio, kill_rate, closure_rate)"
+            )
         if self.direction not in {"higher_is_better", "lower_is_better"}:
             raise ValueError("measurement direction must be explicit")
+        if self.sequential_method not in SEQUENTIAL_METHODS:
+            raise ValueError("sequential_method must be one of lan_demets_obf, always_valid_cs, bonferroni")
         if not _is_finite(self.alpha) or not 0.0 < float(self.alpha) < 0.5:
             raise ValueError("measurement alpha must be in (0, 0.5)")
         if (
@@ -389,7 +716,7 @@ class AdaptiveMeasurementResult:
         for name, value in (("metric", self.metric), ("estimand", self.estimand)):
             if type(value) is not str:
                 raise TypeError(f"measurement result {name} must be a string")
-        if self.interval_method not in {_INTERVAL_METHOD, "bca_bootstrap", "wilson_score", "mann_whitney_u"}:
+        if self.interval_method not in _VALID_INTERVAL_METHODS:
             raise ValueError("measurement result interval method is invalid")
         for name, value in (
             ("estimate", self.estimate),
@@ -752,6 +1079,79 @@ class EvidenceLedger:
         return ledger
 
 
+def _resolve_quantile_interval(
+    metric: str,
+    values: Sequence[float],
+    *,
+    estimand: Literal["p50", "p90", "p95", "p99"],
+    sequential_method: str,
+    alpha: float,
+    min_observations: int,
+    block_size: int,
+    max_observations: int,
+) -> tuple[float, float, float, str]:
+    from .benchmark import (
+        MIN_DEV_BOOTSTRAP_RESAMPLES,
+        bca_confidence_interval,
+        quantile_type7_sorted,
+    )
+
+    quantiles: dict[str, float] = {"p50": 0.50, "p90": 0.90, "p95": 0.95, "p99": 0.99}
+    ordered = sorted(values)
+    est = quantile_type7_sorted(ordered, quantiles[estimand])
+    n = len(values)
+    if n < 2:
+        method = (
+            _QUANTILE_ALWAYS_VALID_CS_METHOD
+            if sequential_method == "always_valid_cs"
+            else (_QUANTILE_BONFERRONI_METHOD if sequential_method == "bonferroni" else _QUANTILE_LAN_DEMETS_METHOD)
+        )
+        return est, est, est, method
+
+    if sequential_method == "always_valid_cs":
+        target_n = (
+            max(min_observations, (min_observations + max_observations) // 2) if max_observations > 0 else max(n, 30)
+        )
+        neg_two_ln = -2.0 * math.log(alpha)
+        rho_sq = (neg_two_ln + math.log(neg_two_ln + 1.0)) / float(max(2, target_n))
+        n_rho_plus_1 = float(n) * rho_sq + 1.0
+        z_eff = math.sqrt((2.0 * n_rho_plus_1) / (float(n) * rho_sq) * math.log(math.sqrt(n_rho_plus_1) / alpha))
+        eff_alpha = min(alpha, max(1e-5, 2.0 * (1.0 - _STANDARD_NORMAL.cdf(z_eff))))
+        method = _QUANTILE_ALWAYS_VALID_CS_METHOD
+    elif sequential_method == "bonferroni":
+        eff_alpha = min(alpha, max(1e-5, alpha / float(max(max_observations, 1))))
+        method = _QUANTILE_BONFERRONI_METHOD
+    else:
+        delta_alpha, _looks = lan_demets_obf_incremental_alpha(
+            n,
+            min_observations=min_observations,
+            block_size=block_size,
+            max_observations=max_observations,
+            alpha=alpha,
+        )
+        eff_alpha = min(alpha, max(1e-5, delta_alpha))
+        method = _QUANTILE_LAN_DEMETS_METHOD
+
+    ci = bca_confidence_interval(
+        f"aese::{metric}::{estimand}",
+        values,
+        estimand=estimand,
+        alpha=eff_alpha,
+        resamples=MIN_DEV_BOOTSTRAP_RESAMPLES,
+        min_resamples=MIN_DEV_BOOTSTRAP_RESAMPLES,
+    )
+    ci_low = ci.ci_low
+    ci_high = ci.ci_high
+    q_prob = quantiles[estimand]
+    binom_bounds = _binomial_quantile_bounds(ordered, q_prob, eff_alpha) or _binomial_quantile_bounds(
+        ordered, q_prob, alpha
+    )
+    if binom_bounds is not None:
+        ci_low = min(ci_low, binom_bounds[0])
+        ci_high = max(ci_high, binom_bounds[1])
+    return ci.estimate, ci_low, ci_high, method
+
+
 def evaluate_adaptive_measurement(
     spec: AdaptiveMeasurementSpec,
     observations: Sequence[object],
@@ -760,14 +1160,19 @@ def evaluate_adaptive_measurement(
     baseline: float | None = None,
     contamination_flags: Sequence[object] = (),
 ) -> AdaptiveMeasurementResult:
-    """Evaluate one sequential checkpoint with conservative peek control.
+    """Evaluate one sequential checkpoint with calibrated peek control.
 
-    A session may checkpoint at any observation count.  The interval therefore
-    spends the pre-registered alpha budget across the maximum number of
-    possible checkpoints (Bonferroni), rather than treating repeated ordinary
-    confidence intervals as independent evidence.  Non-complete blocks and
-    observations beyond the declared budget remain visible and cannot produce
-    a passing result.
+    Supports three pre-registered sequential error-control engines:
+    - ``lan_demets_obf`` (default): Lan-DeMets O'Brien-Fleming alpha-spending
+      across the pre-registered finite look schedule with exact Student-t
+      quantiles and finite-sample skewness safeguard.
+    - ``always_valid_cs``: Waudby-Smith & Ramdas (2024 Annals of Statistics)
+      self-normalized Asymptotic Confidence Sequence for continuous arbitrary
+      peeking.
+    - ``bonferroni``: Legacy conservative ``alpha / max_observations`` peek split.
+
+    Supports scalar ``mean`` as well as quantile estimands (``p50``, ``p90``,
+    ``p95``, ``p99``) unified with ``benchmark.py`` / ``aegis-bench``.
     """
 
     typed_spec = type(spec) is AdaptiveMeasurementSpec
@@ -816,6 +1221,9 @@ def evaluate_adaptive_measurement(
         reasons.append("non_finite_observation")
     metric = _string_or_empty(spec.metric) if typed_spec else ""
     estimand = _string_or_empty(spec.estimand) if typed_spec else ""
+    sequential_method = (
+        spec.sequential_method if typed_spec and spec.sequential_method in SEQUENTIAL_METHODS else "lan_demets_obf"
+    )
     direction = (
         spec.direction
         if typed_spec and spec.direction in {"higher_is_better", "lower_is_better"}
@@ -872,48 +1280,42 @@ def evaluate_adaptive_measurement(
     block_count = 0
     lag: float | None = None
     drift: float | None = None
-    interval_method = _INTERVAL_METHOD
+    interval_method: str = _INTERVAL_METHOD
     try:
         block_means = [
             statistics.fmean(values[index : index + block_size]) for index in range(0, len(values), block_size)
         ]
         block_count = len(block_means)
-        lag = _lag_one(block_means)
-        drift = _drift_ratio(block_means)
-        if lag is not None and abs(lag) > max_lag1_autocorrelation:
-            reasons.append("autocorrelation_exceeds_bound")
-        if drift is not None and drift > max_drift_ratio:
-            reasons.append("drift_exceeds_bound")
-        checkpoint_alpha = alpha / max(maximum, 1)
-        if estimand == "mean":
-            estimate = statistics.fmean(block_means) if block_means else None
-            if estimate is not None and block_count > 1:
-                standard_error = statistics.stdev(block_means) / math.sqrt(block_count)
-                # A caller may inspect a session after every appended observation.
-                # A deterministic Bonferroni allocation keeps the family-wise error
-                # bound conservative under that allowed stopping rule.
-                margin = _normal_critical(checkpoint_alpha, block_count - 1) * standard_error
-                ci_low, ci_high = estimate - margin, estimate + margin
-                precision_ratio = margin / max(abs(estimate), 1e-12)
-            elif estimate is not None:
-                ci_low = ci_high = estimate
-                precision_ratio = 0.0
-        elif estimand in {"p50", "p90", "p95", "p99"}:
-            interval_method = "bca_bootstrap"
-            if values:
-                from . import benchmark as _benchmark
+        # Evaluate serial dependence and stationarity on the observation series so
+        # coarse block counts (e.g. B=4..6) do not create false UNSTABLE alarms on IID data
+        # or wash out negative lag-1 autocorrelation via block averaging.
+        lag, drift, stability_reasons = _check_series_stability(
+            values,
+            max_lag1_autocorrelation=max_lag1_autocorrelation,
+            max_drift_ratio=max_drift_ratio,
+        )
+        reasons.extend(stability_reasons)
 
-                bca = _benchmark.bca_confidence_interval(
-                    metric or "nonparametric",
-                    values,
-                    estimand=cast(Any, estimand),
-                    alpha=checkpoint_alpha,
-                    resamples=max(_benchmark.MIN_DEV_BOOTSTRAP_RESAMPLES, min(1000, len(values) * 10)),
-                )
-                estimate = bca.estimate
-                ci_low, ci_high = bca.ci_low, bca.ci_high
-                half_width = max(estimate - ci_low, ci_high - estimate)
-                precision_ratio = half_width / max(abs(estimate), 1e-12)
+        if estimand in {"p50", "p90", "p95", "p99"} and values:
+            min_tail = _min_tail_samples_for_quantile(estimand, alpha)
+            if len(values) < min_tail:
+                reasons.append("insufficient_tail_samples_for_quantile")
+            est_q, low_q, high_q, q_method = _resolve_quantile_interval(
+                metric,
+                values,
+                estimand=cast(Literal["p50", "p90", "p95", "p99"], estimand),
+                sequential_method=sequential_method,
+                alpha=alpha,
+                min_observations=min_observations,
+                block_size=block_size,
+                max_observations=maximum,
+            )
+            estimate = est_q
+            ci_low = low_q
+            ci_high = high_q
+            interval_method = q_method
+            half_width = max(abs(estimate - ci_low), abs(ci_high - estimate))
+            precision_ratio = half_width / max(abs(estimate), 1e-12)
         elif estimand in {"ratio", "kill_rate", "closure_rate"}:
             interval_method = "wilson_score"
             if values:
@@ -922,12 +1324,59 @@ def evaluate_adaptive_measurement(
                     raise ValueError("binary ratio estimand requires 0.0/1.0 observations")
                 from . import benchmark as _benchmark
 
+                checkpoint_alpha = alpha / float(max(maximum, 1))
                 successes = sum(1 for v in values if v == 1.0)
                 wilson = _benchmark.wilson_score_ci(successes, len(values), alpha=checkpoint_alpha)
                 estimate = wilson.proportion
                 ci_low, ci_high = wilson.ci_low, wilson.ci_high
                 half_width = max(estimate - ci_low, ci_high - estimate)
                 precision_ratio = half_width / max(abs(estimate), 1e-12)
+        else:
+            estimate = statistics.fmean(block_means) if block_means else None
+            if estimate is not None and len(values) > 1:
+                obs_se = statistics.stdev(values) / math.sqrt(float(len(values)))
+                blk_se = statistics.stdev(block_means) / math.sqrt(float(block_count)) if block_count > 1 else obs_se
+                if sequential_method == "always_valid_cs":
+                    target_n = (
+                        max(min_observations, (min_observations + maximum) // 2)
+                        if maximum > 0
+                        else max(len(values), 30)
+                    )
+                    margin = waudby_smith_ramdas_asymptotic_cs_margin(values, alpha=alpha, target_n=target_n)
+                    if blk_se > obs_se and obs_se > 0.0:
+                        margin *= blk_se / obs_se
+                    interval_method = _ALWAYS_VALID_CS_METHOD
+                elif sequential_method == "bonferroni":
+                    standard_error = blk_se if block_count > 1 else obs_se
+                    df_bonf = (block_count - 1) if block_count > 1 else (len(values) - 1)
+                    checkpoint_alpha = alpha / float(max(maximum, 1))
+                    margin = _normal_critical(checkpoint_alpha, df_bonf) * standard_error
+                    interval_method = _INTERVAL_METHOD
+                else:
+                    delta_alpha, planned_looks = lan_demets_obf_incremental_alpha(
+                        len(values),
+                        min_observations=min_observations,
+                        block_size=block_size,
+                        max_observations=maximum,
+                        alpha=alpha,
+                    )
+                    if block_count > 1 and blk_se > obs_se * 1.15:
+                        effective_se = blk_se
+                        effective_df = block_count - 1
+                    else:
+                        effective_se = max(obs_se, blk_se) if block_count > 1 else obs_se
+                        effective_df = len(values) - 1
+                    t_crit = _student_t_critical(delta_alpha, effective_df)
+                    skew_adj = _skewness_safeguard_factor(values, t_crit)
+                    margin = t_crit * skew_adj * effective_se
+                    interval_method = _INTERVAL_METHOD if planned_looks <= 1 else _LAN_DEMETS_INTERVAL_METHOD
+                ci_low, ci_high = estimate - margin, estimate + margin
+                precision_ratio = margin / max(abs(estimate), 1e-12)
+            elif estimate is not None:
+                ci_low = ci_high = estimate
+                precision_ratio = 0.0
+                if sequential_method == "always_valid_cs":
+                    interval_method = _ALWAYS_VALID_CS_METHOD
         if any(
             value is not None and not math.isfinite(float(value))
             for value in (estimate, ci_low, ci_high, precision_ratio, lag, drift)
@@ -953,10 +1402,17 @@ def evaluate_adaptive_measurement(
         precision_met = precision_met and (ci_high - ci_low) / 2.0 <= absolute_precision
     if floor_met and not precision_met:
         reasons.append("precision_not_met")
+    clears_baseline = False
+    strictly_worse_than_baseline = False
     if floor_met and baseline is not None and ci_low is not None and ci_high is not None:
-        if direction == "higher_is_better" and ci_low <= float(baseline):
-            reasons.append("confidence_interval_does_not_clear_baseline")
-        if direction == "lower_is_better" and ci_high >= float(baseline):
+        base_val = float(baseline)
+        if direction == "higher_is_better":
+            clears_baseline = ci_low > base_val
+            strictly_worse_than_baseline = ci_high < base_val
+        else:
+            clears_baseline = ci_high < base_val
+            strictly_worse_than_baseline = ci_low > base_val
+        if not clears_baseline:
             reasons.append("confidence_interval_does_not_clear_baseline")
     if "contamination_detected" in reasons or "non_finite_observation" in reasons:
         status = "CONTAMINATED"
@@ -972,10 +1428,21 @@ def evaluate_adaptive_measurement(
         or "baseline_invalid" in reasons
     ):
         status = "INSUFFICIENT_EVIDENCE"
-    elif "incomplete_final_block" in reasons:
+    elif "incomplete_final_block" in reasons or "insufficient_tail_samples_for_quantile" in reasons:
         status = "CONTINUE" if len(finite_observations) < maximum else "INSUFFICIENT_EVIDENCE"
-    elif floor_met and stable and precision_met and "confidence_interval_does_not_clear_baseline" in reasons:
-        status = "FAIL"
+    elif floor_met and stable and baseline is not None:
+        at_horizon = complete_count >= (maximum - (maximum % block_size)) if maximum > 0 else True
+        if precision_met:
+            status = "PASS" if clears_baseline else "FAIL"
+        elif at_horizon:
+            if clears_baseline:
+                status = "PASS"
+            elif strictly_worse_than_baseline:
+                status = "FAIL"
+            else:
+                status = "INSUFFICIENT_EVIDENCE"
+        else:
+            status = "CONTINUE"
     elif floor_met and stable and precision_met:
         status = "PASS"
     elif len(finite_observations) >= maximum > 0:
@@ -1022,6 +1489,437 @@ def evaluate_adaptive_measurement(
         contamination_flags=flags,
         failure_reasons=tuple(dict.fromkeys(reasons)),
         interval_method=interval_method,
+        artifact_hash=artifact_hash,
+    )
+
+
+@dataclass(frozen=True)
+class PairedAdaptiveMeasurementResult:
+    """Unified sequential AB/BA paired measurement result interoperable with V3 benchmarks."""
+
+    protocol_hash: str
+    status: str
+    metric: str
+    estimand: str
+    direction: str
+    effect_direction: Literal["IMPROVEMENT", "REGRESSION", "NO_SIGNIFICANT_CHANGE"]
+    direction_improved: bool
+    a_estimate: float | None
+    b_estimate: float | None
+    delta_estimate: float | None
+    ci_low: float | None
+    ci_high: float | None
+    wilcoxon_p_value: float | None
+    matched_rank_biserial: float | None
+    hodges_lehmann_pseudomedian: float | None
+    paired_observation_count: int
+    warmup_count: int
+    interval_method: str
+    contamination_flags: tuple[str, ...]
+    failure_reasons: tuple[str, ...]
+    raw_observation_hash: str
+    artifact_hash: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "schema": f"{_SCHEMA_VERSION}-paired-measurement-result",
+            "protocol_hash": self.protocol_hash,
+            "status": self.status,
+            "metric": self.metric,
+            "estimand": self.estimand,
+            "direction": self.direction,
+            "effect_direction": self.effect_direction,
+            "direction_improved": self.direction_improved,
+            "a_estimate": self.a_estimate,
+            "b_estimate": self.b_estimate,
+            "delta_estimate": self.delta_estimate,
+            "ci_low": self.ci_low,
+            "ci_high": self.ci_high,
+            "wilcoxon_p_value": self.wilcoxon_p_value,
+            "matched_rank_biserial": self.matched_rank_biserial,
+            "hodges_lehmann_pseudomedian": self.hodges_lehmann_pseudomedian,
+            "paired_observation_count": self.paired_observation_count,
+            "warmup_count": self.warmup_count,
+            "interval_method": self.interval_method,
+            "contamination_flags": list(self.contamination_flags),
+            "failure_reasons": list(self.failure_reasons),
+            "raw_observation_hash": self.raw_observation_hash,
+            "artifact_hash": self.artifact_hash,
+        }
+
+
+def evaluate_paired_adaptive_measurement(
+    spec: AdaptiveMeasurementSpec,
+    arm_a_observations: Sequence[object],
+    arm_b_observations: Sequence[object],
+    *,
+    execution_order: Sequence[str] | None = None,
+    warmups: Sequence[object] = (),
+    contamination_flags: Sequence[object] = (),
+) -> PairedAdaptiveMeasurementResult:
+    """Evaluate paired AB/BA sequential checkpoints unified with ``benchmark.py`` / ``aegis-bench``."""
+
+    from .benchmark import (
+        MIN_DEV_BOOTSTRAP_RESAMPLES,
+        _eval_estimand,
+        _finalize_bca_interval,
+        lemire_bounded_index,
+        paired_ab_ba_schedule,
+        quantile_type7_sorted,
+        seed_from_label,
+        wilcoxon_signed_rank_test,
+    )
+
+    typed_spec = type(spec) is AdaptiveMeasurementSpec
+    if typed_spec:
+        protocol_payload: dict[str, object] = {
+            "schema": f"{_SCHEMA_VERSION}-measurement-spec",
+            **asdict(spec),
+        }
+    else:
+        protocol_payload = {
+            "schema": f"{_SCHEMA_VERSION}-measurement-spec",
+            "invalid_spec_type": type(spec).__name__,
+        }
+    protocol_hash = _hash(protocol_payload)
+    reasons: list[str] = []
+    if not typed_spec:
+        reasons.append("protocol_invalid:TypeError")
+    else:
+        try:
+            spec.validate()
+        except (TypeError, ValueError, AttributeError) as exc:
+            reasons.append(f"protocol_invalid:{type(exc).__name__}")
+
+    if type(arm_a_observations) not in (list, tuple) or type(arm_b_observations) not in (list, tuple):
+        reasons.append("observations_invalid")
+        raw_a: tuple[object, ...] = ()
+        raw_b: tuple[object, ...] = ()
+    else:
+        raw_a = tuple(arm_a_observations)
+        raw_b = tuple(arm_b_observations)
+
+    raw_warmups = tuple(warmups) if type(warmups) in (list, tuple) else ()
+    if type(warmups) not in (list, tuple):
+        reasons.append("warmups_invalid")
+
+    raw_flags = tuple(contamination_flags) if type(contamination_flags) in (list, tuple) else ()
+    flags = tuple(f for f in raw_flags if type(f) is str and f.strip())
+    if type(contamination_flags) not in (list, tuple) or len(flags) != len(raw_flags):
+        reasons.append("contamination_flags_invalid")
+        flags = ()
+    if flags:
+        reasons.append("contamination_detected")
+
+    finite_a = [float(cast(int | float, v)) for v in raw_a if _is_finite(v)]
+    finite_b = [float(cast(int | float, v)) for v in raw_b if _is_finite(v)]
+    finite_warmups = [float(cast(int | float, v)) for v in raw_warmups if _is_finite(v)]
+    if len(finite_a) != len(raw_a) or len(finite_b) != len(raw_b) or len(finite_warmups) != len(raw_warmups):
+        reasons.append("non_finite_observation")
+    if len(finite_a) != len(finite_b):
+        reasons.append("unequal_paired_arms")
+
+    metric = _string_or_empty(spec.metric) if typed_spec else ""
+    estimand = _string_or_empty(spec.estimand) if typed_spec else "mean"
+    direction = (
+        spec.direction
+        if typed_spec and spec.direction in {"higher_is_better", "lower_is_better"}
+        else "lower_is_better"
+    )
+    sequential_method = (
+        spec.sequential_method if typed_spec and spec.sequential_method in SEQUENTIAL_METHODS else "lan_demets_obf"
+    )
+    alpha = float(spec.alpha) if typed_spec and _is_finite(spec.alpha) and 0.0 < float(spec.alpha) < 0.5 else 0.05
+    warmup_count = spec.warmup_count if typed_spec and type(spec.warmup_count) is int and spec.warmup_count >= 0 else 0
+    min_obs = spec.min_observations if typed_spec and type(spec.min_observations) is int else 30
+    max_obs = spec.max_observations if typed_spec and type(spec.max_observations) is int else 300
+    block_size = spec.block_size if typed_spec and type(spec.block_size) is int and spec.block_size > 0 else 1
+
+    n_pairs = min(len(finite_a), len(finite_b))
+    if len(finite_warmups) < warmup_count:
+        reasons.append("insufficient_warmups")
+    if n_pairs > max_obs > 0:
+        reasons.append("observation_budget_exceeded")
+    if n_pairs < min_obs:
+        reasons.append("insufficient_observations")
+
+    normalized_order: tuple[str, ...] = ()
+    if execution_order is not None:
+        raw_order = cast(object, execution_order)
+        if (
+            not isinstance(raw_order, Sequence)
+            or isinstance(raw_order, (str, bytes, bytearray))
+            or any(type(item) is not str for item in cast(Sequence[object], raw_order))
+        ):
+            reasons.append("non_counterbalanced_ab_ba_order")
+        else:
+            normalized_order = tuple(item.upper() for item in execution_order)
+            ab = normalized_order.count("AB")
+            ba = normalized_order.count("BA")
+            if len(normalized_order) != n_pairs or ab + ba != n_pairs or abs(ab - ba) > 1:
+                reasons.append("non_counterbalanced_ab_ba_order")
+            elif normalized_order != paired_ab_ba_schedule(n_pairs):
+                reasons.append("execution_order_mismatch")
+    else:
+        reasons.append("non_counterbalanced_ab_ba_order")
+
+    a_est: float | None = None
+    b_est: float | None = None
+    delta_est: float | None = None
+    ci_low: float | None = None
+    ci_high: float | None = None
+    wilcoxon_p: float | None = None
+    rank_biserial: float | None = None
+    hl_est: float | None = None
+    interval_method = _LAN_DEMETS_INTERVAL_METHOD
+
+    max_lag1_autocorrelation = (
+        float(spec.max_lag1_autocorrelation)
+        if typed_spec and _is_finite(spec.max_lag1_autocorrelation) and 0.0 < float(spec.max_lag1_autocorrelation) < 1.0
+        else math.inf
+    )
+    max_drift_ratio = (
+        float(spec.max_drift_ratio)
+        if typed_spec and _is_finite(spec.max_drift_ratio) and 0.0 < float(spec.max_drift_ratio) < 1.0
+        else math.inf
+    )
+
+    usable_n = min(n_pairs, max_obs) if max_obs > 0 else n_pairs
+    usable_n -= usable_n % block_size
+    if usable_n != min(n_pairs, max_obs) and usable_n > 0:
+        reasons.append("incomplete_final_block")
+    vals_a = finite_a[:usable_n]
+    vals_b = finite_b[:usable_n]
+    diffs = [b - a for a, b in zip(vals_a, vals_b, strict=True)]
+
+    if len(vals_a) >= 2 and not any(r.startswith("protocol_invalid:") for r in reasons):
+        try:
+            if any(not math.isfinite(d) for d in diffs):
+                raise OverflowError("paired difference is not finite")
+            w_res = wilcoxon_signed_rank_test(vals_a, vals_b)
+            wilcoxon_p = w_res.p_value
+            denom_rb = w_res.w_plus + w_res.w_minus
+            rank_biserial = 0.0 if denom_rb <= 0.0 else (w_res.w_plus - w_res.w_minus) / denom_rb
+            hl_est = w_res.hodges_lehmann_pseudomedian
+
+            # Enforce stability (autocorrelation + Welch-Satterthwaite drift) on paired diffs for ALL estimands.
+            _lag_d, _drift_d, stab_reasons = _check_series_stability(
+                diffs,
+                max_lag1_autocorrelation=max_lag1_autocorrelation,
+                max_drift_ratio=max_drift_ratio,
+            )
+            reasons.extend(stab_reasons)
+
+            if estimand == "mean":
+                a_est = statistics.fmean(vals_a)
+                b_est = statistics.fmean(vals_b)
+                delta_est = b_est - a_est
+                diff_eval = evaluate_adaptive_measurement(
+                    spec,
+                    diffs,
+                    warmups=finite_warmups,
+                    baseline=0.0,
+                    contamination_flags=flags,
+                )
+                ci_low = diff_eval.ci_low
+                ci_high = diff_eval.ci_high
+                interval_method = diff_eval.interval_method
+                reasons.extend(
+                    fr
+                    for fr in diff_eval.failure_reasons
+                    if fr in {"autocorrelation_exceeds_bound", "drift_exceeds_bound", "numeric_overflow"}
+                )
+            else:
+                est_name = cast(Literal["p50", "p90", "p95", "p99"], estimand)
+                min_tail = _min_tail_samples_for_quantile(est_name, alpha)
+                if len(vals_a) < min_tail:
+                    reasons.append("insufficient_tail_samples_for_quantile")
+                q_val = _QUANTILE_LEVELS[est_name]
+                a_est = _eval_estimand(vals_a, est_name)
+                b_est = _eval_estimand(vals_b, est_name)
+                delta_est = b_est - a_est
+                if sequential_method == "always_valid_cs":
+                    target_n = max(min_obs, (min_obs + max_obs) // 2) if max_obs > 0 else max(len(vals_a), 30)
+                    neg_two_ln = -2.0 * math.log(alpha)
+                    rho_sq = (neg_two_ln + math.log(neg_two_ln + 1.0)) / float(max(2, target_n))
+                    n_rho_plus_1 = float(len(vals_a)) * rho_sq + 1.0
+                    z_eff = math.sqrt(
+                        (2.0 * n_rho_plus_1) / (float(len(vals_a)) * rho_sq) * math.log(math.sqrt(n_rho_plus_1) / alpha)
+                    )
+                    eff_alpha = min(alpha, max(1e-5, 2.0 * (1.0 - _STANDARD_NORMAL.cdf(z_eff))))
+                    interval_method = _QUANTILE_ALWAYS_VALID_CS_METHOD
+                elif sequential_method == "bonferroni":
+                    eff_alpha = min(alpha, max(1e-5, alpha / float(max(max_obs, 1))))
+                    interval_method = _QUANTILE_BONFERRONI_METHOD
+                else:
+                    delta_alpha, _looks = lan_demets_obf_incremental_alpha(
+                        len(vals_a),
+                        min_observations=min_obs,
+                        block_size=block_size,
+                        max_observations=max_obs,
+                        alpha=alpha,
+                    )
+                    eff_alpha = min(alpha, max(1e-5, delta_alpha))
+                    interval_method = _QUANTILE_LAN_DEMETS_METHOD
+
+                zero_var = all(v == vals_a[0] for v in vals_a) and all(v == vals_b[0] for v in vals_b)
+                n_cur = len(vals_a)
+                resamples = MIN_DEV_BOOTSTRAP_RESAMPLES
+                boot_d: list[float]
+                jack_d: list[float]
+                if zero_var:
+                    boot_d = [delta_est] * resamples
+                    jack_d = []
+                else:
+                    rng = seed_from_label(f"aese_paired::{metric}::{est_name}", n_cur, 0xAE61_5A5A)
+                    boot_d = []
+                    for _ in range(resamples):
+                        da: list[float] = []
+                        db: list[float] = []
+                        for _i in range(n_cur):
+                            rng, idx = lemire_bounded_index(rng, n_cur)
+                            da.append(vals_a[idx])
+                            db.append(vals_b[idx])
+                        da.sort()
+                        db.sort()
+                        boot_d.append(quantile_type7_sorted(db, q_val) - quantile_type7_sorted(da, q_val))
+                    k_blocks = n_cur if n_cur < 200 else 50
+                    jack_d = []
+                    for blk in range(k_blocks):
+                        start = (blk * n_cur) // k_blocks
+                        end = ((blk + 1) * n_cur) // k_blocks
+                        fa = sorted(vals_a[:start] + vals_a[end:])
+                        fb = sorted(vals_b[:start] + vals_b[end:])
+                        if fa:
+                            jack_d.append(quantile_type7_sorted(fb, q_val) - quantile_type7_sorted(fa, q_val))
+                bca_delta = _finalize_bca_interval(
+                    f"delta_{est_name}",
+                    delta_est,
+                    boot_d,
+                    jack_d,
+                    eff_alpha,
+                    zero_var,
+                )
+                ci_low = bca_delta.ci_low
+                ci_high = bca_delta.ci_high
+
+            if any(
+                value is not None and not math.isfinite(float(value))
+                for value in (a_est, b_est, delta_est, ci_low, ci_high, wilcoxon_p, rank_biserial, hl_est)
+            ):
+                raise OverflowError("derived paired measurement statistic is not finite")
+        except OverflowError, ValueError, statistics.StatisticsError:
+            reasons.append("numeric_overflow")
+            a_est = None
+            b_est = None
+            delta_est = None
+            ci_low = None
+            ci_high = None
+            wilcoxon_p = None
+            rank_biserial = None
+            hl_est = None
+
+    effect_direction: Literal["IMPROVEMENT", "REGRESSION", "NO_SIGNIFICANT_CHANGE"] = "NO_SIGNIFICANT_CHANGE"
+    if ci_low is not None and ci_high is not None:
+        if direction == "lower_is_better":
+            if ci_high < 0.0:
+                effect_direction = "IMPROVEMENT"
+            elif ci_low > 0.0:
+                effect_direction = "REGRESSION"
+        else:
+            if ci_low > 0.0:
+                effect_direction = "IMPROVEMENT"
+            elif ci_high < 0.0:
+                effect_direction = "REGRESSION"
+    direction_improved = effect_direction == "IMPROVEMENT"
+
+    hard_invalid = any(
+        r.startswith("protocol_invalid:")
+        or r
+        in {
+            "observations_invalid",
+            "warmups_invalid",
+            "contamination_flags_invalid",
+            "unequal_paired_arms",
+            "observation_budget_exceeded",
+            "non_counterbalanced_ab_ba_order",
+            "execution_order_mismatch",
+            "numeric_overflow",
+        }
+        for r in reasons
+    )
+    floor_met = len(finite_warmups) >= warmup_count and len(vals_a) >= min_obs
+    if "contamination_detected" in reasons or "non_finite_observation" in reasons:
+        status = "CONTAMINATED"
+    elif hard_invalid:
+        status = "INSUFFICIENT_EVIDENCE"
+    elif floor_met and ("autocorrelation_exceeds_bound" in reasons or "drift_exceeds_bound" in reasons):
+        status = "UNSTABLE"
+    elif "incomplete_final_block" in reasons or "insufficient_tail_samples_for_quantile" in reasons:
+        status = "CONTINUE" if n_pairs < max_obs else "INSUFFICIENT_EVIDENCE"
+    elif floor_met:
+        if effect_direction == "IMPROVEMENT":
+            status = "PASS"
+        elif effect_direction == "REGRESSION":
+            status = "FAIL"
+            reasons.append("paired_regression_detected")
+        elif n_pairs >= max_obs > 0:
+            status = "INSUFFICIENT_EVIDENCE"
+        else:
+            status = "CONTINUE"
+    else:
+        status = "CONTINUE"
+
+    raw_obs_hash = _hash(
+        {
+            "arm_a": raw_a,
+            "arm_b": raw_b,
+            "warmups": raw_warmups,
+            "execution_order": normalized_order,
+        }
+    )
+    dedup_reasons = tuple(dict.fromkeys(reasons))
+    artifact_hash = _hash(
+        {
+            "schema": f"{_SCHEMA_VERSION}-paired-measurement-result",
+            "protocol_hash": protocol_hash,
+            "status": status,
+            "estimand": estimand,
+            "effect_direction": effect_direction,
+            "a_estimate": a_est,
+            "b_estimate": b_est,
+            "delta_estimate": delta_est,
+            "ci_low": ci_low,
+            "ci_high": ci_high,
+            "wilcoxon_p_value": wilcoxon_p,
+            "matched_rank_biserial": rank_biserial,
+            "raw_observation_hash": raw_obs_hash,
+            "interval_method": interval_method,
+            "failure_reasons": dedup_reasons,
+        }
+    )
+    return PairedAdaptiveMeasurementResult(
+        protocol_hash=protocol_hash,
+        status=status,
+        metric=metric,
+        estimand=estimand,
+        direction=direction,
+        effect_direction=effect_direction,
+        direction_improved=direction_improved,
+        a_estimate=a_est,
+        b_estimate=b_est,
+        delta_estimate=delta_est,
+        ci_low=ci_low,
+        ci_high=ci_high,
+        wilcoxon_p_value=wilcoxon_p,
+        matched_rank_biserial=rank_biserial,
+        hodges_lehmann_pseudomedian=hl_est,
+        paired_observation_count=len(vals_a),
+        warmup_count=len(raw_warmups),
+        interval_method=interval_method,
+        contamination_flags=flags,
+        failure_reasons=dedup_reasons,
+        raw_observation_hash=raw_obs_hash,
         artifact_hash=artifact_hash,
     )
 
@@ -2527,7 +3425,9 @@ __all__ = [
     "EVIDENCE_STATUSES",
     "MEASUREMENT_STATUSES",
     "REGIMES",
+    "SEQUENTIAL_METHODS",
     "SIMULATION_CLASSES",
+    "SUPPORTED_ESTIMANDS",
     "AdaptiveMeasurementResult",
     "AdaptiveMeasurementSession",
     "AdaptiveMeasurementSpec",
@@ -2540,11 +3440,16 @@ __all__ = [
     "EvidenceLedgerEntry",
     "HardwareCapabilityVector",
     "NonparametricComparison",
+    "PairedAdaptiveMeasurementResult",
     "PredictionResult",
     "SimulationEvidence",
     "WorkloadSignature",
     "compare_nonparametric_arms",
     "evaluate_adaptive_measurement",
+    "evaluate_paired_adaptive_measurement",
+    "lan_demets_obf_alpha_spent",
+    "lan_demets_obf_incremental_alpha",
     "predict_cross_hardware",
     "select_anchor_plan",
+    "waudby_smith_ramdas_asymptotic_cs_margin",
 ]

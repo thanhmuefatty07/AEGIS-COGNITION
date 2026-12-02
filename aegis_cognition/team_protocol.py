@@ -1655,11 +1655,17 @@ class ReconstructionObligationLedger:
         require_structured_counterexample: bool = False,
         require_signed_votes: bool = False,
         require_distinct_author: bool = True,
+        raise_on_forged_digest: bool | None = None,
     ) -> AuditConsensusVerdict:
         required = byzantine_quorum_threshold(total_auditors)
         if len(votes) > total_auditors:
             raise AgentCoordinationError("vote count exceeds total_auditors")
         enforce_digests = promotion_mode if require_receipt_digests is None else require_receipt_digests
+        strict_forged = (
+            bool(require_signed_votes or require_receipt_digests is True)
+            if raise_on_forged_digest is None
+            else raise_on_forged_digest
+        )
 
         with self._lock:
             obligations = dict(self._obligations)
@@ -1682,14 +1688,17 @@ class ReconstructionObligationLedger:
                 raise AgentCoordinationError(f"duplicate vote from auditor {vote.auditor_id}")
             seen_auditors.add(vote.auditor_id)
             digest_map: dict[str, str] = {}
+            has_forged_digest = False
             for rid, claimed_digest in vote.verified_receipt_digests:
                 if rid in digest_map and digest_map[rid] != claimed_digest:
                     raise AgentCoordinationError(f"conflicting duplicate receipt digest for {rid}")
                 expected_digest = verified_receipts.get(rid)
                 if expected_digest is None or not hmac.compare_digest(claimed_digest, expected_digest):
-                    raise AgentCoordinationError(
-                        f"verified_receipt_digests mismatch or unrecorded receipt {rid} in vote from {vote.auditor_id}"
-                    )
+                    if strict_forged:
+                        raise AgentCoordinationError(
+                            f"verified_receipt_digests mismatch or unrecorded receipt {rid} in vote from {vote.auditor_id}"
+                        )
+                    has_forged_digest = True
                 digest_map[rid] = claimed_digest
 
             active_fatal = False
@@ -1704,13 +1713,21 @@ class ReconstructionObligationLedger:
                     vetoes.append(finding)
                     active_fatal = True
 
-            if vote.approved and not active_fatal:
+            if vote.approved and not has_forged_digest and not active_fatal:
                 approved_count += 1
+            if has_forged_digest:
+                # A vote presenting any forged or unrecorded receipt digest cannot satisfy obligations.
+                continue
             attested_rids = set(vote.verified_receipt_ids) | set(digest_map)
             for rid in attested_rids:
-                if rid not in verified_receipts:
+                expected_digest = verified_receipts.get(rid)
+                if expected_digest is None:
                     continue
-                if rid not in digest_map and (enforce_digests or bool(digest_map)):
+                if rid in digest_map:
+                    if not hmac.compare_digest(digest_map[rid], expected_digest):
+                        continue
+                elif enforce_digests or bool(digest_map):
+                    # Promotion mode (or partial digest-bearing votes) requires matching output digests.
                     continue
                 receipt_attestations[rid] = receipt_attestations.get(rid, 0) + 1
 

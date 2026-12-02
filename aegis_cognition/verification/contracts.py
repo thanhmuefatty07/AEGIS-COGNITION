@@ -23,6 +23,16 @@ def _empty_string_map() -> dict[str, str]:
     return {}
 
 
+def _empty_object_map() -> dict[str, object]:
+    return {}
+
+
+def _sha256_hex(value: object, name: str) -> str:
+    if type(value) is not str or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
+        raise ContractValidationError(f"{name} must be a lowercase SHA-256 digest")
+    return value
+
+
 class ContractValidationError(ValueError):
     """Raised when a verification contract cannot be trusted."""
 
@@ -413,10 +423,29 @@ class ExecutionReceipt(ContractMetadata):
             _non_negative_int(getattr(self, name), name)
         if self.passed + self.failed + self.skipped + self.filtered + self.ignored > self.discovered:
             raise ContractValidationError("receipt result counts exceed discovered tests")
-        if self.status not in {"PENDING", "PASS", "FAIL", "ZERO_TESTS", "MALFORMED", "TIMEOUT", "CANCELLED", "ERROR"}:
+        if self.status not in {
+            "PENDING",
+            "PASS",
+            "FAIL",
+            "ZERO_TESTS",
+            "INCOMPLETE_SKIPPED",
+            "MALFORMED",
+            "TIMEOUT",
+            "CANCELLED",
+            "ERROR",
+        }:
             raise ContractValidationError("execution receipt status is invalid")
-        if self.status == "PASS" and self.discovered == 0:
-            raise ContractValidationError("zero tests cannot produce a PASS receipt")
+        if self.status == "PASS" and (
+            self.discovered == 0
+            or self.passed == 0
+            or self.failed > 0
+            or self.skipped > 0
+            or self.filtered > 0
+            or self.ignored > 0
+        ):
+            raise ContractValidationError(
+                "zero tests or skipped, filtered, or ignored tests cannot produce a PASS receipt"
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -536,12 +565,104 @@ class VerificationEvent(ContractMetadata):
         _non_empty(self.detail, "detail")
 
 
+@dataclass(frozen=True, kw_only=True)
+class ObligationReceiptBinding(ContractMetadata):
+    """Companion contract binding requirements and obligations to an exact ExecutionReceipt."""
+
+    binding_id: str = ""
+    run_id: str = ""
+    receipt_id: str = ""
+    receipt_contract_hash: str = ""
+    requirement_ids: tuple[str, ...] = ()
+    obligation_ids: tuple[str, ...] = ()
+    dynamic_proof_ids: tuple[str, ...] = ()
+    enforcement_mode: str = "SHADOW"
+    status: str = "BOUND"
+
+    _tuple_fields: ClassVar[tuple[str, ...]] = (
+        "error_codes",
+        "requirement_ids",
+        "obligation_ids",
+        "dynamic_proof_ids",
+    )
+
+    def validate(self) -> None:
+        self._validate_common()
+        for name in ("binding_id", "run_id", "receipt_id"):
+            _non_empty(getattr(self, name), name)
+        _sha256_hex(self.receipt_contract_hash, "receipt_contract_hash")
+        _tuple_strings(self.requirement_ids, "requirement_ids")
+        _tuple_strings(self.obligation_ids, "obligation_ids")
+        _tuple_strings(self.dynamic_proof_ids, "dynamic_proof_ids")
+        if not self.requirement_ids and not self.obligation_ids:
+            raise ContractValidationError("obligation receipt binding requires at least one requirement or obligation")
+        if self.enforcement_mode not in {"SHADOW", "ENFORCED"}:
+            raise ContractValidationError("enforcement_mode must be SHADOW or ENFORCED")
+        if self.status not in {"BOUND", "REVOKED", "STALE"}:
+            raise ContractValidationError("obligation receipt binding status is invalid")
+
+
+@dataclass(frozen=True, kw_only=True)
+class DynamicProofRecord(ContractMetadata):
+    """Companion contract recording dynamic anti-toy proofs bound to a receipt and revision."""
+
+    proof_id: str = ""
+    run_id: str = ""
+    receipt_id: str = ""
+    proof_kind: str = ""
+    observer_boundary: str = ""
+    passed: bool = False
+    summary_digest: str = ""
+    evidence_summary: Mapping[str, object] = field(default_factory=_empty_object_map)
+    requirement_ids: tuple[str, ...] = ()
+    obligation_ids: tuple[str, ...] = ()
+    status: str = "RECORDED"
+
+    _tuple_fields: ClassVar[tuple[str, ...]] = (
+        "error_codes",
+        "requirement_ids",
+        "obligation_ids",
+    )
+
+    def validate(self) -> None:
+        self._validate_common()
+        for name in ("proof_id", "run_id", "receipt_id", "proof_kind", "observer_boundary"):
+            _non_empty(getattr(self, name), name)
+        if self.proof_kind not in {
+            "SUT_COVERAGE",
+            "MUTATION_SENSITIVITY",
+            "RED_GREEN",
+            "JUNIT_PARITY",
+            "SEMANTIC_BOUNDARY",
+            "BENCHMARK_GATE",
+            "SECURITY_BOUNDARY",
+        }:
+            raise ContractValidationError("dynamic proof kind is invalid")
+        if type(self.passed) is not bool:
+            raise ContractValidationError("passed must be a boolean")
+        _sha256_hex(self.summary_digest, "summary_digest")
+        if not isinstance(cast(object, self.evidence_summary), Mapping):
+            raise ContractValidationError("evidence_summary must be a mapping")
+        if any(type(key) is not str for key in self.evidence_summary):
+            raise ContractValidationError("evidence_summary keys must be strings")
+        _canonicalize(self.evidence_summary)
+        _tuple_strings(self.requirement_ids, "requirement_ids")
+        _tuple_strings(self.obligation_ids, "obligation_ids")
+        if self.status not in {"RECORDED", "PASSED", "FAILED", "INCOMPLETE", "UNSCORED"}:
+            raise ContractValidationError("dynamic proof status is invalid")
+        if self.passed and (self.status != "PASSED" or bool(self.error_codes)):
+            raise ContractValidationError("passed dynamic proof must have status PASSED and zero error_codes")
+
+
 def rebind(contract: ContractMetadata, **changes: object) -> ContractMetadata:
     """Return a changed contract with its self-hash recomputed."""
 
     from dataclasses import replace
 
-    return replace(contract, **changes, contract_hash="", plan_hash=changes.get("plan_hash", ""))
+    updates: dict[str, Any] = dict(changes)
+    updates["contract_hash"] = ""
+    updates.setdefault("plan_hash", "")
+    return replace(contract, **updates)
 
 
 __all__ = [
@@ -550,7 +671,9 @@ __all__ = [
     "ContractMetadata",
     "ContractValidationError",
     "DevelopmentVerificationSession",
+    "DynamicProofRecord",
     "ExecutionReceipt",
+    "ObligationReceiptBinding",
     "OracleGateBundle",
     "ProjectProfile",
     "TestChangeProposal",

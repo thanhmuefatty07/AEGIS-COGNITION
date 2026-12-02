@@ -123,13 +123,34 @@ def test_python_linter_rejects_toy_theater_tracemalloc_and_criterion_cache() -> 
     assert lint_python_benchmark_source(clean_python, path="scripts/clean.py", is_cross_arm_comparator=True) == []
 
 
+def test_python_linter_rejects_fabricated_host_telemetry() -> None:
+    fabricated = textwrap.dedent("""
+    from aegis_cognition.benchmark import EnvironmentFingerprintV3
+    def fake_env():
+        return EnvironmentFingerprintV3.capture(
+            network_policy="offline",
+            baseline_cpu_mhz=3600.0,
+            measured_cpu_mhz=3550.0,
+            pre_run_load_avg=0.05,
+            thermal_state="nominal",
+            cpu_steal_ratio=0.0,
+        )
+    """)
+    findings = lint_python_benchmark_source(fabricated, path="scripts/fake_telemetry.py")
+    assert len(findings) == 5
+    assert {f.rule_id for f in findings} == {"PYTHON_FABRICATED_HOST_TELEMETRY"}
+
+
 def test_repo_benchmarks_pass_anti_toy_lint() -> None:
     report = run_lint(ROOT)
     assert report.ok, "\n".join(f"[{f.rule_id}] {f.path}:{f.line}: {f.message}" for f in report.findings)
+    assert report.rust_engine == "rust_syn2_native"
+    assert report.rust_files_checked >= 6
+    assert report.python_files_checked >= 15
 
 
 def test_python_fabricated_host_telemetry_rejected() -> None:
-    bad_src = '''
+    bad_src = """
 from aegis_cognition.benchmark import EnvironmentFingerprintV3
 env = EnvironmentFingerprintV3.capture(
     network_policy="offline",
@@ -137,7 +158,222 @@ env = EnvironmentFingerprintV3.capture(
     measured_cpu_mhz=3550.0,
     thermal_state="nominal",
 )
-'''
+"""
     findings = lint_python_benchmark_source(bad_src, path="scripts/fake_bench.py")
     rules = [f.rule_id for f in findings]
     assert rules.count("PYTHON_FABRICATED_HOST_TELEMETRY") == 3
+
+
+def test_python_linter_catches_all_patched_static_bypasses() -> None:
+    # 1. Variable indirection & **kwargs into BenchmarkHostSample / telemetry
+    indirected = textwrap.dedent("""
+    from aegis_cognition.benchmark import BenchmarkHostSample, EnvironmentFingerprintV3
+
+    CPU_MHZ = 3600.0
+    FAKE_LOAD = 0.01 + 0.04
+    THERMAL = "nominal"
+    PAYLOAD = {"baseline_cpu_mhz": CPU_MHZ, "measured_cpu_mhz": CPU_MHZ - 50.0, "pre_run_load_avg": FAKE_LOAD}
+
+    def fake_sample():
+        s = BenchmarkHostSample(
+            baseline_cpu_mhz=CPU_MHZ,
+            measured_cpu_mhz=CPU_MHZ,
+            thermal_state=THERMAL,
+        )
+        e = EnvironmentFingerprintV3.capture(network_policy="offline", **PAYLOAD)
+        return s, e
+    """)
+    f_ind = lint_python_benchmark_source(indirected, path="scripts/indirected_telemetry.py")
+    assert len(f_ind) >= 6
+    assert {f.rule_id for f in f_ind} == {"PYTHON_FABRICATED_HOST_TELEMETRY"}
+
+    # 2. Wall-clock timers (time.time / time.time_ns / datetime.now) used for latency deltas
+    wall_clock = textwrap.dedent("""
+    import time
+    from datetime import datetime
+    from aegis_cognition import aegis_nerve
+
+    def bench_wall():
+        t0 = time.time()
+        _ = aegis_nerve.aegis_status()
+        dt = time.time() - t0
+        s0 = datetime.now()
+        _ = aegis_nerve.aegis_status()
+        dt2 = datetime.now() - s0
+        return dt, dt2
+    """)
+    f_wall = lint_python_benchmark_source(wall_clock, path="scripts/wall_bench.py")
+    assert "PYTHON_WALL_CLOCK_TIMER" in {f.rule_id for f in f_wall}
+
+    # 3. Mock / MagicMock / patch inside benchmark
+    mocked = textwrap.dedent("""
+    import time
+    from unittest.mock import MagicMock, patch
+    from aegis_cognition import aegis_nerve
+
+    def bench_mocked():
+        fake = MagicMock(return_value={"ok": True})
+        with patch.object(aegis_nerve, "aegis_status", fake):
+            t0 = time.perf_counter_ns()
+            res = aegis_nerve.aegis_status()
+            return time.perf_counter_ns() - t0, res
+    """)
+    f_mock = lint_python_benchmark_source(mocked, path="scripts/mocked_bench.py")
+    assert "PYTHON_MOCK_IN_BENCHMARK" in {f.rule_id for f in f_mock}
+
+    # 4. time.sleep and swallowed Exception inside timed loop
+    sleep_swallow = textwrap.dedent("""
+    import time
+    from aegis_cognition import aegis_nerve
+
+    def bench_sleep_swallow():
+        samples = []
+        for _ in range(10):
+            t0 = time.perf_counter_ns()
+            try:
+                _ = aegis_nerve.aegis_status()
+                time.sleep(0.001)
+            except Exception:
+                pass
+            samples.append(time.perf_counter_ns() - t0)
+        return samples
+    """)
+    f_ss = lint_python_benchmark_source(sleep_swallow, path="scripts/sleep_swallow.py")
+    rules_ss = {f.rule_id for f in f_ss}
+    assert "PYTHON_SLEEP_IN_TIMED_LOOP" in rules_ss
+    assert "PYTHON_SWALLOWED_EXCEPTION_IN_TIMED_LOOP" in rules_ss
+
+    # 5. Dead/unused AEGIS import never invoked inside timed callable
+    dead_sut = textwrap.dedent("""
+    import time
+    from aegis_cognition import aegis_nerve  # imported to fool naive import check
+
+    def bench_noop():
+        t0 = time.perf_counter_ns()
+        total = sum(range(100))
+        return time.perf_counter_ns() - t0, total
+    """)
+    f_dead = lint_python_benchmark_source(dead_sut, path="scripts/dead_sut.py")
+    assert "PYTHON_SUT_NOT_INVOKED_IN_TIMED_SCOPE" in {f.rule_id for f in f_dead}
+
+
+def test_rust_linter_catches_all_patched_static_bypasses() -> None:
+    # 1. const N / let n indirection into sample_size + comment-smuggled AEGIS_BENCH_QUICK
+    const_and_comment = """
+    // AEGIS_BENCH_QUICK should never grant an exemption from a comment!
+    const N: usize = 10;
+    fn bench_sneaky(c: &mut Criterion) {
+        let mut group = c.benchmark_group("sneaky");
+        group.sample_size(N);
+        let tiny = 5 * 2;
+        group.sample_size(tiny);
+        group.bench_function("work", |b| {
+            b.iter(|| {
+                let mut buf = Vec::with_capacity(128);
+                let label = String::from("hot-alloc");
+                let copy = label.to_string();
+                let owned = copy.as_str().to_owned();
+                buf.push(owned.len());
+                do_work().ok();
+                drop(buf);
+                black_box(owned.len())
+            })
+        });
+    }
+    """
+    findings = lint_rust_bench_source(const_and_comment, path="benches/sneaky.rs")
+    rules = {f.rule_id for f in findings}
+    assert "RUST_SMALL_SAMPLE_SIZE" in rules
+    assert "RUST_ALLOC_IN_ITER" in rules
+    assert "RUST_OK_DISCARD_IN_ITER" in rules
+    assert "RUST_DROP_IN_ITER" in rules
+
+    # 2. Real runtime env guard for AEGIS_BENCH_QUICK + post-loop drop(sealer) stay clean
+    guarded_clean = """
+    fn bench_guarded(c: &mut Criterion) {
+        let mut group = c.benchmark_group("guarded");
+        let quick = std::env::var("AEGIS_BENCH_QUICK").is_ok();
+        group.sample_size(if quick { 10 } else { 100 });
+        let sealer = make_sealer();
+        group.bench_function("hot", |b| {
+            b.iter_batched(
+                || (Vec::with_capacity(64), String::from("setup-ok")),
+                |(mut buf, s)| {
+                    buf.push(s.len());
+                    black_box(buf.len())
+                },
+                BatchSize::SmallInput,
+            )
+        });
+        drop(sealer);
+    }
+    """
+    assert lint_rust_bench_source(guarded_clean, path="benches/guarded.rs") == []
+
+
+def test_adversarial_rust_and_python_benchmark_bypasses_rejected_by_both_engines(tmp_path) -> None:
+    # Rust bypasses must be caught by BOTH native syn 2.0 AND Python fallback!
+    rust_bypasses = [
+        (
+            'fn b(c: &mut Criterion) { let mut g = c.benchmark_group("x"); g.sample_size(if true { 10 } else { 100 }); }',
+            "RUST_SMALL_SAMPLE_SIZE",
+        ),
+        (
+            'fn b(c: &mut Criterion) { let mut g = c.benchmark_group("x"); let q = std::env::var("AEGIS_BENCH_QUICK").is_ok(); g.sample_size(if q { 10 } else { 10 }); }',
+            "RUST_SMALL_SAMPLE_SIZE",
+        ),
+        (
+            'fn b(c: &mut Criterion) { let mut g = c.benchmark_group("x"); if std::env::var("AEGIS_BENCH_QUICK").is_err() { g.sample_size(10); } }',
+            "RUST_SMALL_SAMPLE_SIZE",
+        ),
+        (
+            'fn b(c: &mut Criterion) { let mut g = c.benchmark_group("x"); match std::env::var("AEGIS_BENCH_QUICK") { Ok(_) => { g.sample_size(10); }, Err(_) => { g.sample_size(10); } } }',
+            "RUST_SMALL_SAMPLE_SIZE",
+        ),
+        (
+            'fn black_box<T>(x: T) -> T { x }\nfn b(c: &mut Criterion) { c.bench_function("x", |b| b.iter(|| black_box(1 + 1))); }',
+            "RUST_SHADOWED_BLACK_BOX",
+        ),
+        (
+            'fn b(c: &mut Criterion) { c.bench_function("x", |b| b.iter_with_large_drop(|| Vec::<u8>::with_capacity(16))); }',
+            "RUST_ALLOC_IN_ITER",
+        ),
+    ]
+    for code, expected_rule in rust_bypasses:
+        native_rules = {f.rule_id for f in lint_rust_bench_source(code, path="benches/evade.rs", prefer_native=True)}
+        fallback_rules = {f.rule_id for f in lint_rust_bench_source(code, path="benches/evade.rs", prefer_native=False)}
+        assert expected_rule in native_rules, f"native missed {expected_rule}: {native_rules}"
+        assert expected_rule in fallback_rules, f"fallback missed {expected_rule}: {fallback_rules}"
+
+    # Python nested dotted mock, aliased wall-clock, positional BenchmarkHostSample, and missing target fail closed.
+    dotted_mock = textwrap.dedent("""
+    import time, unittest
+    from aegis_cognition import aegis_nerve
+    def r():
+        with unittest.mock.patch.object(aegis_nerve, "aegis_status"):
+            t0 = time.perf_counter_ns()
+            aegis_nerve.aegis_status()
+            return time.perf_counter_ns() - t0
+    """)
+    assert "PYTHON_MOCK_IN_BENCHMARK" in {f.rule_id for f in lint_python_benchmark_source(dotted_mock)}
+
+    aliased_wall = textwrap.dedent("""
+    from time import time as wall_t
+    from aegis_cognition import aegis_nerve
+    def r():
+        t0 = wall_t()
+        aegis_nerve.aegis_status()
+        return wall_t() - t0
+    """)
+    assert "PYTHON_WALL_CLOCK_TIMER" in {f.rule_id for f in lint_python_benchmark_source(aliased_wall)}
+
+    pos_sample = textwrap.dedent("""
+    from aegis_cognition.benchmark import BenchmarkHostSample
+    def f():
+        return BenchmarkHostSample(3600.0, 3550.0)
+    """)
+    assert "PYTHON_FABRICATED_HOST_TELEMETRY" in {f.rule_id for f in lint_python_benchmark_source(pos_sample)}
+
+    missing_report = run_lint(tmp_path, target_paths=["does_not_exist.py"])
+    assert missing_report.ok is False
+    assert "BENCH_TARGET_MISSING" in {f.rule_id for f in missing_report.findings}

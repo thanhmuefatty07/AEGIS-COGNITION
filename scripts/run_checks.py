@@ -537,6 +537,15 @@ def _baseline_gate_payload_valid(payload: dict) -> bool:
     environment_hash = comparison.get("environment_hash")
     observations_hash = comparison.get("observations_hash")
     raw_p = comparison.get("raw_p_value")
+    adjusted_p = comparison.get("adjusted_p_value")
+    holm_applied = comparison.get("holm_applied", False)
+    holm_family_size = comparison.get("holm_family_size", 1)
+    effect_direction = comparison.get("effect_direction", "NO_SIGNIFICANT_CHANGE")
+    practical_improvement_proven = comparison.get("practical_improvement_proven", False)
+    enforced_gate_passed = comparison.get("enforced_gate_passed", False)
+    output_digest = comparison.get("output_digest", "")
+    sut_provenance_hash = comparison.get("sut_provenance_hash", "")
+    canary_attestation_hash = comparison.get("canary_attestation_hash", "")
     return (
         payload.get("overall_ok") is True
         and payload.get("failed") == 0
@@ -548,6 +557,16 @@ def _baseline_gate_payload_valid(payload: dict) -> bool:
         and comparison.get("artifact_hash_schema") == PAIRED_BENCHMARK_ARTIFACT_HASH_SCHEMA
         and type(raw_p) in (int, float)
         and 0 <= raw_p <= 1
+        and (adjusted_p is None or (type(adjusted_p) in (int, float) and 0 <= adjusted_p <= 1))
+        and type(holm_applied) is bool
+        and type(holm_family_size) is int
+        and holm_family_size >= 1
+        and isinstance(effect_direction, str)
+        and type(practical_improvement_proven) is bool
+        and type(enforced_gate_passed) is bool
+        and isinstance(output_digest, str)
+        and isinstance(sut_provenance_hash, str)
+        and isinstance(canary_attestation_hash, str)
         and all(
             isinstance(digest, str) and len(digest) == 64 and all(digit in "0123456789abcdef" for digit in digest)
             for digest in (protocol_hash, environment_hash, observations_hash)
@@ -558,6 +577,15 @@ def _baseline_gate_payload_valid(payload: dict) -> bool:
             environment_hash=environment_hash,
             observations_hash=observations_hash,
             raw_p_value=raw_p,
+            adjusted_p_value=adjusted_p,
+            holm_applied=holm_applied,
+            holm_family_size=holm_family_size,
+            effect_direction=effect_direction,
+            practical_improvement_proven=practical_improvement_proven,
+            enforced_gate_passed=enforced_gate_passed,
+            output_digest=output_digest,
+            sut_provenance_hash=sut_provenance_hash,
+            canary_attestation_hash=canary_attestation_hash,
         )
     )
 

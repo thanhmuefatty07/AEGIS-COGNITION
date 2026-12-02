@@ -5,8 +5,13 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .contracts import canonical_hash
+
+if TYPE_CHECKING:
+    from .audit_ledger import AuditFindingRecord
 
 SARIF_SCHEMA_2_1_0 = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"
 SARIF_VERSION = "2.1.0"
@@ -145,11 +150,30 @@ def export_sarif_2_1_0(
     }
 
 
+def export_audit_findings_sarif_2_1_0(
+    findings: Sequence[AuditFindingRecord],
+    *,
+    workspace_root: Path | None = None,
+    tool_name: str = "aegis-verified-audit-ledger",
+    tool_version: str = "1.0.0",
+) -> dict[str, object]:
+    """Export strictly confirmed, non-stale AuditFindingRecord entries to SARIF 2.1.0."""
+    from .audit_ledger import export_confirmed_audit_findings_to_sarif
+
+    return export_confirmed_audit_findings_to_sarif(
+        findings,
+        workspace_root=workspace_root,
+        tool_name=tool_name,
+        tool_version=tool_version,
+    )
+
+
 __all__ = [
     "SARIF_SCHEMA_2_1_0",
     "SARIF_VERSION",
     "SarifFinding",
     "deterministic_finding_ids",
+    "export_audit_findings_sarif_2_1_0",
     "export_sarif_2_1_0",
     "primary_location_line_hash",
 ]

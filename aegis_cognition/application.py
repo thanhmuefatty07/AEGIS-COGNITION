@@ -6,13 +6,12 @@ import asyncio
 import inspect
 import json
 import math
-import os
 import re
 import subprocess
 import threading
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, cast
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -58,7 +57,6 @@ from .verification import (
     run_local_verification_command,
 )
 from .verification.discovery import workspace_change_paths
-from .verification.execution import run_local_verification_command_async
 
 try:
     from core.python.aegis.conversations import ConversationManager
@@ -309,6 +307,8 @@ class AgentApplication:
         self._aese_run_id: str | None = None
         self._aese_commands: dict[str, LocalVerificationCommand] = {}
         self._aese_delegate_tool_runner: Any = None
+        self._aese_mode: str = "SHADOW"
+        self._last_aese_report: dict[str, object] | None = None
 
     def prepare(self, task: str) -> tuple[str, str]:
         rag_context = self._retrieve_context(task)
@@ -555,6 +555,10 @@ class AgentApplication:
         expected = self.config.options.get("aese_expected_behavior")
         if expected is not None and not isinstance(expected, str):
             raise VerificationSessionError("aese_expected_behavior must be a string")
+        raw_mode = self.config.options.get("aese_mode", "SHADOW")
+        if not isinstance(raw_mode, str) or raw_mode.strip().upper() not in {"SHADOW", "ENFORCED"}:
+            raise VerificationSessionError("aese_mode must be 'SHADOW' or 'ENFORCED'")
+        self._aese_mode = raw_mode.strip().upper()
         facade = VerificationFacade()
         profile = facade.inspect_project(raw_root)
         self._aese_profile = profile
@@ -598,6 +602,8 @@ class AgentApplication:
             raise VerificationSessionError("aese_execute_local must be boolean")
         if not execute_local:
             self.telemetry.emit("verification", "local_execution_disabled", correlation=self.correlation)
+            if self._aese_mode == "ENFORCED":
+                raise VerificationSessionError("AESE ENFORCED mode forbids aese_execute_local=False")
             return
         deep = options.get("aese_deep", False)
         include_rust = options.get("aese_include_rust", True)
@@ -610,6 +616,10 @@ class AgentApplication:
         )
         if not commands:
             self.telemetry.emit("verification", "no_conformant_local_adapter", correlation=self.correlation)
+            if self._aese_mode == "ENFORCED":
+                raise VerificationSessionError(
+                    "AESE ENFORCED mode requires at least one conformant local verification command"
+                )
             return
         if self._aese_run_id is None:
             run = self._verification_facade.request_deep_run(
@@ -640,12 +650,13 @@ class AgentApplication:
                 "lease_id": index,
                 "input": command.as_dict(),
             }
-            for index, command in enumerate(commands, start=1)
+            for index, command in enumerate(commands, start=len(existing_calls) + 1)
         )
-        # AESE calls are placed first so a user-supplied max_steps value cannot
-        # silently omit verification.  The existing Lab registry still owns
-        # the one generic tool cell and the one admission/settlement path.
-        options["tool_calls"] = (*aese_calls, *existing_calls)
+        # Schedule verification calls AFTER user/controller tool mutations so AESE
+        # verifies the actual post-edit diff rather than pre-edit baseline state.
+        # The existing Lab registry still owns the one generic tool cell and the
+        # one admission/settlement path.
+        options["tool_calls"] = (*existing_calls, *aese_calls)
         options["tool_runner"] = self._aese_tool_runner
         options.setdefault(
             "tool_timeout_seconds",
@@ -716,33 +727,82 @@ class AgentApplication:
         if command is None or normalized_input.as_dict() != command.as_dict():
             raise VerificationSessionError("AESE local command is not an admitted command")
         lab_run = kwargs.get("run")
+        exec_command = command
+        exec_root = (
+            self._aese_project_root
+            if self._aese_project_root is not None
+            else await asyncio.to_thread(lambda: Path(command.working_directory).expanduser().resolve())
+        )
         try:
-            raw_result: object
-            if os.name == "nt":
-                runner = ProcessExecutionCell(
-                    run_local_verification_command,
-                    timeout_seconds=min(3_600.0, command.timeout_seconds + 5.0),
+            # Post-edit phase binding: compare live workspace revision against the
+            # verification session's current revision so multi-command post-edit runs
+            # observe the edit ONCE and bind all commands cleanly to the same run.
+            if self._aese_project_root is not None:
+                pre_profile = await asyncio.to_thread(
+                    self._verification_facade.inspect_project, self._aese_project_root
                 )
-                raw_result = await runner(command.as_dict())
-            else:
-                raw_result = cast(object, await run_local_verification_command_async(command.as_dict()))
+                session_revision = str(
+                    self._verification_facade.get_feedback(self._verification_session_id).get(
+                        "source_revision", command.source_revision
+                    )
+                )
+                if pre_profile.source_revision != session_revision:
+                    self._observe_verification_change()
+                    refreshed_run = self._verification_facade.request_deep_run(
+                        self._verification_session_id,
+                        reason="post_edit_verification",
+                    )
+                    refreshed_run_id = refreshed_run.get("run_id")
+                    if type(refreshed_run_id) is not str or not refreshed_run_id.strip():
+                        raise VerificationSessionError("AESE post-edit run did not return a valid run id")
+                    self._aese_run_id = refreshed_run_id
+                if pre_profile.source_revision != exec_command.source_revision:
+                    exec_command = replace(command, source_revision=pre_profile.source_revision)
+
+            runner = ProcessExecutionCell(
+                run_local_verification_command,
+                timeout_seconds=min(3_600.0, exec_command.timeout_seconds + 5.0),
+            )
+            raw_result: object = await runner(exec_command.as_dict())
             if not isinstance(raw_result, Mapping):
                 raise VerificationSessionError("AESE local runner returned a malformed result")
             result = dict(cast(Mapping[str, object], raw_result))
-            result["source_revision"] = command.source_revision
+            # Never overwrite result["source_revision"]; independently re-measure worktree post-execution.
+            post_profile = await asyncio.to_thread(self._verification_facade.inspect_project, exec_root)
+            if (
+                result.get("source_revision") != exec_command.source_revision
+                or post_profile.source_revision != exec_command.source_revision
+            ):
+                self._verification_facade.observe_change(
+                    self._verification_session_id,
+                    (),
+                    source_revision=post_profile.source_revision,
+                )
+                if lab_run is not None:
+                    lab_run.record_blocker("aese_verification_stale_toctou_drift")
+                raise VerificationSessionError(
+                    "STALE_TOCTOU_DRIFT: workspace source_revision mutated during verification execution"
+                )
             receipt = self._verification_facade.record_execution_result(
                 self._verification_session_id,
                 self._aese_run_id,
                 result,
             )
-            if receipt.status != "PASS" and lab_run is not None:
-                lab_run.record_blocker(f"aese_verification_{receipt.status.casefold()}")
+            if receipt.status != "PASS":
+                if lab_run is not None:
+                    lab_run.record_blocker(f"aese_verification_{receipt.status.casefold()}")
+                if self._aese_mode == "ENFORCED":
+                    raise VerificationSessionError(
+                        f"AESE ENFORCED verification gate failed: status={receipt.status} error_codes={receipt.error_codes}"
+                    )
             return result
         except asyncio.CancelledError:
-            self._record_aese_runner_failure(command, status="CANCELLED", lab_run=lab_run)
+            self._record_aese_runner_failure(exec_command, status="CANCELLED", lab_run=lab_run)
+            raise
+        except VerificationSessionError:
             raise
         except Exception as error:
-            self._record_aese_runner_failure(command, status="ERROR", lab_run=lab_run, error=error)
+            self._record_aese_runner_failure(exec_command, status="ERROR", lab_run=lab_run, error=error)
             raise
 
     def _record_aese_runner_failure(
@@ -789,14 +849,17 @@ class AgentApplication:
     def _observe_verification_change(self) -> None:
         if self._verification_facade is None or self._verification_session_id is None:
             return
+        root = self._aese_project_root
         raw_paths = self.config.options.get("aese_changed_paths")
+        current_paths: frozenset[str] | None = None
         if raw_paths is not None:
             if not isinstance(raw_paths, (tuple, list)):
                 raise VerificationSessionError("aese_changed_paths must be a list or tuple")
             typed_paths = tuple(cast(list[str] | tuple[str, ...], raw_paths))
-            source_revision = None
+            source_revision = (
+                self._verification_facade.inspect_project(root).source_revision if root is not None else None
+            )
         else:
-            root = self._aese_project_root
             if root is None:
                 raise VerificationSessionError("AESE project root is unavailable")
             current_profile = self._verification_facade.inspect_project(root)
@@ -808,12 +871,15 @@ class AgentApplication:
             typed_paths,
             source_revision=source_revision,
         )
+        if current_paths is not None:
+            self._aese_baseline_paths = current_paths
         self.telemetry.emit("verification", "change_observed", correlation=self.correlation)
 
     def _publish_aese_report(self) -> None:
         if self._verification_facade is None or self._verification_session_id is None:
             return
         report = self._verification_facade.read_report(self._verification_session_id)
+        self._last_aese_report = report
         raw_assessment = report.get("assessment")
         if isinstance(raw_assessment, Mapping):
             typed_assessment = cast(Mapping[str, object], raw_assessment)
@@ -1550,6 +1616,9 @@ class AgentApplication:
                     result.output,
                     enabled=self.config.options.get("memory_learning", True),
                 )
+                if self._verification_facade is not None and self._verification_session_id is not None:
+                    self._observe_verification_change()
+                    self._publish_aese_report()
                 self._finish_conversation(conversation_run, output=public_output, status="COMPLETED")
                 self.telemetry.emit("evidence", "commit_completed", correlation=self.correlation)
                 self._index_completed_run(
@@ -1578,7 +1647,11 @@ class AgentApplication:
                 self.telemetry.emit("agent", "run_failed", correlation=self.correlation)
                 raise
             finally:
-                if self._verification_facade is not None and self._verification_session_id is not None:
+                if (
+                    self._verification_facade is not None
+                    and self._verification_session_id is not None
+                    and self._last_aese_report is None
+                ):
                     self._observe_verification_change()
                 self.telemetry.metrics.observe_ms(
                     "runtime.agent.run_duration",

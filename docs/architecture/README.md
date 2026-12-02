@@ -1,7 +1,11 @@
 # AEGIS architecture
 
 This directory records the implementation baseline for the modular-monolith
-architecture described in `AEGIS_LAB_RUNTIME_MASTER_PLAN.md`.
+architecture described in `AEGIS_LAB_RUNTIME_MASTER_PLAN.md`. Agents and
+contributors starting work in this repository should read
+[`AGENT_CONTEXT_BRIEFING.md`](AGENT_CONTEXT_BRIEFING.md) first for the
+consolidated ownership map, Graphify navigation workflow, and conflict-prevention
+rules.
 
 The current runtime direction is intentionally conservative:
 

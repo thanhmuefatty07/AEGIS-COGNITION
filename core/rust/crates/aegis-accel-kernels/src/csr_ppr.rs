@@ -425,8 +425,8 @@ unsafe fn spmv_row_neon_fma(rank: &[f32], cols: &[u32], weights: &[f32]) -> f32 
 #[target_feature(enable = "avx2,fma")]
 unsafe fn spmv_row_avx2_fma(rank: &[f32], cols: &[u32], weights: &[f32]) -> f32 {
     use core::arch::x86_64::{
-        _mm256_castsi256_ps, _mm256_fmadd_ps, _mm256_i32gather_ps, _mm256_loadu_ps,
-        _mm256_loadu_si256, _mm256_setzero_ps, _mm256_storeu_ps,
+        _mm256_fmadd_ps, _mm256_i32gather_ps, _mm256_loadu_ps, _mm256_loadu_si256,
+        _mm256_setzero_ps, _mm256_storeu_ps,
     };
     let len = cols.len();
     let mut acc = _mm256_setzero_ps();
@@ -440,7 +440,6 @@ unsafe fn spmv_row_avx2_fma(rank: &[f32], cols: &[u32], weights: &[f32]) -> f32 
             let w_vec = _mm256_loadu_ps(weights.as_ptr().add(i));
             (r_gathered, w_vec)
         };
-        let _keep_import = _mm256_castsi256_ps;
         acc = _mm256_fmadd_ps(vr, vw, acc);
         i += 8;
     }
@@ -504,8 +503,14 @@ mod tests {
 
     #[test]
     fn csr_ppr_20iters_matches_forward_oracle_and_simd_within_1e6() {
+        // Bound large parallel graph size under Miri ONLY so Miri completes rapidly.
+        #[cfg(miri)]
+        let sizes: &[usize] = &[24usize, 48];
+        #[cfg(not(miri))]
+        let sizes: &[usize] = &[64usize, 512, 5_100];
+
         // Test across small & medium graphs with dangling sink nodes & high-degree hubs
-        for &n in &[64usize, 512, 5_100] {
+        for &n in sizes {
             let mut edges = Vec::new();
             for u in 0..n {
                 // Leave every 11th node as a dangling sink node to exercise dangling redistribution
@@ -559,6 +564,104 @@ mod tests {
             assert!(
                 (sum_mass - 1.0).abs() <= 1e-4,
                 "probability sum drifted: {sum_mass}"
+            );
+        }
+    }
+
+    #[test]
+    fn csr_graph_validation_getters_scratch_resize_and_degree_boundaries() {
+        assert_eq!(CsrPprBackend::MetalGpu.as_str(), "apple-metal-warp16");
+        assert_eq!(CsrPprBackend::CudaGpu.as_str(), "cuda-warp16");
+        assert_eq!(CsrPprBackend::CpuNeonFma.as_str(), "aarch64-neon-fma");
+        assert_eq!(CsrPprBackend::CpuAvx2Fma.as_str(), "x86_64-avx2-fma");
+        assert_eq!(CsrPprBackend::CpuScalar.as_str(), "cpu-scalar");
+
+        // Constructor error paths
+        assert!(CsrGraph::from_directed_edges(0, &[]).is_err());
+        assert!(CsrGraph::from_directed_edges(3, &[(3, 0, 1.0)]).is_err());
+        assert!(CsrGraph::from_directed_edges(3, &[(0, 3, 1.0)]).is_err());
+        assert!(CsrGraph::from_directed_edges(3, &[(0, 1, -0.5)]).is_err());
+        assert!(CsrGraph::from_directed_edges(3, &[(0, 1, f32::NAN)]).is_err());
+        assert!(CsrGraph::from_directed_edges(3, &[(0, 1, f32::INFINITY)]).is_err());
+
+        // Zero-weight edges ignored; node 1 has no positive outgoing edges -> dangling
+        let small = CsrGraph::from_directed_edges(2, &[(0, 1, 2.0), (1, 0, 0.0)]).unwrap();
+        assert_eq!(small.num_nodes(), 2);
+        assert_eq!(small.nnz(), 1);
+        assert_eq!(small.row_offsets(), &[0, 0, 1]);
+        assert_eq!(small.col_indices(), &[0]);
+        assert_eq!(small.norm_weights(), &[1.0]);
+        assert_eq!(small.dangling_mask(), &[0, 1]);
+
+        // Input validation errors
+        let mut out = vec![0.0f32; 2];
+        let mut scratch = CsrPprScratch::default();
+        assert!(
+            small
+                .csr_ppr_20iters_cpu_into(&[1.0], 0.85, &mut out, &mut scratch)
+                .is_err()
+        );
+        assert!(
+            small
+                .csr_ppr_20iters_cpu_into(&[0.5, 0.5], 0.85, &mut [0.0], &mut scratch)
+                .is_err()
+        );
+        assert!(
+            small
+                .csr_ppr_20iters_cpu_into(&[0.5, 0.5], -0.01, &mut out, &mut scratch)
+                .is_err()
+        );
+        assert!(
+            small
+                .csr_ppr_20iters_cpu_into(&[0.5, 0.5], 1.0, &mut out, &mut scratch)
+                .is_err()
+        );
+        assert!(
+            small
+                .csr_ppr_20iters_cpu_into(&[0.5, 0.5], f32::NAN, &mut out, &mut scratch)
+                .is_err()
+        );
+
+        // Scratch auto-resize from empty default works cleanly on both CPU and scalar oracle
+        let mut empty_scratch = CsrPprScratch::default();
+        small
+            .csr_ppr_20iters_cpu_into(&[1.0, 0.0], 0.85, &mut out, &mut empty_scratch)
+            .unwrap();
+        let mut scalar_out = vec![0.0f32; 2];
+        let mut empty_scratch2 = CsrPprScratch::default();
+        small
+            .csr_ppr_20iters_scalar_oracle(&[1.0, 0.0], 0.85, &mut scalar_out, &mut empty_scratch2)
+            .unwrap();
+        for (a, b) in out.iter().zip(scalar_out.iter()) {
+            assert!((a - b).abs() <= 1e-6);
+        }
+
+        // Exact in-degree boundary sweep (0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17) to test AVX2-8 & NEON-4 tails
+        let degrees = [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17];
+        let n = 20usize;
+        let mut edges = Vec::new();
+        for (dst, &deg) in degrees.iter().enumerate() {
+            for k in 0..deg {
+                let src = (k + dst + 1) % n;
+                let w = 0.5 + (k as f32) * 0.13;
+                edges.push((src, dst, w));
+            }
+        }
+        let mut seed = vec![0.0f32; n];
+        for (i, s) in seed.iter_mut().enumerate() {
+            *s = (i + 1) as f32;
+        }
+        let total_seed: f32 = seed.iter().sum();
+        for s in &mut seed {
+            *s /= total_seed;
+        }
+        let g = CsrGraph::from_directed_edges(n, &edges).unwrap();
+        let (got, _) = g.csr_ppr_20iters(&seed, 0.85).unwrap();
+        let expected = forward_push_reference_oracle(n, &edges, &seed, 0.85);
+        for (idx, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-6,
+                "degree-boundary mismatch at node {idx}: got={a}, expected={b}"
             );
         }
     }

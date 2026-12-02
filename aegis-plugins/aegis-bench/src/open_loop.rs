@@ -4,6 +4,7 @@ use crate::stats::{
     seed_from_label, uniform_open0_closed1,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -99,9 +100,18 @@ pub struct OpenLoopUtilizationPoint {
     pub sojourn_p99_epoch_ci: Option<BcaConfidenceInterval>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OpenLoopMode {
+    #[serde(rename = "OPEN_LOOP_QUEUE_SIMULATION")]
+    OpenLoopQueueSimulation,
+    #[serde(rename = "LIVE_CONCURRENT_OPEN_LOOP")]
+    LiveConcurrentOpenLoop,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OpenLoopReport {
     pub label: String,
+    pub execution_mode: OpenLoopMode,
     pub calibration: OpenLoopCalibration,
     pub points: Vec<OpenLoopUtilizationPoint>,
     pub coordinated_omission_ratio_p99: f64,
@@ -242,6 +252,7 @@ pub fn generate_poisson_arrivals_ns(
 
 #[derive(Clone, Debug)]
 pub struct OpenLoopQueueSimulation {
+    pub execution_mode: OpenLoopMode,
     pub service_hist: HdrHistogramLog,
     pub sojourn_hist: HdrHistogramLog,
     pub admitted: usize,
@@ -300,19 +311,20 @@ pub fn simulate_open_loop_queue(
         if queue_wait > 0 {
             queued += 1;
         }
-        if queue_wait + svc_ns > timeout_ns {
+        let end_ns = start_ns.saturating_add(svc_ns);
+        worker_free_at[worker_idx] = end_ns;
+        in_flight_departures.push(end_ns);
+        if queue_wait.saturating_add(svc_ns) > timeout_ns {
             timed_out += 1;
             continue;
         }
-        let end_ns = start_ns + svc_ns;
-        worker_free_at[worker_idx] = end_ns;
-        in_flight_departures.push(end_ns);
         completed += 1;
         service_hist.record_ns(svc_ns.max(1));
-        sojourn_hist.record_ns((end_ns - sched_ns).max(1));
+        sojourn_hist.record_ns(end_ns.saturating_sub(sched_ns).max(1));
     }
 
     Ok(OpenLoopQueueSimulation {
+        execution_mode: OpenLoopMode::OpenLoopQueueSimulation,
         service_hist,
         sojourn_hist,
         admitted,
@@ -410,6 +422,7 @@ impl OpenLoopHarness {
                 config.requests_per_point,
             )));
             let timed_out_count = Arc::new(Mutex::new(0usize));
+            let in_flight = Arc::new(AtomicUsize::new(0));
 
             let (tx, rx) = sync_channel::<QueuedRequest>(config.queue_capacity);
             let shared_rx = Arc::new(Mutex::new(rx));
@@ -431,6 +444,7 @@ impl OpenLoopHarness {
                     let soj_h = Arc::clone(&sojourn_hist);
                     let comp_v = Arc::clone(&completed_vec);
                     let to_cnt = Arc::clone(&timed_out_count);
+                    let flight_ref = Arc::clone(&in_flight);
                     let timeout_ns = config.request_timeout_ns;
                     let mut worker_op = factory();
 
@@ -448,6 +462,7 @@ impl OpenLoopHarness {
                             let start = Instant::now();
                             worker_op();
                             let end = Instant::now();
+                            flight_ref.fetch_sub(1, Ordering::AcqRel);
                             let svc_ns = end.duration_since(start).as_nanos() as u64;
                             let end_rel_ns = end.duration_since(run_start).as_nanos() as u64;
                             let soj_ns = end_rel_ns.saturating_sub(req.scheduled_ns).max(svc_ns);
@@ -484,13 +499,16 @@ impl OpenLoopHarness {
                             std::hint::spin_loop();
                         }
                     }
-                    if (run_start.elapsed().as_nanos() as u64) > sched_ns + 1_000 {
-                        queued += 1;
-                    }
                     match tx.try_send(QueuedRequest {
                         scheduled_ns: sched_ns,
                     }) {
-                        Ok(()) => admitted += 1,
+                        Ok(()) => {
+                            let prev_in_flight = in_flight.fetch_add(1, Ordering::AcqRel);
+                            if prev_in_flight >= total_workers {
+                                queued += 1;
+                            }
+                            admitted += 1;
+                        }
                         Err(TrySendError::Full(_)) => rejected_queue_full += 1,
                         Err(TrySendError::Disconnected(_)) => disconnected += 1,
                     }
@@ -590,6 +608,7 @@ impl OpenLoopHarness {
 
         Ok(OpenLoopReport {
             label: label.to_string(),
+            execution_mode: OpenLoopMode::LiveConcurrentOpenLoop,
             calibration,
             points,
             coordinated_omission_ratio_p99: max_co_ratio,

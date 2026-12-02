@@ -1,5 +1,7 @@
 # Desktop UI evidence workflow
 
+Before planning or editing in `desktop/`, also read the root [`AGENTS.md`](../AGENTS.md) and the mandatory project context briefing [`docs/architecture/AGENT_CONTEXT_BRIEFING.md`](../docs/architecture/AGENT_CONTEXT_BRIEFING.md) to preserve `L0`–`L3` layer boundaries, active worktree state, and Graphify context navigation.
+
 For interface changes in this package:
 
 - Before choosing visual or interaction behavior, consult the relevant official Apple Human Interface Guidelines pages. Consult official Radix Primitives docs when a component's keyboard, ARIA, or focus behavior is relevant, and official Tailwind CSS docs when responsive variants or theme tokens are relevant. Use the existing web-search tool; do not add a documentation MCP only to fetch these pages.

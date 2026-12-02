@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -542,3 +543,217 @@ def test_darwin_thermal_and_kvm_steal_contamination_v3() -> None:
     verdict2, reasons2 = darwin_hot.evaluate_contamination(enforce_clean_worktree=False)
     assert verdict2 == "CONTAMINATED"
     assert "thermal_pressure_elevated:serious" in reasons2
+
+
+def test_v3_darwin_thermal_and_kvm_steal_telemetry_and_gcp_quota_guard() -> None:
+    from aegis_cognition.benchmark import (
+        BenchmarkHostSample,
+        _parse_darwin_pmset_therm,
+        _parse_proc_stat_steal,
+    )
+    from scripts.cloud_m8.gcp_spot_orchestrator import GCPSpotOrchestrator, SpotVMConfig
+
+    assert _parse_darwin_pmset_therm("Note: No thermal warning level has been recorded") == "nominal"
+    assert _parse_darwin_pmset_therm("CPU_Speed_Limit = 65") == "serious"
+    assert _parse_darwin_pmset_therm("No thermal warning\nCPU_Speed_Limit = 70") == "serious"
+    assert _parse_darwin_pmset_therm("pmset: unexpected format") is None
+    s0 = _parse_proc_stat_steal("cpu  1000 0 200 8800 0 0 0 10 0 0")
+    s1 = _parse_proc_stat_steal("cpu  2000 0 400 17600 0 0 0 15 0 0")
+    assert s0 == (10, 10010) and s1 == (15, 20015)
+
+    before_mac = BenchmarkHostSample(0.1, (), 100, thermal_state="nominal")
+    after_mac = BenchmarkHostSample(0.12, (), 100, thermal_state="nominal")
+    env_mac = EnvironmentFingerprintV3.capture_host(before_mac, network_policy="offline", after=after_mac)
+    assert env_mac.evaluate_contamination()[0] == "CLEAN"
+
+    env_hot = replace(env_mac, thermal_state="serious")
+    verdict_hot, flags_hot = env_hot.evaluate_contamination()
+    assert verdict_hot == "CONTAMINATED"
+    assert "thermal_pressure_elevated:serious" in flags_hot
+
+    before_kvm = BenchmarkHostSample(0.1, (), 100, cpu_steal_jiffies=s0, virtualization="gce")
+    after_kvm = BenchmarkHostSample(0.12, (), 100, cpu_steal_jiffies=s1, virtualization="gce")
+    env_kvm = EnvironmentFingerprintV3.capture_host(before_kvm, network_policy="offline", after=after_kvm)
+    assert env_kvm.evaluate_contamination()[0] == "CLEAN"
+
+    noisy_kvm = replace(env_kvm, cpu_steal_ratio=0.05)
+    verdict_noisy, flags_noisy = noisy_kvm.evaluate_contamination()
+    assert verdict_noisy == "CONTAMINATED"
+    assert "kvm_cpu_steal_gt_1pct" in flags_noisy
+
+    cfg = SpotVMConfig(
+        project_id="test-proj", zone="asia-southeast1-a", provisioning_model="SPOT", max_runtime_seconds=900
+    )
+    assert cfg.region == "asia-southeast1"
+    orch = GCPSpotOrchestrator()
+    cmd = orch.build_create_command(cfg, Path("scripts/cloud_m8/startup_compute.sh"))
+    assert any("max_runtime_sec=900" in item for item in cmd)
+
+
+def test_paired_v3_direction_rank_biserial_holm_rehash_and_ci_enforced(tmp_path: Path) -> None:
+    from aegis_cognition.benchmark import (
+        InLoopOutputAccumulator,
+        compute_sut_provenance_hash,
+        matched_rank_biserial,
+        run_sut_canary_check,
+        run_verified_timed_loop,
+        wilcoxon_signed_rank_test,
+    )
+
+    # 1. Regression vs Improvement direction (lower_is_better, p50 primary estimand with 30 blocks)
+    proto_low = replace(_v3_protocol(), direction="lower_is_better", percentile=50)
+    base_arm = [200.0 + (i % 5) for i in range(30)]
+    faster_arm = [140.0 + (i % 5) for i in range(30)]
+    slower_arm = [260.0 + (i % 5) for i in range(30)]
+    order = ["AB", "BA"] * 15
+
+    imp = evaluate_paired_benchmark_v3(
+        proto_low,
+        base_arm,
+        faster_arm,
+        warmups=10,
+        paired_blocks=30,
+        environment=_clean_env(),
+        execution_order=order,
+    )
+    reg = evaluate_paired_benchmark_v3(
+        proto_low,
+        base_arm,
+        slower_arm,
+        warmups=10,
+        paired_blocks=30,
+        environment=_clean_env(),
+        execution_order=order,
+    )
+
+    assert imp.effect_direction == "IMPROVEMENT"
+    assert imp.direction_improved is True
+    assert imp.primary_estimand == "p50"
+    assert imp.holm_applied is False
+    assert imp.practical_improvement_proven is False  # Requires post-Holm!
+    assert imp.enforced_gate_passed is False
+    assert "unbacked_declarative_counts" in imp.unverified_gates
+
+    assert reg.effect_direction == "REGRESSION"
+    assert reg.direction_improved is False
+    assert reg.practical_improvement_proven is False
+    # Backward compat: practical_change_proven reflects significant magnitude regardless of sign
+    assert reg.practical_change_proven is True
+
+    # Matched rank-biserial matches Wilcoxon W+ / W- formula
+    w_imp = wilcoxon_signed_rank_test(base_arm, faster_arm)
+    assert imp.matched_rank_biserial == pytest.approx(matched_rank_biserial(w_imp))
+    assert imp.matched_rank_biserial < -0.9
+    assert reg.matched_rank_biserial > 0.9
+
+    # 2. Holm-Bonferroni MUST recompute artifact_hash binding adjusted_p_value & holm_family_size
+    pre_hash_imp = imp.artifact_hash
+    adjusted = apply_holm_bonferroni_v3([imp, reg])
+    adj_imp, adj_reg = adjusted
+    assert adj_imp.holm_applied is True
+    assert adj_imp.holm_family_size == 2
+    assert adj_imp.artifact_hash != pre_hash_imp
+    assert adj_imp.practical_improvement_proven is True
+    assert adj_reg.practical_improvement_proven is False  # Regression MUST NEVER prove practical improvement!
+
+    # 3. ci_enforced=True MUST reject declarative warmups/paired_blocks without real attestation
+    proto_enforced = replace(proto_low, ci_enforced=True, bootstrap_resamples=DEFAULT_BOOTSTRAP_RESAMPLES)
+    rejected_unbacked = evaluate_paired_benchmark_v3(
+        proto_enforced,
+        base_arm,
+        faster_arm,
+        warmups=10,
+        paired_blocks=30,
+        environment=_clean_env(),
+        execution_order=order,
+    )
+    assert rejected_unbacked.status == "REJECTED"
+    assert rejected_unbacked.enforced_gate_passed is False
+    assert "unbacked_declarative_counts" in rejected_unbacked.failure_reasons
+
+    # 4. Real in-loop output accumulator + verified timed loop + SUT canary -> passes ci_enforced=True!
+    sut_file = tmp_path / "sut_kernel.py"
+    sut_file.write_text(
+        "def kernel(x: int) -> int:\n    return sum((i * x) & 0xFF for i in range(500))\n", encoding="utf-8"
+    )
+    sut_prov = compute_sut_provenance_hash([sut_file], workspace_root=tmp_path)
+
+    def _sut(payload: tuple[str, int]) -> int:
+        tag, n = payload
+        seed = sum(ord(ch) for ch in tag) & 0xFF
+        acc = seed
+        for i in range(n * 3_000):
+            acc = (acc * 1_103_515_245 + 12_345 + i + seed) & 0x7FFF_FFFF
+        return acc
+
+    def _validator(payload: object, output: object, _digest: str) -> bool:
+        return type(output) is int and isinstance(payload, tuple) and output == _sut(payload)
+
+    canary = run_sut_canary_check(
+        sut_fn=_sut,
+        payload_n=("canary", 1),
+        payload_2n=("canary", 2),
+        fresh_payloads=(("alpha", 1), ("beta", 1)),
+        validator_fn=_validator,
+        sut_paths=[sut_file],
+        workspace_root=tmp_path,
+        iterations=10,
+        min_scaling_ratio=1.15,
+    )
+    assert canary.passed is True
+    assert canary.input_sensitivity_passed is True
+    assert canary.valid_output_accepted is True
+    assert canary.corrupted_output_rejected is True
+    assert canary.scaling_detected is True
+    assert canary.sut_provenance_hash == sut_prov
+
+    acc = InLoopOutputAccumulator()
+    d0 = acc.fold_iteration(0, "p0", 12345)
+    d1 = acc.fold_iteration(1, "p1", 67890)
+    assert d0 != d1 and acc.distinct_digest_count == 2 and acc.iteration_count == 2
+
+    samples_ns, attestation = run_verified_timed_loop(
+        _sut,
+        [("iter-a", 1), ("iter-b", 1), ("iter-c", 1)] * 10,
+        warmups=10,
+        validator_fn=_validator,
+        sut_paths=[sut_file],
+        workspace_root=tmp_path,
+        canary_attestation_hash=canary.canary_attestation_hash,
+    )
+    assert len(samples_ns) == 30
+    assert attestation.validator_passed is True
+    assert attestation.distinct_output_digests >= 2
+
+    enforced = evaluate_paired_benchmark_v3(
+        proto_enforced,
+        base_arm,
+        faster_arm,
+        warmups=10,
+        paired_blocks=30,
+        environment=_clean_env(),
+        execution_order=order,
+        execution_attestation=attestation,
+    )
+    assert enforced.status == "PASS"
+    assert enforced.enforced_gate_passed is True
+    assert enforced.unverified_gates == ()
+
+    # 5. Open-loop mode labeling: simulation vs live concurrent worker pacer
+    from aegis_cognition.benchmark import OpenLoopConfig
+
+    fast_cfg = OpenLoopConfig(
+        utilization_levels=(0.5,),
+        requests_per_point=32,
+        worker_threads=2,
+        queue_capacity=64,
+        epochs=4,
+        bootstrap_resamples=MIN_DEV_BOOTSTRAP_RESAMPLES,
+        min_resamples=MIN_DEV_BOOTSTRAP_RESAMPLES,
+    )
+    sim_report = OpenLoopHarness.sweep_callable("sim-check", lambda: lambda: None, config=fast_cfg)
+    assert sim_report.execution_mode == "OPEN_LOOP_QUEUE_SIMULATION"
+
+    live_report = OpenLoopHarness.sweep_concurrent("live-check", lambda: lambda: None, config=fast_cfg)
+    assert live_report.execution_mode == "LIVE_CONCURRENT_OPEN_LOOP"
+    assert live_report.points[0].completed == 32

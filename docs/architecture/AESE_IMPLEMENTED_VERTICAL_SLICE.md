@@ -1,119 +1,134 @@
-# AESE integrated capability — implemented vertical slice
+# AESE integrated capability — implemented vertical slice & mechanical enforcement
 
-This document records what is implemented in the first safe vertical slice
-of the integrated AESE capability (initial proposal archived in the private
-planning archive); it does not promote any shadow decision into execution
-authority.
+This document records the currently implemented AESE verification, statistical
+benchmarking, artifact sealing, OS isolation, and security-boundary enforcement
+system (`ADR-020`, `ADR-023`, `ADR-024`, `ADR-025`).
 
 ## Runtime boundary
 
-The shared façade is `aegis_cognition.verification.VerificationFacade`.
-Agent runtime, desktop service and CLI use the same façade. The façade owns
-contracts, session state, passive discovery, packet construction, change
-observation, candidate-test assessment, Lab-bound receipt recording and report
-assembly.
+The shared control-plane façade is `aegis_cognition.verification.VerificationFacade`
+backed by the durable stdlib SQLite WAL ledger (`aegis_cognition.verification.store.VerificationStore`
+at `.local/state/aese_verification.db` with monotonic hash-chaining,
+`PRAGMA synchronous=FULL`, `PRAGMA foreign_keys=ON`, and cross-process advisory
+locking via `msvcrt`/`fcntl`).
 
-Execution authority remains the existing Lab path:
+Agent runtime, desktop service, CLI (`aegis verify ...`, `aegis bench gate`),
+and MCP Enforcement Gateway (`AegisMcpServer`) all use the same façade and gate
+pipeline (`aegis_cognition.verification.gate`). Execution authority remains the
+existing Lab and Rust resource-platform path (`ADR-023`, `ADR-024`):
 
 ```text
-AESE control plane
-  -> structured plan / command description
-  -> existing Lab ExecutionCellRegistry + tool_call admission/settlement
-  -> existing ProcessExecutionCell
-  -> bounded structured result
-  -> ExecutionReceipt
+AESE control plane / MCP Enforcement Gateway / CLI Gate
+  -> VerificationFacade + SQLite WAL Ledger + Hard Coverage-Closure Ledger
+  -> AST-backed affected closure + Security-boundary & Semantic-partition triggers
+  -> Lab ExecutionCellRegistry + ProcessExecutionCell / core/rust resource_platform.rs
+  -> Dynamic Anti-Toy Oracle (pipe-bound sys.monitoring SUT coverage, anti-self-mock,
+     Python AST + Rust syn 2.0 delta mutation in DisposableWorktree, Red-Green,
+     JUnit/Cargo multiset parity)
+  -> Benchmark Protocol V3 (paired AB/BA, matched rank-biserial, post-Holm directional
+     verdicts, in-loop output digest validator, fresh-input/2x SUT-bound canary,
+     timeout-accurate open-loop queueing, Lan-DeMets & Asymptotic CS)
+  -> Parent-owned artifact sealer (scan_read.rs hardlink check + artifact_sealer.rs)
+  -> Deterministic fail-closed Verdict, Machine-Signed ExecutionReceipt & Companion Proofs
 ```
 
-The adapter accepts only an executable plus an `argv` tuple; it never builds a
-shell string. `LocalVerificationCommand` contains the working directory,
-timeout, source revision and a small redacted environment declaration. The
-command is executed only after Lab has admitted the generic tool call and the
-existing `ProcessExecutionCell` has created its bounded child process. This
-prevents a second scheduler, lease ledger or execution authority from
-appearing in AESE.
+The adapter accepts only an executable plus an `argv` tuple; it never constructs
+a shell string. Environment scrubbing applies a strict allowlist plus explicit
+denylist blocking `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`, `LD_PRELOAD`,
+`LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, `CARGO_TARGET_*_RUNNER`,
+`RUSTC_WORKSPACE_WRAPPER`, `RUSTFLAGS`, and secret/token suffixes. `.cargo/config.toml`
+is audited recursively for runner hijacks (`CARGO_RUNNER_HIJACK_DETECTED`).
 
-## Safety state
-
-The first slice is permanently shadow-only:
+## Safety state & enforcement modes
 
 ```text
-AESE_MODE=SHADOW
+Legacy LabApplication default: AESE_MODE=SHADOW (backward-compatible)
+MCP Gateway / CLI gates / LabApplication(..., aese_mode="ENFORCED"): AESE_MODE=ENFORCED
 SELECTIVE_TEST_AUTHORITY=DISABLED
-TEST_SKIPPING_AUTHORITY=DISABLED
-EVIDENCE_PROMOTION=DISABLED
+TEST_SKIPPING_AUTHORITY=DISABLED (enforced across ALL modes via Zero-Silent-Skip)
 ```
 
-Unknown or incomplete requirements do not get inferred. Development-looking
-agent tasks automatically enter AESE unless `aese=False` or
-`aese_auto=False` is supplied. An active source-development session must
-provide `aese_expected_behavior`; otherwise packet creation fails closed before
-the agent prompt is sent. Explicit `aese=True` remains available for tasks
-whose wording is not classified as development work.
+- `SHADOW` mode preserves backward-compatible provisional reporting for legacy
+  auto-triggered `LabApplication` workflows (`final_assurance=false`).
+- `ENFORCED` mode (default on MCP tools `aese_plan_obligations`,
+  `aese_verify_change`, `aese_benchmark_gate`, `aese_closure_status`,
+  `aese_security_boundary_check`, and CLI commands `aegis verify gate` /
+  `aegis bench gate`) fails closed on any toy test, 0 executed SUT diff lines
+  (`SUT_NOT_EXECUTED`), SUT shadowing by mocks (`MOCK_OVERRIDES_SUT`), monitor
+  tampering (`COVERAGE_MONITOR_TAMPERED`), surviving delta mutants
+  (`ORACLE_MUTANT_SURVIVED`), missing Red-Green sensitivity
+  (`RED_GREEN_NOT_OBSERVED`), silent skip/xfail/ignore/filter
+  (`SKIP_DISALLOWED`), JUnit inventory regression (`JUNIT_INVENTORY_REGRESSION`),
+  unclosed coverage obligations (`CLOSURE_INCOMPLETE`), missing security
+  positive/negative controls (`SECURITY_POSITIVE_CONTROL_MISSING`,
+  `SECURITY_NEGATIVE_CONTROL_MISSING`), leaked canary secrets
+  (`SECURITY_CANARY_SECRET_LEAKED`), or unvalidated/memoized benchmarks
+  (`BENCH_VALIDATOR_FAILED`, `BENCH_CANARY_INSENSITIVE`,
+  `BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE`).
+- Candidate test-change evaluation reconstructs full Python source in-memory,
+  fails closed on `SyntaxError` (`patch_syntax_invalid`), inspects classes,
+  `else`, `try`/`except`/`finally`, `match`, unreachable statements, and
+  swallowed `AssertionError`/`Exception` handlers, and uses strict directory/
+  filename test-scope rules rather than substring matching.
 
-Candidate test patches can be proposed and assessed. Assessment rejects a
-missing oracle, skip/xfail weakening, stale base revision, or non-test-scoped
-path. Applying a candidate returns `BLOCKED_SHADOW_ONLY`; no workspace write
-or evidence promotion is performed by this slice.
+## Public operations & enforcement entrypoints
 
-## Public operations
+- **`VerificationFacade`**: `inspect_project`, `create_contract`, `start_session`,
+  `get_agent_packet`, `observe_change`, `get_feedback`, `propose_test_change`,
+  `evaluate_test_change`, `apply_test_change`, `request_deep_run`, `inspect_run`,
+  `cancel_run`, `resume_session`, `read_report`, `record_dynamic_proof`,
+  `bind_receipt_obligations`.
+- **MCP Enforcement Gateway tools (`AegisMcpServer`)**:
+  - `aese_plan_obligations`
+  - `aese_verify_change`
+  - `aese_benchmark_gate`
+  - `aese_closure_status`
+  - `aese_security_boundary_check`
+- **CLI gates**:
+  - `aegis verify inspect [path]`
+  - `aegis verify start <task> --expected <behavior> [path]`
+  - `aegis verify gate ...`
+  - `aegis bench gate ...`
+- **Security-boundary differential harness (`aegis_cognition.verification.security_harness`)**:
+  classifies diffs across 6 boundaries (`FILESYSTEM_PATH_IO`,
+  `SUBPROCESS_ENV_EXEC`, `URL_HTTP_EGRESS`, `AUTHZ_POLICY_MCP`,
+  `FFI_DESERIALIZATION`, `LOGGING_REDACTION_SECRETS`), injects paired
+  `POSITIVE_ALLOWED` + `CONCRETE_DENIED` obligations into `CoverageClosureLedger`,
+  runs a deterministic offline adversarial corpus (path/FS escape, URL/SSRF
+  authority confusion, subprocess/env/Cargo runner injection), and executes a
+  Secret & Telemetry Canary Leak Guard.
 
-The façade provides:
+## OS isolation tiers & artifact sealing (`ADR-020` / `ADR-023`)
 
-```text
-inspect_project
-create_contract
-start_session
-get_agent_packet
-observe_change
-get_feedback
-propose_test_change
-evaluate_test_change
-apply_test_change
-request_deep_run
-inspect_run
-cancel_run
-resume_session
-read_report
-```
-
-Desktop exposes the same operations through the versioned `verification.*`
-protocol commands. CLI entry points are currently:
-
-```text
-aegis verify inspect [path]
-aegis verify start <task> --expected <behavior> [path]
-```
-
-The current façade store is process-local. It is a control-plane seam, not a
-replacement for the durable Lab ledger. Lab-bound local receipts are now
-recorded in the façade for the lifetime of the session; durable cross-process
-session storage, cursors across process restarts and hosted execution remain
-open work and must preserve the existing contract hashes and authority
-boundary.
-
-For the current AEGIS repository, the default local fast lane discovers and
-runs the focused Python AESE/verification tests and, when Cargo is available,
-the bounded `aegis-nerve` library test lane. Set `aese_deep=True` for the
-broader Python/Rust command set. On rustup-managed Windows installations, the
-adapter resolves the real Cargo/rustc/rustdoc binaries and adds the active
-Python runtime DLL directory to the child `PATH`; this is required because
-the Rust test binary links to the Python ABI. It does not hard-code a Python
-version or use a shell. A stale compiler cache is reported as a build error;
-AESE does not silently clean a user's target directory. The result is still
-provisional: a passing receipt is not final assurance while
-`EVIDENCE_PROMOTION=DISABLED`.
-
-The local process cell proves a bounded wall-time and process-cleanup path for
-the declared host. It does not by itself prove a complete filesystem,
-network, memory or kernel sandbox. Those claims remain platform-specific and
-must continue to use the existing Linux/Windows/macOS evidence lanes.
+- **Parent-owned artifact sealer (`core/rust/src/security/{scan_read,artifact_sealer}.rs` + `aegis_cognition.verification.os_isolation`)**:
+  rejects symlinks, NTFS junctions, hardlinks (`nlink != 1`), non-regular files,
+  oversized files, reserved Windows device names, and pre-existing target
+  overwrites via `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT, share=0)` +
+  `MoveFileExW(..., 0)` on Windows and `dir_fd(O_CLOEXEC)` + `O_NOFOLLOW` +
+  `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)` on POSIX.
+- **Honest OS isolation labels (`core/rust/src/resource_platform.rs`, `execution.rs`, `lab.py`, `verification/os_isolation.py`)**:
+  - `PROCESS_TREE_CONFINED`: Windows atomic pre-spawn `CreateProcessW` with
+    `EXTENDED_STARTUPINFO_PRESENT`, `PROC_THREAD_ATTRIBUTE_JOB_LIST`,
+    `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and Job limits (`KILL_ON_JOB_CLOSE`,
+    memory cap, active process limit), or POSIX session/cgroup containment.
+  - `OS_SANDBOX_ENFORCED`: emitted **only** when kernel isolation (Windows
+    AppContainer zero-network + scoped `.local/` scratch ACL, or Linux Landlock
+    + seccomp-bpf + `clone3(CLONE_INTO_CGROUP)`) actively passes executable
+    negative-control probes (loopback/outbound socket denial, outside-scratch
+    write denial, outside-scratch read denial, plus inside-scratch positive
+    control). Global system/user ACLs outside `.local/` are never mutated;
+    `require_os_sandbox=True` fails closed with `OS_SANDBOX_RUNTIME_ACL_MISSING`
+    when a target runtime lacks AppContainer RX ACLs.
+  - `LOCAL_TRUSTED_RUNNER_ONLY`: standard local execution without verified
+    kernel containment (macOS fails closed with `SANDBOX_CAPABILITY_MISSING`
+    per `ADR-020`).
 
 ## Adapter support matrix
 
 | Adapter family | Current level | Meaning |
 | --- | --- | --- |
-| Python/pytest | L1 | bounded command execution with structured counts |
-| Rust/Cargo | L1 | bounded command execution with structured counts |
+| Python/pytest | L1 | bounded command execution with structured JUnit counts, pipe-bound `sys.monitoring` SUT coverage, and AST delta mutation |
+| Rust/Cargo | L1 | bounded command execution with structured libtest counts, `syn 2.0` bench lint & delta mutation, optional `cargo-llvm-cov` |
 | JavaScript/TypeScript | L0 | detection only |
 | Go | L0 | detection only |
 | .NET | L0 | detection only |
@@ -122,30 +137,20 @@ must continue to use the existing Linux/Windows/macOS evidence lanes.
 | Ruby/PHP/Swift/Dart | L0 | detection only |
 | Custom | L1 | bounded command/result model only |
 
-No family is L2 or L3 until adapter fixtures demonstrate structured
-discovery, result parsing, impact-aware planning and quality assessment.
+## Evidence contract & epistemological boundaries
 
-## Evidence contract
-
-All contracts are versioned and canonical-hash bound. Execution receipts
-reserve fields for adapter/framework/toolchain/platform, executable/argv,
-working directory, redacted environment fingerprint, resource policy,
-timeout/cancellation, exit semantics, test counts, artifact references,
-stdout/stderr references, source revision, plan hash, contract hash and
-timestamps. A zero-test result cannot be represented as `PASS`.
-
-The baseline AESE measurement path now also rejects a non-finite baseline as
-`INSUFFICIENT_EVIDENCE`, and invalid legacy outcomes cannot complete the
-false-negative measurement.
-
-## Verification performed for this slice
-
-The local end-to-end smoke path exercised the real façade and Lab boundary on
-Windows: 102 Python tests and 558 Rust library tests passed, producing two
-`LAB_BOUND` receipts. The report correctly remained
-`PROVISIONAL_PASS` with `final_assurance=false`; evidence promotion and
-selective-test authority remain disabled. The focused Python integration gate
-also passes 9/9, including the rustup/toolchain-resolution regression. This is
-local Windows evidence only: broader repository, hosted GitHub Actions,
-Linux/macOS/VM and full adapter-matrix lanes remain required before authority
-promotion.
+- All contracts are versioned and canonical-hash bound. `ExecutionReceipt` v1
+  preserves its exact wire key set; requirement/obligation/proof bindings live
+  in versioned `ObligationReceiptBinding` and `DynamicProofRecord` records in
+  the durable SQLite WAL store.
+- A zero-test or skipped/xfailed result cannot be represented as `PASS`.
+- Statistical calibration in `aegis_cognition/aese.py` uses Lan-DeMets
+  O'Brien-Fleming alpha-spending (with Student-$t$ and finite-sample skewness
+  safeguard) and Waudby-Smith & Ramdas (2024) Asymptotic Confidence Sequences,
+  empirically gated by `scripts/aese_statistical_calibration.py`.
+- **Platform verification boundary**: Windows pre-spawn Job Object, Windows
+  AppContainer negative-control probes, Windows artifact sealing, Python suites,
+  and Rust workspace tests are verified on Windows. Linux kernel syscalls
+  (`Landlock`, `seccomp-bpf`, `clone3(CLONE_INTO_CGROUP)`, `renameat2`) and
+  macOS (`renameatx_np`, signed XPC App Sandbox worker) remain explicitly
+  `NOT VERIFIED` until executed on native Linux/macOS CI hosts.

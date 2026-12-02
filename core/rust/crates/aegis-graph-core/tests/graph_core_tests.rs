@@ -526,3 +526,323 @@ fn containment_blocks_traversal_env_and_symlinks() {
     let _ = fs::remove_dir(&link).or_else(|_| fs::remove_file(&link));
     assert!(res.is_err());
 }
+
+#[test]
+fn js_ts_esm_default_reexport_barrel_alias_and_destructuring_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "src/document/builders.js",
+        r#"
+function group(contents) {
+    return [contents];
+}
+export const indent = (contents) => group(contents);
+export { group };
+"#,
+    );
+
+    write_file(
+        root,
+        "src/document/printer.js",
+        r#"
+function printDocToString(doc) {
+    return String(doc);
+}
+export default printDocToString;
+"#,
+    );
+
+    write_file(
+        root,
+        "src/document/extra.mjs",
+        r#"
+export const format = (s) => s.trim();
+export function trimLines(s) {
+    return format(s);
+}
+"#,
+    );
+
+    write_file(
+        root,
+        "src/document/index.js",
+        r#"
+export * as builders from "./builders.js";
+export { default as printDoc } from "./printer.js";
+export * from "./extra.mjs";
+"#,
+    );
+
+    write_file(
+        root,
+        "src/language/print-binary.js",
+        r#"
+export default function (node) {
+    return node;
+}
+"#,
+    );
+
+    write_file(
+        root,
+        "src/language/printer-obj.js",
+        r#"
+export default {
+    embed(path) {
+        return path;
+    },
+    preprocess: (ast) => ast,
+};
+"#,
+    );
+
+    write_file(
+        root,
+        "src/language/base.ts",
+        r#"
+export class BasePrinter {
+    emit() {
+        return "";
+    }
+}
+"#,
+    );
+
+    write_file(
+        root,
+        "src/language/index.ts",
+        r#"
+export { BasePrinter as CorePrinter } from "./base";
+"#,
+    );
+
+    write_file(
+        root,
+        "src/main/entry.ts",
+        r#"
+import { builders, printDoc as renderDoc, format, trimLines } from "../document";
+import printBin from "../language/print-binary";
+import objPrinter from "../language/printer-obj.js";
+import { CorePrinter as PrinterSuper } from "../language";
+import * as docNs from "../document/index.js";
+
+const { group, indent: ind } = builders;
+const { builders: { group: nestedGroup } } = docNs;
+
+export class JsPrinter extends PrinterSuper {
+    run = (ast: any) => {
+        this.emit();
+        group(ast);
+        ind(ast);
+        nestedGroup(ast);
+        renderDoc(ast);
+        printBin(ast);
+        objPrinter.embed(ast);
+        objPrinter.preprocess(ast);
+        format(ast);
+        docNs.builders.indent(ast);
+        return trimLines(ast);
+    };
+}
+
+export const makePrinter = () => new JsPrinter();
+"#,
+    );
+
+    let engine = GraphEngine::build(root, false).unwrap();
+    let snap = engine.snapshot();
+
+    let sym_in_file = |name: &str, path_suffix: &str| -> u32 {
+        snap.live_syms()
+            .into_iter()
+            .find(|s| {
+                s.short_name == name
+                    && snap
+                        .file(s.file_id)
+                        .is_some_and(|f| f.rel_path.ends_with(path_suffix))
+            })
+            .unwrap_or_else(|| panic!("missing symbol `{name}` in `{path_suffix}`"))
+            .sym_id
+    };
+
+    let has_edge = |src: u32, dst: u32, rel: RelKind| -> bool {
+        snap.fwd_edges(src)
+            .iter()
+            .any(|&(target, meta)| target == dst && meta.rel_kind() == rel)
+    };
+
+    let js_printer_id = sym_in_file("JsPrinter", "src/main/entry.ts");
+    let base_printer_id = sym_in_file("BasePrinter", "src/language/base.ts");
+    let emit_id = sym_in_file("emit", "src/language/base.ts");
+    let run_id = sym_in_file("run", "src/main/entry.ts");
+    let make_printer_id = sym_in_file("makePrinter", "src/main/entry.ts");
+    let group_id = sym_in_file("group", "src/document/builders.js");
+    let indent_id = sym_in_file("indent", "src/document/builders.js");
+    let print_doc_id = sym_in_file("printDocToString", "src/document/printer.js");
+    let format_id = sym_in_file("format", "src/document/extra.mjs");
+    let trim_lines_id = sym_in_file("trimLines", "src/document/extra.mjs");
+    let anon_bin_id = sym_in_file("default", "src/language/print-binary.js");
+    let embed_id = sym_in_file("embed", "src/language/printer-obj.js");
+    let preprocess_id = sym_in_file("preprocess", "src/language/printer-obj.js");
+
+    // Inheritance across barrel + alias
+    assert!(has_edge(js_printer_id, base_printer_id, RelKind::Inherits));
+    // Inherited `this.emit()` from class arrow-field method `run`
+    assert!(has_edge(run_id, emit_id, RelKind::Calls));
+    // Destructured + aliased imports through namespace re-export barrel
+    assert!(has_edge(run_id, group_id, RelKind::Calls));
+    assert!(has_edge(run_id, indent_id, RelKind::Calls));
+    // Local arrow fn calling sibling function
+    assert!(has_edge(indent_id, group_id, RelKind::Calls));
+    // Default export re-exported under alias and imported under another alias
+    assert!(has_edge(run_id, print_doc_id, RelKind::Calls));
+    // Wildcard re-export from `.mjs` including function named `format`
+    assert!(has_edge(run_id, format_id, RelKind::Calls));
+    assert!(has_edge(run_id, trim_lines_id, RelKind::Calls));
+    assert!(has_edge(trim_lines_id, format_id, RelKind::Calls));
+    // Anonymous default function export imported with arbitrary local identifier
+    assert!(has_edge(run_id, anon_bin_id, RelKind::Calls));
+    // Default-exported object method & arrow property
+    assert!(has_edge(run_id, embed_id, RelKind::Calls));
+    assert!(has_edge(run_id, preprocess_id, RelKind::Calls));
+    // Constructor call `new JsPrinter()`
+    assert!(has_edge(make_printer_id, js_printer_id, RelKind::Calls));
+
+    // Destructuring patterns must NEVER leak as garbage symbols
+    assert!(
+        snap.live_syms()
+            .iter()
+            .all(|s| !s.short_name.contains('{') && !s.short_name.contains('}'))
+    );
+}
+
+#[test]
+fn js_commonjs_require_module_exports_and_subpath_imports_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "lib/math.cjs",
+        r#"
+function addNums(a, b) {
+    return a + b;
+}
+module.exports = addNums;
+"#,
+    );
+
+    // Sibling directory with identically named file to prove relative paths never collide across dirs
+    write_file(
+        root,
+        "other/math.cjs",
+        r#"
+function unrelatedAdd(a, b) {
+    return a - b;
+}
+module.exports = unrelatedAdd;
+"#,
+    );
+
+    write_file(
+        root,
+        "lib/helpers.js",
+        r#"
+exports.sanitize = (s) => s;
+module.exports.normalize = function (s) {
+    return exports.sanitize(s);
+};
+"#,
+    );
+
+    write_file(
+        root,
+        "lib/kit.js",
+        r#"
+const kit = {
+    pack(x) {
+        return x;
+    },
+    unpack: (x) => x,
+};
+module.exports = kit;
+"#,
+    );
+
+    write_file(
+        root,
+        "lib/sub/token.js",
+        r#"
+export function tokenize(s) {
+    return s.split(" ");
+}
+"#,
+    );
+
+    write_file(
+        root,
+        "app/index.js",
+        r##"
+const sumFn = require("../lib/math");
+const { sanitize, normalize: norm } = require("../lib/helpers");
+const k = require("../lib/kit");
+import { tokenize } from "#sub/token.js";
+
+export function runApp(x) {
+    const a = sumFn(1, 2);
+    const b = norm(sanitize(x));
+    const c = k.pack(k.unpack(b));
+    return tokenize(c + a);
+}
+"##,
+    );
+
+    let engine = GraphEngine::build(root, false).unwrap();
+    let snap = engine.snapshot();
+
+    let sym_in_file = |name: &str, path_suffix: &str| -> u32 {
+        snap.live_syms()
+            .into_iter()
+            .find(|s| {
+                s.short_name == name
+                    && snap
+                        .file(s.file_id)
+                        .is_some_and(|f| f.rel_path.ends_with(path_suffix))
+            })
+            .unwrap_or_else(|| panic!("missing symbol `{name}` in `{path_suffix}`"))
+            .sym_id
+    };
+    let has_call = |src: u32, dst: u32| -> bool {
+        snap.fwd_edges(src)
+            .iter()
+            .any(|&(target, meta)| target == dst && meta.rel_kind() == RelKind::Calls)
+    };
+
+    let run_app = sym_in_file("runApp", "app/index.js");
+    let add_nums = sym_in_file("addNums", "lib/math.cjs");
+    let unrelated_add = sym_in_file("unrelatedAdd", "other/math.cjs");
+    let sanitize = sym_in_file("sanitize", "lib/helpers.js");
+    let normalize = sym_in_file("normalize", "lib/helpers.js");
+    let pack = sym_in_file("pack", "lib/kit.js");
+    let unpack = sym_in_file("unpack", "lib/kit.js");
+    let tokenize = sym_in_file("tokenize", "lib/sub/token.js");
+
+    assert!(has_call(run_app, add_nums));
+    assert!(!has_call(run_app, unrelated_add));
+    assert!(has_call(run_app, sanitize));
+    assert!(has_call(run_app, normalize));
+    assert!(has_call(normalize, sanitize));
+    assert!(has_call(run_app, pack));
+    assert!(has_call(run_app, unpack));
+    assert!(has_call(run_app, tokenize));
+
+    // Destructured require patterns must NOT create garbage symbols
+    assert!(
+        snap.live_syms()
+            .iter()
+            .all(|s| !s.short_name.contains('{') && !s.short_name.contains('}'))
+    );
+}

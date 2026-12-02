@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parents[1]
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 PRIVATE_WORKTREE_ROOTS = frozenset(
-    {".agents", ".aegis", ".codex", ".cursorrules", ".cursor", ".local", ".serena", ".sixth"}
+    {".agents", ".aegis", ".codex", ".cursorrules", ".cursor", ".local", ".serena", ".sixth", "graphify-out"}
 )
 
 RULES: tuple[tuple[str, re.Pattern[str]], ...] = (

@@ -288,6 +288,107 @@ impl ExecutionLanes {
         })
     }
 
+    /// Execute an untrusted process via the canonical pre-spawn OS isolation path
+    /// (`ADR-020`/`ADR-023`). On Windows uses atomic `CreateProcessW` with
+    /// `PROC_THREAD_ATTRIBUTE_JOB_LIST` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+    /// (plus AppContainer `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` when
+    /// requested and verified). Fails closed if `policy.require_os_sandbox` is
+    /// true and kernel sandbox controls are unavailable.
+    pub fn run_untrusted_process_confined(
+        &self,
+        program: &OsStr,
+        args: &[&OsStr],
+        cwd: Option<&std::path::Path>,
+        lease: &ResourceLease,
+        policy: &crate::resource_platform::OsIsolationPolicy,
+        timeout: Duration,
+    ) -> Result<crate::resource_platform::ConfinedProcessOutput, ResourceError> {
+        self.with_lane(ExecutionLane::Untrusted, || {
+            if lease.is_cancelled() {
+                return Err(ResourceError::ResourceUnavailable(
+                    "untrusted process lease was cancelled".to_string(),
+                ));
+            }
+            let started_at_ms = crate::resource::unix_time_millis_for_runtime();
+            let lease_timeout = lease.remaining_execution_budget(started_at_ms)?;
+            let effective_timeout = lease_timeout.map_or(timeout, |budget| timeout.min(budget));
+            let caller_deadline_ms = started_at_ms
+                .saturating_add(u64::try_from(effective_timeout.as_millis()).unwrap_or(u64::MAX));
+            let mut process_lease = lease.clone();
+            process_lease.expires_at_ms = Some(
+                lease
+                    .expires_at_ms
+                    .map_or(caller_deadline_ms, |d| d.min(caller_deadline_ms)),
+            );
+
+            #[cfg(target_os = "windows")]
+            {
+                let controller = crate::resource_platform::WindowsJobObjectController::new()?;
+                controller.create_scope(&process_lease)?;
+                let scrubbed_env = build_scrubbed_environment_pairs();
+                let ac_profile = if policy.require_os_sandbox {
+                    if policy.allow_network {
+                        let _ = controller.release_scope(&process_lease);
+                        return Err(ResourceError::UnsupportedControl(
+                            "OS_SANDBOX_NETWORK_NOT_DENIED_BY_POLICY: zero-network AppContainer sandbox cannot be enforced with allow_network=true"
+                                .to_string(),
+                        ));
+                    }
+                    let profile = match crate::resource_platform::WindowsAppContainerProfile::ensure(
+                        "aegis.cognition.sandbox.v1",
+                    ) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let _ = controller.release_scope(&process_lease);
+                            return Err(err);
+                        }
+                    };
+                    if let Some(scratch) = &policy.scratch_dir {
+                        if let Err(err) = profile.grant_local_scratch_acl(scratch) {
+                            let _ = controller.release_scope(&process_lease);
+                            return Err(err);
+                        }
+                    }
+                    Some(profile)
+                } else {
+                    None
+                };
+                let result = controller.spawn_confined_in_scope(
+                    &process_lease,
+                    program,
+                    args,
+                    cwd,
+                    Some(&scrubbed_env),
+                    ac_profile.as_ref(),
+                    effective_timeout,
+                );
+                let _ = controller.release_scope(&process_lease);
+                result
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = (program, args, cwd, policy, effective_timeout);
+                Err(ResourceError::UnsupportedControl(
+                    "SANDBOX_CAPABILITY_MISSING: macOS native OS sandbox worker is unavailable per ADR-020".to_string(),
+                ))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = (program, args, cwd, policy, effective_timeout);
+                Err(ResourceError::UnsupportedControl(
+                    "SANDBOX_CAPABILITY_MISSING: use LinuxCgroupV2Controller with Landlock/seccomp pre-exec on Linux".to_string(),
+                ))
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+            {
+                let _ = (program, args, cwd, policy, effective_timeout);
+                Err(ResourceError::UnsupportedControl(
+                    "SANDBOX_CAPABILITY_MISSING: unsupported platform".to_string(),
+                ))
+            }
+        })
+    }
+
     /// Execute a trusted closure through the accelerator lane.
     ///
     /// This compatibility helper provides lane accounting only. It is useful
@@ -417,7 +518,7 @@ impl ExecutionLanes {
     }
 }
 
-fn scrub_untrusted_command_environment(command: &mut Command) {
+fn is_blocked_untrusted_env_key(name: &str) -> bool {
     const DANGEROUS_EXACT_VARS: &[&str] = &[
         "LD_PRELOAD",
         "LD_AUDIT",
@@ -425,27 +526,48 @@ fn scrub_untrusted_command_environment(command: &mut Command) {
         "DYLD_LIBRARY_PATH",
         "PYTHONSTARTUP",
         "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
         "PYTHONINSPECT",
+        "PYTHONBREAKPOINTHOOK",
         "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC",
         "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
         "AEGIS_PRIVATE_ARCHIVE",
         "AEGIS_SESSION_DB_PATH",
     ];
-    for key in DANGEROUS_EXACT_VARS {
-        command.env_remove(key);
-    }
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("_API_KEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_CREDENTIAL")
+        || (upper.starts_with("CARGO_TARGET_")
+            && (upper.ends_with("_RUNNER") || upper.ends_with("_RUSTFLAGS")))
+        || DANGEROUS_EXACT_VARS.iter().any(|blocked| upper == *blocked)
+}
+
+#[cfg(target_os = "windows")]
+fn build_scrubbed_environment_pairs() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os()
+        .filter(|(key, _)| {
+            key.to_str()
+                .is_none_or(|name| !is_blocked_untrusted_env_key(name))
+        })
+        .collect()
+}
+
+fn scrub_untrusted_command_environment(command: &mut Command) {
     for (key, _) in std::env::vars_os() {
         let Some(name) = key.to_str() else {
             continue;
         };
-        let upper = name.to_ascii_uppercase();
-        if upper.ends_with("_API_KEY")
-            || upper.ends_with("_SECRET")
-            || upper.ends_with("_TOKEN")
-            || upper.ends_with("_PASSWORD")
-            || upper.ends_with("_CREDENTIAL")
-            || DANGEROUS_EXACT_VARS.iter().any(|blocked| upper == *blocked)
-        {
+        if is_blocked_untrusted_env_key(name) {
             command.env_remove(&key);
         }
     }
@@ -2137,5 +2259,113 @@ mod tests {
             "run_io serialized concurrent callers instead of sharing multi-thread io_runtime: {observations:?}"
         );
         assert_eq!(lanes.snapshot().lanes[&ExecutionLane::Io].active, 0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn run_untrusted_process_confined_enforces_local_scratch_acl_boundary_and_env_scrubbing() {
+        use crate::resource::{AdmissionController, AdmissionDecision, WorkKind};
+        use std::path::{Path, PathBuf};
+
+        assert!(is_blocked_untrusted_env_key(
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER"
+        ));
+        assert!(is_blocked_untrusted_env_key(
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
+        ));
+        assert!(is_blocked_untrusted_env_key("CARGO_BUILD_RUSTC"));
+        assert!(is_blocked_untrusted_env_key("PYTHONBREAKPOINTHOOK"));
+        assert!(!is_blocked_untrusted_env_key("PYTHONHASHSEED"));
+
+        let profile = HardwareProfile::probe();
+        let lanes = ExecutionLanes::new(&profile).unwrap();
+        let mut admission = AdmissionController::from_hardware(&profile);
+        let cap = admission.capacity();
+        let mut req = crate::resource::ResourceRequest::minimal(901, WorkKind::NativeTask);
+        req.host_memory.bytes = (64 * 1024 * 1024).min(cap.host_memory_bytes.max(1));
+        req.process_limit = Some(cap.process_limit.clamp(1, 4));
+        let lease = match admission.admit(req, 1) {
+            AdmissionDecision::Admitted(lease) => lease,
+            other => panic!("expected lease, got {other:?}"),
+        };
+
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        let cmd_exe = system_root.join("System32\\cmd.exe");
+
+        // Negative control 1: require_os_sandbox=true with scratch outside `.local/` MUST fail closed
+        // without mutating any ACL outside `.local/`.
+        let bad_policy = crate::resource_platform::OsIsolationPolicy {
+            require_os_sandbox: true,
+            allow_network: false,
+            scratch_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+            ..crate::resource_platform::OsIsolationPolicy::default()
+        };
+        let bad_res = lanes.run_untrusted_process_confined(
+            cmd_exe.as_os_str(),
+            &[OsStr::new("/D"), OsStr::new("/C"), OsStr::new("echo NO")],
+            None,
+            &lease,
+            &bad_policy,
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(&bad_res, Err(ResourceError::UnsupportedControl(msg)) if msg.contains("OS_SANDBOX_SCRATCH_OUTSIDE_LOCAL_ROOT")),
+            "expected OS_SANDBOX_SCRATCH_OUTSIDE_LOCAL_ROOT, got {bad_res:?}"
+        );
+
+        // Negative control 2: require_os_sandbox=true with allow_network=true MUST fail closed.
+        let net_policy = crate::resource_platform::OsIsolationPolicy {
+            require_os_sandbox: true,
+            allow_network: true,
+            ..crate::resource_platform::OsIsolationPolicy::default()
+        };
+        let net_res = lanes.run_untrusted_process_confined(
+            cmd_exe.as_os_str(),
+            &[OsStr::new("/D"), OsStr::new("/C"), OsStr::new("echo NO")],
+            None,
+            &lease,
+            &net_policy,
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(&net_res, Err(ResourceError::UnsupportedControl(msg)) if msg.contains("OS_SANDBOX_NETWORK_NOT_DENIED_BY_POLICY")),
+            "expected OS_SANDBOX_NETWORK_NOT_DENIED_BY_POLICY, got {net_res:?}"
+        );
+
+        // Positive control: Tier-1 + Tier-2 AppContainer inside AEGIS `.local/` scratch succeeds.
+        let local_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tmp/evaluator");
+        std::fs::create_dir_all(&local_root).expect("create local scratch root");
+        let scoped = tempfile::Builder::new()
+            .prefix("exec-confined-")
+            .tempdir_in(&local_root)
+            .expect("scoped local scratch");
+        let good_policy = crate::resource_platform::OsIsolationPolicy {
+            require_os_sandbox: true,
+            allow_network: false,
+            scratch_dir: Some(scoped.path().to_path_buf()),
+            ..crate::resource_platform::OsIsolationPolicy::default()
+        };
+        let good_out = lanes
+            .run_untrusted_process_confined(
+                cmd_exe.as_os_str(),
+                &[
+                    OsStr::new("/D"),
+                    OsStr::new("/C"),
+                    OsStr::new("echo CONFINED_AC_OK"),
+                ],
+                Some(scoped.path()),
+                &lease,
+                &good_policy,
+                Duration::from_secs(5),
+            )
+            .expect("AppContainer confined execution inside .local/ scratch should succeed");
+        assert_eq!(good_out.exit_code, 0);
+        assert!(good_out.job_list_enforced);
+        assert!(good_out.handle_list_enforced);
+        assert!(good_out.appcontainer_enforced);
+        assert!(String::from_utf8_lossy(&good_out.stdout).contains("CONFINED_AC_OK"));
+        assert_eq!(lanes.snapshot().lanes[&ExecutionLane::Untrusted].active, 0);
     }
 }

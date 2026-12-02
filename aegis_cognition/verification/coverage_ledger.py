@@ -11,6 +11,16 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import quote
 
+from .closure_ledger import (
+    ClosureLedgerError,
+    ClosurePathSafetyError,
+    ClosureState,
+    CoverageClosureItem,
+    CoverageClosureLedger,
+    SutCoverageProof,
+    loads_strict_json,
+    validate_safe_fs_path,
+)
 from .contracts import canonical_hash
 
 LEDGER_STATES = frozenset(
@@ -201,11 +211,16 @@ class DeterministicCoverageLedger:
         return canonical_hash(canonical)
 
     def persist_atomic(self, target_path: Path) -> None:
-        """Persist ledger atomically without following symlinks/reparse destinations."""
-        resolved_parent = target_path.parent.expanduser().resolve()
-        resolved_parent.mkdir(parents=True, exist_ok=True)
-        if target_path.exists() and target_path.is_symlink():
-            raise OSError("refusing to write coverage ledger over symlink")
+        """Persist ledger atomically via closure_ledger path-safety checks (no symlinks/reparse points)."""
+        try:
+            safe_parent = validate_safe_fs_path(target_path.parent)
+        except ClosurePathSafetyError as exc:
+            raise OSError(str(exc)) from exc
+        safe_parent.mkdir(parents=True, exist_ok=True)
+        try:
+            safe_target = validate_safe_fs_path(safe_parent / target_path.name, root=safe_parent)
+        except ClosurePathSafetyError as exc:
+            raise OSError(str(exc)) from exc
         payload = json.dumps(
             {
                 "schema": "aegis-coverage-ledger-v1",
@@ -215,13 +230,13 @@ class DeterministicCoverageLedger:
             indent=2,
             sort_keys=True,
         )
-        fd, tmp_name = tempfile.mkstemp(prefix=".coverage-ledger-", suffix=".tmp", dir=str(resolved_parent))
+        fd, tmp_name = tempfile.mkstemp(prefix=".coverage-ledger-", suffix=".tmp", dir=str(safe_parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_name, target_path)
+            os.replace(tmp_name, safe_target)
         except Exception:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
@@ -229,12 +244,12 @@ class DeterministicCoverageLedger:
 
     @classmethod
     def load_verified(cls, source_path: Path) -> DeterministicCoverageLedger:
-        if source_path.is_symlink():
-            raise ValueError("refusing to load coverage ledger from symlink")
-        raw_obj: object = json.loads(source_path.read_text(encoding="utf-8"))
-        if not isinstance(raw_obj, dict):
-            raise ValueError("coverage ledger payload must be a JSON object")
-        raw = cast(dict[str, object], raw_obj)
+        try:
+            safe_source = validate_safe_fs_path(source_path)
+            raw_bytes = safe_source.read_bytes()
+            raw = cast(dict[str, object], loads_strict_json(raw_bytes))
+        except ClosureLedgerError as exc:
+            raise ValueError(str(exc)) from exc
         ledger = cls()
         raw_entries = raw.get("entries")
         if not isinstance(raw_entries, list):
@@ -281,6 +296,95 @@ class DeterministicCoverageLedger:
         if raw.get("ledger_hash") != ledger.ledger_hash():
             raise ValueError("coverage ledger hash verification failed")
         return ledger
+
+    def to_closure_ledger(
+        self,
+        *,
+        session_id: str,
+        source_revision: str,
+        observer_boundary: str = "GATE_4_COVERAGE_LEDGER",
+    ) -> CoverageClosureLedger:
+        """Project Gate 4 deterministic entries into the authoritative Conv 4 CoverageClosureLedger."""
+        state_map: dict[str, ClosureState] = {
+            "planned": "PENDING",
+            "in_progress": "PENDING",
+            "verified_pass": "COVERED",
+            "verified_fail": "UNCOVERED",
+            "waived": "BLOCKED",
+            "stale": "UNCOVERED",
+            "blocked": "BLOCKED",
+            "deferred": "BLOCKED",
+        }
+        items: list[CoverageClosureItem] = []
+        for ckey in sorted(self.entries):
+            entry = self.entries[ckey]
+            latest = entry.attempts[-1]
+            mapped_state: ClosureState = state_map[entry.state]
+            proof = (
+                SutCoverageProof(
+                    proof_id=f"gate4:{latest.receipt_hash[:16]}",
+                    proof_digest=latest.receipt_hash,
+                    passed=True,
+                    observer_boundary=observer_boundary,
+                    changed_sut_lines_hit=1,
+                )
+                if mapped_state == "COVERED"
+                else None
+            )
+            unresolved: tuple[str, ...] = (
+                () if mapped_state == "COVERED" else (entry.waiver_reason or latest.detail or f"state={entry.state}",)
+            )
+            items.append(
+                CoverageClosureItem(
+                    item_id=entry.canonical_key,
+                    surface=entry.raw_key.split("::", 1)[0] or entry.raw_key,
+                    obligation_kind="GATE_4_COVERAGE",
+                    state=mapped_state,
+                    receipt_id=latest.receipt_hash if mapped_state == "COVERED" else None,
+                    sut_coverage_proof=proof,
+                    unresolved=unresolved,
+                    reason=latest.detail or entry.waiver_reason or entry.state,
+                )
+            )
+        ledger = CoverageClosureLedger(
+            session_id=session_id,
+            source_revision=source_revision,
+            items=tuple(items),
+        )
+        ledger.validate()
+        return ledger
+
+    @classmethod
+    def from_closure_ledger(
+        cls,
+        closure_ledger: CoverageClosureLedger,
+        *,
+        timestamp_ms: int = 0,
+    ) -> DeterministicCoverageLedger:
+        """Build a Gate 4 deterministic coverage ledger view from a Conv 4 CoverageClosureLedger."""
+        reverse_map: dict[ClosureState, str] = {
+            "PENDING": "planned",
+            "COVERED": "verified_pass",
+            "UNCOVERED": "verified_fail",
+            "BLOCKED": "blocked",
+            "UNSCORED": "blocked",
+        }
+        result = cls()
+        for idx, item in enumerate(closure_ledger.items):
+            mapped = reverse_map[item.state]
+            receipt_hash = (
+                item.sut_coverage_proof.proof_digest
+                if item.sut_coverage_proof is not None
+                else (item.receipt_id or canonical_hash(item.as_dict()))
+            )
+            result.record_attempt(
+                item.item_id,
+                status=mapped,
+                timestamp_ms=timestamp_ms + idx,
+                receipt_hash=receipt_hash,
+                detail=item.reason or item.state,
+            )
+        return result
 
     def close_ledger(
         self,

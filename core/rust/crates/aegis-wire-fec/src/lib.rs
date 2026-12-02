@@ -29,13 +29,15 @@ pub use codec::{
 };
 #[cfg(feature = "std")]
 pub use crypto::OsNoiseEntropy;
+#[cfg(feature = "alloc")]
+pub use crypto::bridged_crypto_resolver;
 pub use crypto::{
     AEAD_TAG_LEN, AEGIS_NOISE_IK_PATTERN, AEGIS_NOISE_XX_PATTERN, AegisNoiseHandshake,
     AegisNoiseSession, ED25519_SIG_LEN, FLAG_EXTENDED_LEN, FLAG_FEC, FLAG_FRAG, FLAG_NOISE_HS,
     FRAME_VERSION_2, NoiseEntropy, NoiseMode, ReplayWindow64, SeededNoiseEntropy, StaticKeypair,
     TRANSPORT_HEADER_LEN_LONG, TRANSPORT_HEADER_LEN_SHORT, WireFrameHeader,
-    bridged_crypto_resolver, open_and_verify_audit_verdict, open_and_verify_audit_vote,
-    sign_and_seal_audit_verdict, sign_and_seal_audit_vote,
+    open_and_verify_audit_verdict, open_and_verify_audit_vote, sign_and_seal_audit_verdict,
+    sign_and_seal_audit_vote,
 };
 pub use error::WireError;
 #[cfg(feature = "raptorq-fec")]

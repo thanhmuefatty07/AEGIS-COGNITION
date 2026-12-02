@@ -6,8 +6,16 @@ import ast
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .contracts import canonical_hash
+
+if TYPE_CHECKING:
+    from .dynamic_oracle import (
+        MutantOutcome as DynamicMutantOutcome,
+        MutationSensitivityReport,
+        RedGreenReport,
+    )
 
 _PYTHON_TAUTOLOGY_RULES = frozenset(
     {"TAUTOLOGY", "ZERO_ASSERTIONS", "EMPTY_TEST", "SWALLOWED_EXCEPTION", "SUT_SELF_MOCK", "WEAK_ASSERTION"}
@@ -528,29 +536,102 @@ def _mutate_nth_return_none(fn_node: ast.AST, target_walk_idx: int) -> ast.AST:
     return _mutate_nth_node(fn_node, target_walk_idx, _apply)
 
 
+def mutant_outcomes_from_dynamic_report(
+    report: MutationSensitivityReport,
+    *,
+    security_critical: bool = False,
+) -> tuple[MutantOutcome, ...]:
+    """Translate a Conv 4 dynamic_oracle MutationSensitivityReport into Gate 1 MutantOutcome entries."""
+    status_map = {
+        "KILLED": "KILLED",
+        "SURVIVED": "SURVIVED",
+        "TIMEOUT": "TIMEOUT",
+        "INVALID_MUTANT": "UNTESTED",
+    }
+    return tuple(
+        MutantOutcome(
+            mutant_id=item.mutant_id,
+            location=f"{item.file}:{item.line}",
+            operator=item.operator,
+            status=status_map.get(item.classification, "UNTESTED"),
+            security_critical=security_critical,
+        )
+        for item in report.outcomes
+    )
+
+
+def red_green_from_dynamic_report(report: RedGreenReport) -> RedGreenEvidence:
+    """Translate a Conv 4 dynamic_oracle RedGreenReport into Gate 1 RedGreenEvidence."""
+    pre_failed = report.base_behavioral_failure
+    post_passed = report.candidate_status == "PASS" and report.passed
+    return RedGreenEvidence(
+        reproducer_id=report.base_ref or "dynamic-red-green",
+        pre_fix_status="FAIL" if pre_failed else "PASS",
+        pre_fix_exit_code=1 if pre_failed else 0,
+        post_fix_status="PASS" if post_passed else "FAIL",
+        post_fix_exit_code=0 if post_passed else 1,
+        discovered=1 if post_passed else 0,
+        passed=1 if post_passed else 0,
+        failed=0 if post_passed else 1,
+    )
+
+
 def evaluate_mutation_gate(
     *,
     test_sources: dict[str, str],
-    mutants: Sequence[MutantOutcome],
-    red_green: RedGreenEvidence | None = None,
+    mutants: Sequence[MutantOutcome | DynamicMutantOutcome] | MutationSensitivityReport,
+    red_green: RedGreenEvidence | RedGreenReport | None = None,
     sut_symbols: Sequence[str] = (),
     min_kill_rate: float = _MIN_GENERAL_KILL_RATE,
     require_red_green: bool = True,
+    security_critical_dynamic: bool = False,
 ) -> MutationGateReceipt:
-    """Enforce Gate 1 anti-toy, mutation kill-rate, and Red-Green differential contracts."""
+    """Enforce Gate 1 anti-toy, mutation kill-rate, and Red-Green differential contracts.
+
+    Accepts either Gate 1 MutantOutcome/RedGreenEvidence inputs or Conv 4 dynamic_oracle
+    MutationSensitivityReport/RedGreenReport results directly.
+    """
     findings = scan_anti_toy_violations(test_sources, sut_symbols=sut_symbols)
     reasons: list[str] = []
     if findings:
         reasons.append(f"ANTI_TOY_VIOLATIONS:{len(findings)}")
-    for m in mutants:
+
+    from .dynamic_oracle import (
+        MutantOutcome as DynamicMutantOutcome,
+        MutationSensitivityReport,
+        RedGreenReport,
+    )
+
+    normalized_mutants: list[MutantOutcome] = []
+    if isinstance(mutants, MutationSensitivityReport):
+        normalized_mutants.extend(
+            mutant_outcomes_from_dynamic_report(mutants, security_critical=security_critical_dynamic)
+        )
+    else:
+        for m in mutants:
+            if isinstance(m, DynamicMutantOutcome):
+                status = "UNTESTED" if m.classification == "INVALID_MUTANT" else m.classification
+                normalized_mutants.append(
+                    MutantOutcome(
+                        mutant_id=m.mutant_id,
+                        location=f"{m.file}:{m.line}",
+                        operator=m.operator,
+                        status=status,
+                        security_critical=security_critical_dynamic,
+                    )
+                )
+            else:
+                normalized_mutants.append(m)
+
+    for m in normalized_mutants:
         m.validate()
 
-    total = len(mutants)
-    killed = sum(1 for m in mutants if m.status in {"KILLED", "TIMEOUT"})
-    survived = sum(1 for m in mutants if m.status == "SURVIVED")
+    total = len(normalized_mutants)
+    killed = sum(1 for m in normalized_mutants if m.status in {"KILLED", "TIMEOUT"})
+    survived = sum(1 for m in normalized_mutants if m.status == "SURVIVED")
     kill_rate = killed / total if total > 0 else 0.0
 
-    sec_mutants = [m for m in mutants if m.security_critical]
+    sec_mutants = [m for m in normalized_mutants if m.security_critical]
     sec_killed = sum(1 for m in sec_mutants if m.status in {"KILLED", "TIMEOUT"})
     sec_kill_rate = sec_killed / len(sec_mutants) if sec_mutants else 1.0
 
@@ -561,13 +642,16 @@ def evaluate_mutation_gate(
     if sec_mutants and sec_kill_rate < _MIN_SECURITY_KILL_RATE:
         reasons.append(f"SECURITY_PREDICATE_MUTANT_SURVIVED:{sec_kill_rate:.3f}")
 
+    rg_evidence: RedGreenEvidence | None = (
+        red_green_from_dynamic_report(red_green) if isinstance(red_green, RedGreenReport) else red_green
+    )
     rg_ok = True
     if require_red_green:
-        if red_green is None:
+        if rg_evidence is None:
             rg_ok = False
             reasons.append("RED_GREEN_EVIDENCE_MISSING")
         else:
-            rg_ok, rg_reasons = red_green.verified()
+            rg_ok, rg_reasons = rg_evidence.verified()
             if not rg_ok:
                 reasons.extend(rg_reasons)
 
@@ -603,6 +687,8 @@ __all__ = [
     "MutationGateReceipt",
     "RedGreenEvidence",
     "evaluate_mutation_gate",
+    "mutant_outcomes_from_dynamic_report",
+    "red_green_from_dynamic_report",
     "run_python_ast_mutation_probe",
     "scan_anti_toy_violations",
 ]

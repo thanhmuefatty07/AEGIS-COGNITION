@@ -700,9 +700,23 @@ mod tests {
     #[test]
     fn dot_i8_simd_is_bit_exact_with_scalar_oracle_across_lengths_and_extrema() {
         let active = Int8KernelBackend::detect();
-        for len in [
-            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 257, 515,
-        ] {
+        let all_backends = [
+            Int8KernelBackend::Scalar,
+            active,
+            Int8KernelBackend::Avx2,
+            Int8KernelBackend::Avx512Vnni,
+            Int8KernelBackend::NeonDotProd,
+        ];
+
+        // Cover every length 0..=66 (all W-1, W, W+1 for W=16, 32, 64) plus multi-block tails
+        #[cfg(miri)]
+        let lengths: Vec<usize> = (0..=34).chain([63, 64, 65]).collect();
+        #[cfg(not(miri))]
+        let lengths: Vec<usize> = (0..=66)
+            .chain([95, 96, 97, 127, 128, 129, 255, 256, 257, 515])
+            .collect();
+
+        for len in lengths {
             let a = deterministic_i8_vec(0x1234 + len as u64, len);
             let b = deterministic_i8_vec(0x5678 + len as u64, len);
             let oracle = dot_i8_scalar(&a, &b);
@@ -711,55 +725,295 @@ mod tests {
                 oracle,
                 "failed runtime dispatch at len={len}"
             );
+            for backend in all_backends {
+                assert_eq!(
+                    dot_i8_with_backend(&a, &b, backend),
+                    oracle,
+                    "failed backend {backend:?} at len={len}"
+                );
+            }
+            // Asymmetric swap check (critical for VNNI sign-bias symmetry)
+            let swap_oracle = dot_i8_scalar(&b, &a);
+            assert_eq!(swap_oracle, oracle);
+            assert_eq!(dot_i8(&b, &a), swap_oracle);
             assert_eq!(
-                dot_i8_with_backend(&a, &b, active),
-                oracle,
-                "failed active backend {:?} at len={len}",
-                active
+                dot_i8_with_backend(&b, &a, Int8KernelBackend::Avx512Vnni),
+                swap_oracle
             );
-            assert_eq!(
-                dot_i8_with_backend(&a, &b, Int8KernelBackend::Avx2),
-                oracle,
-                "failed Avx2 backend at len={len}"
-            );
-            assert_eq!(
-                dot_i8_with_backend(&a, &b, Int8KernelBackend::Avx512Vnni),
-                oracle,
-                "failed Avx512Vnni backend at len={len}"
-            );
-            // Unaligned tail slices (offset by 1..3 bytes)
-            if len >= 19 {
-                let unaligned_oracle = dot_i8_scalar(&a[1..len - 2], &b[2..len - 1]);
-                assert_eq!(dot_i8(&a[1..len - 2], &b[2..len - 1]), unaligned_oracle);
+        }
+
+        // Unaligned offset sweep (+1..+63 on native, representative offsets under Miri)
+        let big_a = deterministic_i8_vec(0xA116_0001, 192);
+        let big_b = deterministic_i8_vec(0xB227_0002, 192);
+        #[cfg(miri)]
+        let offsets: &[usize] = &[1, 3, 7, 15, 17, 31, 33];
+        #[cfg(not(miri))]
+        let offsets: Vec<usize> = (1..=63).collect();
+        for &off_a in offsets.iter() {
+            let off_b = (off_a * 7 + 3) % 64;
+            for len in [1usize, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+                let sa = &big_a[off_a..off_a + len];
+                let sb = &big_b[off_b..off_b + len];
+                let oracle = dot_i8_scalar(sa, sb);
+                assert_eq!(dot_i8(sa, sb), oracle, "unaligned off_a={off_a} len={len}");
+                assert_eq!(dot_i8_with_backend(sa, sb, Int8KernelBackend::Avx2), oracle);
+                assert_eq!(
+                    dot_i8_with_backend(sa, sb, Int8KernelBackend::Avx512Vnni),
+                    oracle
+                );
             }
         }
 
-        // Extrema (-128 * -128) overflow hazard check (where VNNI/maddubs naively saturates)
-        let neg_min_a = vec![i8::MIN; 257];
-        let neg_min_b = vec![i8::MIN; 257];
-        let max_oracle = dot_i8_scalar(&neg_min_a, &neg_min_b);
-        assert_eq!(max_oracle, 257 * 128 * 128);
-        assert_eq!(dot_i8(&neg_min_a, &neg_min_b), max_oracle);
+        // Single-lane impulse sweep: kills ANY dropped/swapped lane, accumulator merge, or tail mutation
+        #[cfg(miri)]
+        let impulse_lens: &[usize] = &[17, 33, 65];
+        #[cfg(not(miri))]
+        let impulse_lens: &[usize] = &[17, 33, 65, 97];
+        for &len in impulse_lens {
+            let mut a = vec![0i8; len];
+            let mut b = vec![0i8; len];
+            for pos in 0..len {
+                let va = match pos % 4 {
+                    0 => i8::MIN,
+                    1 => i8::MAX,
+                    2 => -73,
+                    _ => 59,
+                };
+                let vb = match pos % 3 {
+                    0 => i8::MAX,
+                    1 => i8::MIN,
+                    _ => -41,
+                };
+                a[pos] = va;
+                b[pos] = vb;
+                let expected = (va as i32) * (vb as i32);
+                assert_eq!(dot_i8_scalar(&a, &b), expected);
+                for backend in all_backends {
+                    assert_eq!(
+                        dot_i8_with_backend(&a, &b, backend),
+                        expected,
+                        "impulse mismatch backend={backend:?} len={len} pos={pos}"
+                    );
+                    assert_eq!(
+                        dot_i8_with_backend(&b, &a, backend),
+                        expected,
+                        "swapped impulse mismatch backend={backend:?} len={len} pos={pos}"
+                    );
+                }
+                a[pos] = 0;
+                b[pos] = 0;
+            }
+        }
+
+        // Extrema (-128 * -128, -128 * 127, 127 * -128, 127 * 127) across vector-width boundaries
+        for len in [1usize, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129] {
+            let all_min = vec![i8::MIN; len];
+            let all_max = vec![i8::MAX; len];
+            let alt_a: Vec<i8> = (0..len)
+                .map(|i| if i % 2 == 0 { i8::MIN } else { i8::MAX })
+                .collect();
+            let alt_b: Vec<i8> = (0..len)
+                .map(|i| if i % 2 == 0 { i8::MAX } else { i8::MIN })
+                .collect();
+
+            for (lhs, rhs, expected) in [
+                (&all_min, &all_min, (len as i32) * 128 * 128),
+                (&all_max, &all_max, (len as i32) * 127 * 127),
+                (&all_min, &all_max, (len as i32) * (-128) * 127),
+                (&all_max, &all_min, (len as i32) * 127 * (-128)),
+                (&alt_a, &alt_b, (len as i32) * (-128) * 127),
+            ] {
+                assert_eq!(dot_i8_scalar(lhs, rhs), expected);
+                for backend in all_backends {
+                    assert_eq!(
+                        dot_i8_with_backend(lhs, rhs, backend),
+                        expected,
+                        "extrema failed backend={backend:?} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn dot_i8_scalar_length_mismatch_panics() {
+        let _ = dot_i8_scalar(&[1, 2], &[1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn dot_i8_length_mismatch_panics() {
+        let _ = dot_i8(&[1, 2], &[1]);
+    }
+
+    #[test]
+    fn int8_slab_validation_tie_breaks_zero_vectors_and_remainder_query_tiles() {
+        // Backend metadata
         assert_eq!(
-            dot_i8_with_backend(&neg_min_a, &neg_min_b, Int8KernelBackend::Avx2),
-            max_oracle
+            Int8KernelBackend::NeonDotProd.as_str(),
+            "aarch64-neon-dotprod"
         );
+        assert_eq!(Int8KernelBackend::Avx512Vnni.as_str(), "x86_64-avx512-vnni");
+        assert_eq!(Int8KernelBackend::Avx2.as_str(), "x86_64-avx2");
+        assert_eq!(Int8KernelBackend::Scalar.as_str(), "scalar");
+        assert!(!Int8KernelBackend::detect().as_str().is_empty());
+
+        // Validation error branches
+        assert!(Int8EmbeddingSlab::from_rows(&[&[1i8, 2][..]], &[1, 2]).is_err());
+        assert!(Int8EmbeddingSlab::from_rows(&[&[][..]], &[1]).is_err());
+        assert!(Int8EmbeddingSlab::from_rows(&[&[1i8, 2][..], &[1i8][..]], &[1, 2]).is_err());
+
+        // Empty slab contracts
+        let empty = Int8EmbeddingSlab::from_rows(&[], &[]).expect("empty slab");
+        assert_eq!(empty.rows(), 0);
+        assert_eq!(empty.dim(), 0);
+        assert_eq!(empty.stride(), 0);
+        assert!(empty.row_slice(0).is_none());
+        assert!(empty.norm_sq_slice().is_empty());
+        assert!(empty.cosine_top_k(&[], 5).expect("empty topk").is_empty());
+        assert!(
+            empty
+                .batch_dot_argmax(&[], Int8KernelBackend::Scalar)
+                .expect("empty argmax")
+                .is_empty()
+        );
+        assert!(empty.pack_queries(&[&[1i8][..]]).is_err());
+        let empty_packed = empty.pack_queries(&[]).expect("empty pack");
+        assert_eq!(empty_packed.count(), 0);
+        let mut empty_out = Vec::new();
+        empty
+            .batch_dot_prepacked_into(&empty_packed, &mut empty_out, Int8KernelBackend::Scalar)
+            .expect("empty mat");
+
+        // Exact cosine ordering, tie-breaking by ascending index, zero-vector safety, negative dots
+        let r0 = [3i8, 4, 0, 0]; // norm^2 = 25
+        let r1 = [3i8, 4, 0, 0]; // identical score to r0 -> must sort index 0 before index 1
+        let r2 = [0i8, 0, 0, 0]; // zero vector -> score 0.0 (no NaN)
+        let r3 = [-3i8, -4, 0, 0]; // opposite direction -> score -1.0
+        let r4 = [-10i8, 0, 0, 0]; // negative dot with [3, 4, 0, 0]
+        let slab = Int8EmbeddingSlab::from_rows(
+            &[&r0[..], &r1[..], &r2[..], &r3[..], &r4[..]],
+            &[100, 101, 102, 103, 104],
+        )
+        .expect("slab");
+        assert_eq!(slab.rows(), 5);
+        assert_eq!(slab.dim(), 4);
+        assert_eq!(slab.stride(), SLAB_ROW_ALIGNMENT);
+        assert_eq!(slab.row_slice(0), Some(&r0[..]));
+        assert_eq!(slab.row_slice(4), Some(&r4[..]));
+        assert_eq!(slab.row_slice(5), None);
+        assert_eq!(slab.norm_sq_slice(), &[25, 25, 0, 25, 100]);
+
+        // k == 0 and query dim mismatch
+        assert!(slab.cosine_top_k(&[3, 4, 0, 0], 0).unwrap().is_empty());
+        assert!(slab.cosine_top_k(&[3, 4], 2).is_err());
+
+        // Full k > rows ordering & tie-break verification
+        let top = slab.cosine_top_k(&[3, 4, 0, 0], 10).unwrap();
+        assert_eq!(top.len(), 5);
+        assert_eq!(top[0].index, 0);
+        assert_eq!(top[0].row_id, 100);
+        assert_eq!(top[0].dot, 25);
+        assert!((top[0].score - 1.0).abs() <= 1e-6);
+        assert_eq!(top[1].index, 1);
+        assert_eq!(top[1].row_id, 101);
+        assert!((top[1].score - 1.0).abs() <= 1e-6);
+        assert_eq!(top[2].index, 2);
+        assert_eq!(top[2].score, 0.0);
+        assert_eq!(top[3].index, 4);
+        assert!((top[3].score - (-0.6)).abs() <= 1e-6);
+        assert_eq!(top[4].index, 3);
+        assert!((top[4].score - (-1.0)).abs() <= 1e-6);
+
+        // Zero query -> all scores finite 0.0 in index order
+        let zero_top = slab.cosine_top_k(&[0, 0, 0, 0], 3).unwrap();
+        assert_eq!(zero_top.len(), 3);
+        assert!(zero_top.iter().all(|n| n.score == 0.0 && n.dot == 0));
         assert_eq!(
-            dot_i8_with_backend(&neg_min_a, &neg_min_b, Int8KernelBackend::Avx512Vnni),
-            max_oracle
+            zero_top.iter().map(|n| n.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
         );
 
-        let mixed_b: Vec<i8> = (0..257)
-            .map(|i| if i % 2 == 0 { i8::MIN } else { i8::MAX })
-            .collect();
-        let mixed_oracle = dot_i8_scalar(&neg_min_a, &mixed_b);
-        assert_eq!(dot_i8(&neg_min_a, &mixed_b), mixed_oracle);
+        // Pack & output error checks
+        assert!(slab.pack_queries(&[&[1i8, 2][..]]).is_err());
+        let wide_row = vec![1i8; 80];
+        let wide_slab = Int8EmbeddingSlab::from_rows(&[wide_row.as_slice()], &[1]).unwrap();
+        let wide_packed = wide_slab.pack_queries(&[wide_row.as_slice()]).unwrap();
+        let mut wrong_stride_out = vec![0i32; 5];
+        assert!(
+            slab.batch_dot_prepacked_into(
+                &wide_packed,
+                &mut wrong_stride_out,
+                Int8KernelBackend::Scalar
+            )
+            .is_err()
+        );
+        let q1 = [3i8, 4, 0, 0];
+        let packed1 = slab.pack_queries(&[&q1[..]]).unwrap();
+        assert_eq!(packed1.count(), 1);
+        let mut bad_len_out = vec![0i32; 4];
+        assert!(
+            slab.batch_dot_prepacked_into(&packed1, &mut bad_len_out, Int8KernelBackend::Scalar)
+                .is_err()
+        );
+
+        // Non-multiple-of-4 query tile counts (Q = 1, 2, 3, 5, 7) + all-negative dots & tie-break
+        let neg_slab = Int8EmbeddingSlab::from_rows(
+            &[
+                &[-5i8, 0, 0, 0][..],
+                &[-2i8, 0, 0, 0][..],
+                &[-2i8, 0, 0, 0][..],
+            ],
+            &[200, 201, 202],
+        )
+        .unwrap();
+        let neg_argmax = neg_slab
+            .batch_dot_argmax(&[&[1i8, 0, 0, 0][..]], Int8KernelBackend::detect())
+            .unwrap();
+        // Best dot is -2 (NOT 0!), and tie between index 1 and index 2 picks earliest index 1
+        assert_eq!(neg_argmax, vec![(1, 201, -2)]);
+
+        for q_count in [1usize, 2, 3, 5, 7] {
+            let owned_q: Vec<Vec<i8>> = (0..q_count)
+                .map(|i| deterministic_i8_vec(0x7000 + i as u64, 4))
+                .collect();
+            let q_refs: Vec<&[i8]> = owned_q.iter().map(Vec::as_slice).collect();
+            let packed = slab.pack_queries(&q_refs).unwrap();
+            assert_eq!(packed.count(), q_count);
+            let mut out_scalar = vec![0i32; q_count * slab.rows()];
+            let mut out_simd = vec![0i32; q_count * slab.rows()];
+            slab.batch_dot_prepacked_into(&packed, &mut out_scalar, Int8KernelBackend::Scalar)
+                .unwrap();
+            for backend in [
+                Int8KernelBackend::detect(),
+                Int8KernelBackend::Avx2,
+                Int8KernelBackend::Avx512Vnni,
+                Int8KernelBackend::NeonDotProd,
+            ] {
+                slab.batch_dot_prepacked_into(&packed, &mut out_simd, backend)
+                    .unwrap();
+                assert_eq!(
+                    out_simd, out_scalar,
+                    "q_count={q_count} backend={backend:?}"
+                );
+            }
+            assert_eq!(
+                slab.batch_dot_argmax(&q_refs, Int8KernelBackend::detect())
+                    .unwrap(),
+                slab.batch_dot_argmax_scalar(&q_refs).unwrap()
+            );
+        }
     }
 
     #[test]
     fn int8_slab_cosine_topk_and_q32_batch_match_scalar_oracle() {
-        let rows = 512usize;
-        let dim = 96usize;
+        // Bound heavy slab loops under Miri ONLY so Miri finishes rapidly without weakening native coverage.
+        #[cfg(miri)]
+        let (rows, dim, q_count) = (16usize, 70usize, 5usize);
+        #[cfg(not(miri))]
+        let (rows, dim, q_count) = (512usize, 96usize, BATCH_QUERY_TILE);
+
         let owned_rows: Vec<Vec<i8>> = (0..rows)
             .map(|r| deterministic_i8_vec(0xDEAD_BEEF + r as u64, dim))
             .collect();
@@ -769,9 +1023,12 @@ mod tests {
         assert_eq!(slab.stride(), 128);
 
         let query = deterministic_i8_vec(0xCAFE, dim);
-        let top_oracle = slab.cosine_top_k_scalar(&query, 10).expect("scalar topk");
-        let top_simd = slab.cosine_top_k(&query, 10).expect("simd topk");
-        assert_eq!(top_simd.len(), 10);
+        let top_k = 10usize.min(rows);
+        let top_oracle = slab
+            .cosine_top_k_scalar(&query, top_k)
+            .expect("scalar topk");
+        let top_simd = slab.cosine_top_k(&query, top_k).expect("simd topk");
+        assert_eq!(top_simd.len(), top_k);
         for (a, b) in top_simd.iter().zip(top_oracle.iter()) {
             assert_eq!(a.index, b.index);
             assert_eq!(a.row_id, b.row_id);
@@ -779,7 +1036,7 @@ mod tests {
             assert!((a.score - b.score).abs() <= 1e-6);
         }
 
-        let owned_queries: Vec<Vec<i8>> = (0..BATCH_QUERY_TILE)
+        let owned_queries: Vec<Vec<i8>> = (0..q_count)
             .map(|q| deterministic_i8_vec(0xBEEF + q as u64, dim))
             .collect();
         let query_refs: Vec<&[i8]> = owned_queries.iter().map(|v| v.as_slice()).collect();
@@ -792,12 +1049,52 @@ mod tests {
         assert_eq!(batch_simd, batch_oracle);
 
         let packed = slab.pack_queries(&query_refs).expect("pack");
-        let mut mat_oracle = vec![0i32; BATCH_QUERY_TILE * rows];
-        let mut mat_simd = vec![0i32; BATCH_QUERY_TILE * rows];
+        let mut mat_oracle = vec![0i32; q_count * rows];
+        let mut mat_simd = vec![0i32; q_count * rows];
         slab.batch_dot_prepacked_into(&packed, &mut mat_oracle, Int8KernelBackend::Scalar)
             .expect("oracle matrix");
-        slab.batch_dot_prepacked_into(&packed, &mut mat_simd, Int8KernelBackend::Avx2)
-            .expect("avx2 matrix");
-        assert_eq!(mat_simd, mat_oracle);
+        for backend in [
+            Int8KernelBackend::Avx2,
+            Int8KernelBackend::Avx512Vnni,
+            Int8KernelBackend::NeonDotProd,
+        ] {
+            slab.batch_dot_prepacked_into(&packed, &mut mat_simd, backend)
+                .expect("simd matrix");
+            assert_eq!(mat_simd, mat_oracle, "backend={backend:?}");
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn int8_slab_parallel_thresholds_match_scalar_oracle() {
+        // Exercises Rayon parallel branches: `rows >= 1024` (cosine_top_k) and `rows >= 2048 && Q >= 4` (batch_dot)
+        let rows = 2050usize;
+        let dim = 65usize;
+        let owned_rows: Vec<Vec<i8>> = (0..rows)
+            .map(|r| deterministic_i8_vec(0x4242 + r as u64, dim))
+            .collect();
+        let row_refs: Vec<&[i8]> = owned_rows.iter().map(Vec::as_slice).collect();
+        let row_ids: Vec<u64> = (0..rows as u64).collect();
+        let slab = Int8EmbeddingSlab::from_rows(&row_refs, &row_ids).expect("slab");
+
+        let query = deterministic_i8_vec(0x9999, dim);
+        let top_scalar = slab.cosine_top_k_scalar(&query, 8).unwrap();
+        let top_simd = slab.cosine_top_k(&query, 8).unwrap();
+        assert_eq!(top_simd.len(), 8);
+        for (a, b) in top_simd.iter().zip(top_scalar.iter()) {
+            assert_eq!(a.index, b.index);
+            assert_eq!(a.dot, b.dot);
+            assert!((a.score - b.score).abs() <= 1e-6);
+        }
+
+        let owned_q: Vec<Vec<i8>> = (0..5)
+            .map(|q| deterministic_i8_vec(0x8888 + q as u64, dim))
+            .collect();
+        let q_refs: Vec<&[i8]> = owned_q.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            slab.batch_dot_argmax(&q_refs, Int8KernelBackend::detect())
+                .unwrap(),
+            slab.batch_dot_argmax_scalar(&q_refs).unwrap()
+        );
     }
 }

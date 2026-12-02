@@ -228,6 +228,38 @@ def test_git_identity_tracks_branch_head_and_dirty_worktree(tmp_path):
     assert "main.py" in dirty.dirty_paths
 
 
+def test_git_identity_preserves_head_and_dirty_paths_on_detached_head(tmp_path):
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.invalid")
+    _git(tmp_path, "config", "user.name", "AEGIS Test")
+    source = tmp_path / "main.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    _git(tmp_path, "add", "main.py")
+    _git(tmp_path, "-c", "commit.gpgsign=false", "commit", "-m", "initial")
+    expected_head = _git(tmp_path, "rev-parse", "HEAD")
+
+    _git(tmp_path, "checkout", "--detach", "HEAD")
+    detached_clean = SourceMapper(tmp_path).identity()
+
+    assert detached_clean.vcs == "git"
+    assert detached_clean.repository_root == str(tmp_path.resolve())
+    assert detached_clean.common_git_dir is not None
+    assert detached_clean.branch is None
+    assert detached_clean.head == expected_head
+    assert detached_clean.dirty is False
+    assert detached_clean.dirty_paths == ()
+
+    source.write_text("value = 2\n", encoding="utf-8")
+    (tmp_path / "extra.py").write_text("extra = 3\n", encoding="utf-8")
+    detached_dirty = SourceMapper(tmp_path).identity()
+
+    assert detached_dirty.vcs == "git"
+    assert detached_dirty.branch is None
+    assert detached_dirty.head == expected_head
+    assert detached_dirty.dirty is True
+    assert detached_dirty.dirty_paths == ("extra.py", "main.py")
+
+
 @pytest.mark.parametrize(
     ("limit_name", "limit", "dirty_names"),
     [

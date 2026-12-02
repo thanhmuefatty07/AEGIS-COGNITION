@@ -1403,7 +1403,10 @@ def _git_identity(root: Path) -> _GitFacts:
     try:
         top = _git(root, "rev-parse", "--show-toplevel")
         common = _git(root, "rev-parse", "--git-common-dir")
-        branch = _git(root, "symbolic-ref", "--quiet", "--short", "HEAD") or None
+        try:
+            branch = _git(root, "symbolic-ref", "--quiet", "--short", "HEAD") or None
+        except subprocess.CalledProcessError:
+            branch = None
         try:
             head = _git(root, "rev-parse", "HEAD") or None
         except subprocess.CalledProcessError:
@@ -2695,7 +2698,12 @@ def scan_read_beneath(
             if st.st_size > max_bytes:
                 raise CodeIntelligenceError(f"file exceeds maximum allowed read cap ({max_bytes} bytes)")
             if os.name != "nt":
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+                flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
                 try:
                     fd = os.open(str(resolved), flags)
                 except OSError as exc:

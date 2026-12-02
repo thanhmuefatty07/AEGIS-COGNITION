@@ -8,20 +8,23 @@ pub use environment::{
 };
 pub use open_loop::{
     HDR_MAX_VALUE_NS, HdrHistogramLog, LatencyPercentiles, OpenLoopCalibration, OpenLoopConfig,
-    OpenLoopHarness, OpenLoopQueueSimulation, OpenLoopReport, OpenLoopUtilizationPoint,
-    QueueRejectionReason, generate_poisson_arrivals_ns, simulate_open_loop_queue,
+    OpenLoopHarness, OpenLoopMode, OpenLoopQueueSimulation, OpenLoopReport,
+    OpenLoopUtilizationPoint, QueueRejectionReason, generate_poisson_arrivals_ns,
+    simulate_open_loop_queue,
 };
 pub use stats::{
     BcaConfidenceInterval, CliffMagnitude, CliffsDeltaResult, DEFAULT_BOOTSTRAP_RESAMPLES,
-    DistributionV3, EstimandKind, JACKKNIFE_BLOCK_COUNT, MIN_DEV_BOOTSTRAP_RESAMPLES,
-    MannWhitneyResult, McNemarResult, NewcombeWilsonDiffCi, PairedComparisonV3,
-    PairedEstimandComparisonV3, SensitivitySelfTestReport, SesoiPolicy, WilcoxonResult,
-    WilsonScoreCi, apply_holm_bonferroni_to_comparisons, bca_confidence_interval, cliffs_delta,
-    evaluate_paired_comparison_v3, exact_mcnemar_test, hodges_lehmann_pseudomedian,
-    holm_bonferroni, lemire_bounded_index, mann_whitney_u_test, newcombe_wilson_diff_ci,
-    normal_cdf, normal_inv_cdf, pass_at_k_with_bca_ci, quantile_type7_sorted,
-    run_canary_sensitivity_self_test, splitmix64_next, unbiased_pass_at_k,
-    wilcoxon_signed_rank_test, wilson_score_ci,
+    DistributionV3, EffectDirection, EnforcedBenchAttestation, EstimandKind,
+    InLoopOutputAccumulator, JACKKNIFE_BLOCK_COUNT, MIN_DEV_BOOTSTRAP_RESAMPLES, MannWhitneyResult,
+    McNemarResult, MetricDirection, NewcombeWilsonDiffCi, PairedComparisonV3,
+    PairedEstimandComparisonV3, SensitivitySelfTestReport, SesoiPolicy, SutCanaryReport,
+    WilcoxonResult, WilsonScoreCi, apply_holm_bonferroni_to_comparisons, bca_confidence_interval,
+    cliffs_delta, evaluate_paired_comparison_v3, evaluate_paired_comparison_v3_configured,
+    evaluate_paired_comparison_v3_enforced, exact_mcnemar_test, hodges_lehmann_pseudomedian,
+    holm_bonferroni, lemire_bounded_index, mann_whitney_u_test, matched_rank_biserial,
+    newcombe_wilson_diff_ci, normal_cdf, normal_inv_cdf, pass_at_k_with_bca_ci,
+    quantile_type7_sorted, run_canary_sensitivity_self_test, run_sut_canary_check, seed_from_label,
+    sha256_hex, splitmix64_next, unbiased_pass_at_k, wilcoxon_signed_rank_test, wilson_score_ci,
 };
 
 use serde::{Deserialize, Serialize};
@@ -161,6 +164,37 @@ where
         samples.push(start.elapsed().as_secs_f64() * 1_000_000_000.0);
     }
     EmpiricalDistribution::from_samples(metric_name, &samples, MIN_DEV_BOOTSTRAP_RESAMPLES)
+}
+
+/// Measure a real closure while folding every iteration's output bytes into an in-loop
+/// SHA-256 accumulator, preventing timing-vs-validation split and dead-code elimination.
+pub fn measure_closure_with_output_digest<F>(
+    metric_name: &str,
+    warmup: usize,
+    payloads: &[&[u8]],
+    mut op: F,
+) -> Result<(EmpiricalDistribution, String, usize), BenchError>
+where
+    F: FnMut(&[u8]) -> Vec<u8>,
+{
+    if payloads.is_empty() {
+        return Err(BenchError::EmptySamples(metric_name.to_string()));
+    }
+    for i in 0..warmup {
+        let out = op(payloads[i % payloads.len()]);
+        std::hint::black_box(out);
+    }
+    let mut acc = InLoopOutputAccumulator::new();
+    let mut samples = Vec::with_capacity(payloads.len());
+    for (idx, payload) in payloads.iter().enumerate() {
+        let start = std::time::Instant::now();
+        let out = std::hint::black_box(op(payload));
+        acc.fold_iteration(idx, &format!("p{idx}"), &out);
+        samples.push(start.elapsed().as_secs_f64() * 1_000_000_000.0);
+    }
+    let dist =
+        EmpiricalDistribution::from_samples(metric_name, &samples, MIN_DEV_BOOTSTRAP_RESAMPLES)?;
+    Ok((dist, acc.digest().to_string(), acc.distinct_digest_count()))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -468,6 +502,28 @@ mod tests {
         // Full queue triggers explicit rejection counts instead of silent drops
         let sim2 = simulate_open_loop_queue(&svc, 50_000.0, 1, 4, 5_000_000_000, 42).unwrap();
         assert!(sim2.rejected_queue_full > 0 && sim2.admitted + sim2.rejected_queue_full == 1_000);
+
+        // Timed-out slow request must STILL advance worker occupancy (no timeout-teleport backlog erasure)
+        let mut overload_svc = vec![50_000u64; 101];
+        overload_svc[0] = 20_000_000; // 20ms stall > 10ms timeout
+        let sim_to =
+            simulate_open_loop_queue(&overload_svc, 5_000.0, 1, 500, 10_000_000, 42).unwrap();
+        assert_eq!(
+            sim_to.admitted + sim_to.rejected_queue_full,
+            overload_svc.len()
+        );
+        assert!(
+            sim_to.queued > 30,
+            "timeout-teleport erased overload queueing: queued={}, timed_out={}",
+            sim_to.queued,
+            sim_to.timed_out
+        );
+        assert!(
+            sim_to.timed_out > 20,
+            "timeout-teleport erased subsequent timeouts: timed_out={}, completed={}",
+            sim_to.timed_out,
+            sim_to.completed
+        );
     }
 
     #[test]
@@ -508,6 +564,354 @@ mod tests {
         assert!(sensitivity.passed);
         assert!(sensitivity.adjusted_p_value <= 0.05);
         assert!(sensitivity.cliffs_delta >= 0.33);
+    }
+
+    #[test]
+    fn darwin_thermal_and_kvm_steal_telemetry_evaluate_clean_or_contaminated() {
+        assert_eq!(
+            parse_darwin_pmset_therm("Note: No thermal warning level has been recorded").as_deref(),
+            Some("nominal")
+        );
+        assert_eq!(
+            parse_darwin_pmset_therm(
+                "Note: No thermal warning level has been recorded\nCPU_Speed_Limit = 70"
+            )
+            .as_deref(),
+            Some("serious")
+        );
+        assert_eq!(parse_darwin_pmset_therm("pmset: permission denied"), None);
+        let s0 = parse_proc_stat_steal("cpu  1000 0 200 8800 0 0 0 10 0 0").unwrap();
+        let s1 = parse_proc_stat_steal("cpu  2000 0 400 17600 0 0 0 15 0 0").unwrap();
+        let ratio = compute_steal_ratio(Some(s0), Some(s1)).unwrap();
+        assert!(ratio < 0.002);
+
+        let before = HostSampleV3 {
+            load_avg: Some(0.1),
+            median_cpu_mhz: None,
+            thermal_state: Some("nominal".to_string()),
+            cpu_steal_jiffies: None,
+            virtualization: None,
+        };
+        let after = HostSampleV3 {
+            load_avg: Some(0.1),
+            median_cpu_mhz: None,
+            thermal_state: Some("nominal".to_string()),
+            cpu_steal_jiffies: None,
+            virtualization: None,
+        };
+        let darwin_env = EnvironmentFingerprintV3::capture_interval(&before, &after, "offline");
+        assert!(darwin_env.require_clean(false).is_ok());
+
+        let mut hot = darwin_env.clone();
+        hot.thermal_state = Some("serious".to_string());
+        assert!(matches!(
+            hot.require_clean(false),
+            Err(BenchError::Contaminated(_))
+        ));
+
+        let kvm_before = HostSampleV3 {
+            load_avg: Some(0.1),
+            median_cpu_mhz: None,
+            thermal_state: None,
+            cpu_steal_jiffies: Some((10, 10_000)),
+            virtualization: Some("gce".to_string()),
+        };
+        let kvm_after_clean = HostSampleV3 {
+            load_avg: Some(0.1),
+            median_cpu_mhz: None,
+            thermal_state: None,
+            cpu_steal_jiffies: Some((15, 20_000)),
+            virtualization: Some("gce".to_string()),
+        };
+        let kvm_env =
+            EnvironmentFingerprintV3::capture_interval(&kvm_before, &kvm_after_clean, "offline");
+        assert!(kvm_env.require_clean(false).is_ok());
+
+        let kvm_after_noisy = HostSampleV3 {
+            load_avg: Some(0.1),
+            median_cpu_mhz: None,
+            thermal_state: None,
+            cpu_steal_jiffies: Some((500, 20_000)),
+            virtualization: Some("gce".to_string()),
+        };
+        let noisy_env =
+            EnvironmentFingerprintV3::capture_interval(&kvm_before, &kvm_after_noisy, "offline");
+        assert!(matches!(
+            noisy_env.require_clean(false),
+            Err(BenchError::Contaminated(_))
+        ));
+    }
+
+    #[test]
+    fn phase2_paired_v3_direction_rank_biserial_holm_rehash_enforced_and_canary() {
+        // 1. FIPS 180-4 SHA-256 NIST reference vector
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // 2. Regression vs Improvement direction & matched rank-biserial + Holm artifact rehash
+        let arm_a: Vec<f64> = (0..40).map(|i| 1_000.0 + (i as f64) * 5.0).collect();
+        let arm_b_faster: Vec<f64> = arm_a.iter().map(|v| v * 0.75).collect();
+        let arm_b_slower: Vec<f64> = arm_a.iter().map(|v| v * 1.25).collect();
+
+        let att = EnforcedBenchAttestation {
+            recorded_warmups: 10,
+            recorded_paired_blocks: 40,
+            output_digest: sha256_hex(b"real-in-loop-output"),
+            per_iteration_digest_count: 40,
+            distinct_output_digests: 40,
+            validator_passed: true,
+            sut_provenance_hash: sha256_hex(b"sut-source-v1"),
+            canary_attestation_hash: sha256_hex(b"canary-pass-v1"),
+        };
+
+        let mut imp = evaluate_paired_comparison_v3_enforced(
+            "latency_ns",
+            &arm_a,
+            &arm_b_faster,
+            0.05,
+            MIN_DEV_BOOTSTRAP_RESAMPLES,
+            &SesoiPolicy::default(),
+            0x42,
+            EstimandKind::P50,
+            MetricDirection::LowerIsBetter,
+            &att,
+        )
+        .unwrap();
+        let pre_holm_hash = imp.artifact_hash.clone();
+        assert!(!imp.holm_applied);
+        assert!(!imp.practical_improvement_proven);
+        assert!(imp.enforced_gate_passed);
+        assert!(imp.unverified_gates.is_empty());
+        assert_eq!(imp.primary_estimand, "p50");
+        assert!((imp.matched_rank_biserial - (-1.0)).abs() < 1e-12);
+        assert_eq!(imp.effect_direction, EffectDirection::Improvement);
+        assert!(imp.direction_improved);
+
+        let mut reg = evaluate_paired_comparison_v3_enforced(
+            "latency_ns_reg",
+            &arm_a,
+            &arm_b_slower,
+            0.05,
+            MIN_DEV_BOOTSTRAP_RESAMPLES,
+            &SesoiPolicy::default(),
+            0x43,
+            EstimandKind::P50,
+            MetricDirection::LowerIsBetter,
+            &att,
+        )
+        .unwrap();
+        assert_eq!(reg.effect_direction, EffectDirection::Regression);
+        assert!(!reg.direction_improved);
+        assert!((reg.matched_rank_biserial - 1.0).abs() < 1e-12);
+
+        let mut family = vec![imp, reg];
+        apply_holm_bonferroni_to_comparisons(&mut family).unwrap();
+        imp = family.remove(0);
+        reg = family.remove(0);
+        assert!(imp.holm_applied);
+        assert_eq!(imp.holm_family_size, 2);
+        assert_ne!(imp.artifact_hash, pre_holm_hash);
+        assert!(imp.practical_improvement_proven);
+        assert!(!reg.practical_improvement_proven);
+        assert_eq!(reg.effect_direction, EffectDirection::Regression);
+
+        // 3. Enforced mode fails closed on failed validator or unbacked declarative counts
+        let mut bad_att = att.clone();
+        bad_att.validator_passed = false;
+        assert!(matches!(
+            evaluate_paired_comparison_v3_enforced(
+                "bad_val",
+                &arm_a,
+                &arm_b_faster,
+                0.05,
+                MIN_DEV_BOOTSTRAP_RESAMPLES,
+                &SesoiPolicy::default(),
+                0x44,
+                EstimandKind::P50,
+                MetricDirection::LowerIsBetter,
+                &bad_att,
+            ),
+            Err(BenchError::GateFailed(msg)) if msg.contains("BENCH_VALIDATOR_FAILED")
+        ));
+
+        let mut unbacked = att.clone();
+        unbacked.recorded_paired_blocks = 5;
+        assert!(matches!(
+            evaluate_paired_comparison_v3_enforced(
+                "unbacked",
+                &arm_a,
+                &arm_b_faster,
+                0.05,
+                MIN_DEV_BOOTSTRAP_RESAMPLES,
+                &SesoiPolicy::default(),
+                0x45,
+                EstimandKind::P50,
+                MetricDirection::LowerIsBetter,
+                &unbacked,
+            ),
+            Err(BenchError::GateFailed(msg)) if msg.contains("unbacked_declarative_counts")
+        ));
+
+        // 4. SUT canary catches memoization, catches rubber-stamp validator, passes real scaling SUT
+        let payload_n = vec![3u8; 4096];
+        let payload_2n = vec![3u8; 16_384];
+        let fresh_a = b"fresh-input-alpha";
+        let fresh_b = b"fresh-input-beta";
+        let real_sut = |input: &[u8]| -> Vec<u8> {
+            let mut acc = 0u64;
+            for (idx, &b) in input.iter().enumerate() {
+                for _ in 0..8 {
+                    acc = acc
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(u64::from(b) ^ (idx as u64));
+                }
+            }
+            acc.to_le_bytes().to_vec()
+        };
+        let strict_validator =
+            |input: &[u8], out: &[u8], _digest: &str| -> bool { out == real_sut(input).as_slice() };
+        let canary_ok = run_sut_canary_check(
+            b"sut-code-bytes",
+            &payload_n,
+            &payload_2n,
+            &[fresh_a, fresh_b],
+            16,
+            1.15,
+            real_sut,
+            strict_validator,
+        )
+        .unwrap();
+        assert!(canary_ok.passed, "expected canary pass: {canary_ok:?}");
+        assert!(canary_ok.scaling_detected);
+        assert!(canary_ok.input_sensitivity_passed);
+        assert!(canary_ok.corrupted_output_rejected);
+
+        // Memoized constant output triggers BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE
+        let memo_canary = run_sut_canary_check(
+            b"sut-code-bytes",
+            &payload_n,
+            &payload_2n,
+            &[fresh_a, fresh_b],
+            12,
+            1.15,
+            |_input: &[u8]| vec![0xAA; 8],
+            |_i: &[u8], out: &[u8], _d: &str| out == [0xAA; 8],
+        )
+        .unwrap();
+        assert!(!memo_canary.passed);
+        assert!(
+            memo_canary
+                .error_codes
+                .contains(&"BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE".to_string())
+        );
+
+        // 5. Custom strict SesoiPolicy MUST be honored by apply_holm_bonferroni_to_comparisons
+        let strict_sesoi = SesoiPolicy {
+            min_abs_cliffs_delta: 0.50,
+            min_relative_delta: 0.40, // arm_b_faster is only 25% faster (< 40%)
+        };
+        let strict_imp = evaluate_paired_comparison_v3_enforced(
+            "strict_sesoi_metric",
+            &arm_a,
+            &arm_b_faster,
+            0.05,
+            MIN_DEV_BOOTSTRAP_RESAMPLES,
+            &strict_sesoi,
+            0x46,
+            EstimandKind::P50,
+            MetricDirection::LowerIsBetter,
+            &att,
+        )
+        .unwrap();
+        assert_eq!(strict_imp.output_digest, att.output_digest);
+        assert_eq!(strict_imp.sut_provenance_hash, att.sut_provenance_hash);
+        assert_eq!(
+            strict_imp.canary_attestation_hash,
+            att.canary_attestation_hash
+        );
+        let mut strict_fam = vec![strict_imp];
+        apply_holm_bonferroni_to_comparisons(&mut strict_fam).unwrap();
+        assert!(
+            !strict_fam[0].practical_improvement_proven,
+            "custom strict SESOI (40%) was silently overridden by default 5%"
+        );
+
+        // 6. Enforced mode MUST reject memoized constant-output attestation (distinct_output_digests == 1)
+        let mut memo_att = att.clone();
+        memo_att.distinct_output_digests = 1;
+        assert!(matches!(
+            evaluate_paired_comparison_v3_enforced(
+                "memo_att",
+                &arm_a,
+                &arm_b_faster,
+                0.05,
+                MIN_DEV_BOOTSTRAP_RESAMPLES,
+                &SesoiPolicy::default(),
+                0x47,
+                EstimandKind::P50,
+                MetricDirection::LowerIsBetter,
+                &memo_att,
+            ),
+            Err(BenchError::GateFailed(msg)) if msg.contains("BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE")
+        ));
+
+        // 7. SUT canary MUST catch split-cheating SUT (valid on fresh_payloads, bogus on payload_2n)
+        let split_canary = run_sut_canary_check(
+            b"sut-code-bytes",
+            &payload_n,
+            &payload_2n,
+            &[fresh_a, fresh_b],
+            12,
+            1.15,
+            |input: &[u8]| {
+                if input.len() == payload_2n.len() {
+                    let _ = real_sut(input);
+                    vec![0xDE, 0xAD, 0xBE, 0xEF]
+                } else {
+                    real_sut(input)
+                }
+            },
+            strict_validator,
+        )
+        .unwrap();
+        assert!(!split_canary.passed);
+        assert!(!split_canary.valid_output_accepted);
+        assert!(
+            split_canary
+                .error_codes
+                .contains(&"BENCH_VALIDATOR_FAILED".to_string())
+        );
+
+        // Rubber-stamp validator accepting corrupted output triggers BENCH_VALIDATOR_FAILED
+        let rubber_canary = run_sut_canary_check(
+            b"sut-code-bytes",
+            &payload_n,
+            &payload_2n,
+            &[fresh_a, fresh_b],
+            12,
+            1.15,
+            real_sut,
+            |_i: &[u8], _out: &[u8], _d: &str| true,
+        )
+        .unwrap();
+        assert!(!rubber_canary.passed);
+        assert!(!rubber_canary.corrupted_output_rejected);
+        assert!(
+            rubber_canary
+                .error_codes
+                .contains(&"BENCH_VALIDATOR_FAILED".to_string())
+        );
+
+        // 5. Open-loop mode labeling + in-loop digest measurement
+        let sim =
+            simulate_open_loop_queue(&[50_000u64; 40], 1_000.0, 1, 64, 5_000_000_000, 1).unwrap();
+        assert_eq!(sim.execution_mode, OpenLoopMode::OpenLoopQueueSimulation);
+        let (_dist, digest, distinct) =
+            measure_closure_with_output_digest("m", 2, &[fresh_a, fresh_b], real_sut).unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(distinct, 2);
     }
 
     #[test]

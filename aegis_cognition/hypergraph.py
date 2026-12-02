@@ -1179,7 +1179,6 @@ class HypergraphEngine:
         self._bump_version()
         return len(affected_ids)
 
-
     @property
     def has_native_handle(self) -> bool:
         return self._native_handle_id is not None
@@ -1622,7 +1621,13 @@ class HypergraphEngine:
                     rep_raw = res.get("report")
                     if isinstance(rep_raw, Mapping):
                         rep = cast(Mapping[str, Any], rep_raw)
-                        for key in ("files_scanned", "files_reindexed", "files_cached", "files_unchanged", "files_removed"):
+                        for key in (
+                            "files_scanned",
+                            "files_reindexed",
+                            "files_cached",
+                            "files_unchanged",
+                            "files_removed",
+                        ):
                             if key in rep:
                                 res.setdefault(key, rep[key])
                     return res
@@ -2321,8 +2326,7 @@ class HypergraphEngine:
                 if callable(fn):
                     if self.dead_ends:
                         analysis_opts["dead_ends"] = [
-                            [q, int(nid), int(ts)]
-                            for (q, nid), ts in sorted(self.dead_ends.items())
+                            [q, int(nid), int(ts)] for (q, nid), ts in sorted(self.dead_ends.items())
                         ]
                     native_res = self._analyze_via_native_json(fn, analysis_opts)
                     if native_res is not None:
@@ -3533,7 +3537,7 @@ def _glob_matches(rel: str, include_globs: tuple[str, ...]) -> bool:
             if full_match(pat):
                 return True
         elif posix.match(pat) or fnmatch.fnmatch(rel, pat):
-                return True
+            return True
     return False
 
 

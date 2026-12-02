@@ -106,6 +106,7 @@ def test_generated_node_modules_markdown_is_ignored(tmp_path: Path) -> None:
     (
         ".pytest_cache/README.md",
         "desktop/test-results/failure/error-context.md",
+        "graphify-out/GRAPH_REPORT.md",
     ),
 )
 def test_generated_test_output_markdown_is_ignored(tmp_path: Path, relative_path: str) -> None:
@@ -114,6 +115,18 @@ def test_generated_test_output_markdown_is_ignored(tmp_path: Path, relative_path
     generated_doc.write_text("[generated](missing-output.md)\n", encoding="utf-8")
 
     assert gate._link_errors(tmp_path) == []
+
+
+def test_generated_graphify_report_is_ignored_by_inventory_validation(tmp_path: Path) -> None:
+    _fixture_tree(tmp_path)
+    (tmp_path / "docs" / "architecture" / "AEGIS_LAB_STATUS_GENERATED.md").write_text(
+        gate.generate_status_view(tmp_path), encoding="utf-8"
+    )
+    graphify_report = tmp_path / "graphify-out" / "GRAPH_REPORT.md"
+    graphify_report.parent.mkdir(parents=True)
+    graphify_report.write_text("# Graph Report\n[node](missing-target.md)\n", encoding="utf-8")
+
+    assert gate.validate_inventory(tmp_path) == []
 
 
 @pytest.mark.parametrize(

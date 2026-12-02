@@ -1,0 +1,64 @@
+# Graphify exclusion rules for AEGIS-COGNITION
+# Keep the knowledge graph focused on canonical source, contracts, schemas, scripts, and tests.
+
+# Generated graphify outputs and local agent/tool state
+graphify-out/
+.local/
+.agents/
+.aegis/
+.cursor/
+.serena/
+.sixth/
+.codex/
+artifacts/
+brain/
+
+# Build outputs, caches, and vendored dependencies
+.venv/
+.venv-*/
+venv/
+target/
+**/target/
+**/target_*/
+**/build/
+**/.build/
+**/__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.benchmarks/
+node_modules/
+desktop/node_modules/
+desktop/dist/
+desktop/.pyinstaller-build/
+desktop/test-results/
+desktop/src-tauri/gen/
+desktop/src-tauri/resources/
+
+# Compiled binaries, symbols, and fuzz corpora
+*.pyc
+*.pyo
+*.pyd
+*.pdb
+*.so
+*.dll
+*.exe
+*.wasm
+*.whl
+fuzz/corpus/
+fuzz/artifacts/
+
+# Secrets and local environment files
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Large lockfiles and machine-generated JSON registry snapshots (noise for AST graph)
+Cargo.lock
+uv.lock
+requirements.txt
+desktop/package-lock.json
+quality/registry/current_*.json

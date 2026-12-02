@@ -1,16 +1,20 @@
-//! Cross-platform 11-step race-safe (`O_NOFOLLOW` / Win32 reparse-point) artifact promotion
-//! and Tri-OS kernel containment profile constructors.
+//! Cross-platform race-safe artifact promotion facade and Tri-OS kernel containment
+//! profile constructors.
 //!
-//! Artifacts generated inside untrusted verification/PoC scratch directories are
-//! treated as attacker-controlled until validated, read from a single-link
-//! non-reparse regular file handle, re-checked for TOCTOU mutation after read,
-//! and copied exclusively into a verified destination under predeclared relative
-//! paths and strict byte caps.
+//! All race-safe TOCTOU-hardened artifact sealing and promotion delegates to the
+//! single canonical implementation in [`crate::security::artifact_sealer`], and host
+//! containment capability probing / Linux Landlock policy definitions delegate to
+//! [`crate::resource_platform`].
 
+use crate::resource_platform::{linux_policy, probe_static_host_containment};
+use crate::security::artifact_sealer::{
+    ArtifactPromotionPolicy, ArtifactSealError, promote_scratch_artifacts_batch,
+};
+use crate::security::scan_read::MAX_SCAN_READ_CAP_BYTES;
 use blake3::Hasher as Blake3Hasher;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -21,8 +25,9 @@ pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_PROMOTED_FILES: usize = 256;
 
 const WINDOWS_RESERVED_DEVICES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5",
+    "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8",
+    "lpt9",
 ];
 
 #[derive(Debug, Error)]
@@ -90,6 +95,11 @@ impl PromotionPolicy {
                 "max_file_bytes cannot exceed max_total_bytes".to_string(),
             ));
         }
+        if self.max_file_bytes > MAX_SCAN_READ_CAP_BYTES as u64 {
+            return Err(PromotionError::InvalidPolicy(format!(
+                "max_file_bytes exceeds canonical sealer limit ({MAX_SCAN_READ_CAP_BYTES} bytes)"
+            )));
+        }
         if self.allowed_relative_paths.is_empty()
             || self.allowed_relative_paths.len() > DEFAULT_MAX_PROMOTED_FILES
         {
@@ -122,59 +132,12 @@ pub struct PromotionReceipt {
     pub receipt_hash: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FileIdentitySnapshot {
-    pub dev_or_volume: u64,
-    pub ino_or_index: u64,
-    pub size_bytes: u64,
-    pub nlink: u64,
-    pub is_regular: bool,
-    pub is_reparse_or_link: bool,
-}
-
-impl FileIdentitySnapshot {
-    pub(crate) fn verify_static_regular_single_link(
-        &self,
-        path_label: &str,
-    ) -> Result<(), PromotionError> {
-        if self.is_reparse_or_link {
-            return Err(PromotionError::SymlinkOrReparseRejected(
-                path_label.to_string(),
-            ));
-        }
-        if !self.is_regular {
-            return Err(PromotionError::NonRegularFile(path_label.to_string()));
-        }
-        if self.nlink != 1 {
-            return Err(PromotionError::HardlinkRejected {
-                path: path_label.to_string(),
-                nlink: self.nlink,
-            });
-        }
-        Ok(())
-    }
-
-    pub(crate) fn verify_unchanged_against(
-        &self,
-        after: &Self,
-        expected_read_bytes: u64,
-        path_label: &str,
-    ) -> Result<(), PromotionError> {
-        after.verify_static_regular_single_link(path_label)?;
-        if self.dev_or_volume != after.dev_or_volume
-            || self.ino_or_index != after.ino_or_index
-            || self.size_bytes != after.size_bytes
-            || self.nlink != after.nlink
-            || after.size_bytes != expected_read_bytes
-        {
-            return Err(PromotionError::TocTouMutation(path_label.to_string()));
-        }
-        Ok(())
-    }
-}
+#[cfg(test)]
+pub(crate) use crate::security::artifact_sealer::FileIdentitySnapshot;
 
 /// Validate a predeclared relative artifact path against traversal, control
-/// characters, Windows reserved device names, and hidden dot segments.
+/// characters, Windows reserved device names, ADS/forbidden chars, and hidden
+/// dot segments.
 pub fn validate_relative_artifact_path(relative: &str) -> Result<Vec<String>, PromotionError> {
     if relative.is_empty() || relative.len() > 512 {
         return Err(PromotionError::InvalidRelativePath(
@@ -204,7 +167,7 @@ pub fn validate_relative_artifact_path(relative: &str) -> Result<Vec<String>, Pr
         }
         if part
             .chars()
-            .any(|ch| (ch as u32) < 0x20 || "<>:\"|?*".contains(ch))
+            .any(|ch| (ch as u32) < 0x20 || ch.is_control() || "<>:\"|?*".contains(ch))
         {
             return Err(PromotionError::InvalidRelativePath(
                 relative.to_string(),
@@ -225,11 +188,57 @@ pub fn validate_relative_artifact_path(relative: &str) -> Result<Vec<String>, Pr
         }
         parts.push(part.to_string());
     }
+    // Cross-validate against canonical sealer path normalization as defense-in-depth.
+    crate::security::artifact_sealer::normalize_and_validate_rel_path(Path::new(relative))
+        .map_err(|err| match err {
+            ArtifactSealError::InvalidPath(reason)
+            | ArtifactSealError::BoundaryViolation(reason) => {
+                PromotionError::InvalidRelativePath(relative.to_string(), reason)
+            }
+            other => PromotionError::InvalidPolicy(other.to_string()),
+        })?;
     Ok(parts)
 }
 
-/// Execute the 11-step race-safe artifact promotion from untrusted `scratch_root`
-/// into trusted `artifacts_root` for the specified predeclared relative paths.
+fn map_sealer_error(err: ArtifactSealError, path_context: &str) -> PromotionError {
+    match err {
+        ArtifactSealError::PolicyDenied(msg) => PromotionError::InvalidPolicy(msg),
+        ArtifactSealError::InvalidPath(reason) => {
+            PromotionError::InvalidRelativePath(path_context.to_string(), reason)
+        }
+        ArtifactSealError::BoundaryViolation(reason) => {
+            PromotionError::SymlinkOrReparseRejected(format!("{path_context}: {reason}"))
+        }
+        ArtifactSealError::HardlinkForbidden { link_count } => PromotionError::HardlinkRejected {
+            path: path_context.to_string(),
+            nlink: link_count,
+        },
+        ArtifactSealError::NotRegularFile => {
+            PromotionError::NonRegularFile(path_context.to_string())
+        }
+        ArtifactSealError::FileTooLarge { limit } => PromotionError::SizeCapExceeded {
+            path: path_context.to_string(),
+            size_bytes: (limit as u64).saturating_add(1),
+            cap_bytes: limit as u64,
+        },
+        ArtifactSealError::TotalBudgetExceeded {
+            total_bytes,
+            cap_bytes,
+        } => PromotionError::TotalBudgetExceeded {
+            total_bytes,
+            cap_bytes,
+        },
+        ArtifactSealError::TocTouMutation(p) => PromotionError::TocTouMutation(p),
+        ArtifactSealError::TargetAlreadyExists(p) => PromotionError::DestinationExists(p),
+        ArtifactSealError::Io(msg) => {
+            PromotionError::Io(path_context.to_string(), io::Error::other(msg))
+        }
+    }
+}
+
+/// Execute race-safe artifact promotion from untrusted `scratch_root` into
+/// trusted `artifacts_root` for the specified predeclared relative paths by
+/// delegating directly to the canonical [`crate::security::artifact_sealer`].
 pub fn promote_artifacts(
     policy: &PromotionPolicy,
     requested_relative_paths: &[String],
@@ -252,139 +261,45 @@ pub fn promote_artifacts(
         ordered_paths.insert(raw.clone());
     }
 
-    // Step 1: Retain non-following handles to scratch_root and artifacts_root,
-    // rejecting root symlinks/junctions and overlapping roots.
-    let scratch_dir = platform::open_verified_root_dir(&policy.scratch_root)?;
-    let artifacts_dir = platform::open_verified_root_dir(&policy.artifacts_root)?;
-    let canonical_scratch = std::fs::canonicalize(&policy.scratch_root)
-        .map_err(|err| PromotionError::Io(policy.scratch_root.display().to_string(), err))?;
-    let canonical_artifacts = std::fs::canonicalize(&policy.artifacts_root)
-        .map_err(|err| PromotionError::Io(policy.artifacts_root.display().to_string(), err))?;
-    if canonical_artifacts == canonical_scratch
-        || canonical_artifacts.starts_with(&canonical_scratch)
-        || canonical_scratch.starts_with(&canonical_artifacts)
-    {
-        return Err(PromotionError::InvalidPolicy(
-            "scratch_root and artifacts_root must be disjoint directories".to_string(),
-        ));
-    }
+    let max_bytes = usize::try_from(policy.max_file_bytes).map_err(|_| {
+        PromotionError::InvalidPolicy("max_file_bytes exceeds platform usize".to_string())
+    })?;
+    let sealer_policy = ArtifactPromotionPolicy::allow_exact(policy.allowed_relative_paths.iter())
+        .with_max_bytes(max_bytes)
+        .with_reject_hardlinks(true)
+        .with_total_budget_bytes(policy.max_total_bytes);
 
-    let mut total_bytes: u64 = 0;
-    let mut promoted = Vec::with_capacity(ordered_paths.len());
+    let req_paths: Vec<PathBuf> = ordered_paths.iter().map(PathBuf::from).collect();
+    let batch_label = ordered_paths.iter().cloned().collect::<Vec<_>>().join(",");
+    let batch = promote_scratch_artifacts_batch(
+        &policy.scratch_root,
+        &policy.artifacts_root,
+        &req_paths,
+        &sealer_policy,
+    )
+    .map_err(|err| map_sealer_error(err, &batch_label))?;
+
+    let mut promoted = Vec::with_capacity(batch.records.len());
     let mut bundle_hasher = Blake3Hasher::new();
     bundle_hasher.update(ARTIFACT_PROMOTION_SCHEMA_V1.as_bytes());
 
-    for rel_path in ordered_paths {
-        // Step 2: Validate relative segments.
-        let segments = validate_relative_artifact_path(&rel_path)?;
-        let (parent_segments, leaf_name) = segments.split_at(segments.len() - 1);
-        let leaf = &leaf_name[0];
-
-        // Step 3: Walk scratch parents no-follow from retained scratch dir handle.
-        let scratch_parent =
-            platform::open_existing_dir_no_follow(&scratch_dir, parent_segments, &rel_path)?;
-
-        // Step 4: Open leaf with O_NOFOLLOW | O_NONBLOCK (Unix) / FILE_FLAG_OPEN_REPARSE_POINT + exclusive read lock (Windows).
-        let mut src_file = platform::open_leaf_read_no_follow(&scratch_parent, leaf, &rel_path)?;
-
-        // Step 5: fstat / GetFileInformationByHandle verify regular file, nlink == 1, and size cap.
-        let pre_stat = platform::inspect_open_file(&src_file, &rel_path)?;
-        pre_stat.verify_static_regular_single_link(&rel_path)?;
-        if pre_stat.size_bytes > policy.max_file_bytes {
-            return Err(PromotionError::SizeCapExceeded {
-                path: rel_path,
-                size_bytes: pre_stat.size_bytes,
-                cap_bytes: policy.max_file_bytes,
-            });
-        }
-        let next_total = total_bytes.checked_add(pre_stat.size_bytes).ok_or(
-            PromotionError::TotalBudgetExceeded {
-                total_bytes: u64::MAX,
-                cap_bytes: policy.max_total_bytes,
-            },
-        )?;
-        if next_total > policy.max_total_bytes {
-            return Err(PromotionError::TotalBudgetExceeded {
-                total_bytes: next_total,
-                cap_bytes: policy.max_total_bytes,
-            });
-        }
-
-        // Step 6: Read bounded bytes from the verified file handle.
-        let max_read = usize::try_from(policy.max_file_bytes)
-            .unwrap_or(usize::MAX - 1)
-            .saturating_add(1);
-        let mut buffer = Vec::with_capacity(
-            usize::try_from(pre_stat.size_bytes)
-                .unwrap_or(0)
-                .min(1024 * 1024),
-        );
-        (&mut src_file)
-            .take(max_read as u64)
-            .read_to_end(&mut buffer)
-            .map_err(|err| PromotionError::Io(rel_path.clone(), err))?;
-        if buffer.len() as u64 > policy.max_file_bytes {
-            return Err(PromotionError::SizeCapExceeded {
-                path: rel_path,
-                size_bytes: buffer.len() as u64,
-                cap_bytes: policy.max_file_bytes,
-            });
-        }
-
-        // Step 7: Repeat fstat / handle identity check and reject any TOCTOU mutation.
-        let post_stat = platform::inspect_open_file(&src_file, &rel_path)?;
-        pre_stat.verify_unchanged_against(&post_stat, buffer.len() as u64, &rel_path)?;
-
-        // Step 8: Walk destination parents no-follow from retained artifacts_root, creating dirs exclusively.
-        let dest_parent =
-            platform::ensure_dirs_no_follow(&artifacts_dir, parent_segments, &rel_path)?;
-
-        // Step 9: Create destination leaf exclusively (O_CREAT | O_EXCL | O_NOFOLLOW / CREATE_NEW).
-        let mut dest_file =
-            platform::create_leaf_exclusive_no_follow(&dest_parent, leaf, &rel_path)?;
-
-        // Step 10: Verify destination fd is regular and nlink == 1.
-        let dest_stat = platform::inspect_open_file(&dest_file, &rel_path)?;
-        dest_stat.verify_static_regular_single_link(&rel_path)?;
-
-        // Step 11: Copy verified bytes from source buffer, sync, and hash.
-        dest_file
-            .write_all(&buffer)
-            .map_err(|err| PromotionError::Io(rel_path.clone(), err))?;
-        dest_file
-            .sync_all()
-            .map_err(|err| PromotionError::Io(rel_path.clone(), err))?;
-
-        let file_hash = blake3::hash(&buffer).to_hex().to_string();
-        let written_bytes = buffer.len() as u64;
-        total_bytes =
-            total_bytes
-                .checked_add(written_bytes)
-                .ok_or(PromotionError::TotalBudgetExceeded {
-                    total_bytes: u64::MAX,
-                    cap_bytes: policy.max_total_bytes,
-                })?;
-        if total_bytes > policy.max_total_bytes {
-            return Err(PromotionError::TotalBudgetExceeded {
-                total_bytes,
-                cap_bytes: policy.max_total_bytes,
-            });
-        }
-
-        bundle_hasher.update(rel_path.as_bytes());
+    for record in batch.records {
+        let written_bytes = record.byte_len as u64;
+        bundle_hasher.update(record.rel_path.as_bytes());
         bundle_hasher.update(b"\0");
         bundle_hasher.update(&written_bytes.to_le_bytes());
-        bundle_hasher.update(file_hash.as_bytes());
+        bundle_hasher.update(record.blake3_hex.as_bytes());
 
         promoted.push(PromotedArtifactRecord {
-            relative_path: rel_path,
+            relative_path: record.rel_path,
             size_bytes: written_bytes,
-            blake3_hex: file_hash,
-            nlink_source: post_stat.nlink,
-            nlink_destination: dest_stat.nlink,
+            blake3_hex: record.blake3_hex,
+            nlink_source: record.source_nlink,
+            nlink_destination: record.dest_nlink,
         });
     }
 
+    let total_bytes = batch.total_bytes;
     let bundle_blake3 = bundle_hasher.finalize().to_hex().to_string();
     let mut receipt_hasher = Blake3Hasher::new();
     receipt_hasher.update(ARTIFACT_PROMOTION_SCHEMA_V1.as_bytes());
@@ -460,8 +375,8 @@ fn escape_sbpl_path(path: &str) -> Result<String, PromotionError> {
 }
 
 /// Build deterministic Tri-OS kernel write-deny containment profiles for
-/// Linux (unshare + Landlock + seccomp-bpf), macOS (Seatbelt SBPL), and
-/// Windows (AppContainer / Restricted Token ACLs + Job Object).
+/// Linux (unshare + Landlock + seccomp-bpf via [`crate::resource_platform::linux_policy`]),
+/// macOS (Seatbelt SBPL), and Windows (AppContainer / Restricted Token ACLs + Job Object).
 pub fn build_tri_os_sandbox_profile(
     target_read_root: &Path,
     toolchain_read_root: &Path,
@@ -487,26 +402,34 @@ pub fn build_tri_os_sandbox_profile(
          (allow network-outbound (remote ip \"localhost:*\"))\n"
     );
 
+    // Derive Landlock ruleset structure via canonical `resource_platform::linux_policy`.
+    let landlock_spec = linux_policy::LinuxLandlockRulesetSpec {
+        abi_version: 5,
+        handled_access_fs: linux_policy::handled_fs_access_for_abi(5),
+        read_only_paths: vec![PathBuf::from(&target_str), PathBuf::from(&toolchain_str)],
+        read_write_paths: vec![PathBuf::from(&scratch_str)],
+    };
     let linux_namespaces = vec![
         "CLONE_NEWNET".to_string(),
         "CLONE_NEWNS".to_string(),
         "CLONE_NEWUSER".to_string(),
         "CLONE_NEWPID".to_string(),
     ];
-    let linux_landlock_rules = vec![
-        LandlockRuleSpec {
-            path: target_str.clone(),
+    let mut linux_landlock_rules = Vec::with_capacity(
+        landlock_spec.read_only_paths.len() + landlock_spec.read_write_paths.len(),
+    );
+    for ro in &landlock_spec.read_only_paths {
+        linux_landlock_rules.push(LandlockRuleSpec {
+            path: ro.to_string_lossy().into_owned(),
             access: "READ_EXEC".to_string(),
-        },
-        LandlockRuleSpec {
-            path: toolchain_str.clone(),
-            access: "READ_EXEC".to_string(),
-        },
-        LandlockRuleSpec {
-            path: scratch_str.clone(),
+        });
+    }
+    for rw in &landlock_spec.read_write_paths {
+        linux_landlock_rules.push(LandlockRuleSpec {
+            path: rw.to_string_lossy().into_owned(),
             access: "READ_WRITE_CREATE".to_string(),
-        },
-    ];
+        });
+    }
     let linux_seccomp_blocked_syscalls = vec![
         "kexec_load".to_string(),
         "kexec_file_load".to_string(),
@@ -562,480 +485,17 @@ pub fn build_tri_os_sandbox_profile(
     })
 }
 
-/// Probe what kernel-enforced containment controls are available on the host OS.
-/// Missing controls remain `false` so callers fail closed instead of faking isolation.
+/// Probe what kernel-enforced containment controls are available on the host OS
+/// by delegating to [`crate::resource_platform::probe_static_host_containment`].
+/// Missing or unverified controls remain `false` so callers fail closed.
 pub fn probe_host_containment_capabilities() -> HostContainmentCapabilities {
-    #[cfg(target_os = "linux")]
-    {
-        let has_userns = Path::new("/proc/self/ns/user").exists();
-        let has_netns = Path::new("/proc/self/ns/net").exists();
-        let has_cgroup2 = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
-        let has_seccomp = std::fs::read_to_string("/proc/self/status")
-            .map(|s| s.contains("Seccomp:"))
-            .unwrap_or(false);
-        HostContainmentCapabilities {
-            os_family: "linux".to_string(),
-            network_isolation_supported: has_userns && has_netns,
-            filesystem_write_deny_supported: has_userns || has_seccomp,
-            memory_termination_supported: has_cgroup2,
-            details: vec![
-                format!("userns={has_userns}"),
-                format!("netns={has_netns}"),
-                format!("cgroup2={has_cgroup2}"),
-                format!("seccomp={has_seccomp}"),
-            ],
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        HostContainmentCapabilities {
-            os_family: "windows".to_string(),
-            network_isolation_supported: false,
-            filesystem_write_deny_supported: false,
-            memory_termination_supported: true,
-            details: vec![
-                "windows_job_object=true".to_string(),
-                "appcontainer_not_bound_in_process_lane=true".to_string(),
-            ],
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let has_sandbox_exec = Path::new("/usr/bin/sandbox-exec").is_file();
-        HostContainmentCapabilities {
-            os_family: "macos".to_string(),
-            network_isolation_supported: has_sandbox_exec,
-            filesystem_write_deny_supported: has_sandbox_exec,
-            memory_termination_supported: false,
-            details: vec![
-                format!("sandbox_exec={has_sandbox_exec}"),
-                "macos_kernel_memory_limit_requires_vm=true".to_string(),
-            ],
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    {
-        HostContainmentCapabilities {
-            os_family: std::env::consts::OS.to_string(),
-            network_isolation_supported: false,
-            filesystem_write_deny_supported: false,
-            memory_termination_supported: false,
-            details: vec!["unsupported_os=true".to_string()],
-        }
-    }
-}
-
-#[cfg(unix)]
-mod platform {
-    use super::{FileIdentitySnapshot, PromotionError};
-    use std::ffi::CString;
-    use std::fs::File;
-    use std::io;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    pub(super) struct DirHandle {
-        fd: OwnedFd,
-    }
-
-    fn path_cstring(path: &Path, label: &str) -> Result<CString, PromotionError> {
-        CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| PromotionError::InvalidRelativePath(label.to_string(), "NUL byte in path"))
-    }
-
-    fn str_cstring(segment: &str, label: &str) -> Result<CString, PromotionError> {
-        CString::new(segment.as_bytes()).map_err(|_| {
-            PromotionError::InvalidRelativePath(label.to_string(), "NUL byte in segment")
-        })
-    }
-
-    fn map_open_err(label: &str, err: io::Error) -> PromotionError {
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            PromotionError::SymlinkOrReparseRejected(label.to_string())
-        } else if err.kind() == io::ErrorKind::AlreadyExists {
-            PromotionError::DestinationExists(label.to_string())
-        } else {
-            PromotionError::Io(label.to_string(), err)
-        }
-    }
-
-    fn map_openat_dir_err(
-        parent_fd: std::os::fd::RawFd,
-        c_seg: &CString,
-        label: &str,
-        err: io::Error,
-    ) -> PromotionError {
-        if err.raw_os_error() == Some(libc::ENOTDIR) {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe {
-                libc::fstatat(
-                    parent_fd,
-                    c_seg.as_ptr(),
-                    &mut st,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } == 0
-                && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
-            {
-                return PromotionError::SymlinkOrReparseRejected(label.to_string());
-            }
-        }
-        map_open_err(label, err)
-    }
-
-    pub(super) fn open_verified_root_dir(path: &Path) -> Result<DirHandle, PromotionError> {
-        let label = path.display().to_string();
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|err| PromotionError::Io(label.clone(), err))?;
-        if meta.file_type().is_symlink() {
-            return Err(PromotionError::SymlinkOrReparseRejected(label));
-        }
-        let c_path = path_cstring(path, &label)?;
-        let raw = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(map_open_err(&label, io::Error::last_os_error()));
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        Ok(DirHandle { fd })
-    }
-
-    pub(super) fn open_existing_dir_no_follow(
-        root: &DirHandle,
-        segments: &[String],
-        label: &str,
-    ) -> Result<DirHandle, PromotionError> {
-        let mut current = root
-            .fd
-            .try_clone()
-            .map_err(|err| PromotionError::Io(label.to_string(), err))?;
-        for seg in segments {
-            let c_seg = str_cstring(seg, label)?;
-            let next_raw = unsafe {
-                libc::openat(
-                    current.as_raw_fd(),
-                    c_seg.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if next_raw < 0 {
-                return Err(map_openat_dir_err(
-                    current.as_raw_fd(),
-                    &c_seg,
-                    label,
-                    io::Error::last_os_error(),
-                ));
-            }
-            current = unsafe { OwnedFd::from_raw_fd(next_raw) };
-        }
-        Ok(DirHandle { fd: current })
-    }
-
-    pub(super) fn ensure_dirs_no_follow(
-        root: &DirHandle,
-        segments: &[String],
-        label: &str,
-    ) -> Result<DirHandle, PromotionError> {
-        let mut current = root
-            .fd
-            .try_clone()
-            .map_err(|err| PromotionError::Io(label.to_string(), err))?;
-        for seg in segments {
-            let c_seg = str_cstring(seg, label)?;
-            let mk = unsafe { libc::mkdirat(current.as_raw_fd(), c_seg.as_ptr(), 0o750) };
-            if mk < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(PromotionError::Io(label.to_string(), err));
-                }
-            }
-            let next_raw = unsafe {
-                libc::openat(
-                    current.as_raw_fd(),
-                    c_seg.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if next_raw < 0 {
-                return Err(map_openat_dir_err(
-                    current.as_raw_fd(),
-                    &c_seg,
-                    label,
-                    io::Error::last_os_error(),
-                ));
-            }
-            current = unsafe { OwnedFd::from_raw_fd(next_raw) };
-        }
-        Ok(DirHandle { fd: current })
-    }
-
-    pub(super) fn open_leaf_read_no_follow(
-        parent: &DirHandle,
-        leaf: &str,
-        label: &str,
-    ) -> Result<File, PromotionError> {
-        let c_leaf = str_cstring(leaf, label)?;
-        let raw = unsafe {
-            libc::openat(
-                parent.fd.as_raw_fd(),
-                c_leaf.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(map_open_err(label, io::Error::last_os_error()));
-        }
-        Ok(unsafe { File::from_raw_fd(raw) })
-    }
-
-    pub(super) fn create_leaf_exclusive_no_follow(
-        parent: &DirHandle,
-        leaf: &str,
-        label: &str,
-    ) -> Result<File, PromotionError> {
-        let c_leaf = str_cstring(leaf, label)?;
-        let raw = unsafe {
-            libc::openat(
-                parent.fd.as_raw_fd(),
-                c_leaf.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o640,
-            )
-        };
-        if raw < 0 {
-            return Err(map_open_err(label, io::Error::last_os_error()));
-        }
-        Ok(unsafe { File::from_raw_fd(raw) })
-    }
-
-    pub(super) fn inspect_open_file(
-        file: &File,
-        label: &str,
-    ) -> Result<FileIdentitySnapshot, PromotionError> {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } < 0 {
-            return Err(PromotionError::Io(
-                label.to_string(),
-                io::Error::last_os_error(),
-            ));
-        }
-        let file_type = st.st_mode & libc::S_IFMT;
-        Ok(FileIdentitySnapshot {
-            dev_or_volume: st.st_dev as u64,
-            ino_or_index: st.st_ino as u64,
-            size_bytes: u64::try_from(st.st_size).unwrap_or(0),
-            nlink: st.st_nlink as u64,
-            is_regular: file_type == libc::S_IFREG,
-            is_reparse_or_link: file_type == libc::S_IFLNK,
-        })
-    }
-}
-
-#[cfg(windows)]
-mod platform {
-    use super::{FileIdentitySnapshot, PromotionError};
-    use std::fs::File;
-    use std::io;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::path::{Path, PathBuf};
-    use std::ptr::null;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_EXISTS, GetLastError, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-        FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, OPEN_EXISTING,
-    };
-
-    pub(super) struct DirHandle {
-        _handle: OwnedHandle,
-        path: PathBuf,
-    }
-
-    fn wide_null(path: &Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn open_dir_handle_no_reparse(path: &Path, label: &str) -> Result<OwnedHandle, PromotionError> {
-        let wide = wide_null(path);
-        let raw = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_GENERIC_READ,
-                FILE_SHARE_READ,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if raw == INVALID_HANDLE_VALUE {
-            return Err(PromotionError::Io(
-                label.to_string(),
-                io::Error::last_os_error(),
-            ));
-        }
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
-            return Err(PromotionError::Io(
-                label.to_string(),
-                io::Error::last_os_error(),
-            ));
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(PromotionError::SymlinkOrReparseRejected(label.to_string()));
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            return Err(PromotionError::NonRegularFile(label.to_string()));
-        }
-        Ok(handle)
-    }
-
-    pub(super) fn open_verified_root_dir(path: &Path) -> Result<DirHandle, PromotionError> {
-        let label = path.display().to_string();
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|err| PromotionError::Io(label.clone(), err))?;
-        if meta.file_type().is_symlink() {
-            return Err(PromotionError::SymlinkOrReparseRejected(label));
-        }
-        let handle = open_dir_handle_no_reparse(path, &label)?;
-        Ok(DirHandle {
-            _handle: handle,
-            path: path.to_path_buf(),
-        })
-    }
-
-    pub(super) fn open_existing_dir_no_follow(
-        root: &DirHandle,
-        segments: &[String],
-        label: &str,
-    ) -> Result<DirHandle, PromotionError> {
-        let mut current_path = root.path.clone();
-        let mut current_handle = open_dir_handle_no_reparse(&current_path, label)?;
-        for seg in segments {
-            current_path.push(seg);
-            current_handle = open_dir_handle_no_reparse(&current_path, label)?;
-        }
-        Ok(DirHandle {
-            _handle: current_handle,
-            path: current_path,
-        })
-    }
-
-    pub(super) fn ensure_dirs_no_follow(
-        root: &DirHandle,
-        segments: &[String],
-        label: &str,
-    ) -> Result<DirHandle, PromotionError> {
-        let mut current_path = root.path.clone();
-        let mut current_handle = open_dir_handle_no_reparse(&current_path, label)?;
-        for seg in segments {
-            current_path.push(seg);
-            match std::fs::create_dir(&current_path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(PromotionError::Io(label.to_string(), err)),
-            }
-            current_handle = open_dir_handle_no_reparse(&current_path, label)?;
-        }
-        Ok(DirHandle {
-            _handle: current_handle,
-            path: current_path,
-        })
-    }
-
-    pub(super) fn open_leaf_read_no_follow(
-        parent: &DirHandle,
-        leaf: &str,
-        label: &str,
-    ) -> Result<File, PromotionError> {
-        let full_path = parent.path.join(leaf);
-        let wide = wide_null(&full_path);
-        // Share read only (`FILE_SHARE_READ`) so untrusted processes cannot
-        // truncate/replace content underneath our handle while reading.
-        let raw = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_GENERIC_READ,
-                FILE_SHARE_READ,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if raw == INVALID_HANDLE_VALUE {
-            return Err(PromotionError::Io(
-                label.to_string(),
-                io::Error::last_os_error(),
-            ));
-        }
-        Ok(unsafe { File::from_raw_handle(raw) })
-    }
-
-    pub(super) fn create_leaf_exclusive_no_follow(
-        parent: &DirHandle,
-        leaf: &str,
-        label: &str,
-    ) -> Result<File, PromotionError> {
-        let full_path = parent.path.join(leaf);
-        let wide = wide_null(&full_path);
-        let raw = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_GENERIC_WRITE | FILE_GENERIC_READ,
-                0,
-                null(),
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if raw == INVALID_HANDLE_VALUE {
-            let code = unsafe { GetLastError() };
-            let err = io::Error::last_os_error();
-            if code == ERROR_FILE_EXISTS || err.kind() == io::ErrorKind::AlreadyExists {
-                return Err(PromotionError::DestinationExists(label.to_string()));
-            }
-            return Err(PromotionError::Io(label.to_string(), err));
-        }
-        Ok(unsafe { File::from_raw_handle(raw) })
-    }
-
-    pub(super) fn inspect_open_file(
-        file: &File,
-        label: &str,
-    ) -> Result<FileIdentitySnapshot, PromotionError> {
-        let file_type = unsafe { GetFileType(file.as_raw_handle()) };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(PromotionError::Io(
-                label.to_string(),
-                io::Error::last_os_error(),
-            ));
-        }
-        let is_reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-        let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
-        let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
-        Ok(FileIdentitySnapshot {
-            dev_or_volume: info.dwVolumeSerialNumber as u64,
-            ino_or_index: index,
-            size_bytes: size,
-            nlink: info.nNumberOfLinks as u64,
-            is_regular: file_type == FILE_TYPE_DISK && !is_dir && !is_reparse,
-            is_reparse_or_link: is_reparse,
-        })
+    let summary = probe_static_host_containment();
+    HostContainmentCapabilities {
+        os_family: summary.os_family,
+        network_isolation_supported: summary.network_isolation_supported,
+        filesystem_write_deny_supported: summary.filesystem_write_deny_supported,
+        memory_termination_supported: summary.memory_termination_supported,
+        details: summary.details,
     }
 }
 
@@ -1095,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_traversal_reserved_names_unlisted_and_existing_destination() {
+    fn rejects_traversal_reserved_names_ads_unlisted_and_existing_destination() {
         let dir = scratch_tempdir();
         let scratch = dir.path().join("scratch");
         let artifacts = dir.path().join("artifacts");
@@ -1109,13 +569,22 @@ mod tests {
             "/abs.txt",
             "a\\b.txt",
             "CON",
+            "CONIN$",
             "nul.txt",
+            "LPT1.log",
+            "report.txt:ads",
+            "bad<name>.txt",
+            "trailing. ",
+            "trailing.",
             ".hidden",
         ] {
-            assert!(matches!(
-                validate_relative_artifact_path(bad),
-                Err(PromotionError::InvalidRelativePath(_, _))
-            ));
+            assert!(
+                matches!(
+                    validate_relative_artifact_path(bad),
+                    Err(PromotionError::InvalidRelativePath(_, _))
+                ),
+                "expected InvalidRelativePath for {bad:?}"
+            );
         }
 
         let policy = PromotionPolicy::new(
@@ -1129,14 +598,19 @@ mod tests {
         ));
 
         promote_artifacts(&policy, &["allowed.txt".to_string()]).expect("first promote ok");
+        std::fs::write(scratch.join("allowed.txt"), b"tampered").unwrap();
         assert!(matches!(
             promote_artifacts(&policy, &["allowed.txt".to_string()]),
             Err(PromotionError::DestinationExists(_))
         ));
+        assert_eq!(
+            std::fs::read(artifacts.join("allowed.txt")).unwrap(),
+            b"hello"
+        );
     }
 
     #[test]
-    fn rejects_hardlinks_and_size_caps() {
+    fn rejects_hardlinks_size_caps_total_budget_and_overlapping_roots() {
         let dir = scratch_tempdir();
         let scratch = dir.path().join("scratch");
         let artifacts = dir.path().join("artifacts");
@@ -1147,15 +621,23 @@ mod tests {
         std::fs::write(&target, b"secret-data").unwrap();
         std::fs::hard_link(&target, scratch.join("hardlink.txt")).unwrap();
         std::fs::write(scratch.join("big.bin"), vec![b'x'; 32]).unwrap();
+        std::fs::write(scratch.join("part1.bin"), vec![b'a'; 12]).unwrap();
+        std::fs::write(scratch.join("part2.bin"), vec![b'b'; 12]).unwrap();
 
         let mut policy = PromotionPolicy::new(
             &scratch,
             &artifacts,
-            ["hardlink.txt".to_string(), "big.bin".to_string()]
-                .into_iter()
-                .collect(),
+            [
+                "hardlink.txt".to_string(),
+                "big.bin".to_string(),
+                "part1.bin".to_string(),
+                "part2.bin".to_string(),
+            ]
+            .into_iter()
+            .collect(),
         );
         policy.max_file_bytes = 16;
+        policy.max_total_bytes = 20;
 
         assert!(matches!(
             promote_artifacts(&policy, &["hardlink.txt".to_string()]),
@@ -1168,6 +650,27 @@ mod tests {
             Err(PromotionError::SizeCapExceeded { .. })
         ));
         assert!(!artifacts.join("big.bin").exists());
+
+        // Cumulative total budget (12 + 12 = 24 > 20) fails closed before writing part2.bin
+        assert!(matches!(
+            promote_artifacts(&policy, &["part1.bin".to_string(), "part2.bin".to_string()]),
+            Err(PromotionError::TotalBudgetExceeded {
+                total_bytes: 24,
+                cap_bytes: 20
+            })
+        ));
+        assert!(!artifacts.join("part2.bin").exists());
+
+        // Overlapping roots fail closed
+        let overlap_policy = PromotionPolicy::new(
+            &scratch,
+            &scratch,
+            ["part1.bin".to_string()].into_iter().collect(),
+        );
+        assert!(matches!(
+            promote_artifacts(&overlap_policy, &["part1.bin".to_string()]),
+            Err(PromotionError::InvalidPolicy(_))
+        ));
     }
 
     #[test]
@@ -1204,7 +707,7 @@ mod tests {
                     .trim_start_matches(r"\\?\")
                     .to_string();
                 std::process::Command::new("cmd")
-                    .args(["/C", "mklink", "/J", &win_link, &win_target])
+                    .args(["/D", "/C", "mklink", "/J", &win_link, &win_target])
                     .status()
                     .is_ok_and(|s| s.success())
             }
@@ -1234,14 +737,18 @@ mod tests {
             is_regular: true,
             is_reparse_or_link: false,
         };
-        assert!(base.verify_unchanged_against(&base, 12, "file.txt").is_ok());
+        assert!(
+            base.verify_unchanged_against(&base, 12, true, "file.txt")
+                .is_ok()
+        );
 
         let swapped_inode = FileIdentitySnapshot {
             ino_or_index: 101,
             ..base
         };
         assert!(matches!(
-            base.verify_unchanged_against(&swapped_inode, 12, "file.txt"),
+            base.verify_unchanged_against(&swapped_inode, 12, true, "file.txt")
+                .map_err(|e| map_sealer_error(e, "file.txt")),
             Err(PromotionError::TocTouMutation(_))
         ));
 
@@ -1250,13 +757,15 @@ mod tests {
             ..base
         };
         assert!(matches!(
-            base.verify_unchanged_against(&grown_file, 12, "file.txt"),
+            base.verify_unchanged_against(&grown_file, 12, true, "file.txt")
+                .map_err(|e| map_sealer_error(e, "file.txt")),
             Err(PromotionError::TocTouMutation(_))
         ));
 
         let truncated_read = FileIdentitySnapshot { ..base };
         assert!(matches!(
-            base.verify_unchanged_against(&truncated_read, 11, "file.txt"),
+            base.verify_unchanged_against(&truncated_read, 11, true, "file.txt")
+                .map_err(|e| map_sealer_error(e, "file.txt")),
             Err(PromotionError::TocTouMutation(_))
         ));
     }
@@ -1295,5 +804,9 @@ mod tests {
             Path::new("/work/scratch"),
         );
         assert!(matches!(injected, Err(PromotionError::InvalidPolicy(_))));
+
+        let caps = probe_host_containment_capabilities();
+        assert_eq!(caps.os_family, std::env::consts::OS);
+        assert!(!caps.details.is_empty());
     }
 }

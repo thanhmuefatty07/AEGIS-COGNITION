@@ -97,6 +97,8 @@ def main(argv: list[str] | None = None) -> int:
             print("AEGIS verification inspection (dry run): configuration valid")
             return 0
         return _cmd_verify(sub_args)
+    elif command in ("bench", "benchmark"):
+        return _cmd_bench(sub_args)
     elif command in ("mcp-serve", "mcp"):
         return _cmd_mcp_serve(sub_args)
     elif command in ("-h", "--help", "help"):
@@ -122,6 +124,8 @@ def _print_help() -> None:
     aegis config set <key> <value>    Set a configuration value
     aegis verify inspect [path]       Inspect a project for AESE verification
     aegis verify start <task>         Create an AESE contract and agent packet
+    aegis verify gate [options]       Run mechanical AESE verification enforcement gate
+    aegis bench gate [options]        Run anti-toy benchmark enforcement gate
     aegis mcp-serve [options]         Serve the bidirectional AEGIS MCP Hub
 
   Quick Start:
@@ -267,9 +271,14 @@ def _cmd_verify(args: list[str]) -> int:
     """Use the same AESE façade as the agent runtime and desktop service."""
 
     if not args or args[0] in {"-h", "--help"}:
-        print("Usage: aegis verify inspect [path] | aegis verify start <task> --expected <behavior> [path]")
+        print(
+            "Usage: aegis verify inspect [path] | aegis verify start <task> --expected <behavior> [path] "
+            "| aegis verify gate --changed <file> --tests <target> [options]"
+        )
         return 0 if args else 2
     operation = args[0]
+    if operation == "gate":
+        return _cmd_verify_gate(args[1:])
     facade = VerificationFacade()
     if operation == "inspect":
         root = Path(args[1]) if len(args) > 1 else Path.cwd()
@@ -312,6 +321,162 @@ def _cmd_verify(args: list[str]) -> int:
         return 0
     print(f"Unknown verify operation: {operation}")
     return 2
+
+
+def _cmd_verify_gate(args: list[str]) -> int:
+    """Run the mechanical AESE verification gate (`aegis verify gate`)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="aegis verify gate", add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--workspace", default=".")
+    parser.add_argument("--changed", action="append", default=[])
+    parser.add_argument("--tests", action="append", default=[])
+    parser.add_argument("--lines", action="append", default=[], help="path:line1,line2")
+    parser.add_argument("--task", default="verify changed code behavior")
+    parser.add_argument("--expected", default="tests execute changed SUT lines, kill mutants, and pass without skips")
+    parser.add_argument("--session-id", default=None)
+    parser.add_argument("--db", default=None)
+    parser.add_argument("--mode", choices=("ENFORCED", "SHADOW"), default="ENFORCED")
+    parser.add_argument("--no-mutation", action="store_true")
+    parser.add_argument("--red-green", action="store_true")
+    parser.add_argument("--rust-coverage", action="store_true")
+    parser.add_argument("--cargo-arg", action="append", default=[])
+    parser.add_argument("--base-ref", default="HEAD")
+    parser.add_argument("--baseline-junit", default=None)
+    parser.add_argument("--max-mutants", type=int, default=12)
+    parser.add_argument("--timeout", type=float, default=60.0)
+    parser.add_argument("--json", action="store_true")
+    try:
+        parsed = parser.parse_args(args)
+    except SystemExit:
+        print(
+            "Usage: aegis verify gate --changed <file> --tests <target> [--workspace PATH] "
+            "[--lines file:1,2] [--no-mutation] [--red-green] [--rust-coverage] [--cargo-arg ARG] "
+            "[--baseline-junit PATH] [--db PATH] [--json]",
+            file=sys.stderr,
+        )
+        return 2
+
+    if parsed.help:
+        print(
+            "Usage: aegis verify gate --changed <file> --tests <target> [--workspace PATH] "
+            "[--lines file:1,2] [--no-mutation] [--red-green] [--rust-coverage] [--cargo-arg ARG] "
+            "[--baseline-junit PATH] [--db PATH] [--json]"
+        )
+        return 0
+
+    if not parsed.changed or (not parsed.tests and not parsed.rust_coverage):
+        print("Verification gate error: --changed and --tests (or --rust-coverage) are required", file=sys.stderr)
+        return 2
+
+    changed_lines: dict[str, tuple[int, ...]] = {}
+    for spec in parsed.lines:
+        path_part, sep, nums_part = str(spec).rpartition(":")
+        if not sep or not path_part or not nums_part:
+            print(f"Verification gate error: invalid --lines spec {spec!r}; expected path:1,2", file=sys.stderr)
+            return 2
+        try:
+            parsed_nums = tuple(int(tok.strip(), 10) for tok in nums_part.split(",") if tok.strip())
+        except ValueError:
+            print(f"Verification gate error: invalid line numbers in {spec!r}", file=sys.stderr)
+            return 2
+        if not parsed_nums or any(ln <= 0 for ln in parsed_nums):
+            print(f"Verification gate error: line numbers must be positive integers in {spec!r}", file=sys.stderr)
+            return 2
+        changed_lines[path_part] = parsed_nums
+
+    from .verification.gate import verify_change_gate
+
+    try:
+        report = verify_change_gate(
+            Path(parsed.workspace).expanduser().resolve(),
+            changed_files=list(parsed.changed),
+            test_targets=list(parsed.tests),
+            changed_lines=changed_lines or None,
+            session_id=parsed.session_id,
+            task_description=str(parsed.task),
+            expected_behavior=str(parsed.expected),
+            run_mutation_gate=not bool(parsed.no_mutation),
+            run_red_green=bool(parsed.red_green),
+            run_rust_coverage=bool(parsed.rust_coverage),
+            cargo_args=list(parsed.cargo_arg),
+            base_ref=str(parsed.base_ref),
+            baseline_junit_xml=parsed.baseline_junit,
+            max_mutants=int(parsed.max_mutants),
+            timeout_seconds=float(parsed.timeout),
+            enforcement_mode=cast(Literal["SHADOW", "ENFORCED"], parsed.mode),
+            db_path=parsed.db,
+        )
+    except (OSError, ValueError, RuntimeError, VerificationSessionError) as error:
+        print(json.dumps({"ok": False, "status": "ERROR", "error_codes": ["GATE_ERROR"], "detail": str(error)}))
+        return 1
+
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True, default=str))
+    return 0 if bool(report.get("ok", False)) else 1
+
+
+def _cmd_bench(args: list[str]) -> int:
+    """Run AESE benchmark anti-toy and dynamic contract gates (`aegis bench gate`)."""
+    import argparse
+
+    if not args or args[0] in {"-h", "--help"}:
+        print("Usage: aegis bench gate [--workspace PATH] [--target PATH ...] [--json]")
+        return 0 if args else 2
+    operation = args[0]
+    if operation != "gate":
+        print(f"Unknown bench operation: {operation}", file=sys.stderr)
+        return 2
+
+    parser = argparse.ArgumentParser(prog="aegis bench gate", add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--workspace", default=".")
+    parser.add_argument("--target", action="append", default=None)
+    parser.add_argument("--validator-exit-code", type=int, default=None)
+    parser.add_argument("--canary-ratio", type=float, default=None)
+    parser.add_argument("--output-digest", action="append", default=None)
+    parser.add_argument("--v3-evidence", default=None)
+    parser.add_argument("--require-v3", action="store_true")
+    parser.add_argument("--canary-self-test", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    try:
+        parsed = parser.parse_args(args[1:])
+    except SystemExit:
+        print(
+            "Usage: aegis bench gate [--workspace PATH] [--target PATH ...] "
+            "[--validator-exit-code N] [--canary-ratio R] [--output-digest HEX ...] "
+            "[--v3-evidence PATH] [--require-v3] [--canary-self-test] [--json]",
+            file=sys.stderr,
+        )
+        return 2
+
+    if parsed.help:
+        print(
+            "Usage: aegis bench gate [--workspace PATH] [--target PATH ...] "
+            "[--validator-exit-code N] [--canary-ratio R] [--output-digest HEX ...] "
+            "[--v3-evidence PATH] [--require-v3] [--canary-self-test] [--json]"
+        )
+        return 0
+
+    from .verification.gate import run_benchmark_gate
+
+    try:
+        report = run_benchmark_gate(
+            Path(parsed.workspace).expanduser().resolve(),
+            target_paths=parsed.target,
+            validator_exit_code=parsed.validator_exit_code,
+            canary_ratio=parsed.canary_ratio,
+            output_digests=parsed.output_digest,
+            v3_evidence_path=parsed.v3_evidence,
+            require_v3_evidence=bool(parsed.require_v3),
+            run_canary_self_test=bool(parsed.canary_self_test),
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        print(json.dumps({"ok": False, "status": "ERROR", "error_codes": ["BENCH_GATE_ERROR"], "detail": str(error)}))
+        return 1
+
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True, default=str))
+    return 0 if bool(report.get("ok", False)) else 1
 
 
 def _cmd_mcp_serve(args: list[str]) -> int:

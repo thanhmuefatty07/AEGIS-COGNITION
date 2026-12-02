@@ -108,7 +108,10 @@ pub use runtime::{
     aegis_runtime_cooperative_finish, aegis_runtime_cooperative_submit, aegis_runtime_finish,
     aegis_runtime_observe_resources, aegis_runtime_poll, aegis_runtime_retry, aegis_runtime_submit,
 };
-pub use security::aegis_scan_read_beneath;
+pub use security::{
+    aegis_generate_rust_mutants_json, aegis_lint_rust_bench_json, aegis_probe_os_isolation_json,
+    aegis_scan_read_beneath, aegis_seal_promote_artifact_json,
+};
 pub use source_watcher::{
     aegis_poll_source_watcher, aegis_start_source_watcher, aegis_stop_source_watcher,
 };
@@ -537,6 +540,10 @@ pub fn aegis_nerve(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(aegis_scan_read_beneath, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_seal_promote_artifact_json, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_probe_os_isolation_json, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_lint_rust_bench_json, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_generate_rust_mutants_json, m)?)?;
     m.add_class::<PyLabController>()?;
     m.add_function(wrap_pyfunction!(aegis_lab_verify_event_chain, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_lab_validate_transition, m)?)?;

@@ -1,7 +1,8 @@
 //! Tier-1 in-process C-ABI `tree-sitter` extractors + structural fallbacks.
 
 use crate::model::{
-    ExtractedCallSite, ExtractedFile, ExtractedImport, ExtractedSeamMarker, ExtractedSymbol, Lang,
+    ExtractedCallSite, ExtractedExport, ExtractedFile, ExtractedImport, ExtractedImportBinding,
+    ExtractedLocalAlias, ExtractedSeamMarker, ExtractedSymbol, ImportBindingKind, Lang,
     SeamMarkerKind, SeamRole, SymKind, sym_flags,
 };
 use std::cell::RefCell;
@@ -105,9 +106,15 @@ fn is_likely_test_path(rel_path: &str) -> bool {
         || filename.ends_with(".test.ts")
         || filename.ends_with(".test.tsx")
         || filename.ends_with(".test.js")
+        || filename.ends_with(".test.jsx")
+        || filename.ends_with(".test.mjs")
+        || filename.ends_with(".test.cjs")
         || filename.ends_with(".spec.ts")
         || filename.ends_with(".spec.tsx")
         || filename.ends_with(".spec.js")
+        || filename.ends_with(".spec.jsx")
+        || filename.ends_with(".spec.mjs")
+        || filename.ends_with(".spec.cjs")
 }
 
 struct ParseCtx<'a> {
@@ -154,6 +161,8 @@ impl<'a> ParseCtx<'a> {
                 is_test_file,
                 symbols: vec![file_sym],
                 imports: Vec::new(),
+                exports: Vec::new(),
+                local_aliases: Vec::new(),
                 calls: Vec::new(),
                 seams: Vec::new(),
             },
@@ -391,6 +400,7 @@ fn walk_python(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                     ctx.file.imports.push(ExtractedImport {
                         raw_module: target.to_owned(),
                         imported_names: Vec::new(),
+                        bindings: Vec::new(),
                         line,
                     });
                 }
@@ -404,16 +414,25 @@ fn walk_python(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                 .map(str::to_owned)
                 .unwrap_or_default();
             let mut names = Vec::new();
+            let mut bindings = Vec::new();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if child.kind() == "dotted_name" || child.kind() == "aliased_name" {
-                    let name_txt = if child.kind() == "aliased_name" {
-                        ctx.field_text(child, "name").unwrap_or("")
+                    let (orig_txt, local_txt) = if child.kind() == "aliased_name" {
+                        let orig = ctx.field_text(child, "name").unwrap_or("");
+                        let alias = ctx.field_text(child, "alias").unwrap_or(orig);
+                        (orig, alias)
                     } else {
-                        ctx.text(child)
+                        let t = ctx.text(child);
+                        (t, t)
                     };
-                    if name_txt != module && !name_txt.is_empty() {
-                        names.push(name_txt.to_owned());
+                    if orig_txt != module && !orig_txt.is_empty() {
+                        names.push(orig_txt.to_owned());
+                        bindings.push(ExtractedImportBinding {
+                            local_name: local_txt.to_owned(),
+                            imported_name: Some(orig_txt.to_owned()),
+                            kind: ImportBindingKind::Named,
+                        });
                     }
                 }
             }
@@ -421,6 +440,7 @@ fn walk_python(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                 ctx.file.imports.push(ExtractedImport {
                     raw_module: module,
                     imported_names: names,
+                    bindings,
                     line,
                 });
             }
@@ -860,6 +880,7 @@ fn walk_rust(ctx: &mut ParseCtx<'_>, node: Node<'_>, in_pymethods: bool) {
                 ctx.file.imports.push(ExtractedImport {
                     raw_module: path,
                     imported_names: Vec::new(),
+                    bindings: Vec::new(),
                     line,
                 });
             }
@@ -1016,19 +1037,7 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
     let kind = node.kind();
     match kind {
         "export_statement" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "string" {
-                    let line = node.start_position().row as u32 + 1;
-                    ctx.file.imports.push(ExtractedImport {
-                        raw_module: unquote_str(ctx.text(child)),
-                        imported_names: Vec::new(),
-                        line,
-                    });
-                } else {
-                    walk_js_ts(ctx, child, true);
-                }
-            }
+            walk_js_export_statement(ctx, node);
             return;
         }
         "import_statement" => {
@@ -1036,48 +1045,30 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
             if let Some(src) = node.child_by_field_name("source") {
                 let raw_module = unquote_str(ctx.text(src));
                 let mut names = Vec::new();
-                collect_js_import_names(ctx, node, &mut names);
+                let mut bindings = Vec::new();
+                collect_js_import_bindings(ctx, node, &mut names, &mut bindings);
                 ctx.file.imports.push(ExtractedImport {
                     raw_module,
                     imported_names: names,
+                    bindings,
                     line,
                 });
             }
             return;
         }
-        "class_declaration" | "abstract_class_declaration" => {
+        "class_declaration" | "abstract_class_declaration" | "class" => {
             let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
             if !name.is_empty() {
-                let mut bases = Vec::new();
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    if child.kind() == "class_heritage" || child.kind() == "extends_clause" {
-                        let txt = ctx.text(child);
-                        for tok in txt.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
-                        {
-                            if !tok.is_empty() && tok != "extends" && tok != "implements" {
-                                bases.push(tok.to_owned());
-                            }
-                        }
-                    }
+                let cls_idx = extract_js_class(ctx, node, name.clone(), exported);
+                if exported {
+                    ctx.file.exports.push(ExtractedExport {
+                        exported_name: name.clone(),
+                        local_name: name,
+                        target_local_idx: Some(cls_idx),
+                        reexport_module: None,
+                        is_namespace: false,
+                    });
                 }
-                let flags = if exported { sym_flags::PUBLIC } else { 0 };
-                let cls_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    SymKind::Class,
-                    format!("class {name}"),
-                    None,
-                    flags,
-                    bases,
-                );
-                ctx.scope_stack.push(cls_idx);
-                ctx.class_stack.push(cls_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_js_ts(ctx, body, false);
-                }
-                ctx.class_stack.pop();
-                ctx.scope_stack.pop();
                 return;
             }
         }
@@ -1090,7 +1081,7 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
                     _ => SymKind::Const,
                 };
                 let flags = if exported { sym_flags::PUBLIC } else { 0 };
-                ctx.push_symbol(
+                let sym_idx = ctx.push_symbol(
                     node,
                     name.clone(),
                     sym_kind,
@@ -1099,46 +1090,46 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
                     flags,
                     Vec::new(),
                 );
+                if exported {
+                    ctx.file.exports.push(ExtractedExport {
+                        exported_name: name.clone(),
+                        local_name: name,
+                        target_local_idx: Some(sym_idx),
+                        reexport_module: None,
+                        is_namespace: false,
+                    });
+                }
             }
             return;
         }
         "function_declaration" | "generator_function_declaration" => {
             let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
             if !name.is_empty() {
-                let params = ctx.field_text(node, "parameters").unwrap_or("()");
-                let ret = ctx
-                    .field_text(node, "return_type")
-                    .map(|r| format!(": {r}"))
-                    .unwrap_or_default();
-                let is_async = ctx.text(node).trim_start().starts_with("async ");
-                let mut flags = if exported { sym_flags::PUBLIC } else { 0 };
-                if is_async {
-                    flags |= sym_flags::ASYNC;
+                let sym_idx = extract_js_fn(ctx, node, name.clone(), exported);
+                if exported {
+                    ctx.file.exports.push(ExtractedExport {
+                        exported_name: name.clone(),
+                        local_name: name,
+                        target_local_idx: Some(sym_idx),
+                        reexport_module: None,
+                        is_namespace: false,
+                    });
                 }
-                let prefix = if is_async { "async fn" } else { "fn" };
-                let sym_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    SymKind::Fn,
-                    format!("{prefix} {name}{params}{ret}"),
-                    None,
-                    flags,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(sym_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_js_ts(ctx, body, false);
-                }
-                ctx.scope_stack.pop();
                 return;
             }
         }
         "method_definition" => {
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+            let name = ctx
+                .field_text(node, "name")
+                .map(unquote_str)
+                .unwrap_or_default();
             if !name.is_empty() {
                 let params = ctx.field_text(node, "parameters").unwrap_or("()");
                 let is_async = ctx.text(node).trim_start().starts_with("async ");
-                let flags = if is_async { sym_flags::ASYNC } else { 0 };
+                let mut flags = if is_async { sym_flags::ASYNC } else { 0 };
+                if exported {
+                    flags |= sym_flags::PUBLIC;
+                }
                 let sym_idx = ctx.push_symbol(
                     node,
                     name.clone(),
@@ -1156,64 +1147,146 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
                 return;
             }
         }
-        // Only emit module-scope `const`/`let`/`var` (NEVER local variables inside function bodies!)
-        "lexical_declaration" | "variable_declaration" => {
-            let is_module_scope = ctx.scope_stack.len() == 1;
-            let mut cursor = node.walk();
-            for decl in node.named_children(&mut cursor) {
-                if decl.kind() != "variable_declarator" {
-                    continue;
-                }
-                let name = ctx.field_text(decl, "name").unwrap_or("").to_owned();
-                let value = decl.child_by_field_name("value");
-                let is_arrow_or_fn = value.is_some_and(|v| {
-                    matches!(
-                        v.kind(),
-                        "arrow_function" | "function_expression" | "function"
-                    )
-                });
-                if is_module_scope && !name.is_empty() {
-                    let sym_kind = if is_arrow_or_fn {
-                        SymKind::Fn
-                    } else {
-                        SymKind::Const
-                    };
-                    let sig = if is_arrow_or_fn {
-                        let params = value
-                            .and_then(|v| ctx.field_text(v, "parameters"))
-                            .unwrap_or("()");
-                        format!("fn {name}{params}")
-                    } else {
-                        format!("const {name}")
-                    };
-                    let flags = if exported { sym_flags::PUBLIC } else { 0 };
-                    let sym_idx =
-                        ctx.push_symbol(node, name, sym_kind, sig, None, flags, Vec::new());
-                    if let Some(val_node) = value {
-                        ctx.scope_stack.push(sym_idx);
-                        walk_js_ts(ctx, val_node, false);
-                        ctx.scope_stack.pop();
+        "field_definition" | "public_field_definition" => {
+            let name = ctx
+                .field_text(node, "property")
+                .or_else(|| ctx.field_text(node, "name"))
+                .map(unquote_str)
+                .unwrap_or_default();
+            if !name.is_empty()
+                && let Some(val_raw) = node.child_by_field_name("value")
+            {
+                let val = unwrap_js_expr(val_raw);
+                if is_js_fn_expr(val) {
+                    let params = ctx.field_text(val, "parameters").unwrap_or("()");
+                    let is_async = ctx.text(val).trim_start().starts_with("async ");
+                    let flags = if is_async { sym_flags::ASYNC } else { 0 };
+                    let sym_idx = ctx.push_symbol(
+                        node,
+                        name.clone(),
+                        SymKind::Method,
+                        format!("{name}{params}"),
+                        ctx.current_class(),
+                        flags,
+                        Vec::new(),
+                    );
+                    ctx.scope_stack.push(sym_idx);
+                    if let Some(body) = val.child_by_field_name("body") {
+                        walk_js_ts(ctx, body, false);
                     }
-                } else if let Some(val_node) = value {
-                    walk_js_ts(ctx, val_node, false);
+                    ctx.scope_stack.pop();
+                    return;
                 }
             }
+        }
+        // Only emit module-scope `const`/`let`/`var` (NEVER local variables inside function bodies!)
+        "lexical_declaration" | "variable_declaration" => {
+            walk_js_variable_declaration(ctx, node, exported);
             return;
+        }
+        "assignment_expression" => {
+            if try_extract_cjs_assignment_export(ctx, node) {
+                return;
+            }
+        }
+        "new_expression" => {
+            let line = node.start_position().row as u32 + 1;
+            if let Some(ctor) = node.child_by_field_name("constructor") {
+                match ctor.kind() {
+                    "identifier" => {
+                        let name = ctx.text(ctor).to_owned();
+                        ctx.push_call(name, None, line, false);
+                    }
+                    "member_expression" => {
+                        let obj =
+                            normalize_js_receiver(ctx.field_text(ctor, "object").unwrap_or(""));
+                        let prop = ctx.field_text(ctor, "property").unwrap_or("").to_owned();
+                        let is_self = obj == "this";
+                        ctx.push_call(prop, Some(obj), line, is_self);
+                    }
+                    _ => {}
+                }
+            }
         }
         "call_expression" => {
             let line = node.start_position().row as u32 + 1;
             if let Some(func) = node.child_by_field_name("function") {
                 match func.kind() {
+                    "import" => {
+                        if let Some(args) = node.child_by_field_name("arguments")
+                            && let Some(mod_path) = first_string_arg(ctx, args)
+                        {
+                            ctx.file.imports.push(ExtractedImport {
+                                raw_module: mod_path,
+                                imported_names: Vec::new(),
+                                bindings: Vec::new(),
+                                line,
+                            });
+                        }
+                    }
                     "identifier" => {
                         let name = ctx.text(func).to_owned();
-                        check_js_call_seams(ctx, &name, None, node, line);
+                        if name == "require" {
+                            if let Some(args) = node.child_by_field_name("arguments")
+                                && let Some(mod_path) = first_string_arg(ctx, args)
+                            {
+                                ctx.file.imports.push(ExtractedImport {
+                                    raw_module: mod_path,
+                                    imported_names: Vec::new(),
+                                    bindings: Vec::new(),
+                                    line,
+                                });
+                            }
+                            return;
+                        }
+                        if check_js_call_seams(ctx, &name, None, node, line) {
+                            return;
+                        }
                         ctx.push_call(name, None, line, false);
                     }
                     "member_expression" => {
-                        let obj = ctx.field_text(func, "object").unwrap_or("").to_owned();
+                        if let Some(obj_node) = func.child_by_field_name("object")
+                            && let Some(req_mod) = extract_require_or_import_module(ctx, obj_node)
+                        {
+                            let prop = ctx.field_text(func, "property").unwrap_or("").to_owned();
+                            let synth = format!("__inline_req_{line}");
+                            ctx.file.imports.push(ExtractedImport {
+                                raw_module: req_mod,
+                                imported_names: if prop.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![prop.clone()]
+                                },
+                                bindings: vec![
+                                    ExtractedImportBinding {
+                                        local_name: synth.clone(),
+                                        imported_name: None,
+                                        kind: ImportBindingKind::Namespace,
+                                    },
+                                    ExtractedImportBinding {
+                                        local_name: synth.clone(),
+                                        imported_name: None,
+                                        kind: ImportBindingKind::Default,
+                                    },
+                                ],
+                                line,
+                            });
+                            if !prop.is_empty() {
+                                ctx.push_call(prop, Some(synth), line, false);
+                            }
+                            if let Some(args) = node.child_by_field_name("arguments") {
+                                walk_js_ts(ctx, args, false);
+                            }
+                            return;
+                        }
+                        let obj =
+                            normalize_js_receiver(ctx.field_text(func, "object").unwrap_or(""));
                         let prop = ctx.field_text(func, "property").unwrap_or("").to_owned();
-                        check_js_call_seams(ctx, &prop, Some(&obj), node, line);
-                        ctx.push_call(prop, Some(obj.clone()), line, obj == "this");
+                        let is_self = obj == "this";
+                        if check_js_call_seams(ctx, &prop, Some(&obj), node, line) {
+                            return;
+                        }
+                        ctx.push_call(prop, Some(obj), line, is_self);
                     }
                     _ => {}
                 }
@@ -1228,17 +1301,972 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
     }
 }
 
-fn collect_js_import_names(ctx: &ParseCtx<'_>, node: Node<'_>, out: &mut Vec<String>) {
-    if (node.kind() == "identifier" || node.kind() == "import_specifier")
-        && node.kind() == "import_specifier"
-        && let Some(n) = ctx.field_text(node, "name")
+fn unwrap_js_expr(mut node: Node<'_>) -> Node<'_> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" => {
+                let mut c = node.walk();
+                if let Some(inner) = node.named_children(&mut c).next() {
+                    node = inner;
+                    continue;
+                }
+            }
+            "as_expression" | "satisfies_expression" | "non_null_expression" => {
+                if let Some(inner) = node
+                    .child_by_field_name("expression")
+                    .or_else(|| node.named_child(0))
+                {
+                    node = inner;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        return node;
+    }
+}
+
+fn is_js_fn_expr(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "arrow_function" | "function_expression" | "function" | "generator_function"
+    )
+}
+
+fn normalize_js_receiver(raw: &str) -> String {
+    raw.replace("?.", ".")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+fn extract_js_class(ctx: &mut ParseCtx<'_>, node: Node<'_>, name: String, exported: bool) -> usize {
+    let mut bases = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "class_heritage" || child.kind() == "extends_clause" {
+            let txt = ctx.text(child);
+            for tok in txt.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$') {
+                if !tok.is_empty() && tok != "extends" && tok != "implements" {
+                    bases.push(tok.to_owned());
+                }
+            }
+        }
+    }
+    let flags = if exported { sym_flags::PUBLIC } else { 0 };
+    let cls_idx = ctx.push_symbol(
+        node,
+        name.clone(),
+        SymKind::Class,
+        format!("class {name}"),
+        None,
+        flags,
+        bases,
+    );
+    ctx.scope_stack.push(cls_idx);
+    ctx.class_stack.push(cls_idx);
+    if let Some(body) = node.child_by_field_name("body") {
+        walk_js_ts(ctx, body, false);
+    }
+    ctx.class_stack.pop();
+    ctx.scope_stack.pop();
+    cls_idx
+}
+
+fn extract_js_fn(ctx: &mut ParseCtx<'_>, node: Node<'_>, name: String, exported: bool) -> usize {
+    let params = ctx.field_text(node, "parameters").unwrap_or("()");
+    let ret = ctx
+        .field_text(node, "return_type")
+        .map(|r| format!(": {r}"))
+        .unwrap_or_default();
+    let is_async = ctx.text(node).trim_start().starts_with("async ");
+    let mut flags = if exported { sym_flags::PUBLIC } else { 0 };
+    if is_async {
+        flags |= sym_flags::ASYNC;
+    }
+    let prefix = if is_async { "async fn" } else { "fn" };
+    let sym_idx = ctx.push_symbol(
+        node,
+        name.clone(),
+        SymKind::Fn,
+        format!("{prefix} {name}{params}{ret}"),
+        None,
+        flags,
+        Vec::new(),
+    );
+    ctx.scope_stack.push(sym_idx);
+    if let Some(body) = node.child_by_field_name("body") {
+        walk_js_ts(ctx, body, false);
+    }
+    ctx.scope_stack.pop();
+    sym_idx
+}
+
+fn extract_js_object_members(
+    ctx: &mut ParseCtx<'_>,
+    obj_node: Node<'_>,
+    export_props: bool,
+    parent_sym_idx: Option<usize>,
+) {
+    if let Some(pidx) = parent_sym_idx {
+        ctx.class_stack.push(pidx);
+    }
+    let mut cursor = obj_node.walk();
+    for child in obj_node.named_children(&mut cursor) {
+        match child.kind() {
+            "shorthand_property_identifier" => {
+                let ident = ctx.text(child).trim().to_owned();
+                if export_props && !ident.is_empty() {
+                    ctx.file.exports.push(ExtractedExport {
+                        exported_name: ident.clone(),
+                        local_name: ident,
+                        target_local_idx: None,
+                        reexport_module: None,
+                        is_namespace: false,
+                    });
+                }
+            }
+            "method_definition" => {
+                let name = ctx
+                    .field_text(child, "name")
+                    .map(unquote_str)
+                    .unwrap_or_default();
+                if !name.is_empty() {
+                    let params = ctx.field_text(child, "parameters").unwrap_or("()");
+                    let is_async = ctx.text(child).trim_start().starts_with("async ");
+                    let mut flags = if is_async { sym_flags::ASYNC } else { 0 };
+                    if export_props {
+                        flags |= sym_flags::PUBLIC;
+                    }
+                    let sym_idx = ctx.push_symbol(
+                        child,
+                        name.clone(),
+                        SymKind::Method,
+                        format!("{name}{params}"),
+                        ctx.current_class(),
+                        flags,
+                        Vec::new(),
+                    );
+                    if export_props {
+                        ctx.file.exports.push(ExtractedExport {
+                            exported_name: name.clone(),
+                            local_name: name,
+                            target_local_idx: Some(sym_idx),
+                            reexport_module: None,
+                            is_namespace: false,
+                        });
+                    }
+                    ctx.scope_stack.push(sym_idx);
+                    if let Some(body) = child.child_by_field_name("body") {
+                        walk_js_ts(ctx, body, false);
+                    }
+                    ctx.scope_stack.pop();
+                }
+            }
+            "pair" => {
+                let key = ctx
+                    .field_text(child, "key")
+                    .map(unquote_str)
+                    .unwrap_or_default();
+                let Some(val_raw) = child.child_by_field_name("value") else {
+                    continue;
+                };
+                let val = unwrap_js_expr(val_raw);
+                if !key.is_empty() && is_js_fn_expr(val) {
+                    let params = ctx.field_text(val, "parameters").unwrap_or("()");
+                    let is_async = ctx.text(val).trim_start().starts_with("async ");
+                    let mut flags = if is_async { sym_flags::ASYNC } else { 0 };
+                    if export_props {
+                        flags |= sym_flags::PUBLIC;
+                    }
+                    let kind = if ctx.current_class().is_some() {
+                        SymKind::Method
+                    } else {
+                        SymKind::Fn
+                    };
+                    let sym_idx = ctx.push_symbol(
+                        child,
+                        key.clone(),
+                        kind,
+                        format!("fn {key}{params}"),
+                        ctx.current_class(),
+                        flags,
+                        Vec::new(),
+                    );
+                    if export_props {
+                        ctx.file.exports.push(ExtractedExport {
+                            exported_name: key.clone(),
+                            local_name: key,
+                            target_local_idx: Some(sym_idx),
+                            reexport_module: None,
+                            is_namespace: false,
+                        });
+                    }
+                    ctx.scope_stack.push(sym_idx);
+                    if let Some(body) = val.child_by_field_name("body") {
+                        walk_js_ts(ctx, body, false);
+                    }
+                    ctx.scope_stack.pop();
+                } else if !key.is_empty() && val.kind() == "identifier" {
+                    let local = ctx.text(val).trim().to_owned();
+                    if export_props && !local.is_empty() {
+                        ctx.file.exports.push(ExtractedExport {
+                            exported_name: key,
+                            local_name: local,
+                            target_local_idx: None,
+                            reexport_module: None,
+                            is_namespace: false,
+                        });
+                    }
+                } else {
+                    walk_js_ts(ctx, val, false);
+                }
+            }
+            _ => {
+                walk_js_ts(ctx, child, false);
+            }
+        }
+    }
+    if parent_sym_idx.is_some() {
+        ctx.class_stack.pop();
+    }
+}
+
+fn walk_js_export_statement(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
+    let line = node.start_position().row as u32 + 1;
+    let mut is_default = false;
+    let mut has_wildcard = false;
     {
-        out.push(n.to_owned());
+        let mut raw_cursor = node.walk();
+        for ch in node.children(&mut raw_cursor) {
+            if ch.kind() == "default" {
+                is_default = true;
+            } else if ch.kind() == "*" {
+                has_wildcard = true;
+            }
+        }
+    }
+
+    let source_mod = node
+        .child_by_field_name("source")
+        .or_else(|| {
+            let mut c = node.walk();
+            node.named_children(&mut c).find(|ch| ch.kind() == "string")
+        })
+        .map(|s| unquote_str(ctx.text(s)));
+
+    // 1. Re-export statement (`export { a as b } from "./x"`, `export * from "./x"`, `export * as ns from "./x"`)
+    if let Some(raw_module) = source_mod {
+        let mut imported_names = Vec::new();
+        let mut found_clause = false;
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "export_clause" => {
+                    found_clause = true;
+                    let mut ec = child.walk();
+                    for spec in child.named_children(&mut ec) {
+                        if spec.kind() == "export_specifier"
+                            && let Some(orig) = ctx.field_text(spec, "name").map(unquote_str)
+                            && !orig.is_empty()
+                        {
+                            let alias = ctx
+                                .field_text(spec, "alias")
+                                .map(unquote_str)
+                                .filter(|a| !a.is_empty())
+                                .unwrap_or_else(|| orig.clone());
+                            imported_names.push(orig.clone());
+                            ctx.file.exports.push(ExtractedExport {
+                                exported_name: alias,
+                                local_name: orig,
+                                target_local_idx: None,
+                                reexport_module: Some(raw_module.clone()),
+                                is_namespace: false,
+                            });
+                        }
+                    }
+                }
+                "namespace_export" => {
+                    found_clause = true;
+                    let mut nc = child.walk();
+                    if let Some(id_node) = child.named_children(&mut nc).next() {
+                        let ns_name = unquote_str(ctx.text(id_node));
+                        if !ns_name.is_empty() {
+                            ctx.file.exports.push(ExtractedExport {
+                                exported_name: ns_name,
+                                local_name: "*".to_owned(),
+                                target_local_idx: None,
+                                reexport_module: Some(raw_module.clone()),
+                                is_namespace: true,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !found_clause && has_wildcard {
+            ctx.file.exports.push(ExtractedExport {
+                exported_name: "*".to_owned(),
+                local_name: "*".to_owned(),
+                target_local_idx: None,
+                reexport_module: Some(raw_module.clone()),
+                is_namespace: false,
+            });
+        }
+        ctx.file.imports.push(ExtractedImport {
+            raw_module,
+            imported_names,
+            bindings: Vec::new(),
+            line,
+        });
         return;
+    }
+
+    // 2. `export default ...`
+    if is_default {
+        let val_node = node
+            .child_by_field_name("declaration")
+            .or_else(|| node.child_by_field_name("value"))
+            .or_else(|| {
+                let mut c = node.walk();
+                node.named_children(&mut c).next()
+            });
+        if let Some(raw_val) = val_node {
+            let val = unwrap_js_expr(raw_val);
+            match val.kind() {
+                "function_declaration"
+                | "generator_function_declaration"
+                | "function_expression"
+                | "function"
+                | "generator_function"
+                | "arrow_function" => {
+                    let sym_name = ctx
+                        .field_text(val, "name")
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or("default")
+                        .to_owned();
+                    let sym_idx = extract_js_fn(ctx, val, sym_name.clone(), true);
+                    ctx.file.exports.push(ExtractedExport {
+                        exported_name: "default".to_owned(),
+                        local_name: sym_name,
+                        target_local_idx: Some(sym_idx),
+                        reexport_module: None,
+                        is_namespace: false,
+                    });
+                }
+                "class_declaration" | "abstract_class_declaration" | "class" => {
+                    let sym_name = ctx
+                        .field_text(val, "name")
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or("default")
+                        .to_owned();
+                    let cls_idx = extract_js_class(ctx, val, sym_name.clone(), true);
+                    ctx.file.exports.push(ExtractedExport {
+                        exported_name: "default".to_owned(),
+                        local_name: sym_name,
+                        target_local_idx: Some(cls_idx),
+                        reexport_module: None,
+                        is_namespace: false,
+                    });
+                }
+                "identifier" => {
+                    let local = ctx.text(val).trim().to_owned();
+                    if !local.is_empty() {
+                        ctx.file.exports.push(ExtractedExport {
+                            exported_name: "default".to_owned(),
+                            local_name: local,
+                            target_local_idx: None,
+                            reexport_module: None,
+                            is_namespace: false,
+                        });
+                    }
+                }
+                "object" => {
+                    extract_js_object_members(ctx, val, true, None);
+                }
+                _ => {
+                    walk_js_ts(ctx, val, true);
+                }
+            }
+        }
+        return;
+    }
+
+    // 3. Local named exports (`export { a, b as c }`) or exported declarations
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "export_clause" {
+            let mut ec = child.walk();
+            for spec in child.named_children(&mut ec) {
+                if spec.kind() == "export_specifier"
+                    && let Some(orig) = ctx.field_text(spec, "name").map(unquote_str)
+                    && !orig.is_empty()
+                {
+                    let alias = ctx
+                        .field_text(spec, "alias")
+                        .map(unquote_str)
+                        .filter(|a| !a.is_empty())
+                        .unwrap_or_else(|| orig.clone());
+                    ctx.file.exports.push(ExtractedExport {
+                        exported_name: alias,
+                        local_name: orig,
+                        target_local_idx: None,
+                        reexport_module: None,
+                        is_namespace: false,
+                    });
+                }
+            }
+        } else {
+            walk_js_ts(ctx, child, true);
+        }
+    }
+}
+
+fn walk_js_variable_declaration(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
+    let is_module_scope = ctx.scope_stack.len() == 1;
+    let line = node.start_position().row as u32 + 1;
+    let mut cursor = node.walk();
+    for decl in node.named_children(&mut cursor) {
+        if decl.kind() != "variable_declarator" {
+            continue;
+        }
+        let Some(name_node) = decl.child_by_field_name("name") else {
+            continue;
+        };
+        let value_raw = decl.child_by_field_name("value");
+        let value = value_raw.map(unwrap_js_expr);
+
+        // 1. Check CommonJS `require("...")` / `await import("...")` / `require("...").prop`
+        if let Some(val_node) = value {
+            let unwrapped_await = if val_node.kind() == "await_expression" {
+                val_node
+                    .named_child(0)
+                    .map(unwrap_js_expr)
+                    .unwrap_or(val_node)
+            } else {
+                val_node
+            };
+            if let Some((raw_module, member_prop)) =
+                extract_require_or_import_target(ctx, unwrapped_await)
+            {
+                let mut imported_names = Vec::new();
+                let mut bindings = Vec::new();
+                match name_node.kind() {
+                    "identifier" => {
+                        let local = ctx.text(name_node).trim().to_owned();
+                        if !local.is_empty() {
+                            if let Some(prop) = member_prop {
+                                imported_names.push(prop.clone());
+                                bindings.push(ExtractedImportBinding {
+                                    local_name: local,
+                                    imported_name: Some(prop),
+                                    kind: ImportBindingKind::Named,
+                                });
+                            } else {
+                                bindings.push(ExtractedImportBinding {
+                                    local_name: local.clone(),
+                                    imported_name: None,
+                                    kind: ImportBindingKind::Default,
+                                });
+                                bindings.push(ExtractedImportBinding {
+                                    local_name: local,
+                                    imported_name: None,
+                                    kind: ImportBindingKind::Namespace,
+                                });
+                            }
+                        }
+                    }
+                    "object_pattern" => {
+                        if let Some(prop) = member_prop {
+                            let synth = format!("__cjs_prop_{line}_{prop}");
+                            imported_names.push(prop.clone());
+                            bindings.push(ExtractedImportBinding {
+                                local_name: synth.clone(),
+                                imported_name: Some(prop),
+                                kind: ImportBindingKind::Named,
+                            });
+                            collect_object_pattern_aliases(ctx, name_node, &synth);
+                        } else {
+                            collect_require_object_pattern(
+                                ctx,
+                                name_node,
+                                line,
+                                &mut imported_names,
+                                &mut bindings,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                ctx.file.imports.push(ExtractedImport {
+                    raw_module,
+                    imported_names,
+                    bindings,
+                    line,
+                });
+                continue;
+            }
+        }
+
+        // 2. Destructuring of an identifier or member chain (`const { group, indent: ind } = builders;` or `doc.builders`)
+        if name_node.kind() == "object_pattern" {
+            if let Some(val_node) = value {
+                if matches!(val_node.kind(), "identifier" | "member_expression") {
+                    let chain = normalize_js_receiver(ctx.text(val_node));
+                    if !chain.is_empty() {
+                        collect_object_pattern_aliases(ctx, name_node, &chain);
+                    }
+                }
+                walk_js_ts(ctx, val_node, false);
+            }
+            continue;
+        }
+
+        // 3. Normal identifier binding
+        let name = if name_node.kind() == "identifier" {
+            ctx.text(name_node).trim().to_owned()
+        } else {
+            String::new()
+        };
+
+        let is_arrow_or_fn = value.is_some_and(is_js_fn_expr);
+        if is_module_scope && !name.is_empty() {
+            let sym_kind = if is_arrow_or_fn {
+                SymKind::Fn
+            } else {
+                SymKind::Const
+            };
+            let is_async = is_arrow_or_fn
+                && value.is_some_and(|v| ctx.text(v).trim_start().starts_with("async "));
+            let sig = if is_arrow_or_fn {
+                let params = value
+                    .and_then(|v| ctx.field_text(v, "parameters"))
+                    .unwrap_or("()");
+                let prefix = if is_async { "async fn" } else { "fn" };
+                format!("{prefix} {name}{params}")
+            } else {
+                format!("const {name}")
+            };
+            let mut flags = if exported { sym_flags::PUBLIC } else { 0 };
+            if is_async {
+                flags |= sym_flags::ASYNC;
+            }
+            let sym_idx =
+                ctx.push_symbol(node, name.clone(), sym_kind, sig, None, flags, Vec::new());
+            if exported {
+                ctx.file.exports.push(ExtractedExport {
+                    exported_name: name.clone(),
+                    local_name: name.clone(),
+                    target_local_idx: Some(sym_idx),
+                    reexport_module: None,
+                    is_namespace: false,
+                });
+            }
+            if let Some(val_node) = value {
+                if val_node.kind() == "object" {
+                    ctx.scope_stack.push(sym_idx);
+                    extract_js_object_members(ctx, val_node, false, Some(sym_idx));
+                    ctx.scope_stack.pop();
+                } else {
+                    if matches!(val_node.kind(), "identifier" | "member_expression") {
+                        let chain = normalize_js_receiver(ctx.text(val_node));
+                        if !chain.is_empty() && chain != name {
+                            ctx.file.local_aliases.push(ExtractedLocalAlias {
+                                local_name: name,
+                                source_chain: chain,
+                                property: None,
+                            });
+                        }
+                    }
+                    ctx.scope_stack.push(sym_idx);
+                    walk_js_ts(ctx, val_node, false);
+                    ctx.scope_stack.pop();
+                }
+            }
+        } else if let Some(val_node) = value {
+            walk_js_ts(ctx, val_node, false);
+        }
+    }
+}
+
+fn try_extract_cjs_assignment_export(ctx: &mut ParseCtx<'_>, node: Node<'_>) -> bool {
+    let Some(left) = node.child_by_field_name("left") else {
+        return false;
+    };
+    if left.kind() != "member_expression" {
+        return false;
+    }
+    let Some(right_raw) = node.child_by_field_name("right") else {
+        return false;
+    };
+    let right = unwrap_js_expr(right_raw);
+    let left_txt = normalize_js_receiver(ctx.text(left));
+
+    if left_txt == "module.exports" {
+        match right.kind() {
+            "identifier" => {
+                let local = ctx.text(right).trim().to_owned();
+                if !local.is_empty() {
+                    ctx.file.exports.push(ExtractedExport {
+                        exported_name: "default".to_owned(),
+                        local_name: local,
+                        target_local_idx: None,
+                        reexport_module: None,
+                        is_namespace: false,
+                    });
+                }
+            }
+            "arrow_function" | "function_expression" | "function" | "generator_function" => {
+                let sym_name = ctx
+                    .field_text(right, "name")
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+                let sym_idx = extract_js_fn(ctx, right, sym_name.clone(), true);
+                ctx.file.exports.push(ExtractedExport {
+                    exported_name: "default".to_owned(),
+                    local_name: sym_name,
+                    target_local_idx: Some(sym_idx),
+                    reexport_module: None,
+                    is_namespace: false,
+                });
+            }
+            "class" | "class_declaration" => {
+                let sym_name = ctx
+                    .field_text(right, "name")
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+                let cls_idx = extract_js_class(ctx, right, sym_name.clone(), true);
+                ctx.file.exports.push(ExtractedExport {
+                    exported_name: "default".to_owned(),
+                    local_name: sym_name,
+                    target_local_idx: Some(cls_idx),
+                    reexport_module: None,
+                    is_namespace: false,
+                });
+            }
+            "object" => {
+                extract_js_object_members(ctx, right, true, None);
+            }
+            _ => {
+                walk_js_ts(ctx, right, false);
+            }
+        }
+        return true;
+    }
+
+    let prop_opt = left_txt
+        .strip_prefix("module.exports.")
+        .or_else(|| left_txt.strip_prefix("exports."));
+    if let Some(prop) = prop_opt
+        && !prop.is_empty()
+        && !prop.contains('.')
+    {
+        if is_js_fn_expr(right) {
+            let sym_idx = extract_js_fn(ctx, right, prop.to_owned(), true);
+            ctx.file.exports.push(ExtractedExport {
+                exported_name: prop.to_owned(),
+                local_name: prop.to_owned(),
+                target_local_idx: Some(sym_idx),
+                reexport_module: None,
+                is_namespace: false,
+            });
+            return true;
+        }
+        if right.kind() == "identifier" {
+            let local = ctx.text(right).trim().to_owned();
+            if !local.is_empty() {
+                ctx.file.exports.push(ExtractedExport {
+                    exported_name: prop.to_owned(),
+                    local_name: local,
+                    target_local_idx: None,
+                    reexport_module: None,
+                    is_namespace: false,
+                });
+            }
+            return true;
+        }
+        if right.kind() == "object" {
+            let sym_idx = ctx.push_symbol(
+                node,
+                prop.to_owned(),
+                SymKind::Const,
+                format!("const {prop}"),
+                None,
+                sym_flags::PUBLIC,
+                Vec::new(),
+            );
+            ctx.file.exports.push(ExtractedExport {
+                exported_name: prop.to_owned(),
+                local_name: prop.to_owned(),
+                target_local_idx: Some(sym_idx),
+                reexport_module: None,
+                is_namespace: false,
+            });
+            ctx.scope_stack.push(sym_idx);
+            extract_js_object_members(ctx, right, false, Some(sym_idx));
+            ctx.scope_stack.pop();
+            return true;
+        }
+    }
+
+    false
+}
+
+fn extract_require_or_import_module(ctx: &ParseCtx<'_>, node: Node<'_>) -> Option<String> {
+    let n = unwrap_js_expr(node);
+    if n.kind() != "call_expression" {
+        return None;
+    }
+    let func = n.child_by_field_name("function")?;
+    let is_loader =
+        func.kind() == "import" || (func.kind() == "identifier" && ctx.text(func) == "require");
+    if !is_loader {
+        return None;
+    }
+    let args = n.child_by_field_name("arguments")?;
+    first_string_arg(ctx, args)
+}
+
+fn extract_require_or_import_target(
+    ctx: &ParseCtx<'_>,
+    node: Node<'_>,
+) -> Option<(String, Option<String>)> {
+    if let Some(m) = extract_require_or_import_module(ctx, node) {
+        return Some((m, None));
+    }
+    if node.kind() == "member_expression"
+        && let Some(obj) = node.child_by_field_name("object")
+        && let Some(m) = extract_require_or_import_module(ctx, obj)
+    {
+        let prop = ctx
+            .field_text(node, "property")
+            .map(str::to_owned)
+            .filter(|p| !p.is_empty());
+        return Some((m, prop));
+    }
+    None
+}
+
+fn collect_require_object_pattern(
+    ctx: &mut ParseCtx<'_>,
+    pattern: Node<'_>,
+    line: u32,
+    imported_names: &mut Vec<String>,
+    bindings: &mut Vec<ExtractedImportBinding>,
+) {
+    let mut cursor = pattern.walk();
+    for child in pattern.named_children(&mut cursor) {
+        match child.kind() {
+            "shorthand_property_identifier_pattern" => {
+                let name = ctx.text(child).trim().to_owned();
+                if !name.is_empty() {
+                    imported_names.push(name.clone());
+                    bindings.push(ExtractedImportBinding {
+                        local_name: name.clone(),
+                        imported_name: Some(name),
+                        kind: ImportBindingKind::Named,
+                    });
+                }
+            }
+            "object_assignment_pattern" => {
+                if let Some(left) = child.child_by_field_name("left") {
+                    let name = ctx.text(left).trim().to_owned();
+                    if !name.is_empty() {
+                        imported_names.push(name.clone());
+                        bindings.push(ExtractedImportBinding {
+                            local_name: name.clone(),
+                            imported_name: Some(name),
+                            kind: ImportBindingKind::Named,
+                        });
+                    }
+                }
+            }
+            "pair_pattern" => {
+                let key = ctx
+                    .field_text(child, "key")
+                    .map(unquote_str)
+                    .unwrap_or_default();
+                let Some(val) = child.child_by_field_name("value") else {
+                    continue;
+                };
+                if key.is_empty() {
+                    continue;
+                }
+                let val_target = if val.kind() == "assignment_pattern" {
+                    val.child_by_field_name("left").unwrap_or(val)
+                } else {
+                    val
+                };
+                match val_target.kind() {
+                    "identifier" => {
+                        let local = ctx.text(val_target).trim().to_owned();
+                        if !local.is_empty() {
+                            imported_names.push(key.clone());
+                            bindings.push(ExtractedImportBinding {
+                                local_name: local,
+                                imported_name: Some(key),
+                                kind: ImportBindingKind::Named,
+                            });
+                        }
+                    }
+                    "object_pattern" => {
+                        let synth = format!("__cjs_nested_{line}_{key}");
+                        imported_names.push(key.clone());
+                        bindings.push(ExtractedImportBinding {
+                            local_name: synth.clone(),
+                            imported_name: Some(key),
+                            kind: ImportBindingKind::Named,
+                        });
+                        collect_object_pattern_aliases(ctx, val_target, &synth);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_object_pattern_aliases(ctx: &mut ParseCtx<'_>, pattern: Node<'_>, source_chain: &str) {
+    let mut cursor = pattern.walk();
+    for child in pattern.named_children(&mut cursor) {
+        match child.kind() {
+            "shorthand_property_identifier_pattern" => {
+                let name = ctx.text(child).trim().to_owned();
+                if !name.is_empty() {
+                    ctx.file.local_aliases.push(ExtractedLocalAlias {
+                        local_name: name.clone(),
+                        source_chain: source_chain.to_owned(),
+                        property: Some(name),
+                    });
+                }
+            }
+            "object_assignment_pattern" => {
+                if let Some(left) = child.child_by_field_name("left") {
+                    let name = ctx.text(left).trim().to_owned();
+                    if !name.is_empty() {
+                        ctx.file.local_aliases.push(ExtractedLocalAlias {
+                            local_name: name.clone(),
+                            source_chain: source_chain.to_owned(),
+                            property: Some(name),
+                        });
+                    }
+                }
+            }
+            "pair_pattern" => {
+                let key = ctx
+                    .field_text(child, "key")
+                    .map(unquote_str)
+                    .unwrap_or_default();
+                let Some(val) = child.child_by_field_name("value") else {
+                    continue;
+                };
+                if key.is_empty() {
+                    continue;
+                }
+                let val_target = if val.kind() == "assignment_pattern" {
+                    val.child_by_field_name("left").unwrap_or(val)
+                } else {
+                    val
+                };
+                match val_target.kind() {
+                    "identifier" => {
+                        let local = ctx.text(val_target).trim().to_owned();
+                        if !local.is_empty() {
+                            ctx.file.local_aliases.push(ExtractedLocalAlias {
+                                local_name: local,
+                                source_chain: source_chain.to_owned(),
+                                property: Some(key),
+                            });
+                        }
+                    }
+                    "object_pattern" => {
+                        let nested_chain = format!("{source_chain}.{key}");
+                        collect_object_pattern_aliases(ctx, val_target, &nested_chain);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_js_import_bindings(
+    ctx: &ParseCtx<'_>,
+    node: Node<'_>,
+    out_names: &mut Vec<String>,
+    out_bindings: &mut Vec<ExtractedImportBinding>,
+) {
+    match node.kind() {
+        "import_clause" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "identifier" {
+                    let local = ctx.text(child).trim().to_owned();
+                    if !local.is_empty() {
+                        out_bindings.push(ExtractedImportBinding {
+                            local_name: local,
+                            imported_name: None,
+                            kind: ImportBindingKind::Default,
+                        });
+                    }
+                } else {
+                    collect_js_import_bindings(ctx, child, out_names, out_bindings);
+                }
+            }
+            return;
+        }
+        "namespace_import" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "identifier" {
+                    let local = ctx.text(child).trim().to_owned();
+                    if !local.is_empty() {
+                        out_bindings.push(ExtractedImportBinding {
+                            local_name: local,
+                            imported_name: None,
+                            kind: ImportBindingKind::Namespace,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        "import_specifier" => {
+            if let Some(orig) = ctx.field_text(node, "name").map(unquote_str)
+                && !orig.is_empty()
+            {
+                let local = ctx
+                    .field_text(node, "alias")
+                    .map(unquote_str)
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or_else(|| orig.clone());
+                if orig == "default" {
+                    out_bindings.push(ExtractedImportBinding {
+                        local_name: local,
+                        imported_name: None,
+                        kind: ImportBindingKind::Default,
+                    });
+                } else {
+                    out_names.push(orig.clone());
+                    out_bindings.push(ExtractedImportBinding {
+                        local_name: local,
+                        imported_name: Some(orig),
+                        kind: ImportBindingKind::Named,
+                    });
+                }
+            }
+            return;
+        }
+        _ => {}
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_js_import_names(ctx, child, out);
+        collect_js_import_bindings(ctx, child, out_names, out_bindings);
     }
 }
 
@@ -1248,21 +2276,11 @@ fn check_js_call_seams(
     recv: Option<&str>,
     call_node: Node<'_>,
     line: u32,
-) {
+) -> bool {
     let owner = ctx.current_scope();
     let Some(args) = call_node.child_by_field_name("arguments") else {
-        return;
+        return false;
     };
-    if callee == "require" {
-        if let Some(mod_path) = first_string_arg(ctx, args) {
-            ctx.file.imports.push(ExtractedImport {
-                raw_module: mod_path,
-                imported_names: Vec::new(),
-                line,
-            });
-        }
-        return;
-    }
     if callee == "invoke" {
         if let Some(cmd) = first_string_arg(ctx, args) {
             ctx.push_seam(
@@ -1323,13 +2341,15 @@ fn check_js_call_seams(
             ctx.scope_stack.push(sym_idx);
             let mut cursor = args.walk();
             for ch in args.named_children(&mut cursor) {
-                if ch.kind() == "arrow_function" || ch.kind() == "function_expression" {
+                if is_js_fn_expr(ch) {
                     walk_js_ts(ctx, ch, false);
                 }
             }
             ctx.scope_stack.pop();
+            return true;
         }
     }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,6 +2364,7 @@ fn walk_go(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                 ctx.file.imports.push(ExtractedImport {
                     raw_module: unquote_str(path),
                     imported_names: Vec::new(),
+                    bindings: Vec::new(),
                     line,
                 });
             }
@@ -1472,6 +2493,7 @@ fn walk_c_cpp(ctx: &mut ParseCtx<'_>, node: Node<'_>, in_extern_c: bool) {
                 ctx.file.imports.push(ExtractedImport {
                     raw_module: clean,
                     imported_names: Vec::new(),
+                    bindings: Vec::new(),
                     line,
                 });
             }
@@ -1608,6 +2630,7 @@ fn walk_java_cs(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                 ctx.file.imports.push(ExtractedImport {
                     raw_module: clean,
                     imported_names: Vec::new(),
+                    bindings: Vec::new(),
                     line,
                 });
             }
@@ -1759,6 +2782,7 @@ fn walk_ruby(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                     ctx.file.imports.push(ExtractedImport {
                         raw_module: mod_path,
                         imported_names: Vec::new(),
+                        bindings: Vec::new(),
                         line,
                     });
                 }
@@ -1878,6 +2902,7 @@ fn walk_bash(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                         ctx.file.imports.push(ExtractedImport {
                             raw_module: unquote_str(ctx.text(arg)),
                             imported_names: Vec::new(),
+                            bindings: Vec::new(),
                             line,
                         });
                     }
@@ -2052,6 +3077,7 @@ fn extract_proto_line(ctx: &mut ParseCtx<'_>, line: &str, line_no: u32) {
                 ctx.file.imports.push(ExtractedImport {
                     raw_module: unquote_str(tokens[1].trim_end_matches(';')),
                     imported_names: Vec::new(),
+                    bindings: Vec::new(),
                     line: line_no,
                 });
             }

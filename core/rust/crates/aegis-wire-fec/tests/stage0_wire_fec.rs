@@ -696,8 +696,22 @@ fn reed_solomon_and_raptorq_recover_under_gilbert_elliott_channel_erasures() {
     );
 }
 
+#[cfg(miri)]
+fn stage0_proptest_config() -> ProptestConfig {
+    ProptestConfig {
+        cases: 4,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+#[cfg(not(miri))]
+fn stage0_proptest_config() -> ProptestConfig {
+    ProptestConfig::with_cases(512)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+    #![proptest_config(stage0_proptest_config())]
 
     #[test]
     fn proptest_handles_task_frames_and_gsm7_roundtrip(

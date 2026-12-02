@@ -123,6 +123,7 @@ def test_http_200_minus_32601_legacy_fallback_and_initialize_first_mode(tmp_path
 
     hub = _TrackingMcpServer(workspace_root=tmp_path, catalog_mode="hot-cold")
     with hub.serve_loopback_http(host="127.0.0.1", port=0) as endpoint_url:
+
         async def _exercise_auto_and_init_first() -> None:
             # 1. `auto` mode sends `server/discover`, receives HTTP 200 JSON-RPC -32601,
             #    and automatically falls back to `initialize` + `notifications/initialized`!
@@ -274,6 +275,7 @@ def test_bidirectional_aegis_mcp_server_loopback_http_stdio_and_cli(tmp_path: Pa
 
     # Real loopback HTTP round-trip using McpHttpProvider -> AegisMcpServer!
     with hub.serve_loopback_http(host="127.0.0.1", port=0) as endpoint_url:
+
         async def _run_client_flow() -> None:
             cfg = McpHttpConfig(
                 endpoint=endpoint_url,
@@ -351,7 +353,9 @@ def test_bidirectional_aegis_mcp_server_loopback_http_stdio_and_cli(tmp_path: Pa
     in_buf = io.StringIO(
         "\n".join(
             [
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+                ),
                 json.dumps(
                     {
                         "jsonrpc": "2.0",
@@ -509,7 +513,10 @@ def test_agent_only_agw2_hot3_cold6_graph_tools_schema_budget_and_untrusted_prov
             "jsonrpc": "2.0",
             "id": 8,
             "method": "tools/call",
-            "params": {"name": "graph_query", "arguments": {"query": "verify_alpha_token", "mode": "full", "max_tokens": 1024}},
+            "params": {
+                "name": "graph_query",
+                "arguments": {"query": "verify_alpha_token", "mode": "full", "max_tokens": 1024},
+            },
         }
     )
     assert sq_resp is not None and sq_resp["result"]["isError"] is False
@@ -520,7 +527,12 @@ def test_agent_only_agw2_hot3_cold6_graph_tools_schema_budget_and_untrusted_prov
     first_nid = decoded_sync["nodes"][0]["id"]
 
     node_resp, _ = sync_hub.handle_jsonrpc_message(
-        {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "graph_node", "arguments": {"node_id": first_nid}}}
+        {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "graph_node", "arguments": {"node_id": first_nid}},
+        }
     )
     assert node_resp is not None and node_resp["result"]["isError"] is False
     assert node_resp["result"]["structuredContent"]["label"] == decoded_sync["nodes"][0]["label"]
@@ -543,7 +555,12 @@ def test_agent_only_agw2_hot3_cold6_graph_tools_schema_budget_and_untrusted_prov
             "method": "tools/call",
             "params": {
                 "name": "graph_reflect",
-                "arguments": {"node_id": first_nid, "supporting": False, "query": "verify_alpha_token", "dead_end": True},
+                "arguments": {
+                    "node_id": first_nid,
+                    "supporting": False,
+                    "query": "verify_alpha_token",
+                    "dead_end": True,
+                },
             },
         }
     )
@@ -581,3 +598,109 @@ def test_agent_only_agw2_hot3_cold6_graph_tools_schema_budget_and_untrusted_prov
     )
     assert rot_q is not None and rot_q["result"]["isError"] is False
     assert "rotate_alpha_token" in rot_q["result"]["structuredContent"]["wire"]
+
+
+def test_mcp_aese_enforcement_tools_registration_budget_and_invocation(tmp_path: Path) -> None:
+    expected_tools = {
+        "aese_plan_obligations",
+        "aese_verify_change",
+        "aese_benchmark_gate",
+        "aese_closure_status",
+        "aese_security_boundary_check",
+    }
+
+    # In hot-cold mode, all 5 AESE tools are cold (preserving hot token budget) and discoverable.
+    db_path = tmp_path / "aese_mcp.db"
+    hub_hc = AegisMcpServer(workspace_root=tmp_path, catalog_mode="hot-cold", verification_db_path=db_path)
+    hot_resp, _ = hub_hc.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 100, "method": "tools/list", "params": {}})
+    assert hot_resp is not None
+    hot_names = {t["name"] for t in hot_resp["result"]["tools"]}
+    assert hot_names.isdisjoint(expected_tools)
+
+    disc_resp, _ = hub_hc.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {"name": "aegis_discover_tools", "arguments": {"query": "aese"}},
+        }
+    )
+    assert disc_resp is not None and disc_resp["result"]["isError"] is False
+    discovered = set(disc_resp["result"]["structuredContent"]["matched_tools"])
+    assert expected_tools.issubset(discovered)
+
+    # In full mode, all 5 AESE tools appear and every schema stays within compact budget <= 13 KiB.
+    hub_full = AegisMcpServer(workspace_root=tmp_path, catalog_mode="full", verification_db_path=db_path)
+    full_resp, _ = hub_full.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 102, "method": "tools/list", "params": {}})
+    assert full_resp is not None
+    tools_by_name = {t["name"]: t for t in full_resp["result"]["tools"]}
+    assert expected_tools.issubset(set(tools_by_name))
+    for name in expected_tools:
+        schema = tools_by_name[name]["inputSchema"]
+        validate_mcp_tool_schema_budget(schema, profile="compact")
+        assert (
+            len(json.dumps(schema, separators=(",", ":")).encode("utf-8")) <= COMPACT_MCP_TOOL_SCHEMA_SERIALIZED_BYTES
+        )
+
+    # Live call: aese_plan_obligations creates a persisted session + semantic boundary matrix
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "auth.py").write_text(
+        "def authorize(token: str) -> bool:\n    return bool(token)\n", encoding="utf-8"
+    )
+    plan_resp, _ = hub_full.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "aese_plan_obligations",
+                "arguments": {
+                    "task_description": "Validate auth token boundary in pkg/auth.py",
+                    "expected_behavior": "check_token rejects empty string and accepts non-empty token",
+                    "changed_files": ["pkg/auth.py"],
+                    "enforcement_mode": "ENFORCED",
+                },
+            },
+        }
+    )
+    assert plan_resp is not None and plan_resp["result"]["isError"] is False
+    plan_sc = plan_resp["result"]["structuredContent"]
+    session_id = str(plan_sc["session_id"])
+    assert session_id
+    assert len(plan_sc["semantic_matrix"]["obligations"]) >= 1
+
+    # Live call: aese_closure_status reports CLOSURE_INCOMPLETE before evidence is recorded
+    closure_resp, _ = hub_full.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "aese_closure_status",
+                "arguments": {"session_id": session_id, "require_enforced": True},
+            },
+        }
+    )
+    assert closure_resp is not None and closure_resp["result"]["isError"] is False
+    closure_sc = closure_resp["result"]["structuredContent"]
+    assert closure_sc["closed"] is False
+    assert "CLOSURE_INCOMPLETE" in closure_sc["error_codes"]
+    assert closure_sc["ledger_chain_valid"] is True
+
+    # Live call: aese_security_boundary_check flags missing negative control for security-sensitive auth.py
+    sec_resp, _ = hub_full.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "tools/call",
+            "params": {
+                "name": "aese_security_boundary_check",
+                "arguments": {"changed_files": ["pkg/auth.py"]},
+            },
+        }
+    )
+    assert sec_resp is not None and sec_resp["result"]["isError"] is False
+    sec_sc = sec_resp["result"]["structuredContent"]
+    assert sec_sc["ok"] is False
+    assert sec_sc["security_sensitive"] is True
+    assert "SECURITY_NEGATIVE_CONTROL_MISSING" in sec_sc["error_codes"]

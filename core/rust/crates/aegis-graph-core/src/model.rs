@@ -480,12 +480,57 @@ pub struct ExtractedCallSite {
     pub is_self_or_this: bool,
 }
 
+/// Kind of symbol binding introduced by an import statement.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ImportBindingKind {
+    /// Named import (`import { orig as local } from "./m"`, `const { orig: local } = require("./m")`).
+    Named,
+    /// Default import (`import local from "./m"`, `const local = require("./m")`).
+    Default,
+    /// Namespace import (`import * as local from "./m"`).
+    Namespace,
+}
+
+/// Local identifier binding introduced by an import statement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtractedImportBinding {
+    pub local_name: String,
+    /// Original exported name (`None` for `Default` / `Namespace`).
+    pub imported_name: Option<String>,
+    pub kind: ImportBindingKind,
+}
+
 /// Import statement discovered in a source file.
 #[derive(Clone, Debug)]
 pub struct ExtractedImport {
     pub raw_module: String,
     pub imported_names: Vec<String>,
+    pub bindings: Vec<ExtractedImportBinding>,
     pub line: u32,
+}
+
+/// Export or re-export declaration discovered in a source file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtractedExport {
+    /// Publicly exported name (`"default"` for default exports, `"*"` for wildcard re-exports).
+    pub exported_name: String,
+    /// Local symbol name (or original name in `reexport_module`, `"default"`, or `"*"`).
+    pub local_name: String,
+    /// Direct symbol `local_idx` when wrapping an inline/anonymous declaration.
+    pub target_local_idx: Option<usize>,
+    /// Source module specifier for re-exports (`export { a as b } from "./x"`, `export * from "./x"`).
+    pub reexport_module: Option<String>,
+    /// True for namespace re-exports (`export * as ns from "./x"`).
+    pub is_namespace: bool,
+}
+
+/// Local destructuring or alias binding from an identifier/member chain
+/// (e.g. `const { group, indent: ind } = builders;` or `const { group } = doc.builders;`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtractedLocalAlias {
+    pub local_name: String,
+    pub source_chain: String,
+    pub property: Option<String>,
 }
 
 /// Seam directive or registration detected in AST/source.
@@ -525,6 +570,8 @@ pub struct ExtractedFile {
     pub is_test_file: bool,
     pub symbols: Vec<ExtractedSymbol>,
     pub imports: Vec<ExtractedImport>,
+    pub exports: Vec<ExtractedExport>,
+    pub local_aliases: Vec<ExtractedLocalAlias>,
     pub calls: Vec<ExtractedCallSite>,
     pub seams: Vec<ExtractedSeamMarker>,
 }

@@ -58,7 +58,7 @@ class ParsedTestResult:
     detail: str = ""
 
     def validate(self) -> None:
-        if self.status not in {"PASS", "FAIL", "ZERO_TESTS", "MALFORMED", "ERROR"}:
+        if self.status not in {"PASS", "FAIL", "ZERO_TESTS", "INCOMPLETE_SKIPPED", "MALFORMED", "ERROR"}:
             raise AdapterFailure("unknown parsed result status")
         counts = (self.discovered, self.passed, self.failed, self.skipped, self.filtered, self.ignored)
         if any(type(value) is not int or value < 0 for value in counts):
@@ -69,9 +69,24 @@ class ParsedTestResult:
             self.discovered == 0
             or self.passed == 0
             or self.failed > 0
-            or self.passed + self.failed + self.skipped + self.filtered + self.ignored != self.discovered
+            or self.skipped > 0
+            or self.filtered > 0
+            or self.ignored > 0
+            or self.passed != self.discovered
         ):
-            raise AdapterFailure("PASS requires at least one passed test and complete outcomes")
+            raise AdapterFailure(
+                "PASS requires at least one passed test and zero skipped, filtered, or ignored outcomes"
+            )
+        if self.status == "INCOMPLETE_SKIPPED" and (
+            self.discovered == 0
+            or self.passed == 0
+            or self.failed > 0
+            or (self.skipped + self.filtered + self.ignored) == 0
+            or self.passed + self.skipped + self.filtered + self.ignored != self.discovered
+        ):
+            raise AdapterFailure(
+                "INCOMPLETE_SKIPPED requires passing tests plus skipped, filtered, or ignored outcomes"
+            )
         if self.status == "FAIL" and self.failed == 0:
             raise AdapterFailure("FAIL requires at least one failed test")
         if self.status == "ZERO_TESTS" and (
@@ -147,8 +162,22 @@ class GenericBoundedAdapter:
         normalized = status.strip().upper()
         if counts["discovered"] == 0 and normalized == "PASS":
             return self._malformed("zero tests cannot be reported as PASS")
-        if normalized not in {"PASS", "FAIL", "ZERO_TESTS", "ERROR"}:
+        if normalized not in {"PASS", "FAIL", "ZERO_TESTS", "INCOMPLETE_SKIPPED", "ERROR"}:
             return self._malformed("result status is unknown")
+        failure_class = (
+            str(typed_payload.get("failure_class")) if typed_payload.get("failure_class") is not None else None
+        )
+        detail = str(typed_payload.get("detail", "structured adapter result"))
+        if (
+            normalized == "PASS"
+            and counts["passed"] > 0
+            and counts["failed"] == 0
+            and (counts["skipped"] > 0 or counts["filtered"] > 0 or counts["ignored"] > 0)
+            and counts["passed"] + counts["skipped"] + counts["filtered"] + counts["ignored"] == counts["discovered"]
+        ):
+            normalized = "INCOMPLETE_SKIPPED"
+            failure_class = "SKIP_DISALLOWED"
+            detail = "silent skips, ignores, or filters cannot produce PASS"
         parsed = ParsedTestResult(
             status=normalized,
             discovered=counts["discovered"],
@@ -157,10 +186,8 @@ class GenericBoundedAdapter:
             skipped=counts["skipped"],
             filtered=counts["filtered"],
             ignored=counts["ignored"],
-            failure_class=str(typed_payload.get("failure_class"))
-            if typed_payload.get("failure_class") is not None
-            else None,
-            detail=str(typed_payload.get("detail", "structured adapter result")),
+            failure_class=failure_class,
+            detail=detail,
         )
         try:
             parsed.validate()
