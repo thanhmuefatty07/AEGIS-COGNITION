@@ -1,5 +1,5 @@
 {
-  "artifact_hash": "d37725544c86ed441ff9233f8bf2949354e290d2302660b35edb51d256362af4",
+  "artifact_hash": "ae4c434fbfb22c926c0cb071f41716ad074cc4bd36448dcb0a01b14a89a0418c",
   "layer_hierarchy": [
     "L0_core_rust",
     "L1_ffi_bridge",
@@ -28,8 +28,20 @@
     {
       "adr": "docs/adr/ADR-021-foundation-convergence.md",
       "canonical_owner": "core/rust/src/{conversations,connections,learning,evidence_index,bridge_mmap}.rs",
-      "domain": "Core Gateway Adapters (conversations, connections, learning, evidence, mmap_bridge)",
-      "resolution": "core/python/aegis/*.py modules are thin typed Python DTO/FFI adapters over core/rust/src/ffi/*.rs (ADR-005, ADR-021)."
+      "domain": "Core Gateway Adapters (conversations, connections, learning, evidence, bridge_mmap)",
+      "resolution": "core/python/aegis/*.py and core/python/bridge_mmap.py are thin typed Python DTO/FFI adapters over core/rust/src/ffi/*.rs (ADR-005, ADR-021)."
+    },
+    {
+      "adr": "docs/adr/ADR-013-project-context-seam.md",
+      "canonical_owner": "core/rust/crates/aegis-graph-core (structural codebase/SCIP/seam/blast-radius graph) vs core/rust/src/memory/* (runtime agent memory hypergraph + @agw2 + AEGCSR2 LSM)",
+      "domain": "Dual Graph Engine Boundary (Structural Codebase Graph vs Runtime Memory Hypergraph)",
+      "resolution": "Strict non-overlapping ownership: aegis-graph-core owns static multi-language code intelligence; core/rust/src/memory/* owns agent episodic memory, dedup, Leiden clustering, and @agw2 wire projection (ADR-013)."
+    },
+    {
+      "adr": "docs/adr/ADR-025-aese-mechanical-verification-and-benchmark-enforcement.md",
+      "canonical_owner": "aegis_cognition/verification/{facade,store,dynamic_oracle,closure_ledger,security_harness,audit_ledger,os_isolation,gate}.py + core/rust/src/{resource_platform,execution}.rs + core/rust/src/security/{scan_read,artifact_sealer,bench_lint}.rs",
+      "domain": "AESE Mechanical Verification, Verified Audit Ledger, Anti-Toy Benchmarking, Artifact Sealing & OS Isolation",
+      "resolution": "Converges shadow/enforced verification, Verified Audit Ledger, dynamic anti-toy oracles, V3 statistics, canonical artifact sealing (delegated by artifact_promotion.rs), and security-boundary negative controls without duplicating execution authority or L0 isolation controllers (ADR-020, ADR-023, ADR-024, ADR-025)."
     }
   ],
   "python_sdk_capabilities": [
@@ -157,12 +169,14 @@
       "capability_id": "CAP-PY-BENCHMARK",
       "consumers": [
         "scripts/benchmark_gate.py",
+        "scripts/anti_toy_benchmark_lint.py",
         "aegis-plugins/aegis-bench"
       ],
-      "domain": "Benchmark Protocol v2, Trial Recording & Statistical Evaluation",
+      "domain": "Benchmark Protocol v3, Paired Trial Recording, Anti-Toy Gates & Statistical Evaluation",
       "layer": "L2_python_sdk",
       "owning_tests": [
-        "tests/test_benchmark_protocol.py"
+        "tests/test_benchmark_protocol_v3.py",
+        "tests/test_anti_toy_benchmark_lint.py"
       ],
       "performance_budget": "Bootstrap CI & protocol validation <= 25 ms per 100 trials",
       "public_symbols": [
@@ -216,7 +230,8 @@
       "layer": "L2_python_sdk",
       "owning_tests": [
         "tests/test_extensions.py",
-        "tests/test_mcp_resources_and_vision.py"
+        "tests/test_mcp_http_network_policy.py",
+        "tests/test_mcp_oauth.py"
       ],
       "performance_budget": "Manifest discovery & schema validation <= 10 ms per extension directory",
       "public_symbols": [
@@ -303,7 +318,8 @@
       "domain": "Memory Hypergraph Facade, 10-Stage Entity Deduplication, Leiden Clustering & Hybrid PPR Retrieval",
       "layer": "L1_ffi_bridge",
       "owning_tests": [
-        "tests/test_hypergraph_and_team_bus.py"
+        "tests/test_hypergraph_and_team_bus.py",
+        "tests/test_graph_memory_core.py"
       ],
       "performance_budget": "1,000-node dedup + Leiden + hybrid query <= 250 ms; zero silent alias false merges",
       "public_symbols": [
@@ -333,8 +349,8 @@
       "domain": "Python Lab Orchestration Fa\u00e7ade, Simulation/Electrical/Process Cells & Unit Registry",
       "layer": "L2_python_sdk",
       "owning_tests": [
-        "tests/test_lab_platform.py",
-        "tests/test_lab_scientific_Computing.py"
+        "tests/test_lab_runtime.py",
+        "tests/test_lab_progress_context.py"
       ],
       "performance_budget": "Cell dispatch overhead <= 2 ms; deterministic state transitions delegated to core/rust/src/lab.rs",
       "public_symbols": [
@@ -387,10 +403,11 @@
         "aegis_cognition/cli.py",
         "tests/test_mcp_hub_and_harnesses.py"
       ],
-      "domain": "Bidirectional AEGIS MCP Hub Server, Progressive Tool Catalog & Isolated Harness Delegation Adapters",
+      "domain": "Bidirectional AEGIS MCP Hub Server, BM25+PTC Progressive Tool Catalog, @agw2 Graph & AESE Enforcement Tools, ACP & Isolated Harness Delegation Adapters",
       "layer": "L2_python_sdk",
       "owning_tests": [
-        "tests/test_mcp_hub_and_harnesses.py"
+        "tests/test_mcp_hub_and_harnesses.py",
+        "tests/test_orchestration_v2.py"
       ],
       "performance_budget": "Compact schema validation <= 13 KiB per tool; loopback HTTP & stdio JSON-RPC dispatch <= 5 ms",
       "public_symbols": [
@@ -436,12 +453,14 @@
       "capability_id": "CAP-PY-OBSERVABILITY",
       "consumers": [
         "aegis_cognition/agent.py",
-        "scripts/otel_trace_exporter_gate.py"
+        "scripts/constitution_audit.py",
+        "scripts/benchmark_gate.py"
       ],
       "domain": "Correlation Context & Runtime Telemetry Bridge",
       "layer": "L2_python_sdk",
       "owning_tests": [
-        "tests/test_observability.py"
+        "tests/test_runtime_contracts.py",
+        "tests/test_rag_semantics.py"
       ],
       "performance_budget": "Span emission & JSONL serialization <= 500 us",
       "public_symbols": [
@@ -462,7 +481,7 @@
       "domain": "Public Research Routing (X App-Only & Reddit RSS Query Providers)",
       "layer": "L2_python_sdk",
       "owning_tests": [
-        "tests/test_research_vision_adapters.py"
+        "tests/test_research_adapters.py"
       ],
       "performance_budget": "Bounded HTTP response parsing <= 10 ms per feed payload",
       "public_symbols": [
@@ -493,7 +512,8 @@
       "domain": "Python Runtime Resource & Cooperative Placement FFI Fa\u00e7ade",
       "layer": "L1_ffi_bridge",
       "owning_tests": [
-        "tests/test_resource_runtime.py"
+        "tests/test_runtime_coordination.py",
+        "tests/test_runtime_contracts.py"
       ],
       "performance_budget": "Admission & lease token round-trip <= 1 ms",
       "public_symbols": [
@@ -531,7 +551,8 @@
       "layer": "L2_python_sdk",
       "owning_tests": [
         "tests/test_subagents.py",
-        "tests/test_dynamic_subagent_spawning.py"
+        "tests/test_application_subagents.py",
+        "tests/test_mailbox_fencing.py"
       ],
       "performance_budget": "Plan DAG validation <= 2 ms per 32-node graph; bounded mailbox journal reads",
       "public_symbols": [
@@ -586,10 +607,11 @@
         "aegis_cognition/mcp_server.py",
         "scripts/memory_context_benchmark.py"
       ],
-      "domain": "AIP-v2 Compact Handle Envelopes, Shared Task Delta Board, GoalRound Anti-Drift & Blinded Adversarial Audit",
+      "domain": "AIP-v2 Compact Handle Envelopes, Shared Task Delta Board, GoalRound Anti-Drift, Ed25519 Non-Repudiable Audit Votes & Blinded Adversarial Audit",
       "layer": "L2_python_sdk",
       "owning_tests": [
-        "tests/test_hypergraph_and_team_bus.py"
+        "tests/test_hypergraph_and_team_bus.py",
+        "tests/test_orchestration_v2.py"
       ],
       "performance_budget": "CompactHandleEnvelope encode/decode <= 250 us; floor(2N/3)+1 quorum & counterexample veto <= 1 ms",
       "public_symbols": [
@@ -625,21 +647,37 @@
     {
       "adapter_or_facade_paths": [
         "aegis_cognition/_public_exports.py",
+        "aegis_cognition/verification/adapters/registry.py",
+        "aegis_cognition/verification/audit_ledger.py",
+        "aegis_cognition/verification/closure_ledger.py",
         "aegis_cognition/verification/contracts.py",
-        "aegis_cognition/verification/facade.py",
+        "aegis_cognition/verification/dynamic_oracle.py",
         "aegis_cognition/verification/execution.py",
-        "aegis_cognition/verification/session.py"
+        "aegis_cognition/verification/facade.py",
+        "aegis_cognition/verification/gate.py",
+        "aegis_cognition/verification/junit_parity.py",
+        "aegis_cognition/verification/os_isolation.py",
+        "aegis_cognition/verification/sarif_export.py",
+        "aegis_cognition/verification/security_harness.py",
+        "aegis_cognition/verification/session.py",
+        "aegis_cognition/verification/store.py"
       ],
       "canonical_owner": "aegis_cognition/verification/__init__.py",
       "capability_id": "CAP-PY-VERIFICATION",
       "consumers": [
         "aegis_cognition/cli.py",
-        "aegis_cognition/lab.py"
+        "aegis_cognition/lab.py",
+        "aegis_cognition/mcp_server.py"
       ],
-      "domain": "Development Verification Sessions, Project Profiling & Local Test Execution",
+      "domain": "Development Verification Sessions, Durable SQLite WAL Ledger, Dynamic Anti-Toy Oracle, Hard Coverage-Closure Ledger, JUnit Parity, OS Isolation Facade, Security-Boundary Harness, Verified Audit Ledger, 10 Language Adapters & Local Test Execution",
       "layer": "L2_python_sdk",
       "owning_tests": [
-        "tests/test_verification_session.py"
+        "tests/test_verification_session.py",
+        "tests/test_security_oracle_gates.py",
+        "tests/test_aese_self_integrity.py",
+        "tests/test_aese_dynamic_enforcement.py",
+        "tests/test_aese_phase2_statistics_and_closure.py",
+        "tests/test_aese_phase3_isolation_and_security.py"
       ],
       "performance_budget": "Command argv construction <= 5 ms; output capture bounded to 8 MiB",
       "public_symbols": [
@@ -672,8 +710,8 @@
       "domain": "Browser Capture & Vision Observation Subagent Adapters",
       "layer": "L2_python_sdk",
       "owning_tests": [
-        "tests/test_research_vision_adapters.py",
-        "tests/test_mcp_resources_and_vision.py"
+        "tests/test_vision_adapters.py",
+        "tests/test_browser_adapters.py"
       ],
       "performance_budget": "Image digest & observation envelope validation <= 5 ms",
       "public_symbols": [
@@ -726,7 +764,7 @@
       "canonical_owner": "core/rust/src/agent_coordination.rs",
       "capability_id": "CAP-RS-AGENT-COORDINATION",
       "consumers": [
-        "core/rust/src/ffi/mod.rs",
+        "core/rust/src/ffi/agent_coordination.rs",
         "aegis_cognition/subagents.py"
       ],
       "domain": "Rust Multi-Agent Graph & Message Validator",
@@ -742,9 +780,10 @@
       "capability_id": "CAP-RS-ARTIFACT-PROMOTION",
       "consumers": [
         "core/rust/src/sandbox.rs",
+        "core/rust/src/security/artifact_sealer.rs",
         "aegis_cognition/verification/execution.py"
       ],
-      "domain": "Tamper-Evident Sandboxed Artifact Promotion & Tri-OS Isolation Profile",
+      "domain": "Sandboxed Artifact Promotion Facade (Delegating TOCTOU-Safe Sealing to security/artifact_sealer & Tri-OS Profiles to resource_platform)",
       "layer": "L0_core_rust",
       "module": "artifact_promotion",
       "owning_tests": [
@@ -759,7 +798,7 @@
         "core/rust/src/ffi/connections.rs",
         "core/python/aegis/oauth_keeper.py"
       ],
-      "domain": "Pure-Rust Clean-Room OAuth/Device-Flow Keeper, Single-Flight Locks & Hardened SSH Projection",
+      "domain": "Pure-Rust Clean-Room OAuth/Device-Flow Keeper (RFC 9110/7636/8628), Single-Flight Locks & Hardened OpenSSH Projection",
       "layer": "L0_core_rust",
       "module": "auth_keeper",
       "owning_tests": [
@@ -771,8 +810,8 @@
       "canonical_owner": "core/rust/src/bridge_mmap.rs",
       "capability_id": "CAP-RS-BRIDGE-MMAP",
       "consumers": [
-        "core/rust/src/ffi/bridge.rs",
-        "core/python/aegis/mmap_bridge.py"
+        "core/rust/src/ffi/mmap.rs",
+        "core/python/bridge_mmap.py"
       ],
       "domain": "Zero-Copy Shared-Memory Mmap Ring Buffer Bridge",
       "layer": "L0_core_rust",
@@ -786,7 +825,8 @@
       "canonical_owner": "core/rust/src/browser_witness.rs",
       "capability_id": "CAP-RS-BROWSER-WITNESS",
       "consumers": [
-        "core/rust/src/ffi/mod.rs",
+        "core/rust/src/replay.rs",
+        "core/rust/src/tool_gateway.rs",
         "aegis-plugins/aegis-browser"
       ],
       "domain": "Cryptographic Browser DOM/Action Witness Verification",
@@ -816,7 +856,7 @@
       "canonical_owner": "core/rust/src/cli/mod.rs",
       "capability_id": "CAP-RS-CLI",
       "consumers": [
-        "core/rust/src/bin/aegis_nerve_cli.rs",
+        "core/rust/src/main.rs",
         "Dockerfile"
       ],
       "domain": "Native Rust CLI (`aegis-nerve-cli`) & Gate Runner",
@@ -892,7 +932,7 @@
       "capability_id": "CAP-RS-DISTRIBUTED",
       "consumers": [
         "cluster/worker_service.py",
-        "scripts/distributed_cluster_soak_gate.py"
+        "scripts/tcp_cluster_soak_gate.py"
       ],
       "domain": "Single-Writer Distributed Cluster Lease & Candidate Verification",
       "layer": "L0_core_rust",
@@ -921,7 +961,7 @@
       "canonical_owner": "core/rust/src/evidence_index.rs",
       "capability_id": "CAP-RS-EVIDENCE-INDEX",
       "consumers": [
-        "core/rust/src/ffi/evidence.rs",
+        "core/rust/src/ffi/learning.rs",
         "core/python/aegis/evidence.py"
       ],
       "domain": "Content-Addressable Evidence Index & Merkle Digests",
@@ -1162,7 +1202,7 @@
       "capability_id": "CAP-RS-LLM",
       "consumers": [
         "core/python/aegis/provider.py",
-        "scripts/live_provider_429_soak_gate.py"
+        "scripts/dynamic_provider_fallback_gate.py"
       ],
       "domain": "LLM Provider Routing, Retry/Fallback & Token Accounting",
       "layer": "L0_core_rust",
@@ -1177,9 +1217,9 @@
       "capability_id": "CAP-RS-MEMORY",
       "consumers": [
         "core/rust/src/context.rs",
-        "core/rust/src/learning.rs"
+        "core/rust/src/learning/mod.rs"
       ],
-      "domain": "Tiered Working/Episodic Memory Store & Retrieval Index",
+      "domain": "Runtime Agent Memory Hypergraph, @agw2 Wire Codec & AEGCSR2 LSM Store",
       "layer": "L0_core_rust",
       "module": "memory",
       "owning_tests": [
@@ -1206,7 +1246,7 @@
       "canonical_owner": "core/rust/src/mvcc.rs",
       "capability_id": "CAP-RS-MVCC",
       "consumers": [
-        "core/rust/src/memory.rs",
+        "core/rust/src/memory/mod.rs",
         "core/rust/src/task_ledger.rs"
       ],
       "domain": "Multi-Version Concurrency Control Snapshot Isolation Store",
@@ -1282,7 +1322,7 @@
       "capability_id": "CAP-RS-REPLAY",
       "consumers": [
         "core/rust/src/hot_engine.rs",
-        "scripts/replay_endurance_gate.py"
+        "scripts/constitution_audit.py"
       ],
       "domain": "Cryptographic Replay Ledger, Endurance & Chaos Verification",
       "layer": "L0_core_rust",
@@ -1312,9 +1352,10 @@
       "capability_id": "CAP-RS-RESOURCE-PLATFORM",
       "consumers": [
         "core/rust/src/execution.rs",
-        "core/rust/src/resource.rs"
+        "core/rust/src/resource.rs",
+        "aegis_cognition/verification/os_isolation.py"
       ],
-      "domain": "OS-Level Resource Enforcement (Linux cgroup v2/rlimit, Windows Job Objects, macOS rlimit)",
+      "domain": "OS-Level Resource & Process-Isolation Enforcement (Windows Pre-Spawn Job+AppContainer, Linux cgroup v2/Landlock/seccomp/clone3, macOS fail-closed)",
       "layer": "L0_core_rust",
       "module": "resource_platform",
       "owning_tests": [
@@ -1387,9 +1428,10 @@
       "capability_id": "CAP-RS-SECURITY",
       "consumers": [
         "core/rust/src/ffi/security.rs",
-        "core/python/aegis/code_intelligence.py"
+        "core/python/aegis/code_intelligence.py",
+        "aegis_cognition/verification/os_isolation.py"
       ],
-      "domain": "OS-Native TOCTOU-Safe Confined File Reading (`scan_read` openat2 / Win32 reparse guard)",
+      "domain": "OS-Native TOCTOU-Safe Scan-Read, Parent-Owned Exclusive Artifact Sealer & syn 2.0 Rust Bench Linter/Mutator",
       "layer": "L0_core_rust",
       "module": "security",
       "owning_tests": [
@@ -1524,6 +1566,7 @@
         "version",
         "config",
         "verify",
+        "bench",
         "mcp-serve"
       ],
       "consumers": [
@@ -1533,8 +1576,10 @@
       ],
       "layer": "L3_surfaces",
       "owning_tests": [
+        "tests/test_cli.py",
         "tests/test_public_route_boundary.py",
-        "tests/test_mcp_hub_and_harnesses.py"
+        "tests/test_mcp_hub_and_harnesses.py",
+        "tests/test_aese_dynamic_enforcement.py"
       ],
       "performance_budget": "CLI `--help` / `version` / `--dry-run` <= 100 ms",
       "surface": "Python CLI (`aegis`)"
@@ -1545,7 +1590,8 @@
       "commands": [
         "gate-runner",
         "replay-verify",
-        "worker"
+        "worker",
+        "bench-lint"
       ],
       "consumers": [
         "Dockerfile",
@@ -1599,7 +1645,8 @@
       "layer": "L3_surfaces",
       "owning_tests": [
         "tests/test_desktop_protocol.py",
-        "tests/test_desktop_shell.py"
+        "tests/test_desktop_projection.py",
+        "tests/test_desktop_settings.py"
       ],
       "performance_budget": "Frame parse & dispatch <= 10 ms per RPC request",
       "surface": "Desktop Backend JSON-RPC Service & Tauri Host"
