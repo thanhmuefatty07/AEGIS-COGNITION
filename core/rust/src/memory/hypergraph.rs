@@ -746,14 +746,13 @@ fn dot_i8_i64(a: &[i8], b: &[i8]) -> i64 {
 }
 
 fn quantized_cosine_similarity(a: &[i8], b: &[i8]) -> f64 {
-    if a.len() == QUANTIZED_VECTOR_DIM && b.len() == QUANTIZED_VECTOR_DIM {
-        let mut va = [0i8; QUANTIZED_VECTOR_DIM];
-        let mut vb = [0i8; QUANTIZED_VECTOR_DIM];
-        va.copy_from_slice(a);
-        vb.copy_from_slice(b);
-        let dot = dot_i8_64_simd(&va, &vb) as f64;
-        let norm_a = dot_i8_64_simd(&va, &va) as f64;
-        let norm_b = dot_i8_64_simd(&vb, &vb) as f64;
+    if let (Ok(va), Ok(vb)) = (
+        <&[i8; QUANTIZED_VECTOR_DIM]>::try_from(a),
+        <&[i8; QUANTIZED_VECTOR_DIM]>::try_from(b),
+    ) {
+        let dot = dot_i8_64_simd(va, vb) as f64;
+        let norm_a = dot_i8_64_simd(va, va) as f64;
+        let norm_b = dot_i8_64_simd(vb, vb) as f64;
         if norm_a <= 0.0 || norm_b <= 0.0 {
             return 0.0;
         }

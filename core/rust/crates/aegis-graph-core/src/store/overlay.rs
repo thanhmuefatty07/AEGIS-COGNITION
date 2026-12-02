@@ -198,6 +198,19 @@ impl DeltaOverlay {
     }
 }
 
+/// Borrowed zero-copy view of one live symbol across base CSR and delta overlay.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveSymRef<'a> {
+    pub sym_id: u32,
+    pub file_id: u32,
+    pub short_name: &'a str,
+    pub qualname: &'a str,
+    pub signature: &'a str,
+    pub kind: SymKind,
+    pub flags: u16,
+    pub ast_hash: u64,
+}
+
 /// Immutable point-in-time graph snapshot published via `ArcSwap`.
 #[derive(Clone)]
 pub struct GraphSnapshot {
@@ -312,51 +325,144 @@ impl GraphSnapshot {
         }
     }
 
-    pub fn fwd_edges(&self, sym_id: u32) -> Vec<(u32, PackedEdgeMeta)> {
+    /// Zero-allocation symbol kind lookup (avoids cloning `qualname`/`signature`).
+    #[inline]
+    pub fn sym_kind(&self, sym_id: u32) -> Option<SymKind> {
         if !self.is_sym_alive(sym_id) {
-            return Vec::new();
+            return None;
         }
-        let mut out = Vec::new();
+        if sym_id < self.overlay.base_sym_count {
+            self.base.as_ref()?.sym_kind(sym_id)
+        } else {
+            let idx = (sym_id - self.overlay.base_sym_count) as usize;
+            self.overlay.added_syms.get(idx).map(|ov| ov.kind)
+        }
+    }
+
+    /// Zero-allocation visitor over live forward edges for `sym_id`.
+    #[inline]
+    pub fn for_each_fwd_edge<F: FnMut(u32, PackedEdgeMeta)>(&self, sym_id: u32, mut f: F) {
+        if !self.is_sym_alive(sym_id) {
+            return;
+        }
         if sym_id < self.overlay.base_sym_count
             && let Some(ref base) = self.base
         {
-            for (dst, meta) in base.fwd_edges(sym_id) {
+            base.for_each_fwd_edge(sym_id, |dst, meta| {
                 if self.is_sym_alive(dst) {
-                    out.push((dst, meta));
+                    f(dst, meta);
                 }
-            }
+            });
         }
-        if let Some(extra) = self.overlay.added_fwd.get(&sym_id) {
+        if !self.overlay.added_fwd.is_empty()
+            && let Some(extra) = self.overlay.added_fwd.get(&sym_id)
+        {
             for &(dst, meta) in extra {
                 if self.is_sym_alive(dst) {
-                    out.push((dst, meta));
+                    f(dst, meta);
                 }
             }
         }
+    }
+
+    /// Zero-allocation visitor over live reverse edges for `sym_id`.
+    #[inline]
+    pub fn for_each_rev_edge<F: FnMut(u32, PackedEdgeMeta)>(&self, sym_id: u32, mut f: F) {
+        if !self.is_sym_alive(sym_id) {
+            return;
+        }
+        if sym_id < self.overlay.base_sym_count
+            && let Some(ref base) = self.base
+        {
+            base.for_each_rev_edge(sym_id, |src, meta| {
+                if self.is_sym_alive(src) {
+                    f(src, meta);
+                }
+            });
+        }
+        if !self.overlay.added_rev.is_empty()
+            && let Some(extra) = self.overlay.added_rev.get(&sym_id)
+        {
+            for &(src, meta) in extra {
+                if self.is_sym_alive(src) {
+                    f(src, meta);
+                }
+            }
+        }
+    }
+
+    /// Zero-copy visitor over all live symbols (avoids allocating `String`s per symbol).
+    pub fn for_each_live_sym<'a, F: FnMut(LiveSymRef<'a>)>(&'a self, mut f: F) {
+        if let Some(ref base) = self.base {
+            for sid in 0..self.overlay.base_sym_count {
+                if !self.overlay.tombstoned_syms.contains(sid as usize)
+                    && let Some(sv) = base.sym(sid)
+                {
+                    let short = sv.qualname.rsplit(['.', ':']).next().unwrap_or(sv.qualname);
+                    f(LiveSymRef {
+                        sym_id: sid,
+                        file_id: sv.file_id,
+                        short_name: short,
+                        qualname: sv.qualname,
+                        signature: sv.signature,
+                        kind: sv.kind,
+                        flags: sv.flags,
+                        ast_hash: sv.ast_hash,
+                    });
+                }
+            }
+        }
+        for ov in &self.overlay.added_syms {
+            if !self
+                .overlay
+                .added_tombstones_overlay_syms
+                .contains(&ov.sym_id)
+            {
+                f(LiveSymRef {
+                    sym_id: ov.sym_id,
+                    file_id: ov.file_id,
+                    short_name: ov.short_name.as_str(),
+                    qualname: ov.qualname.as_str(),
+                    signature: ov.signature.as_str(),
+                    kind: ov.kind,
+                    flags: ov.flags,
+                    ast_hash: ov.ast_hash,
+                });
+            }
+        }
+    }
+
+    /// Zero-copy visitor over all live files `(file_id, rel_path)`.
+    pub fn for_each_live_file<'a, F: FnMut(u32, &'a str)>(&'a self, mut f: F) {
+        if let Some(ref base) = self.base {
+            for fid in 0..self.overlay.base_file_count {
+                if !self.overlay.tombstoned_files.contains(fid as usize)
+                    && let Some(fv) = base.file(fid)
+                {
+                    f(fid, fv.rel_path);
+                }
+            }
+        }
+        for ov in &self.overlay.added_files {
+            if !self
+                .overlay
+                .added_tombstones_overlay_files
+                .contains(&ov.file_id)
+            {
+                f(ov.file_id, ov.rel_path.as_str());
+            }
+        }
+    }
+
+    pub fn fwd_edges(&self, sym_id: u32) -> Vec<(u32, PackedEdgeMeta)> {
+        let mut out = Vec::new();
+        self.for_each_fwd_edge(sym_id, |dst, meta| out.push((dst, meta)));
         out
     }
 
     pub fn rev_edges(&self, sym_id: u32) -> Vec<(u32, PackedEdgeMeta)> {
-        if !self.is_sym_alive(sym_id) {
-            return Vec::new();
-        }
         let mut out = Vec::new();
-        if sym_id < self.overlay.base_sym_count
-            && let Some(ref base) = self.base
-        {
-            for (src, meta) in base.rev_edges(sym_id) {
-                if self.is_sym_alive(src) {
-                    out.push((src, meta));
-                }
-            }
-        }
-        if let Some(extra) = self.overlay.added_rev.get(&sym_id) {
-            for &(src, meta) in extra {
-                if self.is_sym_alive(src) {
-                    out.push((src, meta));
-                }
-            }
-        }
+        self.for_each_rev_edge(sym_id, |src, meta| out.push((src, meta)));
         out
     }
 
@@ -406,7 +512,11 @@ impl GraphSnapshot {
 
     pub fn live_edge_count(&self) -> usize {
         let cap = self.total_sym_capacity();
-        (0..cap).map(|sid| self.fwd_edges(sid).len()).sum()
+        let mut count = 0usize;
+        for sid in 0..cap {
+            self.for_each_fwd_edge(sid, |_, _| count += 1);
+        }
+        count
     }
 
     /// Compact base CSR + live overlay into a fresh tombstone-free binary CSR image.
@@ -456,7 +566,7 @@ impl GraphSnapshot {
         let mut edges = Vec::new();
         for s in &live_s {
             let new_src = old_to_new_sid[&s.sym_id];
-            for (dst, meta) in self.fwd_edges(s.sym_id) {
+            self.for_each_fwd_edge(s.sym_id, |dst, meta| {
                 if let Some(&new_dst) = old_to_new_sid.get(&dst) {
                     edges.push(ResolvedEdge {
                         src_sym_id: new_src,
@@ -464,7 +574,7 @@ impl GraphSnapshot {
                         meta,
                     });
                 }
-            }
+            });
         }
 
         build_csr_bytes(self.epoch, self.merkle_root, &files, &syms, &edges)

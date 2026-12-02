@@ -61,6 +61,7 @@ pub struct CsrGraph {
     col_indices: Vec<u32>,
     norm_weights: Vec<f32>,
     dangling_mask: Vec<u8>,
+    dangling_nodes: Vec<u32>,
 }
 
 impl CsrGraph {
@@ -94,10 +95,16 @@ impl CsrGraph {
             in_lists[dst].push((src as u32, norm));
         }
 
-        let dangling_mask: Vec<u8> = out_sum
-            .iter()
-            .map(|&s| if s <= 0.0 { 1u8 } else { 0u8 })
-            .collect();
+        let mut dangling_mask = Vec::with_capacity(num_nodes);
+        let mut dangling_nodes = Vec::new();
+        for (u, &s) in out_sum.iter().enumerate() {
+            if s <= 0.0 {
+                dangling_mask.push(1u8);
+                dangling_nodes.push(u as u32);
+            } else {
+                dangling_mask.push(0u8);
+            }
+        }
 
         let total_nnz: usize = in_lists.iter().map(Vec::len).sum();
         let mut row_offsets = Vec::with_capacity(num_nodes + 1);
@@ -119,6 +126,7 @@ impl CsrGraph {
             col_indices,
             norm_weights,
             dangling_mask,
+            dangling_nodes,
         })
     }
 
@@ -217,113 +225,70 @@ impl CsrGraph {
         out_scores.copy_from_slice(seed_mass);
 
         #[cfg(target_arch = "aarch64")]
-        let backend = CsrPprBackend::CpuNeonFma;
-        #[cfg(target_arch = "x86_64")]
-        let backend =
-            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                CsrPprBackend::CpuAvx2Fma
-            } else {
-                CsrPprBackend::CpuScalar
-            };
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let backend = CsrPprBackend::CpuScalar;
-
-        let n = self.num_nodes;
-        let row_offsets = &self.row_offsets;
-        let col_indices = &self.col_indices;
-        let norm_weights = &self.norm_weights;
-        let dangling = &self.dangling_mask;
-
-        for _ in 0..PPR_DEFAULT_ITERATIONS {
-            let dangling_mass: f32 = out_scores
-                .iter()
-                .zip(dangling.iter())
-                .filter_map(|(&r, &is_d)| if is_d != 0 { Some(r) } else { None })
-                .sum();
-            let teleport = (1.0 - alpha) + alpha * dangling_mass;
-
-            let update_row = |(v, dst): (usize, &mut f32)| {
-                let start = row_offsets[v] as usize;
-                let end = row_offsets[v + 1] as usize;
-                let accum = match backend {
-                    CsrPprBackend::CpuNeonFma => {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            // SAFETY: AArch64 baseline requires NEON; indices bounded by `col_indices`.
-                            unsafe {
-                                spmv_row_neon_fma(
-                                    out_scores,
-                                    &col_indices[start..end],
-                                    &norm_weights[start..end],
-                                )
-                            }
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            spmv_row_scalar(
-                                out_scores,
-                                &col_indices[start..end],
-                                &norm_weights[start..end],
-                            )
-                        }
-                    }
-                    CsrPprBackend::CpuAvx2Fma => {
-                        #[cfg(target_arch = "x86_64")]
-                        {
-                            if std::is_x86_feature_detected!("avx2")
-                                && std::is_x86_feature_detected!("fma")
-                            {
-                                // SAFETY: runtime verified AVX2 + FMA support and slice bounds match.
-                                unsafe {
-                                    spmv_row_avx2_fma(
-                                        out_scores,
-                                        &col_indices[start..end],
-                                        &norm_weights[start..end],
-                                    )
-                                }
-                            } else {
-                                spmv_row_scalar(
-                                    out_scores,
-                                    &col_indices[start..end],
-                                    &norm_weights[start..end],
-                                )
-                            }
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        {
-                            spmv_row_scalar(
-                                out_scores,
-                                &col_indices[start..end],
-                                &norm_weights[start..end],
-                            )
-                        }
-                    }
-                    _ => spmv_row_scalar(
-                        out_scores,
-                        &col_indices[start..end],
-                        &norm_weights[start..end],
-                    ),
-                };
-                *dst = alpha.mul_add(accum, teleport * seed_mass[v]);
-            };
-
-            if n >= 2048 {
-                scratch
-                    .next_rank
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(update_row);
-            } else {
-                scratch
-                    .next_rank
-                    .iter_mut()
-                    .enumerate()
-                    .for_each(update_row);
+        {
+            // SAFETY: AArch64 baseline guarantees NEON; `validate_inputs` verified slice lengths.
+            unsafe {
+                run_ppr_20iters_neon_fma(
+                    self.num_nodes,
+                    &self.row_offsets,
+                    &self.col_indices,
+                    &self.norm_weights,
+                    &self.dangling_nodes,
+                    seed_mass,
+                    alpha,
+                    out_scores,
+                    &mut scratch.next_rank,
+                );
             }
-            out_scores.copy_from_slice(&scratch.next_rank);
+            Ok(CsrPprBackend::CpuNeonFma)
         }
-
-        Ok(backend)
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                // SAFETY: Runtime probe verified AVX2 + FMA once outside all 20 iterations.
+                unsafe {
+                    run_ppr_20iters_avx2_fma(
+                        self.num_nodes,
+                        &self.row_offsets,
+                        &self.col_indices,
+                        &self.norm_weights,
+                        &self.dangling_nodes,
+                        seed_mass,
+                        alpha,
+                        out_scores,
+                        &mut scratch.next_rank,
+                    );
+                }
+                return Ok(CsrPprBackend::CpuAvx2Fma);
+            }
+            run_ppr_20iters_scalar(
+                self.num_nodes,
+                &self.row_offsets,
+                &self.col_indices,
+                &self.norm_weights,
+                &self.dangling_nodes,
+                seed_mass,
+                alpha,
+                out_scores,
+                &mut scratch.next_rank,
+            );
+            Ok(CsrPprBackend::CpuScalar)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            run_ppr_20iters_scalar(
+                self.num_nodes,
+                &self.row_offsets,
+                &self.col_indices,
+                &self.norm_weights,
+                &self.dangling_nodes,
+                seed_mass,
+                alpha,
+                out_scores,
+                &mut scratch.next_rank,
+            );
+            Ok(CsrPprBackend::CpuScalar)
+        }
     }
 
     /// Single-threaded scalar reference oracle for CSR Personalized PageRank (20 iterations).
@@ -363,6 +328,7 @@ impl CsrGraph {
         Ok(())
     }
 
+    #[inline]
     fn validate_inputs(
         &self,
         seed_mass: &[f32],
@@ -370,12 +336,242 @@ impl CsrGraph {
         out_scores: &[f32],
     ) -> Result<(), &'static str> {
         if seed_mass.len() != self.num_nodes || out_scores.len() != self.num_nodes {
-            return Err("seed_mass and out_scores must match num_nodes");
+            return invalid_input_err("seed_mass and out_scores must match num_nodes");
         }
         if !alpha.is_finite() || !(0.0..1.0).contains(&alpha) {
-            return Err("alpha damping factor must be finite and in [0.0, 1.0)");
+            return invalid_input_err("alpha damping factor must be finite and in [0.0, 1.0)");
         }
         Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_input_err(msg: &'static str) -> Result<(), &'static str> {
+    Err(msg)
+}
+
+#[inline]
+fn dangling_mass_sparse(rank: &[f32], dangling_nodes: &[u32]) -> f32 {
+    let mut sum = 0.0f32;
+    for &u in dangling_nodes {
+        sum += rank[u as usize];
+    }
+    sum
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn run_ppr_20iters_scalar(
+    n: usize,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    norm_weights: &[f32],
+    dangling_nodes: &[u32],
+    seed_mass: &[f32],
+    alpha: f32,
+    out_scores: &mut [f32],
+    next_buf: &mut [f32],
+) {
+    assert_eq!(row_offsets.len(), n + 1);
+    assert_eq!(col_indices.len(), norm_weights.len());
+    let (mut cur, mut nxt): (&mut [f32], &mut [f32]) = (out_scores, next_buf);
+    for _ in 0..PPR_DEFAULT_ITERATIONS {
+        let dangling_mass = dangling_mass_sparse(cur, dangling_nodes);
+        let teleport = (1.0 - alpha) + alpha * dangling_mass;
+        let rank: &[f32] = cur;
+        let update_row = |(v, dst): (usize, &mut f32)| {
+            let start = row_offsets[v] as usize;
+            let end = row_offsets[v + 1] as usize;
+            let accum = spmv_row_scalar(rank, &col_indices[start..end], &norm_weights[start..end]);
+            *dst = alpha.mul_add(accum, teleport * seed_mass[v]);
+        };
+        if n >= 2048 {
+            nxt.par_iter_mut().enumerate().for_each(update_row);
+        } else {
+            nxt.iter_mut().enumerate().for_each(update_row);
+        }
+        std::mem::swap(&mut cur, &mut nxt);
+    }
+    // `PPR_DEFAULT_ITERATIONS == 20` is even, so `cur` already aliases `out_scores`.
+    const {
+        assert!(PPR_DEFAULT_ITERATIONS.is_multiple_of(2));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_ppr_20iters_neon_fma(
+    n: usize,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    norm_weights: &[f32],
+    dangling_nodes: &[u32],
+    seed_mass: &[f32],
+    alpha: f32,
+    out_scores: &mut [f32],
+    next_buf: &mut [f32],
+) {
+    assert_eq!(row_offsets.len(), n + 1);
+    assert_eq!(col_indices.len(), norm_weights.len());
+    let (mut cur, mut nxt): (&mut [f32], &mut [f32]) = (out_scores, next_buf);
+    for _ in 0..PPR_DEFAULT_ITERATIONS {
+        let dangling_mass = dangling_mass_sparse(cur, dangling_nodes);
+        let teleport = (1.0 - alpha) + alpha * dangling_mass;
+        let rank: &[f32] = cur;
+        if n >= 2048 {
+            nxt.par_chunks_mut(256)
+                .enumerate()
+                .for_each(|(chunk_idx, chunk)| {
+                    // SAFETY: NEON mandatory on aarch64; slice lengths verified by caller.
+                    unsafe {
+                        run_ppr_chunk_neon_fma(
+                            chunk_idx * 256,
+                            chunk,
+                            rank,
+                            row_offsets,
+                            col_indices,
+                            norm_weights,
+                            seed_mass,
+                            alpha,
+                            teleport,
+                        );
+                    }
+                });
+        } else {
+            // SAFETY: NEON mandatory on aarch64.
+            unsafe {
+                run_ppr_chunk_neon_fma(
+                    0,
+                    nxt,
+                    rank,
+                    row_offsets,
+                    col_indices,
+                    norm_weights,
+                    seed_mass,
+                    alpha,
+                    teleport,
+                );
+            }
+        }
+        std::mem::swap(&mut cur, &mut nxt);
+    }
+    const {
+        assert!(PPR_DEFAULT_ITERATIONS.is_multiple_of(2));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_ppr_chunk_neon_fma(
+    base_v: usize,
+    chunk: &mut [f32],
+    rank: &[f32],
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    norm_weights: &[f32],
+    seed_mass: &[f32],
+    alpha: f32,
+    teleport: f32,
+) {
+    for (local_i, dst) in chunk.iter_mut().enumerate() {
+        let v = base_v + local_i;
+        let start = row_offsets[v] as usize;
+        let end = row_offsets[v + 1] as usize;
+        // SAFETY: NEON enabled by function target_feature attribute.
+        let accum =
+            unsafe { spmv_row_neon_fma(rank, &col_indices[start..end], &norm_weights[start..end]) };
+        *dst = alpha.mul_add(accum, teleport * seed_mass[v]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_ppr_20iters_avx2_fma(
+    n: usize,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    norm_weights: &[f32],
+    dangling_nodes: &[u32],
+    seed_mass: &[f32],
+    alpha: f32,
+    out_scores: &mut [f32],
+    next_buf: &mut [f32],
+) {
+    assert_eq!(row_offsets.len(), n + 1);
+    assert_eq!(col_indices.len(), norm_weights.len());
+    let (mut cur, mut nxt): (&mut [f32], &mut [f32]) = (out_scores, next_buf);
+    for _ in 0..PPR_DEFAULT_ITERATIONS {
+        let dangling_mass = dangling_mass_sparse(cur, dangling_nodes);
+        let teleport = (1.0 - alpha) + alpha * dangling_mass;
+        let rank: &[f32] = cur;
+        if n >= 2048 {
+            nxt.par_chunks_mut(256)
+                .enumerate()
+                .for_each(|(chunk_idx, chunk)| {
+                    // SAFETY: AVX2+FMA verified once by caller before loop entry.
+                    unsafe {
+                        run_ppr_chunk_avx2_fma(
+                            chunk_idx * 256,
+                            chunk,
+                            rank,
+                            row_offsets,
+                            col_indices,
+                            norm_weights,
+                            seed_mass,
+                            alpha,
+                            teleport,
+                        );
+                    }
+                });
+        } else {
+            // SAFETY: AVX2+FMA verified once by caller before loop entry.
+            unsafe {
+                run_ppr_chunk_avx2_fma(
+                    0,
+                    nxt,
+                    rank,
+                    row_offsets,
+                    col_indices,
+                    norm_weights,
+                    seed_mass,
+                    alpha,
+                    teleport,
+                );
+            }
+        }
+        std::mem::swap(&mut cur, &mut nxt);
+    }
+    const {
+        assert!(PPR_DEFAULT_ITERATIONS.is_multiple_of(2));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_ppr_chunk_avx2_fma(
+    base_v: usize,
+    chunk: &mut [f32],
+    rank: &[f32],
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    norm_weights: &[f32],
+    seed_mass: &[f32],
+    alpha: f32,
+    teleport: f32,
+) {
+    for (local_i, dst) in chunk.iter_mut().enumerate() {
+        let v = base_v + local_i;
+        let start = row_offsets[v] as usize;
+        let end = row_offsets[v + 1] as usize;
+        // SAFETY: AVX2+FMA enabled by function target_feature attribute.
+        let accum =
+            unsafe { spmv_row_avx2_fma(rank, &col_indices[start..end], &norm_weights[start..end]) };
+        *dst = alpha.mul_add(accum, teleport * seed_mass[v]);
     }
 }
 
@@ -391,11 +587,39 @@ fn spmv_row_scalar(rank: &[f32], cols: &[u32], weights: &[f32]) -> f32 {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
+#[inline]
 unsafe fn spmv_row_neon_fma(rank: &[f32], cols: &[u32], weights: &[f32]) -> f32 {
-    use core::arch::aarch64::{vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
+    use core::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
     let len = cols.len();
-    let mut acc = vdupq_n_f32(0.0);
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
     let mut i = 0usize;
+    while i + 8 <= len {
+        let g0 = [
+            rank[cols[i] as usize],
+            rank[cols[i + 1] as usize],
+            rank[cols[i + 2] as usize],
+            rank[cols[i + 3] as usize],
+        ];
+        let g1 = [
+            rank[cols[i + 4] as usize],
+            rank[cols[i + 5] as usize],
+            rank[cols[i + 6] as usize],
+            rank[cols[i + 7] as usize],
+        ];
+        // SAFETY: `i + 8 <= len == weights.len()`.
+        let (vr0, vw0, vr1, vw1) = unsafe {
+            (
+                vld1q_f32(g0.as_ptr()),
+                vld1q_f32(weights.as_ptr().add(i)),
+                vld1q_f32(g1.as_ptr()),
+                vld1q_f32(weights.as_ptr().add(i + 4)),
+            )
+        };
+        acc0 = vfmaq_f32(acc0, vr0, vw0);
+        acc1 = vfmaq_f32(acc1, vr1, vw1);
+        i += 8;
+    }
     while i + 4 <= len {
         let gathered = [
             rank[cols[i] as usize],
@@ -410,10 +634,10 @@ unsafe fn spmv_row_neon_fma(rank: &[f32], cols: &[u32], weights: &[f32]) -> f32 
                 vld1q_f32(weights.as_ptr().add(i)),
             )
         };
-        acc = vfmaq_f32(acc, vr, vw);
+        acc0 = vfmaq_f32(acc0, vr, vw);
         i += 4;
     }
-    let mut total = vaddvq_f32(acc);
+    let mut total = vaddvq_f32(vaddq_f32(acc0, acc1));
     while i < len {
         total = rank[cols[i] as usize].mul_add(weights[i], total);
         i += 1;
@@ -423,32 +647,62 @@ unsafe fn spmv_row_neon_fma(rank: &[f32], cols: &[u32], weights: &[f32]) -> f32 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_ps(v: core::arch::x86_64::__m256) -> f32 {
+    use core::arch::x86_64::{
+        _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehl_ps, _mm_shuffle_ps,
+        _mm256_castps256_ps128, _mm256_extractf128_ps,
+    };
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps::<1>(v);
+    let s128 = _mm_add_ps(lo, hi);
+    let s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+    let s32 = _mm_add_ss(s64, _mm_shuffle_ps::<0x55>(s64, s64));
+    _mm_cvtss_f32(s32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
 unsafe fn spmv_row_avx2_fma(rank: &[f32], cols: &[u32], weights: &[f32]) -> f32 {
     use core::arch::x86_64::{
-        _mm256_fmadd_ps, _mm256_i32gather_ps, _mm256_loadu_ps, _mm256_loadu_si256,
-        _mm256_setzero_ps, _mm256_storeu_ps,
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_i32gather_ps, _mm256_loadu_ps, _mm256_loadu_si256,
+        _mm256_setzero_ps,
     };
     let len = cols.len();
-    let mut acc = _mm256_setzero_ps();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
     let mut i = 0usize;
+    let cp = cols.as_ptr();
+    let wp = weights.as_ptr();
+    let rp = rank.as_ptr();
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len`, `cols[i..i+16]` are all strictly `< rank.len() < i32::MAX`.
+        unsafe {
+            let idx0 = _mm256_loadu_si256(cp.add(i) as *const _);
+            let r0 = _mm256_i32gather_ps::<4>(rp, idx0);
+            let w0 = _mm256_loadu_ps(wp.add(i));
+            acc0 = _mm256_fmadd_ps(r0, w0, acc0);
+
+            let idx1 = _mm256_loadu_si256(cp.add(i + 8) as *const _);
+            let r1 = _mm256_i32gather_ps::<4>(rp, idx1);
+            let w1 = _mm256_loadu_ps(wp.add(i + 8));
+            acc1 = _mm256_fmadd_ps(r1, w1, acc1);
+        }
+        i += 16;
+    }
     while i + 8 <= len {
-        // SAFETY: `i + 8 <= len`, `cols[i..i+8]` are all strictly `< rank.len() < i32::MAX`,
-        // validated when `CsrGraph` was built.
-        let (vr, vw) = unsafe {
-            let idx = _mm256_loadu_si256(cols.as_ptr().add(i) as *const _);
-            let r_gathered = _mm256_i32gather_ps::<4>(rank.as_ptr(), idx);
-            let w_vec = _mm256_loadu_ps(weights.as_ptr().add(i));
-            (r_gathered, w_vec)
-        };
-        acc = _mm256_fmadd_ps(vr, vw, acc);
+        // SAFETY: `i + 8 <= len`, `cols[i..i+8]` are all strictly `< rank.len() < i32::MAX`.
+        unsafe {
+            let idx = _mm256_loadu_si256(cp.add(i) as *const _);
+            let r_gathered = _mm256_i32gather_ps::<4>(rp, idx);
+            let w_vec = _mm256_loadu_ps(wp.add(i));
+            acc0 = _mm256_fmadd_ps(r_gathered, w_vec, acc0);
+        }
         i += 8;
     }
-    let mut lanes = [0.0f32; 8];
-    // SAFETY: `lanes` holds 8 writable `f32`s on stack.
-    unsafe {
-        _mm256_storeu_ps(lanes.as_mut_ptr(), acc);
-    }
-    let mut total = lanes.iter().sum::<f32>();
+    // SAFETY: AVX2+FMA enabled by function target_feature attribute.
+    let mut total = unsafe { hsum256_ps(_mm256_add_ps(acc0, acc1)) };
     while i < len {
         total = rank[cols[i] as usize].mul_add(weights[i], total);
         i += 1;

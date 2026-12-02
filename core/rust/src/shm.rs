@@ -107,17 +107,26 @@ pub fn create_region(
     Ok((mmap, region))
 }
 
+const SPIN_CLOCK_BATCH: usize = 16;
+
 pub fn hybrid_poll_until<F>(predicate: F, spin_duration: std::time::Duration) -> bool
 where
     F: Fn() -> bool,
 {
-    let start = std::time::Instant::now();
-    // 1. Spin-lock phase (busy wait)
-    while start.elapsed() < spin_duration {
-        if predicate() {
-            return true;
+    if predicate() {
+        return true;
+    }
+    if !spin_duration.is_zero() {
+        let start = std::time::Instant::now();
+        // 1. Spin-lock phase (batch predicate checks to avoid hammering OS clock every cycle)
+        while start.elapsed() < spin_duration {
+            for _ in 0..SPIN_CLOCK_BATCH {
+                if predicate() {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
         }
-        std::hint::spin_loop();
     }
 
     // 2. Fallback to yields and short sleeps
@@ -143,13 +152,20 @@ pub fn hybrid_poll_until_bounded<F>(
 where
     F: Fn() -> bool,
 {
+    if predicate() {
+        return true;
+    }
     let start = std::time::Instant::now();
     let spin_cap = spin_duration.min(max_wait);
-    while start.elapsed() < spin_cap {
-        if predicate() {
-            return true;
+    if !spin_cap.is_zero() {
+        while start.elapsed() < spin_cap {
+            for _ in 0..SPIN_CLOCK_BATCH {
+                if predicate() {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
         }
-        std::hint::spin_loop();
     }
     let mut backoff = 0u32;
     loop {
@@ -179,15 +195,22 @@ pub async fn hybrid_poll_until_async<F>(
 where
     F: Fn() -> bool,
 {
+    if predicate() {
+        return true;
+    }
     let start = std::time::Instant::now();
     let spin_cap = spin_duration
         .min(std::time::Duration::from_micros(25))
         .min(max_wait);
-    while start.elapsed() < spin_cap {
-        if predicate() {
-            return true;
+    if !spin_cap.is_zero() {
+        while start.elapsed() < spin_cap {
+            for _ in 0..SPIN_CLOCK_BATCH {
+                if predicate() {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
         }
-        std::hint::spin_loop();
     }
     let mut backoff = 0u32;
     loop {
@@ -247,6 +270,17 @@ pub unsafe fn write_seqlock_frame(
         return Err("payload exceeds seqlock region capacity");
     }
 
+    // Compute BLAKE3 digest BEFORE opening the odd-sequence critical section so readers
+    // are not blocked while hashing large payloads (`payload` is immutable).
+    let digest = blake3::hash(payload);
+    let (digest_chunks, _) = digest.as_bytes().as_chunks::<8>();
+    let digest_words = [
+        u64::from_le_bytes(digest_chunks[0]),
+        u64::from_le_bytes(digest_chunks[1]),
+        u64::from_le_bytes(digest_chunks[2]),
+        u64::from_le_bytes(digest_chunks[3]),
+    ];
+
     // SAFETY: `validate_region` and the `align_of::<SeqlockRegionHeader>()` check
     // guarantee `region.ptr` is non-null and aligned for `SeqlockRegionHeader`, and
     // `region.size > SEQLOCK_HEADER_BYTES` guarantees the header fits inside the mapping.
@@ -261,9 +295,18 @@ pub unsafe fn write_seqlock_frame(
     } else {
         prev.wrapping_add(1)
     };
+    // Boehm (MSPC 2012) / C++20 [atomics.fences] fence-fence seqlock protocol:
+    // 1. Store `odd_seq` (`Relaxed`) followed by `fence(Ordering::Release)` BEFORE any
+    //    body/metadata `Relaxed` stores. If any concurrent reader reads a newly written
+    //    body/metadata atomic before its matching `fence(Ordering::Acquire)`, then
+    //    `fence(Release) --synchronizes-with--> fence(Acquire)`, forcing the reader's
+    //    subsequent `seq2 = sequence.load(Relaxed)` to observe `odd_seq` (or newer).
+    // 2. Final `sequence.store(even_seq, Ordering::Release)` synchronizes with readers'
+    //    initial `seq1 = sequence.load(Ordering::Acquire)`, making all body/metadata stores
+    //    happen-before the reader's loads.
+    header.sequence.store(odd_seq, Ordering::Relaxed);
+    fence(Ordering::Release);
     header.magic.store(SEQLOCK_MAGIC, Ordering::Relaxed);
-    header.sequence.store(odd_seq, Ordering::Release);
-    fence(Ordering::AcqRel);
 
     let word_count = payload.len() / 8;
     let word_bytes = word_count * 8;
@@ -289,14 +332,8 @@ pub unsafe fn write_seqlock_frame(
     header
         .payload_len
         .store(payload.len() as u64, Ordering::Relaxed);
-
-    let digest = blake3::hash(payload);
-    let digest_bytes = digest.as_bytes();
-    for (idx, word_slot) in header.blake3_words.iter().enumerate() {
-        let start = idx * 8;
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&digest_bytes[start..start + 8]);
-        word_slot.store(u64::from_le_bytes(buf), Ordering::Relaxed);
+    for (word_slot, &word) in header.blake3_words.iter().zip(digest_words.iter()) {
+        word_slot.store(word, Ordering::Relaxed);
     }
 
     let even_seq = odd_seq.wrapping_add(1);
@@ -370,12 +407,15 @@ pub unsafe fn read_seqlock_frame_into(
             }
         }
         let mut expected_digest = [0u8; 32];
-        for (idx, word_slot) in header.blake3_words.iter().enumerate() {
-            let word = word_slot.load(Ordering::Relaxed).to_le_bytes();
-            expected_digest[idx * 8..(idx + 1) * 8].copy_from_slice(&word);
+        let (digest_chunks, _) = expected_digest.as_chunks_mut::<8>();
+        for (dst, word_slot) in digest_chunks.iter_mut().zip(header.blake3_words.iter()) {
+            *dst = word_slot.load(Ordering::Relaxed).to_le_bytes();
         }
+        // Pairs with writer's `fence(Ordering::Release)` per C++20 [atomics.fences];
+        // orders all payload/metadata Relaxed loads above strictly before `seq2` without
+        // needing a redundant post-`seq2` Acquire barrier on weakly ordered targets.
         fence(Ordering::Acquire);
-        let seq2 = header.sequence.load(Ordering::Acquire);
+        let seq2 = header.sequence.load(Ordering::Relaxed);
         if seq1 != seq2 {
             std::hint::spin_loop();
             continue;
@@ -476,5 +516,79 @@ mod tests {
             assert_eq!(seq_r2, seq_w);
             assert_eq!(owned, payload);
         }
+    }
+
+    #[test]
+    fn seqlock_concurrent_writer_readers_never_observe_torn_payload() {
+        use std::sync::atomic::AtomicBool;
+
+        struct SharedPtr(*mut u8, usize);
+        // SAFETY: Single writer + multiple readers communicate strictly via atomic seqlock
+        // operations inside `SharedPtr`'s live aligned buffer during `thread::scope`.
+        unsafe impl Send for SharedPtr {}
+        unsafe impl Sync for SharedPtr {}
+
+        #[repr(C, align(128))]
+        struct Aligned4K([u8; 4096]);
+
+        let mut buf = Aligned4K([0u8; 4096]);
+        let shared = SharedPtr(buf.0.as_mut_ptr(), buf.0.len());
+        let done = AtomicBool::new(false);
+
+        // Publish initial valid frame so readers can begin immediately.
+        let init_region = SharedMemoryRegion {
+            ptr: shared.0,
+            size: shared.1,
+            alignment: 128,
+        };
+        unsafe { write_seqlock_frame(&init_region, &[0u8; 64]) }.expect("initial frame");
+
+        std::thread::scope(|s| {
+            let shared_ref = &shared;
+            let done_ref = &done;
+            for _ in 0..2 {
+                s.spawn(move || {
+                    let region = SharedMemoryRegion {
+                        ptr: shared_ref.0,
+                        size: shared_ref.1,
+                        alignment: 128,
+                    };
+                    let mut scratch = Vec::with_capacity(2048);
+                    let mut last_seq = 0u64;
+                    let mut observed = 0usize;
+                    while !done_ref.load(Ordering::Acquire) || observed < 32 {
+                        match unsafe { read_seqlock_frame_into(&region, 1024, &mut scratch) } {
+                            Ok(seq) => {
+                                assert!(seq >= last_seq, "sequence regressed: {seq} < {last_seq}");
+                                last_seq = seq;
+                                if let Some(&first) = scratch.first() {
+                                    assert!(
+                                        scratch.iter().all(|&b| b == first),
+                                        "torn payload observed at seq={seq}"
+                                    );
+                                }
+                                observed += 1;
+                            }
+                            Err("seqlock read contention budget exhausted") => continue,
+                            Err(other) => panic!("unexpected seqlock error: {other}"),
+                        }
+                    }
+                });
+            }
+
+            let writer_region = SharedMemoryRegion {
+                ptr: shared.0,
+                size: shared.1,
+                alignment: 128,
+            };
+            let mut payload = vec![0u8; 2048];
+            for round in 1u64..=400 {
+                let len = 33 + ((round as usize * 97) % 1900);
+                let fill = (round & 0xFF) as u8;
+                payload[..len].fill(fill);
+                unsafe { write_seqlock_frame(&writer_region, &payload[..len]) }.expect("write");
+            }
+            done.store(true, Ordering::Release);
+        });
     }
 }

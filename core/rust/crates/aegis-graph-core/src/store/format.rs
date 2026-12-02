@@ -1,7 +1,7 @@
 //! 64B-aligned little-endian binary `.aegis/graph.csr` layout & builder.
 
-use crate::model::{Lang, PackedEdgeMeta, ResolvedEdge, SymKind};
-use std::collections::BTreeMap;
+use crate::model::{Lang, ResolvedEdge, SymKind};
+use std::collections::HashMap;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 pub const CSR_MAGIC: [u8; 4] = *b"AEGS";
@@ -132,20 +132,20 @@ pub struct SymBuildRecord {
     pub ast_hash: u64,
 }
 
-struct ArenaInterner {
+struct ArenaInterner<'a> {
     buf: Vec<u8>,
-    map: BTreeMap<String, (u32, u16)>,
+    map: HashMap<&'a str, (u32, u16)>,
 }
 
-impl ArenaInterner {
-    fn new() -> Self {
+impl<'a> ArenaInterner<'a> {
+    fn with_capacity(entries: usize) -> Self {
         Self {
-            buf: Vec::new(),
-            map: BTreeMap::new(),
+            buf: Vec::with_capacity(entries.saturating_mul(24)),
+            map: HashMap::with_capacity(entries),
         }
     }
 
-    fn intern(&mut self, s: &str) -> (u32, u16) {
+    fn intern(&mut self, s: &'a str) -> (u32, u16) {
         if let Some(&existing) = self.map.get(s) {
             return existing;
         }
@@ -158,7 +158,7 @@ impl ArenaInterner {
         let off = self.buf.len() as u32;
         let len = clipped_len as u16;
         self.buf.extend_from_slice(slice.as_bytes());
-        self.map.insert(slice.to_owned(), (off, len));
+        self.map.insert(slice, (off, len));
         (off, len)
     }
 }
@@ -171,7 +171,7 @@ pub fn build_csr_bytes(
     syms: &[SymBuildRecord],
     edges: &[ResolvedEdge],
 ) -> Vec<u8> {
-    let mut arena = ArenaInterner::new();
+    let mut arena = ArenaInterner::with_capacity(files.len() + syms.len() * 2);
     let mut file_slices = Vec::with_capacity(files.len());
     for f in files {
         file_slices.push(arena.intern(&f.rel_path));
@@ -184,71 +184,123 @@ pub fn build_csr_bytes(
     }
 
     let n_syms = syms.len();
-    let mut fwd_adj: Vec<Vec<(u32, PackedEdgeMeta)>> = vec![Vec::new(); n_syms];
-    let mut rev_adj: Vec<Vec<(u32, PackedEdgeMeta)>> = vec![Vec::new(); n_syms];
+    // 2-pass flat counting sort replaces `2 * n_syms` per-vertex heap `Vec` allocations.
+    let mut fwd_counts = vec![0u32; n_syms];
+    let mut rev_counts = vec![0u32; n_syms];
+    let mut valid_edges = 0usize;
     for e in edges {
         let s = e.src_sym_id as usize;
         let d = e.dst_sym_id as usize;
         if s < n_syms && d < n_syms && s != d {
-            fwd_adj[s].push((e.dst_sym_id, e.meta));
-            rev_adj[d].push((e.src_sym_id, e.meta));
+            fwd_counts[s] += 1;
+            rev_counts[d] += 1;
+            valid_edges += 1;
         }
     }
-    for list in &mut fwd_adj {
-        list.sort_unstable_by_key(|(t, m)| (*t, m.0));
-        list.dedup();
+    let mut fwd_raw_off = Vec::with_capacity(n_syms + 1);
+    let mut rev_raw_off = Vec::with_capacity(n_syms + 1);
+    let (mut fc, mut rc) = (0usize, 0usize);
+    for i in 0..n_syms {
+        fwd_raw_off.push(fc);
+        let f_add = fwd_counts[i] as usize;
+        fwd_counts[i] = fc as u32;
+        fc += f_add;
+        rev_raw_off.push(rc);
+        let r_add = rev_counts[i] as usize;
+        rev_counts[i] = rc as u32;
+        rc += r_add;
     }
-    for list in &mut rev_adj {
-        list.sort_unstable_by_key(|(s, m)| (*s, m.0));
-        list.dedup();
+    fwd_raw_off.push(fc);
+    rev_raw_off.push(rc);
+
+    let mut fwd_pairs = vec![(0u32, 0u32); valid_edges];
+    let mut rev_pairs = vec![(0u32, 0u32); valid_edges];
+    for e in edges {
+        let s = e.src_sym_id as usize;
+        let d = e.dst_sym_id as usize;
+        if s < n_syms && d < n_syms && s != d {
+            let fi = fwd_counts[s] as usize;
+            fwd_counts[s] += 1;
+            fwd_pairs[fi] = (e.dst_sym_id, e.meta.0);
+            let ri = rev_counts[d] as usize;
+            rev_counts[d] += 1;
+            rev_pairs[ri] = (e.src_sym_id, e.meta.0);
+        }
     }
 
     let mut fwd_offsets = Vec::with_capacity(n_syms + 1);
-    let mut fwd_targets = Vec::new();
-    let mut fwd_meta = Vec::new();
-    let mut cur = 0u32;
-    for list in &fwd_adj {
-        fwd_offsets.push(cur);
-        for &(t, m) in list {
-            fwd_targets.push(t);
-            fwd_meta.push(m.0);
+    let mut fwd_targets = Vec::with_capacity(valid_edges);
+    let mut fwd_meta = Vec::with_capacity(valid_edges);
+    for u in 0..n_syms {
+        fwd_offsets.push(fwd_targets.len() as u32);
+        let slice = &mut fwd_pairs[fwd_raw_off[u]..fwd_raw_off[u + 1]];
+        if slice.len() > 1 {
+            slice.sort_unstable();
         }
-        cur = fwd_targets.len() as u32;
+        let mut prev: Option<(u32, u32)> = None;
+        for &pair in slice.iter() {
+            if prev != Some(pair) {
+                fwd_targets.push(pair.0);
+                fwd_meta.push(pair.1);
+                prev = Some(pair);
+            }
+        }
     }
-    fwd_offsets.push(cur);
+    fwd_offsets.push(fwd_targets.len() as u32);
 
     let mut rev_offsets = Vec::with_capacity(n_syms + 1);
-    let mut rev_targets = Vec::new();
-    let mut rev_meta = Vec::new();
-    let mut rcur = 0u32;
-    for list in &rev_adj {
-        rev_offsets.push(rcur);
-        for &(s, m) in list {
-            rev_targets.push(s);
-            rev_meta.push(m.0);
+    let mut rev_targets = Vec::with_capacity(valid_edges);
+    let mut rev_meta = Vec::with_capacity(valid_edges);
+    for u in 0..n_syms {
+        rev_offsets.push(rev_targets.len() as u32);
+        let slice = &mut rev_pairs[rev_raw_off[u]..rev_raw_off[u + 1]];
+        if slice.len() > 1 {
+            slice.sort_unstable();
         }
-        rcur = rev_targets.len() as u32;
+        let mut prev: Option<(u32, u32)> = None;
+        for &pair in slice.iter() {
+            if prev != Some(pair) {
+                rev_targets.push(pair.0);
+                rev_meta.push(pair.1);
+                prev = Some(pair);
+            }
+        }
     }
-    rev_offsets.push(rcur);
+    rev_offsets.push(rev_targets.len() as u32);
 
-    // Build open-addressed xxh3_64 identifier hash table -> packed sym_id lists
-    let mut by_ident_hash: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+    // Build open-addressed xxh3_64 identifier hash table -> packed sym_id lists (flat sort, zero BTreeMap)
+    let mut ident_pairs: Vec<(u64, u32)> = Vec::with_capacity(syms.len());
+    let mut lower_buf = String::with_capacity(64);
     for (idx, s) in syms.iter().enumerate() {
-        let lower = s.short_name.to_ascii_lowercase();
-        if lower.is_empty() {
+        if s.short_name.is_empty() {
             continue;
         }
-        let h = ident_hash(&lower);
-        by_ident_hash.entry(h).or_default().push(idx as u32);
+        lower_buf.clear();
+        lower_buf.push_str(&s.short_name);
+        lower_buf.make_ascii_lowercase();
+        let h = ident_hash(&lower_buf);
+        ident_pairs.push((h, idx as u32));
     }
-    let bucket_count = (by_ident_hash.len() * 2).max(16).next_power_of_two();
-    let mut ident_ht = vec![(0u64, 0u32, 0u32); bucket_count];
-    let mut ident_items = Vec::new();
-    let mask = bucket_count - 1;
-    for (h, list) in by_ident_hash {
+    ident_pairs.sort_unstable();
+
+    let mut ident_items = Vec::with_capacity(ident_pairs.len());
+    let mut ident_groups: Vec<(u64, u32, u32)> = Vec::with_capacity(ident_pairs.len());
+    let mut pos = 0usize;
+    while pos < ident_pairs.len() {
+        let h = ident_pairs[pos].0;
         let start = ident_items.len() as u32;
-        let len = list.len() as u32;
-        ident_items.extend_from_slice(&list);
+        while pos < ident_pairs.len() && ident_pairs[pos].0 == h {
+            ident_items.push(ident_pairs[pos].1);
+            pos += 1;
+        }
+        let len = (ident_items.len() as u32) - start;
+        ident_groups.push((h, start, len));
+    }
+
+    let bucket_count = (ident_groups.len() * 2).max(16).next_power_of_two();
+    let mut ident_ht = vec![(0u64, 0u32, 0u32); bucket_count];
+    let mask = bucket_count - 1;
+    for (h, start, len) in ident_groups {
         let mut slot = (h as usize) & mask;
         while ident_ht[slot].2 != 0 {
             slot = (slot + 1) & mask;
@@ -355,9 +407,9 @@ pub fn ident_hash(lower_ident: &str) -> u64 {
 }
 
 fn write_u32_slice(out: &mut [u8], off: usize, vals: &[u32]) {
-    for (i, &v) in vals.iter().enumerate() {
-        let p = off + i * 4;
-        out[p..p + 4].copy_from_slice(&v.to_le_bytes());
+    let dst = &mut out[off..off + vals.len() * 4];
+    for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(vals.iter()) {
+        *chunk = v.to_le_bytes();
     }
 }
 

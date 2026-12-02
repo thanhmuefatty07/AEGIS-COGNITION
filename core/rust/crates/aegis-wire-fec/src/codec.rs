@@ -222,8 +222,8 @@ impl CompactHandle {
 
     /// Parses canonical `@kind:<8..=64 lowercase hex>` handle text into binary `CompactHandle`.
     pub fn from_str_handle(text: &str) -> Result<Self, WireError> {
-        if text.len() > 96 || text.contains('\0') {
-            return Err(WireError::InvalidHandle);
+        if text.len() > 96 {
+            return Err(invalid_handle());
         }
         let (kind, digest_hex) = if let Some(rest) = text.strip_prefix("@sym:") {
             (HandleKind::Sym, rest)
@@ -238,21 +238,32 @@ impl CompactHandle {
         } else if let Some(rest) = text.strip_prefix("@patch:") {
             (HandleKind::Patch, rest)
         } else {
-            return Err(WireError::InvalidHandle);
+            return Err(invalid_handle());
         };
 
-        if !(8..=64).contains(&digest_hex.len()) || !digest_hex.len().is_multiple_of(2) {
-            return Err(WireError::InvalidHandle);
+        let hex_bytes = digest_hex.as_bytes();
+        let hex_len = hex_bytes.len();
+        if !(8..=64).contains(&hex_len) || !hex_len.is_multiple_of(2) {
+            return Err(invalid_handle());
         }
         let mut raw = [0u8; 32];
-        let hex_bytes = digest_hex.as_bytes();
-        let raw_len = hex_bytes.len() / 2;
-        for i in 0..raw_len {
-            let hi = hex_nibble_lower(hex_bytes[2 * i])?;
-            let lo = hex_nibble_lower(hex_bytes[2 * i + 1])?;
-            raw[i] = (hi << 4) | lo;
+        let raw_len = hex_len / 2;
+        let (pairs, _) = hex_bytes.as_chunks::<2>();
+        let mut bad = 0u8;
+        for (dst, &[hi_ch, lo_ch]) in raw[..raw_len].iter_mut().zip(pairs.iter()) {
+            let hi = HEX_NIBBLE_LUT[hi_ch as usize];
+            let lo = HEX_NIBBLE_LUT[lo_ch as usize];
+            bad |= hi | lo;
+            *dst = (hi << 4) | lo;
         }
-        Self::from_raw(kind, &raw[..raw_len])
+        if (bad & 0x80) != 0 {
+            return Err(invalid_handle());
+        }
+        Ok(Self {
+            kind,
+            raw_len: raw_len as u8,
+            bytes: raw,
+        })
     }
 
     /// Returns the raw digest slice (`4..=32` bytes).
@@ -270,10 +281,19 @@ impl CompactHandle {
     /// Formats canonical `@kind:<lowercase hex>` without allocation.
     pub fn write_str_handle(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         out.write_str(self.kind.prefix())?;
-        for &b in self.raw_bytes() {
-            write!(out, "{b:02x}")?;
+        let raw = self.raw_bytes();
+        let mut hex_buf = [0u8; 64];
+        let hex_len = raw.len() * 2;
+        let (hex_pairs, _) = hex_buf[..hex_len].as_chunks_mut::<2>();
+        for (dst, &b) in hex_pairs.iter_mut().zip(raw.iter()) {
+            dst[0] = HEX_LOWER_DIGITS[(b >> 4) as usize];
+            dst[1] = HEX_LOWER_DIGITS[(b & 0x0F) as usize];
         }
-        Ok(())
+        if let Ok(hex_str) = core::str::from_utf8(&hex_buf[..hex_len]) {
+            out.write_str(hex_str)
+        } else {
+            Err(core::fmt::Error)
+        }
     }
 
     #[cfg(feature = "alloc")]
@@ -314,13 +334,41 @@ impl CompactHandle {
     }
 }
 
-#[inline]
-fn hex_nibble_lower(b: u8) -> Result<u8, WireError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        _ => Err(WireError::InvalidHandle),
+const HEX_LOWER_DIGITS: [u8; 16] = *b"0123456789abcdef";
+
+const HEX_NIBBLE_LUT: [u8; 256] = {
+    let mut lut = [0x80u8; 256];
+    let mut i = b'0';
+    while i <= b'9' {
+        lut[i as usize] = i - b'0';
+        i += 1;
     }
+    let mut j = b'a';
+    while j <= b'f' {
+        lut[j as usize] = j - b'a' + 10;
+        j += 1;
+    }
+    lut
+};
+
+#[cold]
+#[inline(never)]
+const fn invalid_handle() -> WireError {
+    WireError::InvalidHandle
+}
+
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+const fn invalid_field() -> WireError {
+    WireError::InvalidField
+}
+
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+const fn buffer_too_small() -> WireError {
+    WireError::BufferTooSmall
 }
 
 /// Derives a deterministic 4-byte short ID from a string identifier via BLAKE3.
@@ -986,40 +1034,66 @@ impl FullEnvelopeRecord {
         Ok(())
     }
 
+    /// Exact canonical encoded byte length of this record (without validating invariants).
+    #[inline]
+    fn encoded_wire_len(&self) -> usize {
+        let mut total = 1usize
+            + str_wire_len(&self.run_id)
+            + str_wire_len(&self.sender_agent)
+            + str_wire_len(&self.recipient_agent)
+            + uvarint_len(self.task_id)
+            + uvarint_len(self.delta_seq)
+            + uvarint_len(self.goal_revision)
+            + uvarint_len(self.goal_round)
+            + uvarint_len(self.handles.len() as u64)
+            + uvarint_len(self.touched_resources.len() as u64)
+            + uvarint_len(self.metric_deltas.len() as u64);
+        for h in &self.handles {
+            total += h.encoded_len();
+        }
+        for r in &self.touched_resources {
+            total += str_wire_len(r);
+        }
+        for (k, v) in &self.metric_deltas {
+            total += str_wire_len(k) + svarint_len(*v);
+        }
+        total
+    }
+
     /// Encodes full envelope canonically into `Vec<u8>` (`<= 8192 B`).
     pub fn encode_vec(&self) -> Result<alloc::vec::Vec<u8>, WireError> {
         self.validate()?;
-        let mut out = alloc::vec![0u8; MAX_AIP_WIRE_BYTES];
-        let mut cursor = 0usize;
+        let total_len = self.encoded_wire_len();
+        if total_len > MAX_AIP_WIRE_BYTES {
+            return Err(buffer_too_small());
+        }
+        let mut out = alloc::vec::Vec::with_capacity(total_len);
         let ks = (self.kind as u8) * 5 + (self.status as u8);
-        write_u8(
-            &mut out,
-            &mut cursor,
-            ((MsgType::FullEnvelope as u8) << 5) | (ks & 0x1F),
-        )?;
-        write_str(&mut out, &mut cursor, &self.run_id)?;
-        write_str(&mut out, &mut cursor, &self.sender_agent)?;
-        write_str(&mut out, &mut cursor, &self.recipient_agent)?;
-        write_uvarint(&mut out, &mut cursor, self.task_id)?;
-        write_uvarint(&mut out, &mut cursor, self.delta_seq)?;
-        write_uvarint(&mut out, &mut cursor, self.goal_revision)?;
-        write_uvarint(&mut out, &mut cursor, self.goal_round)?;
+        out.push(((MsgType::FullEnvelope as u8) << 5) | (ks & 0x1F));
+        push_str(&mut out, &self.run_id);
+        push_str(&mut out, &self.sender_agent);
+        push_str(&mut out, &self.recipient_agent);
+        push_uvarint(&mut out, self.task_id);
+        push_uvarint(&mut out, self.delta_seq);
+        push_uvarint(&mut out, self.goal_revision);
+        push_uvarint(&mut out, self.goal_round);
 
-        write_uvarint(&mut out, &mut cursor, self.handles.len() as u64)?;
+        push_uvarint(&mut out, self.handles.len() as u64);
         for h in &self.handles {
-            let n = h.encode(&mut out[cursor..])?;
-            cursor += n;
+            let len_m1 = h.raw_len - 1;
+            out.push(((h.kind as u8) << 5) | (len_m1 & 0x1F));
+            out.extend_from_slice(h.raw_bytes());
         }
-        write_uvarint(&mut out, &mut cursor, self.touched_resources.len() as u64)?;
+        push_uvarint(&mut out, self.touched_resources.len() as u64);
         for r in &self.touched_resources {
-            write_str(&mut out, &mut cursor, r)?;
+            push_str(&mut out, r);
         }
-        write_uvarint(&mut out, &mut cursor, self.metric_deltas.len() as u64)?;
+        push_uvarint(&mut out, self.metric_deltas.len() as u64);
         for (k, v) in &self.metric_deltas {
-            write_str(&mut out, &mut cursor, k)?;
-            write_svarint(&mut out, &mut cursor, *v)?;
+            push_str(&mut out, k);
+            push_svarint(&mut out, *v);
         }
-        out.truncate(cursor);
+        debug_assert_eq!(out.len(), total_len);
         Ok(out)
     }
 
@@ -1105,14 +1179,75 @@ impl FullEnvelopeRecord {
 
 #[cfg(feature = "alloc")]
 fn validate_bounded_id(s: &str, max_len: usize) -> Result<(), WireError> {
-    if s.trim().is_empty()
-        || s.len() > max_len
-        || s.contains('\0')
-        || s.chars().any(char::is_whitespace)
-    {
-        return Err(WireError::InvalidField);
+    if s.is_empty() || s.len() > max_len {
+        return Err(invalid_field());
+    }
+    let bytes = s.as_bytes();
+    if bytes.is_ascii() {
+        for &b in bytes {
+            if b == 0 || b == b' ' || (0x09..=0x0D).contains(&b) {
+                return Err(invalid_field());
+            }
+        }
+        return Ok(());
+    }
+    if s.chars().any(|c| c == '\0' || c.is_whitespace()) {
+        return Err(invalid_field());
     }
     Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+const fn uvarint_len(v: u64) -> usize {
+    if v == 0 {
+        1
+    } else {
+        ((64 - v.leading_zeros()) as usize).div_ceil(7)
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+const fn svarint_len(v: i64) -> usize {
+    uvarint_len(((v << 1) ^ (v >> 63)) as u64)
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+const fn str_wire_len(s: &str) -> usize {
+    uvarint_len(s.len() as u64) + s.len()
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+fn push_uvarint(out: &mut alloc::vec::Vec<u8>, mut val: u64) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            return;
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+fn push_svarint(out: &mut alloc::vec::Vec<u8>, val: i64) {
+    let zigzag = ((val << 1) ^ (val >> 63)) as u64;
+    push_uvarint(out, zigzag);
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+fn push_str(out: &mut alloc::vec::Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    push_uvarint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
 }
 
 #[inline]
@@ -1151,21 +1286,6 @@ fn write_uvarint(out: &mut [u8], cursor: &mut usize, mut val: u64) -> Result<(),
             return Ok(());
         }
     }
-}
-
-#[cfg(feature = "alloc")]
-#[inline]
-fn write_svarint(out: &mut [u8], cursor: &mut usize, val: i64) -> Result<(), WireError> {
-    let zigzag = ((val << 1) ^ (val >> 63)) as u64;
-    write_uvarint(out, cursor, zigzag)
-}
-
-#[cfg(feature = "alloc")]
-#[inline]
-fn write_str(out: &mut [u8], cursor: &mut usize, s: &str) -> Result<(), WireError> {
-    let bytes = s.as_bytes();
-    write_uvarint(out, cursor, bytes.len() as u64)?;
-    write_bytes(out, cursor, bytes)
 }
 
 #[inline]

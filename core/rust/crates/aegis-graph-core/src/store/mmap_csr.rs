@@ -170,6 +170,42 @@ impl MmapCsr {
         })
     }
 
+    #[inline]
+    pub fn sym_kind(&self, sym_id: u32) -> Option<SymKind> {
+        if sym_id >= self.header.sym_count {
+            return None;
+        }
+        let bytes = self.backing.as_slice();
+        let base = self.header.sec_syms_off as usize + (sym_id as usize) * SYM_ENTRY_BYTES;
+        Some(SymKind::from_u8(*bytes.get(base + 42)?))
+    }
+
+    /// Zero-allocation visitor over forward CSR edges for `sym_id`.
+    #[inline]
+    pub fn for_each_fwd_edge<F: FnMut(u32, PackedEdgeMeta)>(&self, sym_id: u32, f: F) {
+        self.visit_csr_row(
+            sym_id,
+            self.header.sec_fwd_offsets_off as usize,
+            self.header.sec_fwd_targets_off as usize,
+            self.header.sec_fwd_meta_off as usize,
+            self.header.fwd_edge_count,
+            f,
+        );
+    }
+
+    /// Zero-allocation visitor over reverse CSR edges for `sym_id`.
+    #[inline]
+    pub fn for_each_rev_edge<F: FnMut(u32, PackedEdgeMeta)>(&self, sym_id: u32, f: F) {
+        self.visit_csr_row(
+            sym_id,
+            self.header.sec_rev_offsets_off as usize,
+            self.header.sec_rev_targets_off as usize,
+            self.header.sec_rev_meta_off as usize,
+            self.header.rev_edge_count,
+            f,
+        );
+    }
+
     pub fn fwd_edges(&self, sym_id: u32) -> Vec<(u32, PackedEdgeMeta)> {
         self.read_csr_row(
             sym_id,
@@ -190,6 +226,50 @@ impl MmapCsr {
         )
     }
 
+    #[inline]
+    fn visit_csr_row<F: FnMut(u32, PackedEdgeMeta)>(
+        &self,
+        sym_id: u32,
+        off_base: usize,
+        tgt_base: usize,
+        meta_base: usize,
+        edge_cap: u32,
+        mut f: F,
+    ) {
+        if sym_id >= self.header.sym_count {
+            return;
+        }
+        let bytes = self.backing.as_slice();
+        let off_pos = off_base + (sym_id as usize) * 4;
+        let Some(off_pair) = bytes.get(off_pos..off_pos + 8) else {
+            return;
+        };
+        let start = u32::from_le_bytes([off_pair[0], off_pair[1], off_pair[2], off_pair[3]]);
+        let end = u32::from_le_bytes([off_pair[4], off_pair[5], off_pair[6], off_pair[7]]);
+        if start >= end || end > edge_cap {
+            return;
+        }
+        let byte_start = (start as usize) * 4;
+        let byte_end = (end as usize) * 4;
+        let (Some(tgt_slice), Some(meta_slice)) = (
+            bytes.get(tgt_base + byte_start..tgt_base + byte_end),
+            bytes.get(meta_base + byte_start..meta_base + byte_end),
+        ) else {
+            return;
+        };
+        for (&t_bytes, &m_bytes) in tgt_slice
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(meta_slice.as_chunks::<4>().0.iter())
+        {
+            f(
+                u32::from_le_bytes(t_bytes),
+                PackedEdgeMeta(u32::from_le_bytes(m_bytes)),
+            );
+        }
+    }
+
     fn read_csr_row(
         &self,
         sym_id: u32,
@@ -202,21 +282,19 @@ impl MmapCsr {
             return Vec::new();
         }
         let bytes = self.backing.as_slice();
-        let start = read_u32(bytes, off_base + (sym_id as usize) * 4).unwrap_or(0);
-        let end = read_u32(bytes, off_base + (sym_id as usize + 1) * 4).unwrap_or(start);
+        let off_pos = off_base + (sym_id as usize) * 4;
+        let Some(off_pair) = bytes.get(off_pos..off_pos + 8) else {
+            return Vec::new();
+        };
+        let start = u32::from_le_bytes([off_pair[0], off_pair[1], off_pair[2], off_pair[3]]);
+        let end = u32::from_le_bytes([off_pair[4], off_pair[5], off_pair[6], off_pair[7]]);
         if start >= end || end > edge_cap {
             return Vec::new();
         }
         let mut out = Vec::with_capacity((end - start) as usize);
-        for idx in start..end {
-            let p = (idx as usize) * 4;
-            if let (Some(tgt), Some(meta)) = (
-                read_u32(bytes, tgt_base + p),
-                read_u32(bytes, meta_base + p),
-            ) {
-                out.push((tgt, PackedEdgeMeta(meta)));
-            }
-        }
+        self.visit_csr_row(sym_id, off_base, tgt_base, meta_base, edge_cap, |t, m| {
+            out.push((t, m));
+        });
         out
     }
 

@@ -38,34 +38,31 @@ pub fn sparse_ppr(
 
     let mut rank = seed_mass.clone();
     let mut next_rank = vec![0.0f64; n];
-    // Precompute outgoing weighted degree per alive node
+    // Precompute outgoing weighted degree per alive node + sparse dangling list (zero-alloc edge visits)
     let mut out_weight_sum = vec![0.0f64; n];
-    let mut alive = vec![false; n];
+    let mut dangling_nodes = Vec::new();
     for sid in 0..n as u32 {
         if !snapshot.is_sym_alive(sid) {
             continue;
         }
-        alive[sid as usize] = true;
+        let u = sid as usize;
         let mut sum = 0.0f64;
-        for (dst, meta) in snapshot.fwd_edges(sid) {
-            if snapshot.is_sym_alive(dst) {
-                sum += f64::from(meta.effective_weight());
-            }
+        snapshot.for_each_fwd_edge(sid, |_dst, meta| {
+            sum += f64::from(meta.effective_weight());
+        });
+        snapshot.for_each_rev_edge(sid, |_src, meta| {
+            sum += f64::from(meta.effective_weight()) * 0.85;
+        });
+        out_weight_sum[u] = sum;
+        if sum <= 0.0 {
+            dangling_nodes.push(u);
         }
-        for (src, meta) in snapshot.rev_edges(sid) {
-            if snapshot.is_sym_alive(src) {
-                sum += f64::from(meta.effective_weight()) * 0.85;
-            }
-        }
-        out_weight_sum[sid as usize] = sum;
     }
 
     for _ in 0..iterations {
         let mut dangling_mass = 0.0f64;
-        for u in 0..n {
-            if alive[u] && out_weight_sum[u] <= 0.0 {
-                dangling_mass += rank[u];
-            }
+        for &u in &dangling_nodes {
+            dangling_mass += rank[u];
         }
         next_rank.fill(0.0);
         let teleport_coeff = 1.0 - alpha + alpha * dangling_mass;
@@ -80,16 +77,12 @@ pub fn sparse_ppr(
             }
             let scale = alpha * r_u / w_sum;
             let sid = u as u32;
-            for (dst, meta) in snapshot.fwd_edges(sid) {
-                if alive[dst as usize] {
-                    next_rank[dst as usize] += scale * f64::from(meta.effective_weight());
-                }
-            }
-            for (src, meta) in snapshot.rev_edges(sid) {
-                if alive[src as usize] {
-                    next_rank[src as usize] += scale * f64::from(meta.effective_weight()) * 0.85;
-                }
-            }
+            snapshot.for_each_fwd_edge(sid, |dst, meta| {
+                next_rank[dst as usize] += scale * f64::from(meta.effective_weight());
+            });
+            snapshot.for_each_rev_edge(sid, |src, meta| {
+                next_rank[src as usize] += scale * f64::from(meta.effective_weight()) * 0.85;
+            });
         }
         let diff: f64 = rank
             .iter()
@@ -158,11 +151,11 @@ pub fn compute_blast_radius(
         .collect();
 
     let mut direct_fids: BTreeSet<u32> = BTreeSet::new();
-    for f in snapshot.live_files() {
-        if normalized_targets.contains(&f.rel_path) {
-            direct_fids.insert(f.file_id);
+    snapshot.for_each_live_file(|fid, rel_path| {
+        if normalized_targets.contains(rel_path) {
+            direct_fids.insert(fid);
         }
-    }
+    });
 
     let mut best: BTreeMap<u32, (u8, f64, RelKind)> = BTreeMap::new();
     let mut frontier: Vec<(u32, f64)> = Vec::new();
@@ -178,12 +171,12 @@ pub fn compute_blast_radius(
     }
     // Fallback linear scan if base CSR has syms not populated in syms_by_file
     if frontier.is_empty() && !direct_fids.is_empty() {
-        for s in snapshot.live_syms() {
+        snapshot.for_each_live_sym(|s| {
             if direct_fids.contains(&s.file_id) {
                 best.insert(s.sym_id, (0, 1.0, RelKind::Defines));
                 frontier.push((s.sym_id, 1.0));
             }
-        }
+        });
     }
 
     let mut touched_seams = Vec::new();
@@ -199,7 +192,7 @@ pub fn compute_blast_radius(
         {
             tests.insert(sid);
         }
-        for (dst, meta) in snapshot.fwd_edges(sid) {
+        snapshot.for_each_fwd_edge(sid, |dst, meta| {
             let rel = meta.rel_kind();
             if include_seams && rel.is_seam() && seen.insert((sid, dst, rel.code())) {
                 touched.push(TouchedSeam {
@@ -215,8 +208,8 @@ pub fn compute_blast_radius(
             {
                 tests.insert(dst);
             }
-        }
-        for (src, meta) in snapshot.rev_edges(sid) {
+        });
+        snapshot.for_each_rev_edge(sid, |src, meta| {
             let rel = meta.rel_kind();
             if include_seams && rel.is_seam() && seen.insert((src, sid, rel.code())) {
                 touched.push(TouchedSeam {
@@ -228,7 +221,7 @@ pub fn compute_blast_radius(
             if include_tests && matches!(rel, RelKind::TestedBy | RelKind::DynamicCovered) {
                 tests.insert(src);
             }
-        }
+        });
     };
 
     for &(sid, _) in &frontier {
@@ -240,18 +233,18 @@ pub fn compute_blast_radius(
         let mut next_frontier: BTreeMap<u32, f64> = BTreeMap::new();
         for &(curr, score) in &frontier {
             // Reverse edges (callers / dependents) carry strong impact
-            for (src, meta) in snapshot.rev_edges(curr) {
+            snapshot.for_each_rev_edge(curr, |src, meta| {
                 let rel = meta.rel_kind();
                 if matches!(
                     rel,
                     RelKind::Defines | RelKind::TestedBy | RelKind::DynamicCovered
                 ) {
-                    continue;
+                    return;
                 }
                 let mult = if rel.is_seam() { 0.92 } else { 0.86 };
                 let cand = score * f64::from(meta.effective_weight()) * mult;
                 if cand < 0.05 {
-                    continue;
+                    return;
                 }
                 let should_update = best.get(&src).is_none_or(|&(ph, ps, _)| {
                     cand > ps + 1e-9 || ((cand - ps).abs() <= 1e-9 && hop < ph)
@@ -263,20 +256,20 @@ pub fn compute_blast_radius(
                         *entry = cand;
                     }
                 }
-            }
+            });
             // Forward seams & callees
-            for (dst, meta) in snapshot.fwd_edges(curr) {
+            snapshot.for_each_fwd_edge(curr, |dst, meta| {
                 let rel = meta.rel_kind();
                 if matches!(
                     rel,
                     RelKind::Defines | RelKind::TestedBy | RelKind::DynamicCovered
                 ) {
-                    continue;
+                    return;
                 }
                 let mult = if rel.is_seam() { 0.90 } else { 0.65 };
                 let cand = score * f64::from(meta.effective_weight()) * mult;
                 if cand < 0.05 {
-                    continue;
+                    return;
                 }
                 let should_update = best.get(&dst).is_none_or(|&(ph, ps, _)| {
                     cand > ps + 1e-9 || ((cand - ps).abs() <= 1e-9 && hop < ph)
@@ -288,7 +281,7 @@ pub fn compute_blast_radius(
                         *entry = cand;
                     }
                 }
-            }
+            });
         }
         if next_frontier.is_empty() {
             break;

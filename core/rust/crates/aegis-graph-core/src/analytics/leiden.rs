@@ -22,37 +22,54 @@ pub fn detect_communities(
     previous_communities: Option<&BTreeMap<u32, u32>>,
 ) -> (BTreeMap<u32, u32>, Vec<CommunitySummary>) {
     let max_cap = max_community_size.max(2);
-    let syms: Vec<u32> = snapshot
-        .live_syms()
-        .into_iter()
-        .filter(|s| s.kind != SymKind::File)
-        .map(|s| s.sym_id)
-        .collect();
+    let cap = snapshot.total_sym_capacity() as usize;
+    let mut syms: Vec<u32> = Vec::with_capacity(cap);
+    let mut sid_to_idx: Vec<u32> = vec![u32::MAX; cap];
+    for sid in 0..cap as u32 {
+        if let Some(kind) = snapshot.sym_kind(sid)
+            && kind != SymKind::File
+        {
+            sid_to_idx[sid as usize] = syms.len() as u32;
+            syms.push(sid);
+        }
+    }
     let n = syms.len();
     if n == 0 {
         return (BTreeMap::new(), Vec::new());
     }
 
-    let mut idx_by_sid: BTreeMap<u32, usize> = BTreeMap::new();
-    for (idx, &sid) in syms.iter().enumerate() {
-        idx_by_sid.insert(sid, idx);
-    }
-
-    let mut adj_map: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); n];
+    let mut adj_raw: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     for (u_idx, &u_sid) in syms.iter().enumerate() {
-        for (v_sid, meta) in snapshot.fwd_edges(u_sid) {
-            if let Some(&v_idx) = idx_by_sid.get(&v_sid)
-                && u_idx != v_idx
-            {
-                let w = f64::from(meta.effective_weight());
-                *adj_map[u_idx].entry(v_idx).or_insert(0.0) += w;
-                *adj_map[v_idx].entry(u_idx).or_insert(0.0) += w;
+        snapshot.for_each_fwd_edge(u_sid, |v_sid, meta| {
+            let v_slot = *sid_to_idx.get(v_sid as usize).unwrap_or(&u32::MAX);
+            if v_slot != u32::MAX {
+                let v_idx = v_slot as usize;
+                if u_idx != v_idx {
+                    let w = f64::from(meta.effective_weight());
+                    adj_raw[u_idx].push((v_idx, w));
+                    adj_raw[v_idx].push((u_idx, w));
+                }
             }
-        }
+        });
     }
-    let adj: Vec<Vec<(usize, f64)>> = adj_map
+    let adj: Vec<Vec<(usize, f64)>> = adj_raw
         .into_iter()
-        .map(|m| m.into_iter().collect())
+        .map(|mut list| {
+            if list.len() > 1 {
+                list.sort_unstable_by_key(|&(v, _)| v);
+                let mut write = 0usize;
+                for read in 1..list.len() {
+                    if list[read].0 == list[write].0 {
+                        list[write].1 += list[read].1;
+                    } else {
+                        write += 1;
+                        list[write] = list[read];
+                    }
+                }
+                list.truncate(write + 1);
+            }
+            list
+        })
         .collect();
     let degrees: Vec<f64> = adj
         .iter()
@@ -62,6 +79,11 @@ pub fn detect_communities(
 
     let mut comm: Vec<usize> = (0..n).collect();
     let mut sigma: Vec<f64> = degrees.clone();
+    // Reusable flat scratch buffers eliminate `12 * N` BTreeMap allocations in the hot Leiden loop.
+    let mut comm_weights: Vec<f64> = vec![0.0; n];
+    let mut comm_stamp: Vec<u32> = vec![0; n];
+    let mut touched_comms: Vec<usize> = Vec::with_capacity(64);
+    let mut cur_stamp = 0u32;
 
     for _ in 0..12 {
         let mut moved = false;
@@ -72,14 +94,32 @@ pub fn detect_communities(
             }
             let old_c = comm[u];
             sigma[old_c] -= k_u;
-            let mut weights: BTreeMap<usize, f64> = BTreeMap::new();
-            for &(v, w) in &adj[u] {
-                *weights.entry(comm[v]).or_insert(0.0) += w;
+            cur_stamp = cur_stamp.wrapping_add(1);
+            if cur_stamp == 0 {
+                comm_stamp.fill(0);
+                cur_stamp = 1;
             }
-            let old_w = weights.get(&old_c).copied().unwrap_or(0.0);
+            touched_comms.clear();
+            for &(v, w) in &adj[u] {
+                let cv = comm[v];
+                if comm_stamp[cv] != cur_stamp {
+                    comm_stamp[cv] = cur_stamp;
+                    comm_weights[cv] = w;
+                    touched_comms.push(cv);
+                } else {
+                    comm_weights[cv] += w;
+                }
+            }
+            let old_w = if comm_stamp[old_c] == cur_stamp {
+                comm_weights[old_c]
+            } else {
+                0.0
+            };
             let mut best_c = old_c;
             let mut best_gain = old_w - k_u * sigma[old_c] / two_m;
-            for (cand_c, w_in) in weights {
+            touched_comms.sort_unstable();
+            for &cand_c in &touched_comms {
+                let w_in = comm_weights[cand_c];
                 let gain = w_in - k_u * sigma[cand_c] / two_m;
                 if gain > best_gain + 1e-12
                     || ((gain - best_gain).abs() <= 1e-12 && cand_c < best_c)
@@ -178,7 +218,14 @@ pub fn detect_communities(
         }
         let idxs: Vec<usize> = members
             .iter()
-            .filter_map(|sid| idx_by_sid.get(sid).copied())
+            .filter_map(|&sid| {
+                let slot = *sid_to_idx.get(sid as usize)?;
+                if slot == u32::MAX {
+                    None
+                } else {
+                    Some(slot as usize)
+                }
+            })
             .collect();
         summaries.push(CommunitySummary {
             community_id: cid,

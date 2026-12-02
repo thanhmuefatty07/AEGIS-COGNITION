@@ -195,34 +195,62 @@ pub fn decode_base36(raw: &str) -> Result<usize, Agw2Error> {
 }
 
 #[inline]
+fn swar_needs_escape_agw2(bytes: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_ne_bytes(c);
+        // Any byte < 0x20 produces a high-bit borrow only when its top bit is clear (< 0x80).
+        let lt20 = w.wrapping_sub(LO * 0x20) & !w & HI;
+        let x_bs = w ^ (LO * u64::from(b'\\'));
+        let eq_bs = x_bs.wrapping_sub(LO) & !x_bs & HI;
+        let x_cm = w ^ (LO * u64::from(b','));
+        let eq_cm = x_cm.wrapping_sub(LO) & !x_cm & HI;
+        let x_del = w ^ (LO * 0x7f);
+        let eq_del = x_del.wrapping_sub(LO) & !x_del & HI;
+        if (lt20 | eq_bs | eq_cm | eq_del) != 0 {
+            return true;
+        }
+    }
+    rem.iter()
+        .any(|&b| b < 0x20 || b == b'\\' || b == b',' || b == 0x7f)
+}
+
+#[inline]
 fn push_escaped_agw2(out: &mut String, input: &str) {
     let bytes = input.as_bytes();
-    if !bytes
-        .iter()
-        .any(|&b| b < 0x20 || b == b'\\' || b == b',' || b == 0x7f)
-    {
+    if !swar_needs_escape_agw2(bytes) {
         out.push_str(input);
         return;
     }
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\0' => out.push_str("\\0"),
-            '\x1b' => out.push_str("\\e"),
-            ',' => out.push_str("\\x2c"),
-            c if (c as u32) < 0x20 || c == '\x7f' => {
+    // Every escaped byte is ASCII (< 0x80), so byte offsets are guaranteed UTF-8 char boundaries.
+    let mut seg_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'\\' => "\\\\",
+            b'\t' => "\\t",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\0' => "\\0",
+            0x1b => "\\e",
+            b',' => "\\x2c",
+            0x00..=0x1f | 0x7f => {
+                out.push_str(&input[seg_start..i]);
                 const HEX: &[u8; 16] = b"0123456789abcdef";
-                let b = c as u8;
                 out.push_str("\\x");
                 out.push(HEX[(b >> 4) as usize] as char);
                 out.push(HEX[(b & 0x0f) as usize] as char);
+                seg_start = i + 1;
+                continue;
             }
-            c => out.push(c),
-        }
+            _ => continue,
+        };
+        out.push_str(&input[seg_start..i]);
+        out.push_str(esc);
+        seg_start = i + 1;
     }
+    out.push_str(&input[seg_start..]);
 }
 
 pub fn escape_agw2(input: &str) -> String {
@@ -232,36 +260,62 @@ pub fn escape_agw2(input: &str) -> String {
 }
 
 pub fn unescape_agw2(input: &str) -> Result<String, Agw2Error> {
+    let bytes = input.as_bytes();
+    let Some(first_bs) = bytes.iter().position(|&b| b == b'\\') else {
+        return Ok(input.to_owned());
+    };
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        let Some(esc) = chars.next() else {
+    let mut seg_start = 0usize;
+    let mut i = first_bs;
+    loop {
+        out.push_str(&input[seg_start..i]);
+        i += 1;
+        let Some(&esc) = bytes.get(i) else {
             return Err(Agw2Error::InvalidEscape);
         };
         match esc {
-            '\\' => out.push('\\'),
-            't' => out.push('\t'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            '0' => out.push('\0'),
-            'e' => out.push('\x1b'),
-            'x' => {
-                let (Some(h1), Some(h2)) = (chars.next(), chars.next()) else {
+            b'\\' => {
+                out.push('\\');
+                i += 1;
+            }
+            b't' => {
+                out.push('\t');
+                i += 1;
+            }
+            b'n' => {
+                out.push('\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push('\r');
+                i += 1;
+            }
+            b'0' => {
+                out.push('\0');
+                i += 1;
+            }
+            b'e' => {
+                out.push('\x1b');
+                i += 1;
+            }
+            b'x' => {
+                let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
                     return Err(Agw2Error::InvalidEscape);
                 };
-                if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
-                    return Err(Agw2Error::InvalidEscape);
-                }
-                let hi = hex_nibble(h1 as u8)?;
-                let lo = hex_nibble(h2 as u8)?;
+                let hi = hex_nibble(h1)?;
+                let lo = hex_nibble(h2)?;
                 let byte = (hi << 4) | lo;
                 out.push(byte as char);
+                i += 3;
             }
             _ => return Err(Agw2Error::InvalidEscape),
+        }
+        seg_start = i;
+        if let Some(rel) = bytes[i..].iter().position(|&b| b == b'\\') {
+            i += rel;
+        } else {
+            out.push_str(&input[seg_start..]);
+            break;
         }
     }
     Ok(out)
@@ -1237,6 +1291,19 @@ pub fn encode_agw2(
     encode_agw2_with_counter(graph, mode, max_tokens, &Utf8ByteCeilingCounter)
 }
 
+#[inline]
+fn split_exact_tabs<const N: usize>(line: &str) -> Option<[&str; N]> {
+    let mut out = [""; N];
+    let mut iter = line.split('\t');
+    for slot in &mut out {
+        *slot = iter.next()?;
+    }
+    if iter.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
 fn resolve_interned(raw: &str, table: &[String]) -> Result<String, Agw2Error> {
     if raw.is_empty() {
         return Ok(String::new());
@@ -1314,12 +1381,11 @@ pub fn decode_agw2(wire: &str) -> Result<Agw2Decoded, Agw2Error> {
             "@F" => files.push(unescape_agw2(line)?),
             "@R" => rels.push(unescape_agw2(line)?),
             "@N" => {
-                let fields: Vec<&str> = line.split('\t').collect();
                 match mode {
                     Agw2Mode::Compact => {
-                        if fields.len() != 5 {
+                        let Some(fields) = split_exact_tabs::<5>(line) else {
                             return Err(Agw2Error::InvalidRecord("compact node requires 5 fields"));
-                        }
+                        };
                         let comm =
                             if fields[4].is_empty() {
                                 None
@@ -1339,9 +1405,9 @@ pub fn decode_agw2(wire: &str) -> Result<Agw2Decoded, Agw2Error> {
                         });
                     }
                     Agw2Mode::Full => {
-                        if fields.len() != 6 {
+                        let Some(fields) = split_exact_tabs::<6>(line) else {
                             return Err(Agw2Error::InvalidRecord("full node requires 6 fields"));
-                        }
+                        };
                         let comm =
                             if fields[5].is_empty() {
                                 None
@@ -1362,64 +1428,60 @@ pub fn decode_agw2(wire: &str) -> Result<Agw2Decoded, Agw2Error> {
                     }
                 }
             }
-            "@E" => {
-                let fields: Vec<&str> = line.split('\t').collect();
-                match mode {
-                    Agw2Mode::Compact => {
-                        if fields.len() != 5 {
-                            return Err(Agw2Error::InvalidRecord("compact edge requires 5 fields"));
-                        }
-                        let src_idx = decode_base36(fields[0])?;
-                        let relation = resolve_interned(fields[1], &rels)?;
-                        let tgt_idx = decode_base36(fields[2])?;
-                        if src_idx >= nodes.len() || tgt_idx >= nodes.len() {
-                            return Err(Agw2Error::InvalidReference("edge endpoint out of bounds"));
-                        }
-                        let provenance = provenance_from_code(fields[3])?;
-                        edges.push(Agw2Edge {
-                            src_idx,
-                            tgt_idx,
-                            relation,
-                            provenance,
-                            confidence: provenance.default_confidence(),
-                            weight: 1.0,
-                            loc: unescape_agw2(fields[4])?,
-                        });
+            "@E" => match mode {
+                Agw2Mode::Compact => {
+                    let Some(fields) = split_exact_tabs::<5>(line) else {
+                        return Err(Agw2Error::InvalidRecord("compact edge requires 5 fields"));
+                    };
+                    let src_idx = decode_base36(fields[0])?;
+                    let relation = resolve_interned(fields[1], &rels)?;
+                    let tgt_idx = decode_base36(fields[2])?;
+                    if src_idx >= nodes.len() || tgt_idx >= nodes.len() {
+                        return Err(Agw2Error::InvalidReference("edge endpoint out of bounds"));
                     }
-                    Agw2Mode::Full => {
-                        if fields.len() != 7 {
-                            return Err(Agw2Error::InvalidRecord("full edge requires 7 fields"));
-                        }
-                        let src_idx = decode_base36(fields[0])?;
-                        let relation = resolve_interned(fields[1], &rels)?;
-                        let tgt_idx = decode_base36(fields[2])?;
-                        if src_idx >= nodes.len() || tgt_idx >= nodes.len() {
-                            return Err(Agw2Error::InvalidReference("edge endpoint out of bounds"));
-                        }
-                        let provenance = provenance_from_code(fields[3])?;
-                        let confidence: f32 = fields[4]
-                            .parse()
-                            .map_err(|_| Agw2Error::InvalidRecord("invalid edge confidence"))?;
-                        let weight: f32 = fields[5]
-                            .parse()
-                            .map_err(|_| Agw2Error::InvalidRecord("invalid edge weight"))?;
-                        edges.push(Agw2Edge {
-                            src_idx,
-                            tgt_idx,
-                            relation,
-                            provenance,
-                            confidence,
-                            weight,
-                            loc: unescape_agw2(fields[6])?,
-                        });
-                    }
+                    let provenance = provenance_from_code(fields[3])?;
+                    edges.push(Agw2Edge {
+                        src_idx,
+                        tgt_idx,
+                        relation,
+                        provenance,
+                        confidence: provenance.default_confidence(),
+                        weight: 1.0,
+                        loc: unescape_agw2(fields[4])?,
+                    });
                 }
-            }
+                Agw2Mode::Full => {
+                    let Some(fields) = split_exact_tabs::<7>(line) else {
+                        return Err(Agw2Error::InvalidRecord("full edge requires 7 fields"));
+                    };
+                    let src_idx = decode_base36(fields[0])?;
+                    let relation = resolve_interned(fields[1], &rels)?;
+                    let tgt_idx = decode_base36(fields[2])?;
+                    if src_idx >= nodes.len() || tgt_idx >= nodes.len() {
+                        return Err(Agw2Error::InvalidReference("edge endpoint out of bounds"));
+                    }
+                    let provenance = provenance_from_code(fields[3])?;
+                    let confidence: f32 = fields[4]
+                        .parse()
+                        .map_err(|_| Agw2Error::InvalidRecord("invalid edge confidence"))?;
+                    let weight: f32 = fields[5]
+                        .parse()
+                        .map_err(|_| Agw2Error::InvalidRecord("invalid edge weight"))?;
+                    edges.push(Agw2Edge {
+                        src_idx,
+                        tgt_idx,
+                        relation,
+                        provenance,
+                        confidence,
+                        weight,
+                        loc: unescape_agw2(fields[6])?,
+                    });
+                }
+            },
             "@H" => {
-                let fields: Vec<&str> = line.split('\t').collect();
-                if fields.len() != 7 {
+                let Some(fields) = split_exact_tabs::<7>(line) else {
                     return Err(Agw2Error::InvalidRecord("hyperedge requires 7 fields"));
-                }
+                };
                 let id = unescape_agw2(fields[0])?;
                 let sources: Vec<usize> = fields[1]
                     .split(',')

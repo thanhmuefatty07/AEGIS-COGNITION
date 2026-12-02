@@ -61,10 +61,33 @@ const ALL_LANES: [ExecutionLane; LANE_COUNT] = [
     ExecutionLane::Untrusted,
 ];
 
+/// Cache-line-isolated lane admission slot (`128 B` alignment prevents false-sharing
+/// RFO ping-pong across independent execution lanes on both 64 B x86-64 spatial-prefetch
+/// pairs and 128 B ARM64 cache lines).
+#[repr(align(128))]
 #[derive(Debug)]
 struct AtomicLaneSlot {
     max_in_flight: u32,
     active: AtomicU32,
+}
+
+const _: () = assert!(std::mem::align_of::<AtomicLaneSlot>() == 128);
+const _: () = assert!(std::mem::size_of::<AtomicLaneSlot>() == 128);
+
+/// Unforgeable RAII permit proving the holder incremented `slot.active` by 1.
+/// Releases wait-free via `fetch_sub(1, Ordering::Release)` even if `work()` unwinds.
+struct LaneGuard<'a> {
+    slot: &'a AtomicLaneSlot,
+}
+
+impl Drop for LaneGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Release pairs with the next acquirer's `compare_exchange_weak(..., Ordering::Acquire, _)`
+        // and `snapshot()`'s `Ordering::Acquire` load. Wait-free single atomic RMW.
+        let prev = self.slot.active.fetch_sub(1, Ordering::Release);
+        debug_assert!(prev > 0, "execution lane release underflow");
+    }
 }
 
 #[derive(Debug)]
@@ -463,40 +486,25 @@ impl ExecutionLanes {
         })?)
     }
 
-    fn try_acquire_lane(&self, lane: ExecutionLane) -> bool {
+    fn acquire_lane(&self, lane: ExecutionLane) -> Option<LaneGuard<'_>> {
         let slot = &self.lanes[lane_index(lane)];
         let mut current = slot.active.load(Ordering::Relaxed);
         loop {
             if current >= slot.max_in_flight {
-                return false;
+                return None;
             }
+            // Acquire synchronizes with prior holders' `LaneGuard::drop` `Ordering::Release`.
             match slot.active.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return true,
-                Err(observed) => current = observed,
-            }
-        }
-    }
-
-    fn release_lane(&self, lane: ExecutionLane) -> bool {
-        let slot = &self.lanes[lane_index(lane)];
-        let mut current = slot.active.load(Ordering::Relaxed);
-        loop {
-            if current == 0 {
-                return false;
-            }
-            match slot.active.compare_exchange_weak(
-                current,
-                current - 1,
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => current = observed,
+                Ok(_) => return Some(LaneGuard { slot }),
+                Err(observed) => {
+                    current = observed;
+                    std::hint::spin_loop();
+                }
             }
         }
     }
@@ -505,17 +513,25 @@ impl ExecutionLanes {
     where
         F: FnOnce() -> Result<R, ResourceError>,
     {
-        if !self.try_acquire_lane(lane) {
-            return Err(ResourceError::ResourceExhausted);
-        }
-        let result = work();
-        if !self.release_lane(lane) {
-            return Err(ResourceError::InvalidRequest(
-                "execution lane release mismatch".to_string(),
-            ));
-        }
-        result
+        let _guard = self
+            .acquire_lane(lane)
+            .ok_or(ResourceError::ResourceExhausted)?;
+        work()
     }
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let p = prefix.as_bytes();
+    h.len() >= p.len() && h[..p.len()].eq_ignore_ascii_case(p)
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix.as_bytes();
+    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
 }
 
 fn is_blocked_untrusted_env_key(name: &str) -> bool {
@@ -541,15 +557,17 @@ fn is_blocked_untrusted_env_key(name: &str) -> bool {
         "AEGIS_PRIVATE_ARCHIVE",
         "AEGIS_SESSION_DB_PATH",
     ];
-    let upper = name.to_ascii_uppercase();
-    upper.ends_with("_API_KEY")
-        || upper.ends_with("_SECRET")
-        || upper.ends_with("_TOKEN")
-        || upper.ends_with("_PASSWORD")
-        || upper.ends_with("_CREDENTIAL")
-        || (upper.starts_with("CARGO_TARGET_")
-            && (upper.ends_with("_RUNNER") || upper.ends_with("_RUSTFLAGS")))
-        || DANGEROUS_EXACT_VARS.iter().any(|blocked| upper == *blocked)
+    ends_with_ignore_ascii_case(name, "_API_KEY")
+        || ends_with_ignore_ascii_case(name, "_SECRET")
+        || ends_with_ignore_ascii_case(name, "_TOKEN")
+        || ends_with_ignore_ascii_case(name, "_PASSWORD")
+        || ends_with_ignore_ascii_case(name, "_CREDENTIAL")
+        || (starts_with_ignore_ascii_case(name, "CARGO_TARGET_")
+            && (ends_with_ignore_ascii_case(name, "_RUNNER")
+                || ends_with_ignore_ascii_case(name, "_RUSTFLAGS")))
+        || DANGEROUS_EXACT_VARS
+            .iter()
+            .any(|blocked| name.eq_ignore_ascii_case(blocked))
 }
 
 #[cfg(target_os = "windows")]
@@ -2367,5 +2385,83 @@ mod tests {
         assert!(good_out.appcontainer_enforced);
         assert!(String::from_utf8_lossy(&good_out.stdout).contains("CONFINED_AC_OK"));
         assert_eq!(lanes.snapshot().lanes[&ExecutionLane::Untrusted].active, 0);
+    }
+
+    #[test]
+    fn lane_slot_is_cache_line_isolated_panic_safe_and_env_filter_matches_reference() {
+        assert_eq!(std::mem::align_of::<AtomicLaneSlot>(), 128);
+        assert_eq!(std::mem::size_of::<AtomicLaneSlot>(), 128);
+
+        let profile = HardwareProfile::probe();
+        let lanes = ExecutionLanes::new(&profile).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = lanes.with_lane(ExecutionLane::Cpu, || -> Result<(), ResourceError> {
+                panic!("simulated panic inside lane");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            lanes.snapshot().lanes[&ExecutionLane::Cpu].active,
+            0,
+            "LaneGuard RAII must release slot on unwind"
+        );
+
+        let cases = [
+            "",
+            "PATH",
+            "ld_preload",
+            "Ld_Preload",
+            "OPENAI_api_key",
+            "my_Token",
+            "db_password",
+            "aws_credential",
+            "service_secret",
+            "cargo_target_aarch64_apple_darwin_runner",
+            "Cargo_Target_X86_64_Rustflags",
+            "CARGO_TARGET_ONLY",
+            "Aegis_Private_Archive",
+            "PYTHONPATH",
+            "pythonhashseed",
+            "utf8_π_token",
+            "utf8_π_safe",
+        ];
+        for key in cases {
+            let upper = key.to_ascii_uppercase();
+            let expected = upper.ends_with("_API_KEY")
+                || upper.ends_with("_SECRET")
+                || upper.ends_with("_TOKEN")
+                || upper.ends_with("_PASSWORD")
+                || upper.ends_with("_CREDENTIAL")
+                || (upper.starts_with("CARGO_TARGET_")
+                    && (upper.ends_with("_RUNNER") || upper.ends_with("_RUSTFLAGS")))
+                || matches!(
+                    upper.as_str(),
+                    "LD_PRELOAD"
+                        | "LD_AUDIT"
+                        | "DYLD_INSERT_LIBRARIES"
+                        | "DYLD_LIBRARY_PATH"
+                        | "PYTHONSTARTUP"
+                        | "PYTHONPATH"
+                        | "PYTHONHOME"
+                        | "PYTHONUSERBASE"
+                        | "PYTHONINSPECT"
+                        | "PYTHONBREAKPOINTHOOK"
+                        | "RUSTC_WRAPPER"
+                        | "RUSTC_WORKSPACE_WRAPPER"
+                        | "CARGO_BUILD_RUSTC"
+                        | "CARGO_BUILD_RUSTC_WRAPPER"
+                        | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+                        | "RUSTFLAGS"
+                        | "CARGO_BUILD_RUSTFLAGS"
+                        | "CARGO_ENCODED_RUSTFLAGS"
+                        | "AEGIS_PRIVATE_ARCHIVE"
+                        | "AEGIS_SESSION_DB_PATH"
+                );
+            assert_eq!(
+                is_blocked_untrusted_env_key(key),
+                expected,
+                "mismatch for env key {key:?}"
+            );
+        }
     }
 }

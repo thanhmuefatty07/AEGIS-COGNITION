@@ -74,7 +74,31 @@ pub fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
 /// Runtime-dispatched bit-exact `i8 * i8 -> i32` dot product for arbitrary slice lengths.
 #[inline]
 pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
-    dot_i8_with_backend(a, b, Int8KernelBackend::detect())
+    assert_eq!(a.len(), b.len(), "dot_i8 length mismatch");
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: runtime probe verified `dotprod` support and slice lengths match.
+            return unsafe { dot_i8_neon_dotprod(a, b) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if a.len() >= 64
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vnni")
+        {
+            let n64 = a.len() & !63;
+            let head_query_sum: i32 = b[..n64].iter().map(|&x| x as i32).sum();
+            // SAFETY: runtime probe verified `avx512f` + `avx512vnni` and lengths match.
+            return unsafe { dot_i8_avx512vnni(a, b, head_query_sum) };
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime probe verified `avx2` support and slice lengths match.
+            return unsafe { dot_i8_avx2(a, b) };
+        }
+    }
+    dot_i8_scalar(a, b)
 }
 
 /// Compute `i8 * i8 -> i32` dot product forced onto a specific [`Int8KernelBackend`]
@@ -158,61 +182,253 @@ unsafe fn dot_i8_neon_dotprod(a: &[i8], b: &[i8]) -> i32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum256_epi32(v: core::arch::x86_64::__m256i) -> i32 {
+    use core::arch::x86_64::{
+        _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm256_castsi256_si128,
+        _mm256_extracti128_si256,
+    };
+    let lo = _mm256_castsi256_si128(v);
+    let hi = _mm256_extracti128_si256::<1>(v);
+    let s128 = _mm_add_epi32(lo, hi);
+    let shuf = _mm_shuffle_epi32::<0b01_00_11_10>(s128);
+    let s64 = _mm_add_epi32(s128, shuf);
+    let shuf2 = _mm_shuffle_epi32::<0b00_00_00_01>(s64);
+    _mm_cvtsi128_si32(_mm_add_epi32(s64, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
     use core::arch::x86_64::{
-        __m128i, _mm_loadu_si128, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_cvtepi8_epi16,
-        _mm256_extracti128_si256, _mm256_madd_epi16, _mm256_setzero_si256,
+        __m128i, _mm_loadu_si128, _mm256_add_epi32, _mm256_cvtepi8_epi16, _mm256_madd_epi16,
+        _mm256_setzero_si256,
     };
     let len = a.len();
     let mut acc0 = _mm256_setzero_si256();
     let mut acc1 = _mm256_setzero_si256();
     let mut i = 0usize;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
     while i + 32 <= len {
         // SAFETY: `i + 32 <= len` keeps both unaligned 128-bit loads in bounds.
         let (lo_a, lo_b, hi_a, hi_b) = unsafe {
             (
-                _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i),
-                _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i),
-                _mm_loadu_si128(a.as_ptr().add(i + 16) as *const __m128i),
-                _mm_loadu_si128(b.as_ptr().add(i + 16) as *const __m128i),
+                _mm_loadu_si128(ap.add(i) as *const __m128i),
+                _mm_loadu_si128(bp.add(i) as *const __m128i),
+                _mm_loadu_si128(ap.add(i + 16) as *const __m128i),
+                _mm_loadu_si128(bp.add(i + 16) as *const __m128i),
             )
         };
-        let pa0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(lo_a), _mm256_cvtepi8_epi16(lo_b));
-        let pa1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(hi_a), _mm256_cvtepi8_epi16(hi_b));
-        acc0 = _mm256_add_epi32(acc0, pa0);
-        acc1 = _mm256_add_epi32(acc1, pa1);
+        acc0 = _mm256_add_epi32(
+            acc0,
+            _mm256_madd_epi16(_mm256_cvtepi8_epi16(lo_a), _mm256_cvtepi8_epi16(lo_b)),
+        );
+        acc1 = _mm256_add_epi32(
+            acc1,
+            _mm256_madd_epi16(_mm256_cvtepi8_epi16(hi_a), _mm256_cvtepi8_epi16(hi_b)),
+        );
         i += 32;
     }
     while i + 16 <= len {
         // SAFETY: `i + 16 <= len` keeps the unaligned 128-bit load in bounds.
         let (lo_a, lo_b) = unsafe {
             (
-                _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i),
-                _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i),
+                _mm_loadu_si128(ap.add(i) as *const __m128i),
+                _mm_loadu_si128(bp.add(i) as *const __m128i),
             )
         };
-        let pa = _mm256_madd_epi16(_mm256_cvtepi8_epi16(lo_a), _mm256_cvtepi8_epi16(lo_b));
-        acc0 = _mm256_add_epi32(acc0, pa);
+        acc0 = _mm256_add_epi32(
+            acc0,
+            _mm256_madd_epi16(_mm256_cvtepi8_epi16(lo_a), _mm256_cvtepi8_epi16(lo_b)),
+        );
         i += 16;
     }
     let sum256 = _mm256_add_epi32(acc0, acc1);
-    let lo = _mm256_castsi256_si128(sum256);
-    let hi = _mm256_extracti128_si256(sum256, 1);
-    let sum128 = core::arch::x86_64::_mm_add_epi32(lo, hi);
-    let mut lanes = [0i32; 4];
-    // SAFETY: `lanes` is 16 bytes writable on stack.
-    unsafe {
-        core::arch::x86_64::_mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, sum128);
-    }
-    let mut total = lanes[0]
-        .wrapping_add(lanes[1])
-        .wrapping_add(lanes[2])
-        .wrapping_add(lanes[3]);
+    // SAFETY: AVX2 enabled by function target_feature attribute.
+    let mut total = unsafe { hsum256_epi32(sum256) };
     while i < len {
         total = total.wrapping_add((a[i] as i32) * (b[i] as i32));
         i += 1;
     }
     total
+}
+
+/// Fused 4-query AVX2 kernel loading & sign-extending each 16-byte `row` chunk ONCE across
+/// all 4 queries (4x fewer `row` loads & `vpmovsxbw` unpacks, 4 independent ILP accumulators,
+/// register-only horizontal reduction with zero stack spills).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn dot4_i8_avx2(row: &[i8], q: [&[i8]; 4]) -> [i32; 4] {
+    use core::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm256_add_epi32, _mm256_cvtepi8_epi16, _mm256_madd_epi16,
+        _mm256_setzero_si256,
+    };
+    let len = row.len();
+    debug_assert_eq!(q[0].len(), len);
+    debug_assert_eq!(q[1].len(), len);
+    debug_assert_eq!(q[2].len(), len);
+    debug_assert_eq!(q[3].len(), len);
+
+    let rp = row.as_ptr();
+    let q0p = q[0].as_ptr();
+    let q1p = q[1].as_ptr();
+    let q2p = q[2].as_ptr();
+    let q3p = q[3].as_ptr();
+
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut acc2 = _mm256_setzero_si256();
+    let mut acc3 = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len` and all 5 slices share identical `stride` length.
+        unsafe {
+            let vr0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(rp.add(i) as *const __m128i));
+            let vq0_0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(q0p.add(i) as *const __m128i));
+            let vq1_0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(q1p.add(i) as *const __m128i));
+            let vq2_0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(q2p.add(i) as *const __m128i));
+            let vq3_0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(q3p.add(i) as *const __m128i));
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(vr0, vq0_0));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(vr0, vq1_0));
+            acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(vr0, vq2_0));
+            acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(vr0, vq3_0));
+
+            let vr1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(rp.add(i + 16) as *const __m128i));
+            let vq0_1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(q0p.add(i + 16) as *const __m128i));
+            let vq1_1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(q1p.add(i + 16) as *const __m128i));
+            let vq2_1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(q2p.add(i + 16) as *const __m128i));
+            let vq3_1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(q3p.add(i + 16) as *const __m128i));
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(vr1, vq0_1));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(vr1, vq1_1));
+            acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(vr1, vq2_1));
+            acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(vr1, vq3_1));
+        }
+        i += 32;
+    }
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` and all 5 slices share identical length.
+        unsafe {
+            let vr = _mm256_cvtepi8_epi16(_mm_loadu_si128(rp.add(i) as *const __m128i));
+            acc0 = _mm256_add_epi32(
+                acc0,
+                _mm256_madd_epi16(
+                    vr,
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(q0p.add(i) as *const __m128i)),
+                ),
+            );
+            acc1 = _mm256_add_epi32(
+                acc1,
+                _mm256_madd_epi16(
+                    vr,
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(q1p.add(i) as *const __m128i)),
+                ),
+            );
+            acc2 = _mm256_add_epi32(
+                acc2,
+                _mm256_madd_epi16(
+                    vr,
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(q2p.add(i) as *const __m128i)),
+                ),
+            );
+            acc3 = _mm256_add_epi32(
+                acc3,
+                _mm256_madd_epi16(
+                    vr,
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(q3p.add(i) as *const __m128i)),
+                ),
+            );
+        }
+        i += 16;
+    }
+    // SAFETY: AVX2 enabled by function target_feature attribute.
+    let mut out = unsafe {
+        [
+            hsum256_epi32(acc0),
+            hsum256_epi32(acc1),
+            hsum256_epi32(acc2),
+            hsum256_epi32(acc3),
+        ]
+    };
+    while i < len {
+        let rv = row[i] as i32;
+        out[0] = out[0].wrapping_add(rv * (q[0][i] as i32));
+        out[1] = out[1].wrapping_add(rv * (q[1][i] as i32));
+        out[2] = out[2].wrapping_add(rv * (q[2][i] as i32));
+        out[3] = out[3].wrapping_add(rv * (q[3][i] as i32));
+        i += 1;
+    }
+    out
+}
+
+/// Fused 4-query AArch64 NEON `vdotq_s32` kernel loading each 32-byte `row` chunk ONCE across
+/// all 4 queries (4x fewer `row` loads on Apple Silicon / ARMv8.2+ dotprod CPUs).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+#[inline]
+unsafe fn dot4_i8_neon_dotprod(row: &[i8], q: [&[i8]; 4]) -> [i32; 4] {
+    use core::arch::aarch64::{vaddvq_s32, vdotq_s32, vdupq_n_s32, vld1q_s8};
+    let len = row.len();
+    debug_assert_eq!(q[0].len(), len);
+    debug_assert_eq!(q[1].len(), len);
+    debug_assert_eq!(q[2].len(), len);
+    debug_assert_eq!(q[3].len(), len);
+
+    let rp = row.as_ptr();
+    let q0p = q[0].as_ptr();
+    let q1p = q[1].as_ptr();
+    let q2p = q[2].as_ptr();
+    let q3p = q[3].as_ptr();
+
+    let mut acc0 = vdupq_n_s32(0);
+    let mut acc1 = vdupq_n_s32(0);
+    let mut acc2 = vdupq_n_s32(0);
+    let mut acc3 = vdupq_n_s32(0);
+    let mut i = 0usize;
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len` and all 5 slices share identical `stride` length.
+        unsafe {
+            let vr0 = vld1q_s8(rp.add(i));
+            acc0 = vdotq_s32(acc0, vr0, vld1q_s8(q0p.add(i)));
+            acc1 = vdotq_s32(acc1, vr0, vld1q_s8(q1p.add(i)));
+            acc2 = vdotq_s32(acc2, vr0, vld1q_s8(q2p.add(i)));
+            acc3 = vdotq_s32(acc3, vr0, vld1q_s8(q3p.add(i)));
+
+            let vr1 = vld1q_s8(rp.add(i + 16));
+            acc0 = vdotq_s32(acc0, vr1, vld1q_s8(q0p.add(i + 16)));
+            acc1 = vdotq_s32(acc1, vr1, vld1q_s8(q1p.add(i + 16)));
+            acc2 = vdotq_s32(acc2, vr1, vld1q_s8(q2p.add(i + 16)));
+            acc3 = vdotq_s32(acc3, vr1, vld1q_s8(q3p.add(i + 16)));
+        }
+        i += 32;
+    }
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` keeps all 16-byte loads in bounds.
+        unsafe {
+            let vr = vld1q_s8(rp.add(i));
+            acc0 = vdotq_s32(acc0, vr, vld1q_s8(q0p.add(i)));
+            acc1 = vdotq_s32(acc1, vr, vld1q_s8(q1p.add(i)));
+            acc2 = vdotq_s32(acc2, vr, vld1q_s8(q2p.add(i)));
+            acc3 = vdotq_s32(acc3, vr, vld1q_s8(q3p.add(i)));
+        }
+        i += 16;
+    }
+    let mut out = [
+        vaddvq_s32(acc0),
+        vaddvq_s32(acc1),
+        vaddvq_s32(acc2),
+        vaddvq_s32(acc3),
+    ];
+    while i < len {
+        let rv = row[i] as i32;
+        out[0] = out[0].wrapping_add(rv * (q[0][i] as i32));
+        out[1] = out[1].wrapping_add(rv * (q[1][i] as i32));
+        out[2] = out[2].wrapping_add(rv * (q[2][i] as i32));
+        out[3] = out[3].wrapping_add(rv * (q[3][i] as i32));
+        i += 1;
+    }
+    out
 }
 
 /// Bit-exact `i8 * i8` dot product via AVX-512 VNNI `vpdpbusd` using the exact algebraic
@@ -373,14 +589,21 @@ impl Int8EmbeddingSlab {
         padded_query[..self.dim].copy_from_slice(query);
         let q_sum: i32 = padded_query.iter().map(|&x| x as i32).sum();
 
+        let effective = resolve_runtime_backend(backend);
+        let q_scale = q_inv_norm;
+        let vectors = &self.vectors;
+        let stride = self.stride;
+        let inv_norms = &self.inv_norms;
+        let row_ids = &self.row_ids;
+
         let score_row = |idx: usize| -> ScoredNeighbor {
-            let start = idx * self.stride;
-            let row_padded = &self.vectors[start..start + self.stride];
-            let dot = dot_padded_with_backend(row_padded, &padded_query, q_sum, backend);
-            let score = (dot as f32) * q_inv_norm * self.inv_norms[idx];
+            let start = idx * stride;
+            let row_padded = &vectors[start..start + stride];
+            let dot = dot_padded_resolved(row_padded, &padded_query, q_sum, effective);
+            let score = (dot as f32) * q_scale * inv_norms[idx];
             ScoredNeighbor {
                 index: idx,
-                row_id: self.row_ids[idx],
+                row_id: row_ids[idx],
                 score,
                 dot,
             }
@@ -447,8 +670,11 @@ impl Int8EmbeddingSlab {
             return Ok(());
         }
 
+        // Hoist runtime CPU feature detection ONCE outside all query tiles & row loops.
+        let effective = resolve_runtime_backend(backend);
+
         // Tile 4 queries per pass over slab rows to keep active vectors in L1/L2 cache
-        // while accumulating 4 query results per row load.
+        // while reusing each loaded `row` across 4 independent SIMD accumulators.
         let stride = self.stride;
         let rows = self.rows;
         let vectors = &self.vectors;
@@ -460,33 +686,24 @@ impl Int8EmbeddingSlab {
                 let q1 = &queries.data[(q_base + 1) * stride..(q_base + 2) * stride];
                 let q2 = &queries.data[(q_base + 2) * stride..(q_base + 3) * stride];
                 let q3 = &queries.data[(q_base + 3) * stride..(q_base + 4) * stride];
-                let (s1, s2, s3) = (
+                let qs = [q0, q1, q2, q3];
+                let sums = [
+                    s0,
                     queries.sums[q_base + 1],
                     queries.sums[q_base + 2],
                     queries.sums[q_base + 3],
-                );
+                ];
                 let (r0, rest) = tile_out.split_at_mut(rows);
                 let (r1, rest) = rest.split_at_mut(rows);
                 let (r2, r3) = rest.split_at_mut(rows);
-                for row_idx in 0..rows {
-                    let row = &vectors[row_idx * stride..(row_idx + 1) * stride];
-                    let [d0, d1, d2, d3] =
-                        dot4_padded_with_backend(row, [q0, q1, q2, q3], [s0, s1, s2, s3], backend);
-                    r0[row_idx] = d0;
-                    r1[row_idx] = d1;
-                    r2[row_idx] = d2;
-                    r3[row_idx] = d3;
-                }
+                run_tile4_resolved(vectors, stride, rows, qs, sums, [r0, r1, r2, r3], effective);
             } else {
                 for local_q in 0..tile_q {
                     let q =
                         &queries.data[(q_base + local_q) * stride..(q_base + local_q + 1) * stride];
                     let qs = queries.sums[q_base + local_q];
                     let row_out = &mut tile_out[local_q * rows..(local_q + 1) * rows];
-                    for (row_idx, dst) in row_out.iter_mut().enumerate() {
-                        let row = &vectors[row_idx * stride..(row_idx + 1) * stride];
-                        *dst = dot_padded_with_backend(row, q, qs, backend);
-                    }
+                    run_tile1_resolved(vectors, stride, q, qs, row_out, effective);
                 }
             }
         };
@@ -569,23 +786,19 @@ fn cmp_scored_neighbor(a: &ScoredNeighbor, b: &ScoredNeighbor) -> std::cmp::Orde
         .then_with(|| a.index.cmp(&b.index))
 }
 
+/// Resolve `requested` once against runtime CPU features so hot inner loops never
+/// re-execute `is_x86_feature_detected!` / `is_aarch64_feature_detected!` per row.
 #[inline]
-fn dot_padded_with_backend(
-    a_padded: &[i8],
-    b_padded: &[i8],
-    b_sum: i32,
-    backend: Int8KernelBackend,
-) -> i32 {
-    match backend {
+fn resolve_runtime_backend(requested: Int8KernelBackend) -> Int8KernelBackend {
+    match requested {
         Int8KernelBackend::NeonDotProd => {
             #[cfg(target_arch = "aarch64")]
             {
                 if std::arch::is_aarch64_feature_detected!("dotprod") {
-                    // SAFETY: runtime probe verified `dotprod`, and slices share padded stride.
-                    return unsafe { dot_i8_neon_dotprod(a_padded, b_padded) };
+                    return Int8KernelBackend::NeonDotProd;
                 }
             }
-            dot_i8_scalar(a_padded, b_padded)
+            Int8KernelBackend::Scalar
         }
         Int8KernelBackend::Avx512Vnni => {
             #[cfg(target_arch = "x86_64")]
@@ -593,53 +806,275 @@ fn dot_padded_with_backend(
                 if std::is_x86_feature_detected!("avx512f")
                     && std::is_x86_feature_detected!("avx512vnni")
                 {
-                    // SAFETY: `stride` is a multiple of 64, so `b_sum` covers the entire slice.
-                    return unsafe { dot_i8_avx512vnni(a_padded, b_padded, b_sum) };
+                    return Int8KernelBackend::Avx512Vnni;
+                }
+                if std::is_x86_feature_detected!("avx2") {
+                    return Int8KernelBackend::Avx2;
                 }
             }
-            let _ = b_sum;
-            dot_padded_with_backend(a_padded, b_padded, 0, Int8KernelBackend::Avx2)
+            Int8KernelBackend::Scalar
         }
         Int8KernelBackend::Avx2 => {
             #[cfg(target_arch = "x86_64")]
             {
                 if std::is_x86_feature_detected!("avx2") {
-                    // SAFETY: runtime probe verified `avx2`.
-                    return unsafe { dot_i8_avx2(a_padded, b_padded) };
+                    return Int8KernelBackend::Avx2;
                 }
             }
-            dot_i8_scalar(a_padded, b_padded)
+            Int8KernelBackend::Scalar
         }
-        Int8KernelBackend::Scalar => dot_i8_scalar(a_padded, b_padded),
+        Int8KernelBackend::Scalar => Int8KernelBackend::Scalar,
     }
 }
 
 #[inline]
-fn dot4_padded_with_backend(
-    row: &[i8],
-    q: [&[i8]; 4],
-    q_sums: [i32; 4],
-    backend: Int8KernelBackend,
-) -> [i32; 4] {
-    match backend {
+fn dot_padded_resolved(
+    a_padded: &[i8],
+    b_padded: &[i8],
+    b_sum: i32,
+    resolved: Int8KernelBackend,
+) -> i32 {
+    match resolved {
+        Int8KernelBackend::NeonDotProd => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let _ = b_sum;
+                // SAFETY: `resolve_runtime_backend` verified `dotprod`, and slices share `stride`.
+                unsafe { dot_i8_neon_dotprod(a_padded, b_padded) }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let _ = b_sum;
+                dot_i8_scalar(a_padded, b_padded)
+            }
+        }
         Int8KernelBackend::Avx512Vnni => {
             #[cfg(target_arch = "x86_64")]
             {
-                if std::is_x86_feature_detected!("avx512f")
-                    && std::is_x86_feature_detected!("avx512vnni")
-                {
-                    // SAFETY: runtime verified `avx512f` + `avx512vnni` and padded multiples of 64.
-                    return unsafe { dot4_i8_avx512vnni(row, q, q_sums) };
-                }
+                // SAFETY: `resolve_runtime_backend` verified `avx512f` + `avx512vnni`; `stride` % 64 == 0.
+                unsafe { dot_i8_avx512vnni(a_padded, b_padded, b_sum) }
             }
-            dot4_padded_with_backend(row, q, q_sums, Int8KernelBackend::Avx2)
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = b_sum;
+                dot_i8_scalar(a_padded, b_padded)
+            }
         }
-        _ => [
-            dot_padded_with_backend(row, q[0], q_sums[0], backend),
-            dot_padded_with_backend(row, q[1], q_sums[1], backend),
-            dot_padded_with_backend(row, q[2], q_sums[2], backend),
-            dot_padded_with_backend(row, q[3], q_sums[3], backend),
-        ],
+        Int8KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let _ = b_sum;
+                // SAFETY: `resolve_runtime_backend` verified `avx2`.
+                unsafe { dot_i8_avx2(a_padded, b_padded) }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = b_sum;
+                dot_i8_scalar(a_padded, b_padded)
+            }
+        }
+        Int8KernelBackend::Scalar => {
+            let _ = b_sum;
+            dot_i8_scalar(a_padded, b_padded)
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn run_tile4_avx2(vectors: &[i8], stride: usize, q: [&[i8]; 4], out: [&mut [i32]; 4]) {
+    let [r0, r1, r2, r3] = out;
+    for (row_idx, row) in vectors.chunks_exact(stride).enumerate() {
+        // SAFETY: AVX2 verified by caller; `chunks_exact(stride)` guarantees `row.len() == stride == q[*].len()`.
+        let [d0, d1, d2, d3] = unsafe { dot4_i8_avx2(row, q) };
+        r0[row_idx] = d0;
+        r1[row_idx] = d1;
+        r2[row_idx] = d2;
+        r3[row_idx] = d3;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn run_tile1_avx2(vectors: &[i8], stride: usize, q: &[i8], out: &mut [i32]) {
+    for (row, dst) in vectors.chunks_exact(stride).zip(out.iter_mut()) {
+        // SAFETY: AVX2 verified by caller; `row.len() == stride == q.len()`.
+        *dst = unsafe { dot_i8_avx2(row, q) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vnni")]
+unsafe fn run_tile4_avx512vnni(
+    vectors: &[i8],
+    stride: usize,
+    q: [&[i8]; 4],
+    q_sums: [i32; 4],
+    out: [&mut [i32]; 4],
+) {
+    let [r0, r1, r2, r3] = out;
+    for (row_idx, row) in vectors.chunks_exact(stride).enumerate() {
+        // SAFETY: AVX-512 VNNI verified by caller; `stride` is a multiple of 64.
+        let [d0, d1, d2, d3] = unsafe { dot4_i8_avx512vnni(row, q, q_sums) };
+        r0[row_idx] = d0;
+        r1[row_idx] = d1;
+        r2[row_idx] = d2;
+        r3[row_idx] = d3;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vnni")]
+unsafe fn run_tile1_avx512vnni(
+    vectors: &[i8],
+    stride: usize,
+    q: &[i8],
+    q_sum: i32,
+    out: &mut [i32],
+) {
+    for (row, dst) in vectors.chunks_exact(stride).zip(out.iter_mut()) {
+        // SAFETY: AVX-512 VNNI verified by caller; `stride` is a multiple of 64.
+        *dst = unsafe { dot_i8_avx512vnni(row, q, q_sum) };
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn run_tile4_neon_dotprod(
+    vectors: &[i8],
+    stride: usize,
+    q: [&[i8]; 4],
+    out: [&mut [i32]; 4],
+) {
+    let [r0, r1, r2, r3] = out;
+    for (row_idx, row) in vectors.chunks_exact(stride).enumerate() {
+        // SAFETY: NEON dotprod verified by caller; `row.len() == stride == q[*].len()`.
+        let [d0, d1, d2, d3] = unsafe { dot4_i8_neon_dotprod(row, q) };
+        r0[row_idx] = d0;
+        r1[row_idx] = d1;
+        r2[row_idx] = d2;
+        r3[row_idx] = d3;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn run_tile1_neon_dotprod(vectors: &[i8], stride: usize, q: &[i8], out: &mut [i32]) {
+    for (row, dst) in vectors.chunks_exact(stride).zip(out.iter_mut()) {
+        // SAFETY: NEON dotprod verified by caller; `row.len() == stride == q.len()`.
+        *dst = unsafe { dot_i8_neon_dotprod(row, q) };
+    }
+}
+
+#[inline]
+fn run_tile4_resolved(
+    vectors: &[i8],
+    stride: usize,
+    rows: usize,
+    q: [&[i8]; 4],
+    q_sums: [i32; 4],
+    out: [&mut [i32]; 4],
+    resolved: Int8KernelBackend,
+) {
+    debug_assert_eq!(vectors.len(), rows * stride);
+    debug_assert_eq!(out[0].len(), rows);
+    debug_assert_eq!(out[1].len(), rows);
+    debug_assert_eq!(out[2].len(), rows);
+    debug_assert_eq!(out[3].len(), rows);
+    match resolved {
+        Int8KernelBackend::Avx512Vnni => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                // SAFETY: `resolved` was returned by `resolve_runtime_backend` confirming AVX-512 VNNI.
+                unsafe { run_tile4_avx512vnni(vectors, stride, q, q_sums, out) };
+                return;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = q_sums;
+        }
+        Int8KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let _ = q_sums;
+                // SAFETY: `resolved` was returned by `resolve_runtime_backend` confirming AVX2.
+                unsafe { run_tile4_avx2(vectors, stride, q, out) };
+                return;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = q_sums;
+        }
+        Int8KernelBackend::NeonDotProd => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let _ = q_sums;
+                // SAFETY: `resolved` was returned by `resolve_runtime_backend` confirming NEON dotprod.
+                unsafe { run_tile4_neon_dotprod(vectors, stride, q, out) };
+                return;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            let _ = q_sums;
+        }
+        Int8KernelBackend::Scalar => {
+            let _ = q_sums;
+        }
+    }
+    let [r0, r1, r2, r3] = out;
+    for (row_idx, row) in vectors.chunks_exact(stride).enumerate() {
+        r0[row_idx] = dot_i8_scalar(row, q[0]);
+        r1[row_idx] = dot_i8_scalar(row, q[1]);
+        r2[row_idx] = dot_i8_scalar(row, q[2]);
+        r3[row_idx] = dot_i8_scalar(row, q[3]);
+    }
+}
+
+#[inline]
+fn run_tile1_resolved(
+    vectors: &[i8],
+    stride: usize,
+    q: &[i8],
+    q_sum: i32,
+    out: &mut [i32],
+    resolved: Int8KernelBackend,
+) {
+    match resolved {
+        Int8KernelBackend::Avx512Vnni => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                // SAFETY: `resolved` confirmed AVX-512 VNNI.
+                unsafe { run_tile1_avx512vnni(vectors, stride, q, q_sum, out) };
+                return;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = q_sum;
+        }
+        Int8KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let _ = q_sum;
+                // SAFETY: `resolved` confirmed AVX2.
+                unsafe { run_tile1_avx2(vectors, stride, q, out) };
+                return;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = q_sum;
+        }
+        Int8KernelBackend::NeonDotProd => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let _ = q_sum;
+                // SAFETY: `resolved` confirmed NEON dotprod.
+                unsafe { run_tile1_neon_dotprod(vectors, stride, q, out) };
+                return;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            let _ = q_sum;
+        }
+        Int8KernelBackend::Scalar => {
+            let _ = q_sum;
+        }
+    }
+    for (row, dst) in vectors.chunks_exact(stride).zip(out.iter_mut()) {
+        *dst = dot_i8_scalar(row, q);
     }
 }
 

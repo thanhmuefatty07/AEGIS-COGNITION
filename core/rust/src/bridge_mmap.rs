@@ -67,48 +67,41 @@ impl MmapBridgeHeader {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
-        if bytes.len() < MMAP_BRIDGE_HEADER_BYTES {
-            return Err("short mmap bridge header");
-        }
-        if &bytes[0..8] != MMAP_BRIDGE_MAGIC {
-            return Err("mmap bridge magic mismatch");
+        let Some(prefix) = bytes.get(..MMAP_BRIDGE_HEADER_BYTES) else {
+            return Err(err_short_mmap_header());
+        };
+        let Ok(hdr): Result<&[u8; MMAP_BRIDGE_HEADER_BYTES], _> = prefix.try_into() else {
+            return Err(err_short_mmap_header());
+        };
+        if &hdr[0..8] != MMAP_BRIDGE_MAGIC {
+            return Err(err_mmap_magic_mismatch());
         }
 
-        // SAFETY-CRITICAL: slices are pre-checked at line 68 (`bytes.len() < MMAP_BRIDGE_HEADER_BYTES`),
-        // so `try_into()` cannot fail. However, we still surface the conversion error
-        // explicitly via `ok_or` so a regression in the length-guard panics loudly in dev
-        // builds (where MMAP_BRIDGE_HEADER_BYTES mismatch would otherwise cause UB).
-        // At runtime each conversion is infallible; this preserves API contract
-        // (Result-returning) without the historical unwrap panics.
-        let read_u32 =
-            |range: std::ops::Range<usize>, label: &'static str| -> Result<u32, &'static str> {
-                let arr: [u8; 4] = bytes[range].try_into().map_err(|_| label)?;
-                Ok(u32::from_le_bytes(arr))
-            };
-        let read_u64 =
-            |range: std::ops::Range<usize>, label: &'static str| -> Result<u64, &'static str> {
-                let arr: [u8; 8] = bytes[range].try_into().map_err(|_| label)?;
-                Ok(u64::from_le_bytes(arr))
-            };
-        let read_u128 =
-            |range: std::ops::Range<usize>, label: &'static str| -> Result<u128, &'static str> {
-                let arr: [u8; 16] = bytes[range].try_into().map_err(|_| label)?;
-                Ok(u128::from_le_bytes(arr))
-            };
-        let payload_blake3: [u8; 32] = bytes[80..112]
-            .try_into()
-            .map_err(|_| "invalid payload blake3 field")?;
+        let mut payload_blake3 = [0u8; 32];
+        payload_blake3.copy_from_slice(&hdr[80..112]);
 
         Ok(Self {
-            version: read_u32(8..12, "invalid version field")?,
-            header_bytes: read_u32(12..16, "invalid header_bytes field")?,
-            schema_id: read_u64(16..24, "invalid schema_id field")?,
-            schema_version: read_u32(24..28, "invalid schema_version field")?,
-            alignment: read_u32(28..32, "invalid alignment field")?,
-            message_id: read_u128(32..48, "invalid message_id field")?,
-            session_id: read_u128(48..64, "invalid session_id field")?,
-            payload_offset: read_u64(64..72, "invalid payload_offset field")?,
-            payload_len: read_u64(72..80, "invalid payload_len field")?,
+            version: u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]),
+            header_bytes: u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]),
+            schema_id: u64::from_le_bytes([
+                hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+            ]),
+            schema_version: u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
+            alignment: u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]),
+            message_id: u128::from_le_bytes([
+                hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39], hdr[40],
+                hdr[41], hdr[42], hdr[43], hdr[44], hdr[45], hdr[46], hdr[47],
+            ]),
+            session_id: u128::from_le_bytes([
+                hdr[48], hdr[49], hdr[50], hdr[51], hdr[52], hdr[53], hdr[54], hdr[55], hdr[56],
+                hdr[57], hdr[58], hdr[59], hdr[60], hdr[61], hdr[62], hdr[63],
+            ]),
+            payload_offset: u64::from_le_bytes([
+                hdr[64], hdr[65], hdr[66], hdr[67], hdr[68], hdr[69], hdr[70], hdr[71],
+            ]),
+            payload_len: u64::from_le_bytes([
+                hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], hdr[79],
+            ]),
             payload_blake3,
         })
     }
@@ -536,18 +529,34 @@ pub fn write_pattern_mmap_bridge_frame<P: AsRef<Path>>(
         return Err("empty payload");
     }
     const CHUNK_BYTES: usize = 64 * 1024;
+    const _: () = assert!(CHUNK_BYTES.is_multiple_of(256));
     let mut writer = MmapBridgeWriter::new(path, message_id, session_id, payload_len)?;
-    let mut chunk = vec![0_u8; CHUNK_BYTES];
+    // `pattern_byte(i) = ((i * 31 + 7) & 0xff)` has period 256, and `CHUNK_BYTES` is a
+    // multiple of 256, so every aligned chunk shares the exact same byte sequence.
+    let chunk_len = CHUNK_BYTES.min(payload_len);
+    let mut chunk = vec![0_u8; chunk_len];
+    for (index, byte) in chunk.iter_mut().enumerate() {
+        *byte = pattern_byte(index);
+    }
     let mut offset = 0;
     while offset < payload_len {
-        let length = CHUNK_BYTES.min(payload_len - offset);
-        for (index, byte) in chunk[..length].iter_mut().enumerate() {
-            *byte = pattern_byte(offset + index);
-        }
+        let length = chunk_len.min(payload_len - offset);
         writer.write(&chunk[..length])?;
         offset += length;
     }
     writer.finish()
+}
+
+#[cold]
+#[inline(never)]
+const fn err_short_mmap_header() -> &'static str {
+    "short mmap bridge header"
+}
+
+#[cold]
+#[inline(never)]
+const fn err_mmap_magic_mismatch() -> &'static str {
+    "mmap bridge magic mismatch"
 }
 
 #[inline]

@@ -1,7 +1,9 @@
 //! Pure `#![no_std]` systematic GF(256) Reed-Solomon FEC (`RS(n, k)` up to 255B).
 //!
 //! Uses primitive polynomial `x^8 + x^4 + x^3 + x^2 + 1` (`0x11D`, generator `alpha = 2`)
-//! with compile-time lookup tables (~512 B Flash, zero heap allocations).
+//! with compile-time lookup tables (zero heap allocations) and runtime-dispatched
+//! split-nibble SIMD GF(256) multiply-add (`AVX2` `vpshufb` / `SSSE3` `pshufb` /
+//! `ARM64 NEON` `vqtbl1q_u8`, with branchless scalar fallback).
 //! Supports both:
 //! - Intra-packet byte error & erasure correction (`rs_encode`, `rs_decode_in_place`):
 //!   corrects `e` byte errors + `s` known erasures whenever `2*e + s <= nsym`.
@@ -17,6 +19,7 @@ pub const RS_MAX_CODEWORD_BYTES: usize = 255;
 pub const RS_MAX_NSYM: usize = 128;
 
 const GF_PRIMITIVE_POLY: u16 = 0x11D;
+const PRECOMPUTED_MAX_NSYM: usize = 32;
 
 struct GfTables {
     exp: [u8; 512],
@@ -46,6 +49,481 @@ const fn build_gf_tables() -> GfTables {
 }
 
 const GF: GfTables = build_gf_tables();
+
+const fn build_nibble_tables() -> ([[u8; 16]; 256], [[u8; 16]; 256]) {
+    let mut lo = [[0u8; 16]; 256];
+    let mut hi = [[0u8; 16]; 256];
+    let mut c = 1usize;
+    while c < 256 {
+        let mut nib = 1usize;
+        while nib < 16 {
+            lo[c][nib] = gf256_mul(c as u8, nib as u8);
+            hi[c][nib] = gf256_mul(c as u8, (nib << 4) as u8);
+            nib += 1;
+        }
+        c += 1;
+    }
+    (lo, hi)
+}
+
+const GF_NIBBLES: ([[u8; 16]; 256], [[u8; 16]; 256]) = build_nibble_tables();
+const GF_NIBBLE_LO: &[[u8; 16]; 256] = &GF_NIBBLES.0;
+const GF_NIBBLE_HI: &[[u8; 16]; 256] = &GF_NIBBLES.1;
+
+const fn build_precomputed_gen_polys() -> [[u8; PRECOMPUTED_MAX_NSYM + 1]; PRECOMPUTED_MAX_NSYM + 1]
+{
+    let mut table = [[0u8; PRECOMPUTED_MAX_NSYM + 1]; PRECOMPUTED_MAX_NSYM + 1];
+    table[0][0] = 1;
+    let mut nsym = 1usize;
+    while nsym <= PRECOMPUTED_MAX_NSYM {
+        let alpha_i = GF.exp[nsym - 1];
+        // Multiply table[nsym - 1] (len = nsym) by [1, alpha_i] -> len = nsym + 1.
+        let mut j = 0usize;
+        while j < nsym {
+            let prev = table[nsym - 1][j];
+            table[nsym][j] ^= prev;
+            table[nsym][j + 1] ^= gf256_mul(prev, alpha_i);
+            j += 1;
+        }
+        nsym += 1;
+    }
+    table
+}
+
+const RS_GEN_POLYS_32: [[u8; PRECOMPUTED_MAX_NSYM + 1]; PRECOMPUTED_MAX_NSYM + 1] =
+    build_precomputed_gen_polys();
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GfSimdBackend {
+    Scalar,
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(miri),
+        any(feature = "std", target_feature = "ssse3")
+    ))]
+    Ssse3,
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(miri),
+        any(feature = "std", target_feature = "avx2")
+    ))]
+    Avx2,
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    Neon,
+}
+
+#[inline]
+pub(crate) fn detect_gf_simd_backend() -> GfSimdBackend {
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+    {
+        #[cfg(feature = "std")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return GfSimdBackend::Avx2;
+            }
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                return GfSimdBackend::Ssse3;
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            #[cfg(target_feature = "avx2")]
+            {
+                return GfSimdBackend::Avx2;
+            }
+            #[cfg(all(not(target_feature = "avx2"), target_feature = "ssse3"))]
+            {
+                return GfSimdBackend::Ssse3;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        return GfSimdBackend::Neon;
+    }
+    #[allow(unreachable_code)]
+    GfSimdBackend::Scalar
+}
+
+#[inline]
+fn xor_slice_in_place(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<32>();
+    let (src_chunks, src_rem) = src.as_chunks::<32>();
+    for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        for i in 0..32 {
+            dc[i] ^= sc[i];
+        }
+    }
+    for (d, &s) in dst_rem.iter_mut().zip(src_rem.iter()) {
+        *d ^= s;
+    }
+}
+
+#[inline]
+pub(crate) fn gf256_mul_add_slice_scalar(dst: &mut [u8], src: &[u8], coef: u8) {
+    debug_assert_eq!(dst.len(), src.len());
+    if coef == 0 {
+        return;
+    }
+    if coef == 1 {
+        xor_slice_in_place(dst, src);
+        return;
+    }
+    let lo = &GF_NIBBLE_LO[coef as usize];
+    let hi = &GF_NIBBLE_HI[coef as usize];
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d ^= lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
+    }
+}
+
+#[inline]
+pub(crate) fn gf256_mul_slice_scalar(dst: &mut [u8], coef: u8) {
+    if coef == 1 {
+        return;
+    }
+    if coef == 0 {
+        dst.fill(0);
+        return;
+    }
+    let lo = &GF_NIBBLE_LO[coef as usize];
+    let hi = &GF_NIBBLE_HI[coef as usize];
+    for d in dst.iter_mut() {
+        let s = *d;
+        *d = lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(miri),
+    any(feature = "std", target_feature = "ssse3")
+))]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf256_mul_add_slice_ssse3(dst: &mut [u8], src: &[u8], coef: u8) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let lo = &GF_NIBBLE_LO[coef as usize];
+    let hi = &GF_NIBBLE_HI[coef as usize];
+    // SAFETY: `lo` and `hi` are 16-byte arrays valid for unaligned 128-bit loads.
+    let lo_tbl = unsafe { _mm_loadu_si128(lo.as_ptr().cast()) };
+    let hi_tbl = unsafe { _mm_loadu_si128(hi.as_ptr().cast()) };
+    let mask = _mm_set1_epi8(0x0F);
+
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<16>();
+    let (src_chunks, src_rem) = src.as_chunks::<16>();
+    for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        // SAFETY: `dc` and `sc` are exact 16-byte slices from `as_chunks`.
+        unsafe {
+            let v = _mm_loadu_si128(sc.as_ptr().cast());
+            let lo_nib = _mm_and_si128(v, mask);
+            let hi_nib = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+            let prod = _mm_xor_si128(
+                _mm_shuffle_epi8(lo_tbl, lo_nib),
+                _mm_shuffle_epi8(hi_tbl, hi_nib),
+            );
+            let cur = _mm_loadu_si128(dc.as_ptr().cast());
+            _mm_storeu_si128(dc.as_mut_ptr().cast(), _mm_xor_si128(cur, prod));
+        }
+    }
+    for (d, &s) in dst_rem.iter_mut().zip(src_rem.iter()) {
+        *d ^= lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(miri),
+    any(feature = "std", target_feature = "avx2")
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn gf256_mul_add_slice_avx2(dst: &mut [u8], src: &[u8], coef: u8) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let lo = &GF_NIBBLE_LO[coef as usize];
+    let hi = &GF_NIBBLE_HI[coef as usize];
+    // SAFETY: `lo` and `hi` are 16-byte arrays valid for unaligned 128-bit loads.
+    let lo_128 = unsafe { _mm_loadu_si128(lo.as_ptr().cast()) };
+    let hi_128 = unsafe { _mm_loadu_si128(hi.as_ptr().cast()) };
+    let lo_tbl = _mm256_broadcastsi128_si256(lo_128);
+    let hi_tbl = _mm256_broadcastsi128_si256(hi_128);
+    let mask = _mm256_set1_epi8(0x0F);
+
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<32>();
+    let (src_chunks, src_rem) = src.as_chunks::<32>();
+    for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        // SAFETY: `dc` and `sc` are exact 32-byte slices from `as_chunks`.
+        unsafe {
+            let v = _mm256_loadu_si256(sc.as_ptr().cast());
+            let lo_nib = _mm256_and_si256(v, mask);
+            let hi_nib = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+            let prod = _mm256_xor_si256(
+                _mm256_shuffle_epi8(lo_tbl, lo_nib),
+                _mm256_shuffle_epi8(hi_tbl, hi_nib),
+            );
+            let cur = _mm256_loadu_si256(dc.as_ptr().cast());
+            _mm256_storeu_si256(dc.as_mut_ptr().cast(), _mm256_xor_si256(cur, prod));
+        }
+    }
+    if dst_rem.len() >= 16 {
+        // SAFETY: AVX2 implies SSSE3.
+        unsafe {
+            gf256_mul_add_slice_ssse3(dst_rem, src_rem, coef);
+        }
+    } else {
+        for (d, &s) in dst_rem.iter_mut().zip(src_rem.iter()) {
+            *d ^= lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
+        }
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(miri),
+    any(feature = "std", target_feature = "ssse3")
+))]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf256_mul_slice_ssse3(dst: &mut [u8], coef: u8) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let lo = &GF_NIBBLE_LO[coef as usize];
+    let hi = &GF_NIBBLE_HI[coef as usize];
+    // SAFETY: `lo` and `hi` are 16-byte arrays.
+    let lo_tbl = unsafe { _mm_loadu_si128(lo.as_ptr().cast()) };
+    let hi_tbl = unsafe { _mm_loadu_si128(hi.as_ptr().cast()) };
+    let mask = _mm_set1_epi8(0x0F);
+
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<16>();
+    for dc in dst_chunks.iter_mut() {
+        // SAFETY: `dc` is an exact 16-byte slice.
+        unsafe {
+            let v = _mm_loadu_si128(dc.as_ptr().cast());
+            let lo_nib = _mm_and_si128(v, mask);
+            let hi_nib = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+            let prod = _mm_xor_si128(
+                _mm_shuffle_epi8(lo_tbl, lo_nib),
+                _mm_shuffle_epi8(hi_tbl, hi_nib),
+            );
+            _mm_storeu_si128(dc.as_mut_ptr().cast(), prod);
+        }
+    }
+    for d in dst_rem.iter_mut() {
+        let s = *d;
+        *d = lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(miri),
+    any(feature = "std", target_feature = "avx2")
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn gf256_mul_slice_avx2(dst: &mut [u8], coef: u8) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let lo = &GF_NIBBLE_LO[coef as usize];
+    let hi = &GF_NIBBLE_HI[coef as usize];
+    // SAFETY: `lo` and `hi` are 16-byte arrays.
+    let lo_128 = unsafe { _mm_loadu_si128(lo.as_ptr().cast()) };
+    let hi_128 = unsafe { _mm_loadu_si128(hi.as_ptr().cast()) };
+    let lo_tbl = _mm256_broadcastsi128_si256(lo_128);
+    let hi_tbl = _mm256_broadcastsi128_si256(hi_128);
+    let mask = _mm256_set1_epi8(0x0F);
+
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<32>();
+    for dc in dst_chunks.iter_mut() {
+        // SAFETY: `dc` is an exact 32-byte slice.
+        unsafe {
+            let v = _mm256_loadu_si256(dc.as_ptr().cast());
+            let lo_nib = _mm256_and_si256(v, mask);
+            let hi_nib = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+            let prod = _mm256_xor_si256(
+                _mm256_shuffle_epi8(lo_tbl, lo_nib),
+                _mm256_shuffle_epi8(hi_tbl, hi_nib),
+            );
+            _mm256_storeu_si256(dc.as_mut_ptr().cast(), prod);
+        }
+    }
+    if dst_rem.len() >= 16 {
+        // SAFETY: AVX2 implies SSSE3.
+        unsafe {
+            gf256_mul_slice_ssse3(dst_rem, coef);
+        }
+    } else {
+        for d in dst_rem.iter_mut() {
+            let s = *d;
+            *d = lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+unsafe fn gf256_mul_add_slice_neon(dst: &mut [u8], src: &[u8], coef: u8) {
+    use core::arch::aarch64::*;
+
+    let lo = &GF_NIBBLE_LO[coef as usize];
+    let hi = &GF_NIBBLE_HI[coef as usize];
+    // SAFETY: NEON is mandatory on aarch64 and `lo`/`hi` are 16-byte arrays.
+    let lo_tbl = unsafe { vld1q_u8(lo.as_ptr()) };
+    let hi_tbl = unsafe { vld1q_u8(hi.as_ptr()) };
+    let mask = unsafe { vdupq_n_u8(0x0F) };
+
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<16>();
+    let (src_chunks, src_rem) = src.as_chunks::<16>();
+    for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        // SAFETY: `dc` and `sc` are exact 16-byte slices.
+        unsafe {
+            let v = vld1q_u8(sc.as_ptr());
+            let lo_nib = vandq_u8(v, mask);
+            let hi_nib = vshrq_n_u8::<4>(v);
+            let prod = veorq_u8(vqtbl1q_u8(lo_tbl, lo_nib), vqtbl1q_u8(hi_tbl, hi_nib));
+            let cur = vld1q_u8(dc.as_ptr());
+            vst1q_u8(dc.as_mut_ptr(), veorq_u8(cur, prod));
+        }
+    }
+    for (d, &s) in dst_rem.iter_mut().zip(src_rem.iter()) {
+        *d ^= lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+unsafe fn gf256_mul_slice_neon(dst: &mut [u8], coef: u8) {
+    use core::arch::aarch64::*;
+
+    let lo = &GF_NIBBLE_LO[coef as usize];
+    let hi = &GF_NIBBLE_HI[coef as usize];
+    // SAFETY: NEON is mandatory on aarch64 and `lo`/`hi` are 16-byte arrays.
+    let lo_tbl = unsafe { vld1q_u8(lo.as_ptr()) };
+    let hi_tbl = unsafe { vld1q_u8(hi.as_ptr()) };
+    let mask = unsafe { vdupq_n_u8(0x0F) };
+
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<16>();
+    for dc in dst_chunks.iter_mut() {
+        // SAFETY: `dc` is an exact 16-byte slice.
+        unsafe {
+            let v = vld1q_u8(dc.as_ptr());
+            let lo_nib = vandq_u8(v, mask);
+            let hi_nib = vshrq_n_u8::<4>(v);
+            let prod = veorq_u8(vqtbl1q_u8(lo_tbl, lo_nib), vqtbl1q_u8(hi_tbl, hi_nib));
+            vst1q_u8(dc.as_mut_ptr(), prod);
+        }
+    }
+    for d in dst_rem.iter_mut() {
+        let s = *d;
+        *d = lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
+    }
+}
+
+#[inline]
+pub(crate) fn gf256_mul_add_slice_with(
+    backend: GfSimdBackend,
+    dst: &mut [u8],
+    src: &[u8],
+    coef: u8,
+) {
+    debug_assert_eq!(dst.len(), src.len());
+    if coef == 0 || dst.is_empty() {
+        return;
+    }
+    if coef == 1 {
+        xor_slice_in_place(dst, src);
+        return;
+    }
+    match backend {
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            not(miri),
+            any(feature = "std", target_feature = "avx2")
+        ))]
+        GfSimdBackend::Avx2 if dst.len() >= 32 => {
+            // SAFETY: `backend == Avx2` was established by runtime/compile-time feature check.
+            unsafe { gf256_mul_add_slice_avx2(dst, src, coef) }
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            not(miri),
+            any(feature = "std", target_feature = "avx2")
+        ))]
+        GfSimdBackend::Avx2 if dst.len() >= 16 => {
+            // SAFETY: AVX2 implies SSSE3; feature verified by `detect_gf_simd_backend`.
+            unsafe { gf256_mul_add_slice_ssse3(dst, src, coef) }
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            not(miri),
+            any(feature = "std", target_feature = "ssse3")
+        ))]
+        GfSimdBackend::Ssse3 if dst.len() >= 16 => {
+            // SAFETY: SSSE3 feature verified by `detect_gf_simd_backend`.
+            unsafe { gf256_mul_add_slice_ssse3(dst, src, coef) }
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        GfSimdBackend::Neon if dst.len() >= 16 => {
+            // SAFETY: NEON is baseline on aarch64.
+            unsafe { gf256_mul_add_slice_neon(dst, src, coef) }
+        }
+        _ => gf256_mul_add_slice_scalar(dst, src, coef),
+    }
+}
+
+#[inline]
+pub(crate) fn gf256_mul_slice_with(backend: GfSimdBackend, dst: &mut [u8], coef: u8) {
+    if coef == 1 || dst.is_empty() {
+        return;
+    }
+    if coef == 0 {
+        dst.fill(0);
+        return;
+    }
+    match backend {
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            not(miri),
+            any(feature = "std", target_feature = "avx2")
+        ))]
+        GfSimdBackend::Avx2 if dst.len() >= 32 => {
+            // SAFETY: `backend == Avx2` was established by runtime/compile-time feature check.
+            unsafe { gf256_mul_slice_avx2(dst, coef) }
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            not(miri),
+            any(feature = "std", target_feature = "avx2")
+        ))]
+        GfSimdBackend::Avx2 if dst.len() >= 16 => {
+            // SAFETY: AVX2 implies SSSE3; feature verified by `detect_gf_simd_backend`.
+            unsafe { gf256_mul_slice_ssse3(dst, coef) }
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            not(miri),
+            any(feature = "std", target_feature = "ssse3")
+        ))]
+        GfSimdBackend::Ssse3 if dst.len() >= 16 => {
+            // SAFETY: SSSE3 feature verified by `detect_gf_simd_backend`.
+            unsafe { gf256_mul_slice_ssse3(dst, coef) }
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        GfSimdBackend::Neon if dst.len() >= 16 => {
+            // SAFETY: NEON is baseline on aarch64.
+            unsafe { gf256_mul_slice_neon(dst, coef) }
+        }
+        _ => gf256_mul_slice_scalar(dst, coef),
+    }
+}
 
 /// Multiplies two elements in GF(2^8).
 #[inline]
@@ -89,44 +567,57 @@ pub const fn gf256_inv(a: u8) -> u8 {
 
 fn poly_mul(p: &[u8], q: &[u8], out: &mut [u8]) -> usize {
     let out_len = p.len() + q.len() - 1;
-    for b in &mut out[..out_len] {
-        *b = 0;
-    }
+    out[..out_len].fill(0);
     for (i, &pi) in p.iter().enumerate() {
         if pi == 0 {
             continue;
         }
-        for (j, &qj) in q.iter().enumerate() {
-            out[i + j] ^= gf256_mul(pi, qj);
+        let lo = &GF_NIBBLE_LO[pi as usize];
+        let hi = &GF_NIBBLE_HI[pi as usize];
+        for (dst, &qj) in out[i..i + q.len()].iter_mut().zip(q.iter()) {
+            *dst ^= lo[(qj & 0x0F) as usize] ^ hi[(qj >> 4) as usize];
         }
     }
     out_len
 }
 
+#[inline]
 fn poly_eval_asc(poly: &[u8], x: u8) -> u8 {
-    // Evaluate sum_{j} poly[j] * x^j via Horner from highest degree.
+    // Evaluate sum_{j} poly[j] * x^j via Horner from highest degree (branchless nibble mul).
+    if x == 1 {
+        return poly.iter().fold(0u8, |acc, &c| acc ^ c);
+    }
+    let lo = &GF_NIBBLE_LO[x as usize];
+    let hi = &GF_NIBBLE_HI[x as usize];
     let mut y = 0u8;
     for &c in poly.iter().rev() {
-        y = gf256_mul(y, x) ^ c;
+        y = (lo[(y & 0x0F) as usize] ^ hi[(y >> 4) as usize]) ^ c;
     }
     y
 }
 
+#[inline]
 fn poly_eval_desc(poly: &[u8], x: u8) -> u8 {
+    if x == 1 {
+        return poly.iter().fold(0u8, |acc, &c| acc ^ c);
+    }
+    let lo = &GF_NIBBLE_LO[x as usize];
+    let hi = &GF_NIBBLE_HI[x as usize];
     let mut y = 0u8;
     for &c in poly {
-        y = gf256_mul(y, x) ^ c;
+        y = (lo[(y & 0x0F) as usize] ^ hi[(y >> 4) as usize]) ^ c;
     }
     y
 }
 
-fn rs_generator_poly(nsym: usize, gen_out: &mut [u8; RS_MAX_NSYM + 1]) -> usize {
-    // Descending degree: gen[0]*x^nsym + ... + gen[nsym]
-    gen_out[0] = 1;
-    let mut cur_len = 1usize;
+#[cold]
+fn rs_generator_poly_large(nsym: usize, gen_out: &mut [u8; RS_MAX_NSYM + 1]) -> usize {
+    // Start from the precomputed degree-32 polynomial instead of degree 0.
+    gen_out[..=PRECOMPUTED_MAX_NSYM].copy_from_slice(&RS_GEN_POLYS_32[PRECOMPUTED_MAX_NSYM]);
+    let mut cur_len = PRECOMPUTED_MAX_NSYM + 1;
     let mut tmp = [0u8; RS_MAX_NSYM + 1];
-    for i in 0..nsym {
-        let factor = [1u8, gf256_pow(2, i)];
+    for &root in &GF.exp[PRECOMPUTED_MAX_NSYM..nsym] {
+        let factor = [1u8, root];
         let next_len = poly_mul(&gen_out[..cur_len], &factor, &mut tmp);
         gen_out[..next_len].copy_from_slice(&tmp[..next_len]);
         cur_len = next_len;
@@ -134,34 +625,51 @@ fn rs_generator_poly(nsym: usize, gen_out: &mut [u8; RS_MAX_NSYM + 1]) -> usize 
     cur_len
 }
 
+#[cold]
+#[inline(never)]
+const fn err_invalid_fec_params() -> WireError {
+    WireError::InvalidFecParameters
+}
+
+#[cold]
+#[inline(never)]
+const fn err_uncorrectable() -> WireError {
+    WireError::FecUncorrectable
+}
+
 /// Encodes `msg` into `out` (`msg.len() + nsym <= 255`), producing `[msg | parity]`.
 pub fn rs_encode(msg: &[u8], nsym: usize, out: &mut [u8]) -> Result<usize, WireError> {
     if nsym == 0 || nsym > RS_MAX_NSYM || msg.is_empty() || msg.len() + nsym > RS_MAX_CODEWORD_BYTES
     {
-        return Err(WireError::InvalidFecParameters);
+        return Err(err_invalid_fec_params());
     }
     let total = msg.len() + nsym;
     if out.len() < total {
         return Err(WireError::BufferTooSmall);
     }
-    let mut gen_poly = [0u8; RS_MAX_NSYM + 1];
-    let gen_len = rs_generator_poly(nsym, &mut gen_poly);
 
-    let mut work = [0u8; RS_MAX_CODEWORD_BYTES];
-    work[..msg.len()].copy_from_slice(msg);
-    for b in &mut work[msg.len()..total] {
-        *b = 0;
-    }
-    for i in 0..msg.len() {
-        let coef = work[i];
-        if coef != 0 {
-            for j in 1..gen_len {
-                work[i + j] ^= gf256_mul(gen_poly[j], coef);
-            }
+    let mut gen_buf = [0u8; RS_MAX_NSYM + 1];
+    let gen_tail: &[u8] = if nsym <= PRECOMPUTED_MAX_NSYM {
+        &RS_GEN_POLYS_32[nsym][1..=nsym]
+    } else {
+        let gen_len = rs_generator_poly_large(nsym, &mut gen_buf);
+        &gen_buf[1..gen_len]
+    };
+
+    let backend = detect_gf_simd_backend();
+    let mut rem = [0u8; RS_MAX_NSYM];
+    let rem_slice = &mut rem[..nsym];
+    for &b in msg {
+        let feedback = b ^ rem_slice[0];
+        rem_slice.copy_within(1..nsym, 0);
+        rem_slice[nsym - 1] = 0;
+        if feedback != 0 {
+            gf256_mul_add_slice_with(backend, rem_slice, gen_tail, feedback);
         }
     }
+
     out[..msg.len()].copy_from_slice(msg);
-    out[msg.len()..total].copy_from_slice(&work[msg.len()..total]);
+    out[msg.len()..total].copy_from_slice(rem_slice);
     Ok(total)
 }
 
@@ -176,10 +684,10 @@ pub fn rs_decode_in_place(
 ) -> Result<usize, WireError> {
     let n = cw.len();
     if nsym == 0 || nsym > RS_MAX_NSYM || n <= nsym || n > RS_MAX_CODEWORD_BYTES {
-        return Err(WireError::InvalidFecParameters);
+        return Err(err_invalid_fec_params());
     }
     if erasures.len() > nsym {
-        return Err(WireError::FecUncorrectable);
+        return Err(err_uncorrectable());
     }
 
     // Validate erasure indices and deduplicate cleanly in fixed stack bitmap.
@@ -188,7 +696,7 @@ pub fn rs_decode_in_place(
     let mut e_count = 0usize;
     for &pos in erasures {
         if pos >= n {
-            return Err(WireError::InvalidFecParameters);
+            return Err(err_invalid_fec_params());
         }
         if !seen_erasure[pos] {
             seen_erasure[pos] = true;
@@ -203,17 +711,17 @@ pub fn rs_decode_in_place(
     }
 
     let mut synd = [0u8; RS_MAX_NSYM];
-    let mut all_zero = true;
+    let mut synd_or = 0u8;
     for (j, slot) in synd[..nsym].iter_mut().enumerate() {
-        let val = poly_eval_desc(cw, gf256_pow(2, j));
+        let val = poly_eval_desc(cw, GF.exp[j]);
         *slot = val;
-        if val != 0 {
-            all_zero = false;
-        }
+        synd_or |= val;
     }
-    if all_zero {
+    if synd_or == 0 {
         return Ok(0);
     }
+
+    let backend = detect_gf_simd_backend();
 
     // Build ascending erasure locator polynomial: prod (1 + X_p * z) where X_p = 2^(n - 1 - pos).
     let mut erase_loc = [0u8; RS_MAX_NSYM + 2];
@@ -221,7 +729,7 @@ pub fn rs_decode_in_place(
     let mut erase_loc_len = 1usize;
     let mut tmp = [0u8; RS_MAX_NSYM + 2];
     for &pos in &unique_erasures[..e_count] {
-        let x_p = gf256_pow(2, n - 1 - pos);
+        let x_p = GF.exp[n - 1 - pos];
         let factor = [1u8, x_p];
         let next_len = poly_mul(&erase_loc[..erase_loc_len], &factor, &mut tmp);
         erase_loc[..next_len].copy_from_slice(&tmp[..next_len]);
@@ -240,18 +748,20 @@ pub fn rs_decode_in_place(
     for i in 0..(nsym - e_count) {
         let k = i + e_count;
         let mut delta = synd[k];
-        for j in 1..err_loc_len {
-            if j <= k {
-                delta ^= gf256_mul(err_loc[j], synd[k - j]);
+        let j_max = err_loc_len.min(k + 1);
+        for j in 1..j_max {
+            let coef = err_loc[j];
+            if coef != 0 {
+                let s = synd[k - j];
+                delta ^= GF_NIBBLE_LO[coef as usize][(s & 0x0F) as usize]
+                    ^ GF_NIBBLE_HI[coef as usize][(s >> 4) as usize];
             }
         }
         // Shift old_loc *= z
         if old_loc_len + 1 > old_loc.len() {
-            return Err(WireError::FecUncorrectable);
+            return Err(err_uncorrectable());
         }
-        for idx in (0..old_loc_len).rev() {
-            old_loc[idx + 1] = old_loc[idx];
-        }
+        old_loc.copy_within(0..old_loc_len, 1);
         old_loc[0] = 0;
         old_loc_len += 1;
 
@@ -259,15 +769,17 @@ pub fn rs_decode_in_place(
             let mut t = [0u8; RS_MAX_NSYM + 2];
             let t_len = err_loc_len.max(old_loc_len);
             t[..err_loc_len].copy_from_slice(&err_loc[..err_loc_len]);
-            for j in 0..old_loc_len {
-                t[j] ^= gf256_mul(old_loc[j], delta);
-            }
+            gf256_mul_add_slice_with(
+                backend,
+                &mut t[..old_loc_len],
+                &old_loc[..old_loc_len],
+                delta,
+            );
             if 2 * l <= i {
                 l = i + 1 - l;
                 let inv_delta = gf256_inv(delta);
-                for j in 0..err_loc_len {
-                    old_loc[j] = gf256_mul(err_loc[j], inv_delta);
-                }
+                old_loc[..err_loc_len].copy_from_slice(&err_loc[..err_loc_len]);
+                gf256_mul_slice_with(backend, &mut old_loc[..err_loc_len], inv_delta);
                 old_loc_len = err_loc_len;
             }
             err_loc[..t_len].copy_from_slice(&t[..t_len]);
@@ -281,42 +793,42 @@ pub fn rs_decode_in_place(
     }
     let total_deg = err_loc_len - 1;
     if total_deg < e_count {
-        return Err(WireError::FecUncorrectable);
+        return Err(err_uncorrectable());
     }
     let err_count = total_deg - e_count;
     if 2 * err_count + e_count > nsym {
-        return Err(WireError::FecUncorrectable);
+        return Err(err_uncorrectable());
     }
 
-    // Chien search across positions p = 0..n where z_p = X_p^-1 = 2^(-(n - 1 - p)).
+    // Chien search across positions p = 0..n where z_p = X_p^-1 = 2^(-(n - 1 - p)) = GF.exp[255 - power].
     let mut err_pos = [0usize; RS_MAX_NSYM];
     let mut found = 0usize;
+    let err_loc_slice = &err_loc[..err_loc_len];
     for p in 0..n {
         let power = n - 1 - p;
-        let x_p = gf256_pow(2, power);
-        let z_p = gf256_inv(x_p);
-        if poly_eval_asc(&err_loc[..err_loc_len], z_p) == 0 {
+        let z_p = GF.exp[255 - power];
+        if poly_eval_asc(err_loc_slice, z_p) == 0 {
             if found >= RS_MAX_NSYM {
-                return Err(WireError::FecUncorrectable);
+                return Err(err_uncorrectable());
             }
             err_pos[found] = p;
             found += 1;
+            if found == total_deg {
+                break;
+            }
         }
     }
     if found != total_deg {
-        return Err(WireError::FecUncorrectable);
+        return Err(err_uncorrectable());
     }
 
     // Compute Omega(z) = (S(z) * Lambda(z)) mod z^nsym
     let mut omega = [0u8; RS_MAX_NSYM];
-    for k in 0..nsym {
-        let mut acc = 0u8;
-        for j in 0..err_loc_len {
-            if j <= k {
-                acc ^= gf256_mul(err_loc[j], synd[k - j]);
-            }
+    for (j, &coef) in err_loc_slice.iter().enumerate() {
+        if coef != 0 && j < nsym {
+            let len = nsym - j;
+            gf256_mul_add_slice_with(backend, &mut omega[j..nsym], &synd[..len], coef);
         }
-        omega[k] = acc;
     }
 
     // Forney evaluation at each located root z_p = X_p^-1:
@@ -324,20 +836,27 @@ pub fn rs_decode_in_place(
     // In GF(2^m), z * Lambda'(z) = sum_{j odd} Lambda[j] * z^j.
     let mut fixed = 0usize;
     for &p in &err_pos[..found] {
-        let x_p = gf256_pow(2, n - 1 - p);
-        let z_p = gf256_inv(x_p);
+        let power = n - 1 - p;
+        let z_p = GF.exp[255 - power];
         let num = poly_eval_asc(&omega[..nsym], z_p);
         let mut denom = 0u8;
         let mut z_pow = z_p;
-        let z_sq = gf256_mul(z_p, z_p);
+        let z_sq = GF_NIBBLE_LO[z_p as usize][(z_p & 0x0F) as usize]
+            ^ GF_NIBBLE_HI[z_p as usize][(z_p >> 4) as usize];
+        let z_sq_lo = &GF_NIBBLE_LO[z_sq as usize];
+        let z_sq_hi = &GF_NIBBLE_HI[z_sq as usize];
         let mut j = 1usize;
         while j < err_loc_len {
-            denom ^= gf256_mul(err_loc[j], z_pow);
-            z_pow = gf256_mul(z_pow, z_sq);
+            let coef = err_loc[j];
+            if coef != 0 {
+                denom ^= GF_NIBBLE_LO[coef as usize][(z_pow & 0x0F) as usize]
+                    ^ GF_NIBBLE_HI[coef as usize][(z_pow >> 4) as usize];
+            }
+            z_pow = z_sq_lo[(z_pow & 0x0F) as usize] ^ z_sq_hi[(z_pow >> 4) as usize];
             j += 2;
         }
         if denom == 0 {
-            return Err(WireError::FecUncorrectable);
+            return Err(err_uncorrectable());
         }
         let mag = gf256_div(num, denom);
         if mag != 0 {
@@ -347,9 +866,9 @@ pub fn rs_decode_in_place(
     }
 
     // Final fail-closed syndrome verification: all syndromes must vanish after repair.
-    for j in 0..nsym {
-        if poly_eval_desc(cw, gf256_pow(2, j)) != 0 {
-            return Err(WireError::FecUncorrectable);
+    for &root in &GF.exp[..nsym] {
+        if poly_eval_desc(cw, root) != 0 {
+            return Err(err_uncorrectable());
         }
     }
 
@@ -368,29 +887,25 @@ pub fn rs_erasure_encode_shards(
     let k = data_shards.len();
     let m = parity_shards.len();
     if k == 0 || m == 0 || k + m > 255 {
-        return Err(WireError::InvalidFecParameters);
+        return Err(err_invalid_fec_params());
     }
     let shard_len = data_shards[0].len();
     if shard_len == 0 {
-        return Err(WireError::InvalidFecParameters);
+        return Err(err_invalid_fec_params());
     }
     if data_shards.iter().any(|s| s.len() != shard_len)
         || parity_shards.iter().any(|s| s.len() != shard_len)
     {
-        return Err(WireError::InvalidFecParameters);
+        return Err(err_invalid_fec_params());
     }
 
+    let backend = detect_gf_simd_backend();
     for (r, parity) in parity_shards.iter_mut().enumerate() {
-        for b in parity.iter_mut() {
-            *b = 0;
-        }
+        parity.fill(0);
         let x_r = (k + r) as u8;
         for (c, data) in data_shards.iter().enumerate() {
-            let y_c = c as u8;
-            let coef = gf256_inv(x_r ^ y_c);
-            for idx in 0..shard_len {
-                parity[idx] ^= gf256_mul(coef, data[idx]);
-            }
+            let coef = gf256_inv(x_r ^ (c as u8));
+            gf256_mul_add_slice_with(backend, parity, data, coef);
         }
     }
     Ok(())
@@ -408,11 +923,11 @@ pub fn rs_erasure_reconstruct_shards(
     out_data: &mut [&mut [u8]],
 ) -> Result<(), WireError> {
     if k == 0 || m == 0 || k + m > 255 || shards.len() != k + m || out_data.len() != k {
-        return Err(WireError::InvalidFecParameters);
+        return Err(err_invalid_fec_params());
     }
     let shard_len = out_data[0].len();
     if shard_len == 0 || out_data.iter().any(|s| s.len() != shard_len) {
-        return Err(WireError::InvalidFecParameters);
+        return Err(err_invalid_fec_params());
     }
 
     // Collect first `k` valid received shard indices.
@@ -421,7 +936,7 @@ pub fn rs_erasure_reconstruct_shards(
     for (idx, maybe_shard) in shards.iter().enumerate() {
         if let Some(bytes) = maybe_shard {
             if bytes.len() != shard_len {
-                return Err(WireError::InvalidFecParameters);
+                return Err(err_invalid_fec_params());
             }
             if count < k {
                 avail[count] = idx;
@@ -430,7 +945,7 @@ pub fn rs_erasure_reconstruct_shards(
         }
     }
     if count < k {
-        return Err(WireError::FecUncorrectable);
+        return Err(err_uncorrectable());
     }
 
     // Fast path: all k systematic data shards present.
@@ -445,8 +960,9 @@ pub fn rs_erasure_reconstruct_shards(
     // and invert M in place via Gauss-Jordan over GF(2^8) using fixed stack buffers.
     // Max k supported on stack without alloc: 64 shards (16 KiB+ payload at 255B/shard).
     if k > 64 {
-        return Err(WireError::InvalidFecParameters);
+        return Err(err_invalid_fec_params());
     }
+    let backend = detect_gf_simd_backend();
     let mut mat = [[0u8; 64]; 64];
     let mut inv = [[0u8; 64]; 64];
     for r in 0..k {
@@ -468,44 +984,49 @@ pub fn rs_erasure_reconstruct_shards(
             pivot_row += 1;
         }
         if pivot_row == k {
-            return Err(WireError::FecUncorrectable);
+            return Err(err_uncorrectable());
         }
         if pivot_row != col {
             mat.swap(col, pivot_row);
             inv.swap(col, pivot_row);
         }
         let inv_pivot = gf256_inv(mat[col][col]);
-        for j in 0..k {
-            mat[col][j] = gf256_mul(mat[col][j], inv_pivot);
-            inv[col][j] = gf256_mul(inv[col][j], inv_pivot);
-        }
+        gf256_mul_slice_with(backend, &mut mat[col][col..k], inv_pivot);
+        gf256_mul_slice_with(backend, &mut inv[col][..k], inv_pivot);
+
+        let pivot_mat = mat[col];
+        let pivot_inv = inv[col];
         for row in 0..k {
             if row == col {
                 continue;
             }
             let factor = mat[row][col];
             if factor != 0 {
-                for j in 0..k {
-                    mat[row][j] ^= gf256_mul(factor, mat[col][j]);
-                    inv[row][j] ^= gf256_mul(factor, inv[col][j]);
-                }
+                gf256_mul_add_slice_with(
+                    backend,
+                    &mut mat[row][col..k],
+                    &pivot_mat[col..k],
+                    factor,
+                );
+                gf256_mul_add_slice_with(backend, &mut inv[row][..k], &pivot_inv[..k], factor);
             }
         }
     }
 
     for (c, dst) in out_data.iter_mut().enumerate() {
-        for b in dst.iter_mut() {
-            *b = 0;
+        // If systematic shard c itself was received, direct copy beats linear combination!
+        if let Some(direct) = shards[c] {
+            dst.copy_from_slice(direct);
+            continue;
         }
-        for r in 0..k {
+        dst.fill(0);
+        for (r, &shard_idx) in avail[..k].iter().enumerate() {
             let coef = inv[c][r];
             if coef == 0 {
                 continue;
             }
-            let src = shards[avail[r]].expect("checked");
-            for idx in 0..shard_len {
-                dst[idx] ^= gf256_mul(coef, src[idx]);
-            }
+            let src = shards[shard_idx].expect("checked");
+            gf256_mul_add_slice_with(backend, dst, src, coef);
         }
     }
 

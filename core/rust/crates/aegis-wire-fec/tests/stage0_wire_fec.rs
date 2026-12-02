@@ -876,3 +876,289 @@ fn full_envelope_record_validates_bounds_and_rejects_corruption() {
     bad_dup_metric.metric_deltas.push(("bytes".to_string(), 7));
     assert_eq!(bad_dup_metric.encode_vec(), Err(WireError::InvalidField));
 }
+
+/// Independent textbook Russian-peasant GF(2^8) (poly 0x11D) scalar oracle used to verify
+/// SIMD/table-accelerated Reed-Solomon, Cauchy erasure, and Fountain paths bit-for-bit.
+fn scalar_oracle_gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut acc = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            acc ^= a;
+        }
+        let carry = (a & 0x80) != 0;
+        a <<= 1;
+        if carry {
+            a ^= 0x1D;
+        }
+        b >>= 1;
+    }
+    acc
+}
+
+fn scalar_oracle_gf256_inv(a: u8) -> u8 {
+    assert_ne!(a, 0);
+    // Fermat's little theorem in GF(2^8): a^-1 = a^254.
+    let mut base = a;
+    let mut exp = 254u8;
+    let mut out = 1u8;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            out = scalar_oracle_gf256_mul(out, base);
+        }
+        base = scalar_oracle_gf256_mul(base, base);
+        exp >>= 1;
+    }
+    out
+}
+
+fn scalar_oracle_rs_encode(msg: &[u8], nsym: usize) -> Vec<u8> {
+    let mut gen_poly = vec![1u8];
+    let mut alpha_i = 1u8;
+    for _ in 0..nsym {
+        let mut next = vec![0u8; gen_poly.len() + 1];
+        for (idx, &g) in gen_poly.iter().enumerate() {
+            next[idx] ^= g;
+            next[idx + 1] ^= scalar_oracle_gf256_mul(g, alpha_i);
+        }
+        gen_poly = next;
+        alpha_i = scalar_oracle_gf256_mul(alpha_i, 2);
+    }
+    let total = msg.len() + nsym;
+    let mut work = vec![0u8; total];
+    work[..msg.len()].copy_from_slice(msg);
+    for i in 0..msg.len() {
+        let coef = work[i];
+        if coef != 0 {
+            for j in 1..gen_poly.len() {
+                work[i + j] ^= scalar_oracle_gf256_mul(gen_poly[j], coef);
+            }
+        }
+    }
+    work[..msg.len()].copy_from_slice(msg);
+    work
+}
+
+#[test]
+fn differential_oracle_simd_rs_erasure_and_fountain_bit_exact() {
+    use aegis_wire_fec::{gf256_inv, gf256_mul};
+
+    // 1. Verify GF(256) primitives against bit-by-bit Russian-peasant oracle.
+    let step = if cfg!(miri) { 17usize } else { 1usize };
+    for a in (0usize..=255).step_by(step) {
+        if a > 0 {
+            assert_eq!(gf256_inv(a as u8), scalar_oracle_gf256_inv(a as u8));
+        }
+        for b in (0usize..=255).step_by(step) {
+            assert_eq!(
+                gf256_mul(a as u8, b as u8),
+                scalar_oracle_gf256_mul(a as u8, b as u8)
+            );
+        }
+    }
+
+    // 2. Verify RS encoder (precomputed nsym<=32 AND dynamic nsym>32) + decoder bit-for-bit.
+    let mut rng = DeterministicRng::new(0xABCD_1234);
+    let nsym_cases: &[usize] = if cfg!(miri) {
+        &[1, 10, 32, 34]
+    } else {
+        &[1, 2, 7, 10, 16, 20, 31, 32, 33, 48, 64]
+    };
+    for &nsym in nsym_cases {
+        let msg_len = (73usize).min(255 - nsym);
+        let msg: Vec<u8> = (0..msg_len).map(|_| rng.next_u64() as u8).collect();
+        let expected = scalar_oracle_rs_encode(&msg, nsym);
+        let mut actual = vec![0u8; msg_len + nsym];
+        let written = rs_encode(&msg, nsym, &mut actual).unwrap();
+        assert_eq!(written, expected.len());
+        assert_eq!(actual, expected, "RS encode mismatch for nsym={nsym}");
+
+        // Inject max correctable errors floor(nsym / 2) and verify bit-exact repair.
+        let max_err = nsym / 2;
+        if max_err > 0 {
+            let mut damaged = actual.clone();
+            for e in 0..max_err {
+                let idx = e * 2;
+                damaged[idx] ^= 0x5Au8.wrapping_add(e as u8);
+            }
+            let fixed = rs_decode_in_place(&mut damaged, nsym, &[]).unwrap();
+            assert_eq!(fixed, max_err);
+            assert_eq!(damaged, actual, "RS decode mismatch for nsym={nsym}");
+        }
+    }
+
+    // 3. Verify SIMD Cauchy erasure encode/reconstruct across ALL remainder lengths 1..=67
+    //    AND unaligned sub-slice offsets 0..=31 (covering AVX2 32B, SSSE3/NEON 16B, scalar tail).
+    let shard_lengths: Vec<usize> = if cfg!(miri) {
+        vec![1, 15, 16, 17, 31, 32, 33, 49]
+    } else {
+        (1..=67).collect()
+    };
+    for shard_len in shard_lengths {
+        let offset = shard_len % 32;
+        let k = 4usize;
+        let m = 3usize;
+        let backing_data: Vec<Vec<u8>> = (0..k)
+            .map(|_| {
+                (0..shard_len + offset)
+                    .map(|_| rng.next_u64() as u8)
+                    .collect()
+            })
+            .collect();
+        let data_refs: Vec<&[u8]> = backing_data.iter().map(|v| &v[offset..]).collect();
+        let mut backing_par: Vec<Vec<u8>> =
+            (0..m).map(|_| vec![0xCCu8; shard_len + offset]).collect();
+        {
+            let mut par_refs: Vec<&mut [u8]> =
+                backing_par.iter_mut().map(|v| &mut v[offset..]).collect();
+            rs_erasure_encode_shards(&data_refs, &mut par_refs).unwrap();
+        }
+        // Independent scalar Cauchy oracle check
+        for (r, par) in backing_par.iter().enumerate() {
+            let x_r = (k + r) as u8;
+            let mut expected = vec![0u8; shard_len];
+            for (c, data) in data_refs.iter().enumerate() {
+                let coef = scalar_oracle_gf256_inv(x_r ^ (c as u8));
+                for i in 0..shard_len {
+                    expected[i] ^= scalar_oracle_gf256_mul(coef, data[i]);
+                }
+            }
+            assert_eq!(
+                &par[offset..],
+                expected.as_slice(),
+                "Cauchy erasure encode mismatch at shard_len={shard_len}, offset={offset}, r={r}"
+            );
+        }
+        // Drop 3 data shards, recover from 1 systematic + 3 parity shards
+        let recv: Vec<Option<&[u8]>> = vec![
+            None,
+            Some(data_refs[1]),
+            None,
+            None,
+            Some(&backing_par[0][offset..]),
+            Some(&backing_par[1][offset..]),
+            Some(&backing_par[2][offset..]),
+        ];
+        let mut out_backing: Vec<Vec<u8>> = (0..k).map(|_| vec![0u8; shard_len + offset]).collect();
+        {
+            let mut out_refs: Vec<&mut [u8]> =
+                out_backing.iter_mut().map(|v| &mut v[offset..]).collect();
+            rs_erasure_reconstruct_shards(k, m, &recv, &mut out_refs).unwrap();
+        }
+        for c in 0..k {
+            assert_eq!(
+                &out_backing[c][offset..],
+                data_refs[c],
+                "Cauchy reconstruct mismatch at shard_len={shard_len}, c={c}"
+            );
+        }
+    }
+
+    // 4. Fountain codec: systematic-only fast path, duplicate ESIs, tail-padded payload, and all-repair recovery.
+    let f_payload: Vec<u8> = (0..1_013).map(|_| rng.next_u64() as u8).collect();
+    let f_pkts = FountainBlockCodec::encode_with_repairs(&f_payload, 65, 16).unwrap();
+    let k_f = usize::from(f_pkts[0].source_k);
+    // Out-of-order systematic + duplicates -> systematic fast path
+    let mut sys_dup = Vec::new();
+    sys_dup.push(f_pkts[0].clone());
+    for i in (0..k_f).rev() {
+        sys_dup.push(f_pkts[i].clone());
+    }
+    assert_eq!(FountainBlockCodec::decode(&sys_dup).unwrap(), f_payload);
+    // Pure repair symbols only (zero systematic symbols) -> full Gaussian elimination path
+    assert_eq!(
+        FountainBlockCodec::decode(&f_pkts[k_f..2 * k_f]).unwrap(),
+        f_payload
+    );
+}
+
+#[test]
+fn differential_oracle_gsm7_and_codec_edge_cases() {
+    // 1. Exhaustive 0..=255 bijection for is_gsm7_basic_septet + gsm7_septet_count.
+    for b in 0u8..=255 {
+        let expected = matches!(
+            b,
+            b'0'..=b'9'
+                | b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'!'
+                | b'"'
+                | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b'-'
+                | b'.'
+                | b'/'
+                | b':'
+                | b';'
+                | b'<'
+                | b'='
+                | b'>'
+                | b'?'
+                | b'@'
+                | b'_'
+        );
+        assert_eq!(is_gsm7_basic_septet(b), expected, "mismatch at byte {b:#x}");
+        assert_eq!(gsm7_septet_count(&[b]).is_ok(), expected);
+    }
+
+    // 2. Roundtrip every length 0..=64 (covers all 0..3 tails and 8-byte chunk boundaries).
+    let mut rng = DeterministicRng::new(0x5EED_8585);
+    let max_len = if cfg!(miri) { 17 } else { 64 };
+    for len in 0..=max_len {
+        let raw: Vec<u8> = (0..len).map(|_| rng.next_u64() as u8).collect();
+        let mut arm = vec![0u8; aegis_wire_fec::gsm7_base85_encoded_len(len)];
+        let alen = gsm7_base85_encode(&raw, &mut arm).unwrap();
+        assert_eq!(alen, arm.len());
+        assert_eq!(gsm7_septet_count(&arm).unwrap(), alen);
+        let mut dec = vec![0u8; len];
+        let dlen = gsm7_base85_decode(&arm, &mut dec).unwrap();
+        assert_eq!(dlen, len);
+        assert_eq!(dec, raw);
+
+        // Error precedence: short buffer on valid armor -> BufferTooSmall
+        if len > 0 {
+            let mut short_out = vec![0u8; len - 1];
+            assert_eq!(
+                gsm7_base85_decode(&arm, &mut short_out),
+                Err(WireError::BufferTooSmall)
+            );
+        }
+    }
+    // Error precedence: invalid char BEFORE short buffer -> InvalidArmor (not BufferTooSmall)
+    let mut tiny = [0u8; 0];
+    assert_eq!(
+        gsm7_base85_decode(b"0000\x7F", &mut tiny),
+        Err(WireError::InvalidArmor)
+    );
+    assert_eq!(
+        gsm7_base85_decode(b"0000\xFF", &mut tiny),
+        Err(WireError::InvalidArmor)
+    );
+
+    // 3. FullEnvelopeRecord::validate whitespace parity (including \x0b vertical tab & Unicode NBSP).
+    let h = CompactHandle::from_str_handle("@sym:0123456789abcdef").unwrap();
+    let mut rec = FullEnvelopeRecord {
+        run_id: "run\x0b1".to_string(),
+        sender_agent: "coord".to_string(),
+        recipient_agent: "worker".to_string(),
+        kind: AipKind::Heartbeat,
+        task_id: 1,
+        delta_seq: 0,
+        status: TaskStatus::Pending,
+        handles: vec![h],
+        touched_resources: vec![],
+        metric_deltas: vec![],
+        goal_revision: 1,
+        goal_round: 1,
+    };
+    assert_eq!(rec.encode_vec(), Err(WireError::InvalidField));
+    rec.run_id = "run\u{00A0}1".to_string();
+    assert_eq!(rec.encode_vec(), Err(WireError::InvalidField));
+}

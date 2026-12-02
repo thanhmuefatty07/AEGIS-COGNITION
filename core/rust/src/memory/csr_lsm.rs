@@ -1031,7 +1031,8 @@ impl MmapCsrBase {
         let pcount = self.header.posting_count;
         let has_tombstones = tombstones.iter().any(|&w| w != 0);
 
-        let mut scores: HashMap<u32, f64> = HashMap::new();
+        let mut matched_terms: Vec<(u32, u32, f64)> = Vec::with_capacity(terms.len());
+        let mut total_postings: usize = 0;
         for th in terms {
             let mut lo = 0usize;
             let mut hi = tcount;
@@ -1068,33 +1069,106 @@ impl MmapCsrBase {
                 continue;
             };
             let capped_end = p_end.min(pcount);
-            let idf = (((n as f64) - (df as f64) + 0.5) / ((df as f64) + 0.5) + 1.0).ln();
-            for p in p_start..capped_end {
-                let poff = postings_base + (p as usize) * POSTING_ENTRY_STRIDE;
-                let Some(prec) = self.mmap.get(poff..poff + POSTING_ENTRY_STRIDE) else {
-                    break;
-                };
-                let doc_idx = u32::from_le_bytes([prec[0], prec[1], prec[2], prec[3]]);
-                if (doc_idx as usize) >= n
-                    || (has_tombstones && is_tombstoned(tombstones, doc_idx as usize))
-                {
-                    continue;
-                }
-                let tf = u16::from_le_bytes([prec[4], prec[5]]) as f64;
-                let dl_off = doc_len_base + (doc_idx as usize) * 2;
-                let dl = self
-                    .mmap
-                    .get(dl_off..dl_off + 2)
-                    .map(|s| u16::from_le_bytes([s[0], s[1]]) as f64)
-                    .unwrap_or(1.0)
-                    .max(1.0);
-                let denom = tf + 1.2 * (1.0 - 0.75 + 0.75 * (dl / avgdl));
-                *scores.entry(doc_idx).or_insert(0.0) += idf * ((tf * 2.2) / denom);
+            if capped_end <= p_start {
+                continue;
             }
+            let idf = (((n as f64) - (df as f64) + 0.5) / ((df as f64) + 0.5) + 1.0).ln();
+            total_postings = total_postings.saturating_add((capped_end - p_start) as usize);
+            matched_terms.push((p_start, capped_end, idf));
         }
-        let mut ranked: Vec<(u32, f64)> = scores.into_iter().collect();
+        if matched_terms.is_empty() {
+            return Vec::new();
+        }
+
+        let k1_const = 1.2 * 0.25;
+        let k1_slope = 1.2 * 0.75 / avgdl;
+        let doc_len_end = doc_len_base
+            .saturating_add(n.saturating_mul(2))
+            .min(self.mmap.len());
+        let doc_len_chunks = self
+            .mmap
+            .get(doc_len_base..doc_len_end)
+            .map(|s| s.as_chunks::<2>().0)
+            .unwrap_or(&[]);
+
+        let mut ranked: Vec<(u32, f64)> = if n <= 65_536 && total_postings.saturating_mul(8) >= n {
+            // Flat L1/L2-resident accumulator avoids per-posting SipHash overhead; `NaN` marks untouched slots.
+            let mut dense = vec![f64::NAN; n];
+            let mut touched: Vec<u32> = Vec::with_capacity(total_postings.min(n));
+            for &(p_start, capped_end, idf) in &matched_terms {
+                let byte_start = postings_base
+                    .saturating_add((p_start as usize).saturating_mul(POSTING_ENTRY_STRIDE));
+                let byte_end = postings_base
+                    .saturating_add((capped_end as usize).saturating_mul(POSTING_ENTRY_STRIDE))
+                    .min(self.mmap.len());
+                let Some(slice) = self.mmap.get(byte_start..byte_end) else {
+                    continue;
+                };
+                let idf_scaled = idf * 2.2;
+                for prec in slice.as_chunks::<POSTING_ENTRY_STRIDE>().0 {
+                    let doc_idx = u32::from_le_bytes([prec[0], prec[1], prec[2], prec[3]]);
+                    let didx = doc_idx as usize;
+                    if didx >= n || (has_tombstones && is_tombstoned(tombstones, didx)) {
+                        continue;
+                    }
+                    let tf = u16::from_le_bytes([prec[4], prec[5]]) as f64;
+                    let dl = doc_len_chunks
+                        .get(didx)
+                        .map(|&c| u16::from_le_bytes(c) as f64)
+                        .unwrap_or(1.0)
+                        .max(1.0);
+                    let denom = tf + dl.mul_add(k1_slope, k1_const);
+                    let contrib = (idf_scaled * tf) / denom;
+                    let slot = &mut dense[didx];
+                    if slot.is_nan() {
+                        *slot = contrib;
+                        touched.push(doc_idx);
+                    } else {
+                        *slot += contrib;
+                    }
+                }
+            }
+            touched
+                .into_iter()
+                .map(|doc_idx| (doc_idx, dense[doc_idx as usize]))
+                .collect()
+        } else {
+            let mut scores: HashMap<u32, f64> = HashMap::with_capacity(total_postings.min(n));
+            for &(p_start, capped_end, idf) in &matched_terms {
+                let byte_start = postings_base
+                    .saturating_add((p_start as usize).saturating_mul(POSTING_ENTRY_STRIDE));
+                let byte_end = postings_base
+                    .saturating_add((capped_end as usize).saturating_mul(POSTING_ENTRY_STRIDE))
+                    .min(self.mmap.len());
+                let Some(slice) = self.mmap.get(byte_start..byte_end) else {
+                    continue;
+                };
+                let idf_scaled = idf * 2.2;
+                for prec in slice.as_chunks::<POSTING_ENTRY_STRIDE>().0 {
+                    let doc_idx = u32::from_le_bytes([prec[0], prec[1], prec[2], prec[3]]);
+                    let didx = doc_idx as usize;
+                    if didx >= n || (has_tombstones && is_tombstoned(tombstones, didx)) {
+                        continue;
+                    }
+                    let tf = u16::from_le_bytes([prec[4], prec[5]]) as f64;
+                    let dl = doc_len_chunks
+                        .get(didx)
+                        .map(|&c| u16::from_le_bytes(c) as f64)
+                        .unwrap_or(1.0)
+                        .max(1.0);
+                    let denom = tf + dl.mul_add(k1_slope, k1_const);
+                    *scores.entry(doc_idx).or_insert(0.0) += (idf_scaled * tf) / denom;
+                }
+            }
+            scores.into_iter().collect()
+        };
+        if ranked.len() > top_k {
+            ranked.select_nth_unstable_by(top_k, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            ranked.truncate(top_k);
+        }
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        ranked.truncate(top_k);
         ranked
     }
 }
@@ -1739,29 +1813,27 @@ impl CsrLsmEngine {
     pub fn active_neighbors_into(
         &self,
         node_id: u128,
-        scratch: &mut TraversalScratch,
+        _scratch: &mut TraversalScratch,
         out: &mut Vec<u128>,
     ) {
         out.clear();
         if let Some(&LsmSlot::Base(bidx)) = self.id_to_slot.get(&node_id)
             && let Some(ref base) = self.base
         {
-            base.forward_neighbors(bidx as usize, &mut scratch.base_neighbors);
-            for &(dst_idx, _, _, _) in &scratch.base_neighbors {
+            base.for_each_forward_neighbor(bidx as usize, |dst_idx, _, _, _| {
                 if !is_tombstoned(&self.tombstones, dst_idx as usize)
                     && let Some(dst_id) = base.node_id(dst_idx as usize)
                 {
                     out.push(dst_id);
                 }
-            }
-            base.reverse_neighbors(bidx as usize, &mut scratch.base_neighbors);
-            for &(src_idx, _, _, _) in &scratch.base_neighbors {
+            });
+            base.for_each_reverse_neighbor(bidx as usize, |src_idx, _, _, _| {
                 if !is_tombstoned(&self.tombstones, src_idx as usize)
                     && let Some(src_id) = base.node_id(src_idx as usize)
                 {
                     out.push(src_id);
                 }
-            }
+            });
         }
         if let Some(list) = self.delta_fwd.get(&node_id) {
             for (dst, _, _, _) in list {
