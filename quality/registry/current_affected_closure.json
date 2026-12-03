@@ -26,7 +26,7 @@
     "core/rust/src/security/bench_lint.rs",
     "core/rust/src/telemetry.rs"
   ],
-  "artifact_hash": "8b38aa02f276230012da24a7eac94eaddab2e1086bff095406a97a6b57e36c84",
+  "artifact_hash": "9204770216f119d452ec8ff50c50b5c4d8681cc67b5e01dd0ca8d75fedd1a36a",
   "changed_paths": [
     "core/rust/src/gt96.rs"
   ],
@@ -474,7 +474,6 @@
     "fuzz/fuzz_targets/runtime_ffi_contract.rs",
     "fuzz/fuzz_targets/wasm_bridge_frame.rs",
     "fuzz/fuzz_targets/wasm_sandbox_guard.rs",
-    "graphify-out/graph.json",
     "pocs/code_orchestration_poc/Cargo.toml",
     "pocs/code_orchestration_poc/src/lib.rs",
     "pocs/semantic_cache_poc/Cargo.toml",
@@ -698,9 +697,9 @@
   "phase": "PHASE_3_DETERMINISTIC_AFFECTED_CLOSURE",
   "plan_widened": false,
   "provenance": {
-    "claim_graph_source_tree_sha256": "7c289f3bf2faab303c2ad6071b728f747f4892249753cdd96509655aa4a70c63",
+    "claim_graph_source_tree_sha256": "59f8f87595ed414542d4525858fd8a5aa784a484624cb09d41b4750ca8d906bf",
     "claim_scope": "LOCAL_CHECKOUT_ONLY",
-    "edge_digest": "305cc5d8cf4b656fda0af0000a4ea965779c84f11fdcca730da99f9916cff5fc",
+    "edge_digest": "064d6c3334af3348dc90c65d7867f3f7de885d9150a8d0e61823564184dda791",
     "environment": {
       "executable": "python.exe",
       "implementation": "CPython",
@@ -710,14 +709,14 @@
       "release": "11"
     },
     "evidence_class": "PLANNING_ONLY",
-    "inventory_source_tree_sha256": "071e9365c48d1f43736f7c4b5d5b1f458e9ad96926e3d34cdae103c4bf303524",
-    "mapping_artifact_hash": "94849491134d90ae15d691611d6de3bf32eea89ebc66afec835c443199de9d92",
+    "inventory_source_tree_sha256": "8c7abc69e3f431e739a2fd0a7022b58e2f623e0fcd943f5c0626209e498525dc",
+    "mapping_artifact_hash": "f892f5058f561de84ab021db098d6ac43fc4fae783312698fcbea7125ccff9aa",
     "origin_main_sha": "cf879bf020b5fc0e02e15ca531a7e157f425a85e",
     "promotion": "DISABLED_IN_SHADOW",
-    "source_sha": "dcee9a6e08f97e057a8b955312f02c93da73c176",
+    "source_sha": "58748a94c327c6d06ddc71b2d8835511f88902af",
     "validator": "scripts/aese_affected_closure.py"
   },
-  "reproducible_hash": "16b29c0b626a4c2b2ebd243412d5542676223eefe94c6c0da479aea96ae5aec1",
+  "reproducible_hash": "fdffdc00437b3cb0b7bebe146d5f9977964c12ff652e8d4b239b3451ce9d5b1b",
   "schema": "aese-affected-closure-v1",
   "shadow_selection": {
     "authority": "RETAINED_LEGACY_AUTHORITY",
@@ -752,8 +751,8 @@
     ],
     "would_skip_item_ids": []
   },
-  "source_head": "dcee9a6e08f97e057a8b955312f02c93da73c176",
-  "source_tree_sha256": "7c289f3bf2faab303c2ad6071b728f747f4892249753cdd96509655aa4a70c63",
+  "source_head": "58748a94c327c6d06ddc71b2d8835511f88902af",
+  "source_tree_sha256": "59f8f87595ed414542d4525858fd8a5aa784a484624cb09d41b4750ca8d906bf",
   "status": "AFFECTED_CLOSURE_PLAN_ONLY_SELECTION_DISABLED",
   "traversed_edges": [
     {

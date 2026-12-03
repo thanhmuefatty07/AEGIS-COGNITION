@@ -141,6 +141,8 @@ def _mapping_edges(mapping: dict[str, object]) -> list[dict[str, str]]:
 _IGNORED_SCAN_DIRS: Final[frozenset[str]] = frozenset(
     {
         ".git",
+        ".hg",
+        ".svn",
         ".venv",
         "venv",
         "node_modules",
@@ -151,14 +153,22 @@ _IGNORED_SCAN_DIRS: Final[frozenset[str]] = frozenset(
         "build",
         "artifacts",
         ".build",
+        ".benchmarks",
         ".pytest_cache",
         ".ruff_cache",
         ".mypy_cache",
         ".aegis",
         ".agents",
+        ".cursor",
+        ".serena",
+        ".sixth",
+        ".vscode",
+        ".idea",
         ".pyinstaller-build",
         "test-results",
         ".wheel-smoke",
+        "graphify-out",
+        "htmlcov",
     }
 )
 _TEST_FILE_SUFFIXES: Final[tuple[str, ...]] = (
@@ -1137,9 +1147,13 @@ _AST_SCAN_IGNORED_DIRS: Final[frozenset[str]] = frozenset(
         "__pycache__",
         ".pytest_cache",
         ".ruff_cache",
+        ".mypy_cache",
         "dist",
         "build",
         "artifacts",
+        "graphify-out",
+        "htmlcov",
+        "test-results",
     }
 )
 
@@ -1192,7 +1206,7 @@ def _iter_workspace_source_files(root: Path, *, max_files: int = 1200) -> tuple[
             if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
                 continue
             if entry.is_dir():
-                if entry.name in _AST_SCAN_IGNORED_DIRS or entry.name.startswith("."):
+                if entry.name in _AST_SCAN_IGNORED_DIRS or entry.name.startswith((".", "target_")):
                     continue
                 dirs_to_visit.append(entry)
             elif entry.is_file() and entry.suffix.casefold() in {".py", ".rs"}:

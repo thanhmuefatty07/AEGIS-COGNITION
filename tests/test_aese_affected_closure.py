@@ -169,3 +169,30 @@ def test_closure_validator_rejects_unmapped_path_without_widening() -> None:
     plan = build_closure([".github/workflows/ci.yml"])
     plan["plan_widened"] = False
     assert "changed unmapped surfaces must widen" in validate_closure(plan, build_closure([".github/workflows/ci.yml"]))
+
+
+def test_closure_excludes_graphify_out_and_ignored_ephemeral_dirs(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "app.py").write_text('GRAPH_FILE = "graph.json"\n', encoding="utf-8")
+    (tmp_path / "graphify-out").mkdir()
+    (tmp_path / "graphify-out" / "graph.json").write_text('{"nodes": [], "links": []}\n', encoding="utf-8")
+    (tmp_path / "graphify-out" / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".agents" / "config.json").write_text('{"local": true}\n', encoding="utf-8")
+
+    repo_files = closure_module._iter_repo_files(tmp_path)
+    assert "pkg/app.py" in repo_files
+    assert "graphify-out/graph.json" not in repo_files
+    assert "graphify-out/helper.py" not in repo_files
+    assert ".agents/config.json" not in repo_files
+
+    ast_files, truncated = closure_module._iter_workspace_source_files(tmp_path)
+    assert truncated is False
+    assert "pkg/app.py" in ast_files
+    assert "graphify-out/helper.py" not in ast_files
+
+    plan = build_closure(["pkg/app.py"], mapping_path=None, root=tmp_path)
+    assert "graphify-out/graph.json" not in plan["known_paths"]
+    serialized = json.dumps(plan)
+    assert "graphify-out" not in serialized
+    assert ".agents" not in serialized
