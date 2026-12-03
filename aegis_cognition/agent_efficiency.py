@@ -519,6 +519,10 @@ class DisposableWorktree:
         self.ref = "HEAD" if ref is None else _require_text(ref, "ref", 512)
         if "\x00" in self.ref:
             raise ValueError("ref must not contain NUL")
+        if self.ref.startswith("-"):
+            raise ValueError("ref must not start with '-' (git option injection rejected)")
+        if any(ord(ch) < 0x20 or ch == "\x7f" or ch.isspace() for ch in self.ref):
+            raise ValueError("ref must not contain whitespace or control characters")
         self._explicit_ref = ref is not None
         self.lineage = _require_text(lineage, "lineage", 512)
         self._use_worktreeinclude = use_worktreeinclude
@@ -673,8 +677,29 @@ class DisposableWorktree:
                 raise ValueError("macOS Seatbelt forbids disposable sandbox worktrees under /tmp or /private/tmp")
         if git_root == self.repository:
             try:
+                rev_check = subprocess.run(
+                    ("git", "rev-parse", "--verify", "--end-of-options", f"{self.ref}^{{commit}}"),
+                    cwd=self.repository,
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._cleanup_failed_git_add(temporary, scratch_root)
+                raise RuntimeError("could not resolve the requested Git ref to a commit") from exc
+            resolved_commit = rev_check.stdout.strip()
+            if (
+                rev_check.returncode != 0
+                or not resolved_commit
+                or len(resolved_commit) not in {40, 64}
+                or any(ch not in "0123456789abcdefABCDEF" for ch in resolved_commit)
+            ):
+                self._cleanup_failed_git_add(temporary, scratch_root)
+                raise RuntimeError("could not resolve the requested Git ref to a commit")
+            try:
                 result = subprocess.run(
-                    ("git", "worktree", "add", "--detach", str(temporary), self.ref),
+                    ("git", "worktree", "add", "--detach", "--", str(temporary), resolved_commit),
                     cwd=self.repository,
                     capture_output=True,
                     text=True,

@@ -36,7 +36,11 @@ class CppAdapter(ManifestDrivenAdapter):
         _ = (root, files)
         base_args = ("--output-on-failure", "--output-junit", "ctest-results.xml")
         if changed_paths:
-            stems = [Path(p).stem for p in changed_paths if p.endswith((".c", ".cc", ".cpp", ".h", ".hpp"))]
+            stems = [
+                Path(p).stem
+                for p in changed_paths
+                if p.endswith((".c", ".cc", ".cpp", ".h", ".hpp")) and Path(p).stem and not Path(p).stem.startswith("-")
+            ]
             if stems:
                 pattern = "|".join(re.escape(stem) for stem in stems[:16])
                 return ((*base_args, "-R", pattern),)

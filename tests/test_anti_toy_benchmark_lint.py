@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import textwrap
+from pathlib import Path
 
 from scripts.anti_toy_benchmark_lint import (
     ROOT,
@@ -377,3 +378,94 @@ def test_adversarial_rust_and_python_benchmark_bypasses_rejected_by_both_engines
     missing_report = run_lint(tmp_path, target_paths=["does_not_exist.py"])
     assert missing_report.ok is False
     assert "BENCH_TARGET_MISSING" in {f.rule_id for f in missing_report.findings}
+
+
+def test_sec_aese_018_and_019_lint_path_confinement_and_ast_evasion_regressions(tmp_path: Path) -> None:
+    # SEC-AESE-019 (1): asyncio.sleep via `from asyncio import sleep` and `import asyncio as a`
+    src_from_asyncio = textwrap.dedent("""
+    import time
+    from asyncio import sleep
+    from aegis_cognition.contracts import canonical_hash
+    async def bench():
+        t0 = time.perf_counter_ns()
+        canonical_hash({})
+        await sleep(0.01)
+        return time.perf_counter_ns() - t0
+    """)
+    assert "PYTHON_SLEEP_IN_TIMED_LOOP" in {f.rule_id for f in lint_python_benchmark_source(src_from_asyncio)}
+
+    src_alias_asyncio = textwrap.dedent("""
+    import time
+    import asyncio as a
+    from aegis_cognition.contracts import canonical_hash
+    async def bench():
+        t0 = time.perf_counter_ns()
+        canonical_hash({})
+        await a.sleep(0.01)
+        return time.perf_counter_ns() - t0
+    """)
+    assert "PYTHON_SLEEP_IN_TIMED_LOOP" in {f.rule_id for f in lint_python_benchmark_source(src_alias_asyncio)}
+
+    # SEC-AESE-019 (2): aliased BenchmarkHostSample and dict subscript/update telemetry fabrication
+    src_alias_sample = textwrap.dedent("""
+    from aegis_cognition.benchmark import BenchmarkHostSample as S
+    def f():
+        return S(0.1, (), 10)
+    """)
+    assert "PYTHON_FABRICATED_HOST_TELEMETRY" in {f.rule_id for f in lint_python_benchmark_source(src_alias_sample)}
+
+    src_dict_mut = textwrap.dedent("""
+    from aegis_cognition.benchmark import EnvironmentFingerprintV3
+    def f():
+        d = {}
+        d["baseline_cpu_mhz"] = 3000.0
+        return EnvironmentFingerprintV3.capture(**d)
+    """)
+    assert "PYTHON_FABRICATED_HOST_TELEMETRY" in {f.rule_id for f in lint_python_benchmark_source(src_dict_mut)}
+
+    src_dict_update = textwrap.dedent("""
+    from aegis_cognition.benchmark import EnvironmentFingerprintV3
+    def f():
+        d = dict()
+        d.update(measured_cpu_mhz=2900.0)
+        return EnvironmentFingerprintV3.capture(**d)
+    """)
+    assert "PYTHON_FABRICATED_HOST_TELEMETRY" in {f.rule_id for f in lint_python_benchmark_source(src_dict_update)}
+
+    # SEC-AESE-019 (3): dead-branch SUT invocation must not satisfy PYTHON_SUT_NOT_INVOKED_IN_TIMED_SCOPE
+    src_dead_sut = textwrap.dedent("""
+    import time
+    from aegis_cognition.contracts import canonical_hash
+    def bench():
+        t0 = time.perf_counter_ns()
+        if False:
+            canonical_hash({})
+        return time.perf_counter_ns() - t0
+    """)
+    assert "PYTHON_SUT_NOT_INVOKED_IN_TIMED_SCOPE" in {f.rule_id for f in lint_python_benchmark_source(src_dead_sut)}
+
+    # SEC-AESE-019 (4): string-concatenated / f-string / join "PROVEN" without AEGIS import
+    for src_proven in (
+        'STATUS = "PRO" + "VEN"\n',
+        'STATUS = "".join(["PRO", "VEN"])\n',
+        'A = "PRO"\nSTATUS = f"{A}VEN"\n',
+    ):
+        assert "PYTHON_PROVEN_WITHOUT_AEGIS_IMPORT" in {f.rule_id for f in lint_python_benchmark_source(src_proven)}
+
+    # SEC-AESE-018: out-of-workspace absolute path, ../ traversal, and ancestor symlink/junction blocked
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret_bench = outside / "host_bench.py"
+    secret_bench.write_text(
+        "import time\ndef f():\n    t0 = time.perf_counter_ns()\n    time.sleep(0.01)\n    return time.perf_counter_ns() - t0\n",
+        encoding="utf-8",
+    )
+    for bad_target in (str(secret_bench), "../outside/host_bench.py", "C:relative_escape.py"):
+        rep = run_lint(ws, target_paths=[bad_target])
+        rule_ids = {f.rule_id for f in rep.findings}
+        assert rep.ok is False
+        assert "BENCH_TARGET_PATH_ESCAPE" in rule_ids
+        assert "PYTHON_SLEEP_IN_TIMED_LOOP" not in rule_ids
+        assert rep.python_files_checked == 0

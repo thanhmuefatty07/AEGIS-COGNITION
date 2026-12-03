@@ -64,7 +64,9 @@ pub fn generate_daemon_auth_token() -> Result<String, String> {
             )
         };
         if status != 0 {
-            return Err(format!("CSPRNG BCryptGenRandom failed with status {status}"));
+            return Err(format!(
+                "CSPRNG BCryptGenRandom failed with status {status}"
+            ));
         }
     }
     #[cfg(unix)]
@@ -120,12 +122,20 @@ impl EventReplayState {
         if let Some(event_name) = event.get("event").and_then(Value::as_str) {
             match event_name {
                 "approval/requested" => {
-                    if let Some(id) = event.pointer("/payload/approval_id").and_then(Value::as_str) {
-                        guard.pending_approvals.insert(id.to_string(), event.clone());
+                    if let Some(id) = event
+                        .pointer("/payload/approval_id")
+                        .and_then(Value::as_str)
+                    {
+                        guard
+                            .pending_approvals
+                            .insert(id.to_string(), event.clone());
                     }
                 }
                 "approval/resolved" => {
-                    if let Some(id) = event.pointer("/payload/approval_id").and_then(Value::as_str) {
+                    if let Some(id) = event
+                        .pointer("/payload/approval_id")
+                        .and_then(Value::as_str)
+                    {
                         guard.pending_approvals.remove(id);
                     }
                 }
@@ -195,7 +205,8 @@ pub fn parse_bounded_json_line(bytes: usize, mut line: Vec<u8>) -> Result<Value,
     while matches!(line.last(), Some(b'\r' | b'\n')) {
         line.pop();
     }
-    serde_json::from_slice(&line).map_err(|_| "desktop service response was invalid JSON".to_string())
+    serde_json::from_slice(&line)
+        .map_err(|_| "desktop service response was invalid JSON".to_string())
 }
 
 pub fn read_bounded_json_line<R: BufRead>(reader: &mut R) -> Result<Value, String> {
@@ -283,7 +294,11 @@ pub fn demux_incoming_frame(
 fn daemon_denied_reply(frame: &str, message: &str) -> String {
     let req_id = serde_json::from_str::<Value>(frame)
         .ok()
-        .and_then(|v| v.get("request_id").and_then(Value::as_str).map(str::to_string))
+        .and_then(|v| {
+            v.get("request_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| "daemon-denied".to_string());
     serde_json::json!({
         "schema": RESPONSE_SCHEMA,
@@ -318,7 +333,10 @@ pub struct AsyncSidecarClient {
 
 impl AsyncSidecarClient {
     #[cfg(test)]
-    pub fn start_with_command<F>(command_builder: F, app_handle: Option<AppHandle>) -> Result<Arc<Self>, String>
+    pub fn start_with_command<F>(
+        command_builder: F,
+        app_handle: Option<AppHandle>,
+    ) -> Result<Arc<Self>, String>
     where
         F: Fn() -> Result<Command, String> + Send + Sync + 'static,
     {
@@ -334,7 +352,8 @@ impl AsyncSidecarClient {
         F: Fn() -> Result<Command, String> + Send + Sync + 'static,
     {
         let daemon_auth_token = generate_daemon_auth_token()?;
-        let pending: Arc<Mutex<HashMap<String, PendingResponder>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<HashMap<String, PendingResponder>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let writer_tx_holder: Arc<Mutex<Option<std::sync::mpsc::Sender<WriterMsg>>>> =
             Arc::new(Mutex::new(None));
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -402,7 +421,9 @@ impl AsyncSidecarClient {
                     }
 
                     // Unexpected EOF -> clean up old child and recover with bounded exponential backoff.
-                    if let Some(mut old_child) = lock_or_recover(&supervisor_client.child_holder).take() {
+                    if let Some(mut old_child) =
+                        lock_or_recover(&supervisor_client.child_holder).take()
+                    {
                         if !wait_for_service_exit(&mut old_child, Duration::from_millis(500)) {
                             let _ = old_child.kill();
                             let _ = old_child.wait();
@@ -438,7 +459,10 @@ impl AsyncSidecarClient {
                                 let (new_w_tx, new_w_rx) = std::sync::mpsc::channel::<WriterMsg>();
                                 *lock_or_recover(&supervisor_client.writer_tx) = Some(new_w_tx);
                                 spawn_writer_thread(new_stdin, new_w_rx);
-                                let restarts = supervisor_client.restart_count.fetch_add(1, Ordering::Relaxed) + 1;
+                                let restarts = supervisor_client
+                                    .restart_count
+                                    .fetch_add(1, Ordering::Relaxed)
+                                    + 1;
                                 let pending_approvals = supervisor_client
                                     .replay
                                     .replay_since(0)
@@ -454,7 +478,9 @@ impl AsyncSidecarClient {
                                         "pending_approvals": pending_approvals,
                                     }
                                 });
-                                supervisor_client.replay.record_and_broadcast(restart_event.clone());
+                                supervisor_client
+                                    .replay
+                                    .record_and_broadcast(restart_event.clone());
                                 if let Some(ref app) = app_handle {
                                     let _ = app.emit("aegis://event", restart_event);
                                 }
@@ -474,7 +500,9 @@ impl AsyncSidecarClient {
                                             .min(RESPAWN_MAX_BACKOFF_MS),
                                     }
                                 });
-                                supervisor_client.replay.record_and_broadcast(failed_event.clone());
+                                supervisor_client
+                                    .replay
+                                    .record_and_broadcast(failed_event.clone());
                                 if let Some(ref app) = app_handle {
                                     let _ = app.emit("aegis://event", failed_event);
                                 }
@@ -497,21 +525,9 @@ impl AsyncSidecarClient {
         if let Some(ref authorizer) = self.daemon_authorizer {
             return authorizer(frame);
         }
-        let parsed: Value = serde_json::from_str(frame)
-            .map_err(|_| "desktop request was not valid JSON".to_string())?;
-        let command = parsed.get("command").and_then(Value::as_str).unwrap_or_default();
-        if matches!(
-            command,
-            "workspace.open"
-                | "workspace.switch"
-                | "workspace.clone"
-                | "extensions.import_skill"
-                | "extensions.import_pack"
-                | "extensions.import_archive"
-        ) {
-            return Err("daemon workspace authority is not configured".to_string());
-        }
-        Ok(())
+        // Fail closed when no host WorkspaceAuthority authorizer is configured (`SEC-L3CI-002`).
+        let _ = frame;
+        Err("daemon workspace authority is not configured".to_string())
     }
 
     pub async fn request(&self, frame: &str) -> Result<String, String> {
@@ -622,11 +638,15 @@ impl AsyncSidecarClient {
             {
                 return;
             }
-            let token_suffix: String = self.daemon_auth_token.chars().take(12).collect();
+            // Use an independent CSPRNG directory suffix (never a slice of `daemon_auth_token`)
+            // so world-listable `/tmp` never discloses any token entropy (`SEC-L3CI-019`).
+            let Ok(dir_suffix) = generate_opaque_uds_dir_suffix() else {
+                return;
+            };
             let priv_dir = temp_root.join(format!(
                 "aegis-desktop-uds-{}-{}",
                 std::process::id(),
-                token_suffix
+                dir_suffix
             ));
             if std::fs::DirBuilder::new()
                 .mode(0o700)
@@ -645,7 +665,8 @@ impl AsyncSidecarClient {
             }
             let _ = std::fs::remove_file(&sock_path);
             if let Ok(uds) = std::os::unix::net::UnixListener::bind(&sock_path) {
-                let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+                let _ =
+                    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
                 *lock_or_recover(&self.daemon_uds_dir) = Some(priv_dir);
                 *lock_or_recover(&self.daemon_uds_path) = Some(sock_path);
                 let client = Arc::clone(self);
@@ -670,7 +691,26 @@ impl AsyncSidecarClient {
 }
 
 #[cfg(unix)]
+fn generate_opaque_uds_dir_suffix() -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    let mut urandom = std::fs::File::open("/dev/urandom")
+        .map_err(|error| format!("failed to open /dev/urandom for UDS dir suffix: {error}"))?;
+    urandom
+        .read_exact(&mut bytes)
+        .map_err(|error| format!("failed to read CSPRNG UDS dir suffix: {error}"))?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+#[cfg(unix)]
 fn handle_uds_connection(client: Arc<AsyncSidecarClient>, stream: std::os::unix::net::UnixStream) {
+    // Enforce bounded 10s auth handshake timeout matching `handle_ws_connection` (`SEC-L3CI-019`).
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
@@ -697,13 +737,17 @@ fn handle_uds_connection(client: Arc<AsyncSidecarClient>, stream: std::os::unix:
         let _ = writer.flush();
         return;
     }
-    let ok_reply = serde_json::json!({"schema": "aegis-desktop-auth-v1", "status": "ok"}).to_string();
+    let ok_reply =
+        serde_json::json!({"schema": "aegis-desktop-auth-v1", "status": "ok"}).to_string();
     if writer.write_all(ok_reply.as_bytes()).is_err()
         || writer.write_all(b"\n").is_err()
         || writer.flush().is_err()
     {
         return;
     }
+    // Clear auth handshake read timeout once authenticated; keep connection responsive.
+    let _ = reader.get_ref().set_read_timeout(None);
+    let _ = writer.set_write_timeout(None);
 
     let uds_writer = Arc::new(Mutex::new(writer));
     let event_rx = client.replay.subscribe_ws();
@@ -904,8 +948,16 @@ fn base64_encode(input: &[u8]) -> String {
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
         out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3F) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -1022,7 +1074,9 @@ pub fn validate_ws_handshake_headers(
             .iter()
             .all(|candidate| constant_time_eq(candidate.as_bytes(), expected_token.as_bytes()))
     {
-        return Err("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n");
+        return Err(
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n",
+        );
     }
 
     let Some(key) = sec_key.filter(|k| !k.is_empty()) else {
@@ -1062,7 +1116,8 @@ fn handle_ws_connection(
     };
     let _ = stream.set_read_timeout(None);
 
-    let accept = match validate_ws_handshake_headers(&req_text, ws_port, client.daemon_auth_token()) {
+    let accept = match validate_ws_handshake_headers(&req_text, ws_port, client.daemon_auth_token())
+    {
         Ok(accept) => accept,
         Err(http_err) => {
             let _ = stream.write_all(http_err.as_bytes());

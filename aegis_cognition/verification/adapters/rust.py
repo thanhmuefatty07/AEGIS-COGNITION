@@ -55,8 +55,9 @@ class RustAdapter(ManifestDrivenAdapter):
             return (("nextest", "run", "--locked"),)
         if changed_paths and len(cargo_manifests) > 1:
             changed_crates = self._affected_manifests(cargo_manifests, changed_paths)
-            if changed_crates:
-                return tuple(("test", "--locked", "--manifest-path", manifest) for manifest in changed_crates)
+            safe_crates = [m for m in changed_crates if not any(part.startswith("-") for part in Path(m).parts)]
+            if safe_crates:
+                return tuple(("test", "--locked", f"--manifest-path={manifest}") for manifest in safe_crates)
         return (("test", "--locked", "--workspace"),)
 
     @staticmethod

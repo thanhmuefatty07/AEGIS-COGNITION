@@ -1018,8 +1018,8 @@ class TestCloudM8Packaging(unittest.TestCase):
             ips = tcp_orch.resolve_worker_ips(tcp_cfg, [{"name": "w-1", "worker_id": "worker-1"}], dry_run=False)
         self.assertEqual(ips, [{"machine_id": "worker-1", "host": "10.128.0.42", "port": 9000}])
 
-        # Cloud Run must enforce --no-allow-unauthenticated and Python 3.14-slim
-        self.assertEqual(CLOUD_RUN_BASE_IMAGE, "python:3.14-slim")
+        # Cloud Run must enforce --no-allow-unauthenticated, pinned SHA-256 digest, and non-root USER
+        self.assertTrue(CLOUD_RUN_BASE_IMAGE.startswith("python:3.14-slim@sha256:"))
         cr = CloudRunServices(self.tmp_path)
         cr_cfg = CloudRunConfig(project_id="test-proj")
         deploy_cmd = cr.build_deploy_command("svc-test", cr_cfg, self.tmp_path / "stage")
@@ -1029,7 +1029,8 @@ class TestCloudM8Packaging(unittest.TestCase):
         for stager in (cr._stage_mock_429_service, cr._stage_otlp_collector, cr._stage_operator_api_service):
             staged_dir = stager()
             dockerfile = (staged_dir / "Dockerfile").read_text(encoding="utf-8")
-            self.assertIn("FROM python:3.14-slim", dockerfile)
+            self.assertIn("FROM python:3.14-slim@sha256:", dockerfile)
+            self.assertIn("USER aegis", dockerfile)
             self.assertNotIn("3.11", dockerfile)
 
     def test_nv006_otlp_gate_non_rubber_stamp_probes(self) -> None:
@@ -1142,6 +1143,226 @@ class TestCloudM8Packaging(unittest.TestCase):
         runner.update_not_verified_registry(dry_run=False)
         updated = json.loads(reg_path.read_text(encoding="utf-8"))
         self.assertEqual(updated["entries"][0]["status"], "NOT VERIFIED")
+
+    def test_sec_l3ci_009_blocks_windows_cmd_injection_and_metadata_smuggling(self) -> None:
+        """SEC-L3CI-009: Reject cmd.exe metacharacters & metadata smuggling while keeping multi-secret safe."""
+        from scripts.cloud_m8.provenance import run_cli_cmd
+
+        # 1. SpotVMConfig rejects comma smuggling and shell metacharacters
+        with self.assertRaises(ValueError):
+            SpotVMConfig(project_id="test-proj", run_id="ok,startup-script=evil-override")
+        with self.assertRaises(ValueError):
+            SpotVMConfig(project_id="test-proj", secret_names=("SEC_A&echo_pwned",))
+        with self.assertRaises(ValueError):
+            SpotVMConfig(project_id="test-proj", secret_names=("LD_PRELOAD",))
+
+        # 2. Benign multi-secret uses ':' (not '|') so cmd.exe never interprets it as a pipe
+        cfg_multi = SpotVMConfig(project_id="test-proj", run_id="run-safe", secret_names=("SEC_A", "SEC_B"))
+        orch = GCPSpotOrchestrator(self.tmp_path)
+        cmd = orch.build_create_command(cfg_multi, Path("/dummy/startup.sh"))
+        metadata_arg = next(arg for arg in cmd if arg.startswith("--metadata="))
+        self.assertIn("secret_names=SEC_A:SEC_B", metadata_arg)
+        self.assertNotIn("|", metadata_arg)
+
+        # 3. run_cli_cmd rejects inline startup-script smuggling and (on Windows .cmd) '&'/'|' metacharacters
+        with self.assertRaises(ValueError):
+            run_cli_cmd(["gcloud", "--metadata=run_id=ok,startup-script=evil"])
+
+        if sys.platform == "win32":
+            fake_cmd = self.tmp_path / "fake_gcloud.cmd"
+            fake_cmd.write_text("@echo off\r\necho ARGS=%*\r\nexit /b 0\r\n", encoding="utf-8")
+            marker = self.tmp_path / "injected.txt"
+            for bad_meta in (
+                f"--metadata=run_id=a&echo_PWN>{marker}",
+                f"--metadata=run_id=a|echo_PWN>{marker}",
+            ):
+                with self.assertRaises(ValueError):
+                    run_cli_cmd([str(fake_cmd), bad_meta], cwd=self.tmp_path)
+            self.assertFalse(marker.exists())
+
+            # Benign multi-secret command runs cleanly with rc=0 on Windows .cmd
+            res = run_cli_cmd([str(fake_cmd), metadata_arg], cwd=self.tmp_path, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_sec_l3ci_010_and_011_startup_and_orchestrator_hardening(self) -> None:
+        """SEC-L3CI-010 & SEC-L3CI-011: Verify env allowlist, argv-only Python, minimal scopes, and no curl|sh."""
+        import re
+
+        startup_text = (ROOT / "scripts" / "cloud_m8" / "startup_compute.sh").read_text(encoding="utf-8")
+        # SEC-L3CI-010: no interpolated python -c blocks, strict allowlist on SECRET_NAMES, metadata validation
+        self.assertNotIn('python -c "', startup_text)
+        self.assertIn("validate_metadata_field", startup_text)
+        self.assertIn("Refusing to export non-allowlisted secret env var", startup_text)
+        self.assertIn("<<'PY'", startup_text)
+
+        # SEC-L3CI-011: zero curl|sh or curl|bash pipes, https proto enforcement, sha256sum verification
+        self.assertIsNone(re.search(r"curl[^\n]*\|\s*(?:ba)?sh\b", startup_text))
+        self.assertIn("repo_archive_sha256", startup_text)
+        self.assertIn("sha256sum -c -", startup_text)
+        for line in startup_text.splitlines():
+            if (
+                re.search(r"\bcurl\s+-", line)
+                and "metadata.google.internal" not in line
+                and "Metadata-Flavor: Google" not in line
+            ):
+                self.assertIn("--proto '=https'", line, f"Missing --proto '=https' on curl line: {line}")
+
+        # Spot VM uses minimal scopes + dedicated service account, never --scopes=cloud-platform
+        spot_cfg = SpotVMConfig(project_id="test-proj", tier="h2")
+        spot_cmd = GCPSpotOrchestrator(self.tmp_path).build_create_command(
+            spot_cfg, Path("/dummy/startup.sh"), repo_archive_sha256="a" * 64
+        )
+        self.assertNotIn("--scopes=cloud-platform", spot_cmd)
+        self.assertTrue(any(arg.startswith("--service-account=") for arg in spot_cmd))
+        self.assertTrue(any("repo_archive_sha256=" + "a" * 64 in arg for arg in spot_cmd))
+
+        # TCP cluster workers use --no-scopes + --no-service-account and zero curl|sh in startup script
+        tcp_orch = TCPClusterOrchestrator(self.tmp_path)
+        tcp_cfg = ClusterConfig(project_id="test-proj", worker_count=3, port=9000)
+        worker_cmd = tcp_orch.build_worker_create_command(tcp_cfg, "w-1", Path("/dummy/w.sh"))
+        self.assertNotIn("--scopes=cloud-platform", worker_cmd)
+        self.assertIn("--no-scopes", worker_cmd)
+        self.assertIn("--no-service-account", worker_cmd)
+        worker_startup = tcp_orch._generate_startup_script("worker-1", 9000)
+        self.assertIsNone(re.search(r"curl[^\n]*\|\s*(?:ba)?sh\b", worker_startup))
+        self.assertIn("--proto '=https'", worker_startup)
+        self.assertIn("sha256sum -c -", worker_startup)
+
+    def test_sec_l3ci_012_package_repository_excludes_secrets_and_private_state(self) -> None:
+        """SEC-L3CI-012: package_repository must exclude .env*, private agent state, keys, and .git/config."""
+        fake_repo = self.tmp_path / "sensitive_repo"
+        (fake_repo / ".git").mkdir(parents=True)
+        (fake_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (fake_repo / ".git" / "config").write_text(
+            '[remote "origin"]\n\turl = https://tok@example/r.git\n', encoding="utf-8"
+        )
+        (fake_repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (fake_repo / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
+        (fake_repo / ".env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
+        for rel in (
+            ".aegis/state.db",
+            ".codex/session.json",
+            ".cursor/settings.json",
+            "graphify-out/graph.json",
+            "keys/private.pem",
+            "keys/id_rsa",
+        ):
+            p = fake_repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("sensitive\n", encoding="utf-8")
+        (fake_repo / "src").mkdir()
+        (fake_repo / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+
+        tar_path = self.tmp_path / "repo_filtered.tar.gz"
+        GCPSpotOrchestrator(fake_repo, artifacts_dir=self.tmp_path / "art").package_repository(tar_path)
+        with tarfile.open(tar_path, "r:gz") as tf:
+            names = set(tf.getnames())
+
+        self.assertIn(".git/HEAD", names)
+        self.assertIn(".env.example", names)
+        self.assertIn("src/ok.py", names)
+        for forbidden in (
+            ".env",
+            ".env.local",
+            ".git/config",
+            ".aegis/state.db",
+            ".codex/session.json",
+            ".cursor/settings.json",
+            "graphify-out/graph.json",
+            "keys/private.pem",
+            "keys/id_rsa",
+        ):
+            self.assertNotIn(forbidden, names, f"Sensitive path leaked into GCS archive: {forbidden}")
+
+    def test_sec_l3ci_018_cloud_run_handlers_bound_content_length_and_retry_probes(self) -> None:
+        """SEC-L3CI-018: Guard bad/oversized Content-Length (400/413) and cap STATE['retry_probes']."""
+        import socket
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+
+        cr = CloudRunServices(self.tmp_path, artifacts_dir=self.tmp_path / "cr_art")
+
+        def _send_raw(port: int, payload: bytes) -> str:
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                sock.sendall(payload)
+                resp = sock.makefile("rb").read().decode("utf-8", errors="replace")
+            return resp.splitlines()[0] if resp else ""
+
+        # 1. Mock 429 handler: bad Content-Length -> 400; 2 MiB -> 413
+        staged_429 = cr._stage_mock_429_service()
+        ns_429: dict[str, Any] = {}
+        exec(
+            compile((staged_429 / "server.py").read_text(encoding="utf-8"), str(staged_429 / "server.py"), "exec"),
+            ns_429,
+        )
+        srv_429 = HTTPServer(("127.0.0.1", 0), cast(type[BaseHTTPRequestHandler], ns_429["Mock429Handler"]))
+        t_429 = threading.Thread(target=srv_429.serve_forever, daemon=True)
+        t_429.start()
+        try:
+            port_429 = srv_429.server_address[1]
+            self.assertIn(
+                "400",
+                _send_raw(
+                    port_429,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: notanint\r\nConnection: close\r\n\r\n",
+                ),
+            )
+            self.assertIn(
+                "400",
+                _send_raw(
+                    port_429,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: -10\r\nConnection: close\r\n\r\n",
+                ),
+            )
+            self.assertIn(
+                "413",
+                _send_raw(
+                    port_429,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n",
+                ),
+            )
+        finally:
+            srv_429.shutdown()
+            srv_429.server_close()
+
+        # 2. OTLP collector handler: bad Content-Length -> 400; 2 MiB -> 413; 25 retry probe_ids bounded <= 16
+        staged_otlp = cr._stage_otlp_collector()
+        ns_otlp: dict[str, Any] = {}
+        exec(
+            compile((staged_otlp / "server.py").read_text(encoding="utf-8"), str(staged_otlp / "server.py"), "exec"),
+            ns_otlp,
+        )
+        srv_otlp = ThreadingHTTPServer(("127.0.0.1", 0), cast(type[BaseHTTPRequestHandler], ns_otlp["OTLPHandler"]))
+        t_otlp = threading.Thread(target=srv_otlp.serve_forever, daemon=True)
+        t_otlp.start()
+        try:
+            port_otlp = srv_otlp.server_address[1]
+            self.assertIn(
+                "400",
+                _send_raw(
+                    port_otlp,
+                    b"POST /v1/traces HTTP/1.1\r\nHost: localhost\r\nContent-Length: bad\r\nConnection: close\r\n\r\n",
+                ),
+            )
+            self.assertIn(
+                "413",
+                _send_raw(
+                    port_otlp,
+                    b"POST /v1/traces HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n",
+                ),
+            )
+            for idx in range(25):
+                status = _send_raw(
+                    port_otlp,
+                    f"POST /v1/traces?simulate=retry&probe_id=p-{idx} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode(
+                        "ascii"
+                    ),
+                )
+                self.assertIn("429", status)
+            self.assertLessEqual(len(ns_otlp["STATE"]["retry_probes"]), 16)
+        finally:
+            srv_otlp.shutdown()
+            srv_otlp.server_close()
 
 
 if __name__ == "__main__":

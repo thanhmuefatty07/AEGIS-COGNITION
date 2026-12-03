@@ -1820,52 +1820,79 @@ def _enclosing_owner(
     return best_span[3] if best_span is not None else None
 
 
+_MAX_RUST_USE_DEPTH = 32
+_MAX_RUST_USE_ITEMS = 1024
+_MAX_RUST_USE_EXPR_LEN = 32_768
+
+
 def _expand_rust_use(expr: str) -> list[str]:
-    cleaned = " ".join(expr.split()).strip().rstrip(",")
-    if not cleaned:
+    """Iteratively expand nested Rust `use` trees within strict depth and item bounds."""
+    if not expr or len(expr) > _MAX_RUST_USE_EXPR_LEN:
         return []
-    brace_open = cleaned.find("{")
-    if brace_open < 0:
-        path = cleaned.split(" as ", 1)[0].strip()
-        return [path] if path else []
-    prefix = cleaned[:brace_open].strip().rstrip(":")
-    depth = 0
-    brace_close = -1
-    for idx in range(brace_open, len(cleaned)):
-        if cleaned[idx] == "{":
-            depth += 1
-        elif cleaned[idx] == "}":
-            depth -= 1
-            if depth == 0:
-                brace_close = idx
-                break
-    inner = cleaned[brace_open + 1 : brace_close if brace_close > brace_open else len(cleaned)]
-    items: list[str] = []
-    cur: list[str] = []
-    depth = 0
-    for ch in inner:
-        if ch == "{":
-            depth += 1
-        elif ch == "}" and depth > 0:
-            depth -= 1
-        elif ch == "," and depth == 0:
-            items.append("".join(cur))
-            cur = []
-            continue
-        cur.append(ch)
-    if cur:
-        items.append("".join(cur))
     out: list[str] = []
-    for item in items:
-        part = item.strip()
-        if not part:
+    # Explicit LIFO stack `(raw_expr, depth)` eliminates Python recursion limits (CWE-674).
+    stack: list[tuple[str, int]] = [(expr, 0)]
+    while stack and len(out) < _MAX_RUST_USE_ITEMS:
+        current, cur_depth = stack.pop()
+        if len(current) > _MAX_RUST_USE_EXPR_LEN:
             continue
-        if part == "self" or part.startswith("self as "):
-            if prefix:
-                out.append(prefix)
+        cleaned = " ".join(current.split()).strip().rstrip(",")
+        if not cleaned:
             continue
-        joined = f"{prefix}::{part}" if prefix else part
-        out.extend(_expand_rust_use(joined))
+        brace_open = cleaned.find("{")
+        if brace_open < 0:
+            path = cleaned.split(" as ", 1)[0].strip()
+            if path:
+                out.append(path)
+            continue
+        if cur_depth >= _MAX_RUST_USE_DEPTH:
+            continue
+        prefix = cleaned[:brace_open].strip().rstrip(":")
+        depth = 0
+        brace_close = -1
+        for idx in range(brace_open, len(cleaned)):
+            ch = cleaned[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    brace_close = idx
+                    break
+        inner = cleaned[brace_open + 1 : brace_close if brace_close > brace_open else len(cleaned)]
+        items: list[str] = []
+        cur: list[str] = []
+        depth = 0
+        for ch in inner:
+            if ch == "{":
+                depth += 1
+            elif ch == "}" and depth > 0:
+                depth -= 1
+            elif ch == "," and depth == 0:
+                items.append("".join(cur))
+                cur = []
+                if len(items) >= _MAX_RUST_USE_ITEMS:
+                    break
+                continue
+            cur.append(ch)
+        if cur and len(items) < _MAX_RUST_USE_ITEMS:
+            items.append("".join(cur))
+
+        pending: list[tuple[str, int]] = []
+        for item in items:
+            part = item.strip()
+            if not part:
+                continue
+            if part == "self" or part.startswith("self as "):
+                if prefix and len(out) < _MAX_RUST_USE_ITEMS:
+                    out.append(prefix)
+                continue
+            joined = f"{prefix}::{part}" if prefix else part
+            pending.append((joined, cur_depth + 1))
+        for entry in reversed(pending):
+            if len(stack) >= _MAX_RUST_USE_ITEMS:
+                break
+            stack.append(entry)
     return out
 
 

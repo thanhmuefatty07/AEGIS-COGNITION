@@ -15,20 +15,44 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parents[1]
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 PRIVATE_WORKTREE_ROOTS = frozenset(
-    {".agents", ".aegis", ".codex", ".cursorrules", ".cursor", ".local", ".serena", ".sixth", "graphify-out"}
+    {
+        ".agents",
+        ".aegis",
+        ".codex",
+        ".cursorrules",
+        ".cursor",
+        ".local",
+        ".serena",
+        ".sixth",
+        "artifacts",
+        "graphify-out",
+    }
 )
 
 RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
     ("github_token", re.compile(r"\b(?:ghp|gho|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("openai_api_key", re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}\b")),
+    ("anthropic_api_key", re.compile(r"\bsk-ant-api\d{2}-[A-Za-z0-9_-]{20,}\b")),
+    ("nvidia_api_key", re.compile(r"\bnvapi-[A-Za-z0-9_-]{20,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     (
         "credential_assignment",
         re.compile(
-            r"(?i)\b(?:api[_-]?key|secret|token|password)\b\s*[:=]\s*"
-            r"['\"](?!your[-_]|test[-_]|dummy|example|placeholder|<|\$\{)"
-            r"[A-Za-z0-9_./+=-]{20,}['\"]"
+            r"(?i)(?:^|[\s,{(\[\"'`])"
+            r"(?:export\s+)?"
+            r"(?:[A-Za-z0-9_.-]*[_-])?(?:api[_-]?key|secret|token|password)['\"]?\s*[:=]\s*"
+            r"(?:"
+            r'"(?!your[-_]|test[-_]|dummy|example|placeholder|<|\$\{|\{\{|https?://)[^\s"]{20,}"'
+            r"|"
+            r"'(?!your[-_]|test[-_]|dummy|example|placeholder|<|\$\{|\{\{|https?://)[^\s']{20,}'"
+            r"|"
+            r"(?!['\"]|#|your[-_]|test[-_]|dummy|example|placeholder|<|\$\{|\$|https?://)"
+            r"[A-Za-z0-9_./+=:!@#$%^&*~?-]{20,}(?=\s+(?:#.*)?$|\s*$)"
+            r")"
         ),
     ),
 )
@@ -48,6 +72,17 @@ SYNTHETIC_EXPLICIT_MARKERS: tuple[str, ...] = (
     "nvapi-offline-test",
 )
 
+_SYNTHETIC_PATH_MARKERS: dict[str, tuple[str, ...]] = {
+    "aegis_cognition/verification/os_isolation.py": ("AEGIS_TIER1_" + "CANARY_42A9",),
+    "core/rust/src/resource_platform.rs": ("AEGIS_OUTSIDE_" + "SECRET_CANARY_9F3C",),
+    "desktop/src/preview_backend.ts": ("preview-only-test-token-" + "not-authorizing-anything",),
+    "tests/test_aese_self_integrity.py": ("sk-canary-must-not-leak-" + "into-verification",),
+    "tests/test_desktop_protocol.py": (
+        "sk-deepseek-" + "test-secret",
+        "sk-proj-" + "openai-test-secret",
+    ),
+}
+
 
 def _normalize_relative_path(path: str) -> str:
     normalized = path.replace("\\", "/")
@@ -59,9 +94,12 @@ def _is_synthetic_fixture_match(relative_path: str | None, matched_text: str) ->
     if relative_path is None:
         return False
     normalized = _normalize_relative_path(relative_path)
-    if normalized not in SYNTHETIC_ALLOWLIST_PATHS:
-        return False
-    return any(marker in matched_text for marker in SYNTHETIC_EXPLICIT_MARKERS)
+    if normalized in SYNTHETIC_ALLOWLIST_PATHS and any(marker in matched_text for marker in SYNTHETIC_EXPLICIT_MARKERS):
+        return True
+    path_markers = _SYNTHETIC_PATH_MARKERS.get(normalized)
+    if path_markers is not None:
+        return any(marker in matched_text for marker in path_markers)
+    return False
 
 
 def _repository_paths(root: Path, arguments: list[str]) -> list[str]:

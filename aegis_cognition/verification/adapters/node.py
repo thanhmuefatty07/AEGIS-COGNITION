@@ -13,6 +13,7 @@ from ._common import (
     finalize_parsed_result,
     parse_junit_xml,
     safe_walk_files,
+    validate_positional_targets,
 )
 from .generic import AdapterFailure, BoundedCommand, GenericBoundedAdapter, ParsedTestResult
 
@@ -103,13 +104,15 @@ class NodeAdapter(ManifestDrivenAdapter):
         executable: str | None = None,
     ) -> tuple[tuple[str, tuple[str, ...]], ...]:
         framework = self._detect_framework(root, files)
-        mjs_targets, runner_targets = self._split_discovered_targets(root, changed_paths=changed_paths)
+        raw_mjs, raw_runner = self._split_discovered_targets(root, changed_paths=changed_paths)
+        mjs_targets = validate_positional_targets(raw_mjs)
+        runner_targets = validate_positional_targets(raw_runner)
         specs: list[tuple[str, tuple[str, ...]]] = []
         if mjs_targets:
-            specs.append(((executable or "node").strip(), ("--test", *mjs_targets)))
+            specs.append(((executable or "node").strip(), ("--test", "--", *mjs_targets)))
         if framework == "vitest" and (runner_targets or not mjs_targets):
             vitest_cli = root / "node_modules" / "vitest" / "vitest.mjs"
-            vitest_targets = runner_targets if runner_targets else ()
+            vitest_targets = ("--", *runner_targets) if runner_targets else ()
             if vitest_cli.is_file():
                 specs.append(
                     (
@@ -126,7 +129,7 @@ class NodeAdapter(ManifestDrivenAdapter):
                 )
         elif framework == "jest" and (runner_targets or not mjs_targets):
             jest_cli = root / "node_modules" / "jest" / "bin" / "jest.js"
-            jest_targets = runner_targets if runner_targets else ()
+            jest_targets = ("--", *runner_targets) if runner_targets else ()
             if jest_cli.is_file():
                 specs.append(
                     (
@@ -146,7 +149,7 @@ class NodeAdapter(ManifestDrivenAdapter):
             specs.append(
                 (
                     (executable or "node").strip(),
-                    ("--test", *fallback_targets) if fallback_targets else ("--test",),
+                    ("--test", "--", *fallback_targets) if fallback_targets else ("--test",),
                 )
             )
         return tuple(specs)

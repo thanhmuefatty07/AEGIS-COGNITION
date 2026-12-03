@@ -293,3 +293,32 @@ def test_secret_scan_staged_file_respects_exempt_fixture_allowlist(tmp_path: Pat
 
     assert secret_scan.scan_staged_file("tests/test_provider_contract_matrix.py", repository) == []
     assert secret_scan.scan_staged_file("production.py", repository) == [("credential_assignment", 1)]
+
+
+@pytest.mark.parametrize(
+    ("sample", "expected_rule"),
+    (
+        (b"OPENAI_API_KEY" + b" = " + b'"realProductionKeyValue1234567890"', "credential_assignment"),
+        (b"ANTHROPIC_API_KEY" + b" = " + b'"realProductionKeyValue1234567890"', "credential_assignment"),
+        (b"CLIENT_SECRET" + b" = " + b'"realProductionSecretVal1234567890"', "credential_assignment"),
+        (b"API_TOKEN" + b" = " + b'"realProductionTokenVal1234567890"', "credential_assignment"),
+        (b"DB_PASSWORD" + b" = " + b'"realProductionPassword1234567890"', "credential_assignment"),
+        (b"PROD_DB_PASSWORD" + b" = " + b'"MyStr0ng!Password#2026"', "credential_assignment"),
+        (b"PROD_DB_PASSWORD" + b" = " + b"'MyStr0ng!Pass$%^&*2026'", "credential_assignment"),
+        (b"PROD_DB_PASSWORD" + b"=" + b"MyStr0ng!Password#2026", "credential_assignment"),
+        (b"PROD_DB_PASSWORD" + b"=" + b"MyStr0ng!Password#2026 # trailing comment", "credential_assignment"),
+        (b"API_KEY" + b"=" + b"realUnquotedEnvSecretValue123456", "credential_assignment"),
+        (b"OPENAI_API_KEY" + b"=" + b"realUnquotedEnvSecretValue123456", "credential_assignment"),
+        (b"-----BEGIN " + b"ENCRYPTED PRIVATE KEY-----\n", "private_key"),
+        (b"-----BEGIN " + b"DSA PRIVATE KEY-----\n", "private_key"),
+    ),
+)
+def test_sec_l3ci_005_detects_prefixed_unquoted_and_encrypted_dsa_keys(sample: bytes, expected_rule: str) -> None:
+    findings = secret_scan.scan_bytes(sample, relative_path="app/config.env")
+    assert any(rule == expected_rule for rule, _line in findings), (sample, findings)
+
+
+def test_sec_l3ci_015_secret_scan_blocks_tracked_artifacts_root() -> None:
+    assert secret_scan.private_worktree_paths(["artifacts/quickjs_full_interpreter.wasm"]) == [
+        "artifacts/quickjs_full_interpreter.wasm"
+    ]

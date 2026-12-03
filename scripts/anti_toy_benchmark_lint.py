@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -811,31 +812,63 @@ def _eval_py_const(node: ast.AST, env: dict[str, object], depth: int = 0) -> tup
         if node.id in env:
             return True, env[node.id]
         return False, None
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+    if isinstance(node, ast.UnaryOp):
         ok, val = _eval_py_const(node.operand, env, depth + 1)
-        if ok and isinstance(val, (int, float)) and not isinstance(val, bool):
+        if not ok:
+            return False, None
+        if isinstance(node.op, ast.Not):
+            return True, not bool(val)
+        if isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(val, (int, float)) and not isinstance(val, bool):
             return True, (-val if isinstance(node.op, ast.USub) else +val)
         return False, None
     if isinstance(node, ast.BinOp):
         ok_l, vl = _eval_py_const(node.left, env, depth + 1)
         ok_r, vr = _eval_py_const(node.right, env, depth + 1)
-        if (
-            ok_l
-            and ok_r
-            and isinstance(vl, (int, float))
-            and isinstance(vr, (int, float))
-            and not isinstance(vl, bool)
-            and not isinstance(vr, bool)
-        ):
-            if isinstance(node.op, ast.Add):
+        if ok_l and ok_r:
+            if (
+                isinstance(node.op, ast.Add)
+                and isinstance(vl, str)
+                and isinstance(vr, str)
+                and len(vl) + len(vr) <= 1024
+            ):
                 return True, vl + vr
-            if isinstance(node.op, ast.Sub):
-                return True, vl - vr
-            if isinstance(node.op, ast.Mult):
-                return True, vl * vr
-            if isinstance(node.op, ast.Div) and vr != 0:
-                return True, vl / vr
+            if (
+                isinstance(vl, (int, float))
+                and isinstance(vr, (int, float))
+                and not isinstance(vl, bool)
+                and not isinstance(vr, bool)
+            ):
+                if isinstance(node.op, ast.Add):
+                    return True, vl + vr
+                if isinstance(node.op, ast.Sub):
+                    return True, vl - vr
+                if isinstance(node.op, ast.Mult):
+                    return True, vl * vr
+                if isinstance(node.op, ast.Div) and vr != 0:
+                    return True, vl / vr
         return False, None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for piece in node.values:
+            if isinstance(piece, ast.Constant) and isinstance(piece.value, str):
+                parts.append(piece.value)
+            elif isinstance(piece, ast.FormattedValue) and piece.format_spec is None:
+                ok_p, pv = _eval_py_const(piece.value, env, depth + 1)
+                if not ok_p or not isinstance(pv, (str, int, float, bool)):
+                    return False, None
+                parts.append(str(pv))
+            else:
+                return False, None
+        joined = "".join(parts)
+        return (True, joined) if len(joined) <= 1024 else (False, None)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        seq_items: list[object] = []
+        for el in node.elts:
+            ok_e, ev = _eval_py_const(el, env, depth + 1)
+            if not ok_e:
+                return False, None
+            seq_items.append(ev)
+        return True, tuple(seq_items) if isinstance(node, ast.Tuple) else seq_items
     if isinstance(node, ast.Dict):
         out: dict[str, object] = {}
         for k, v in zip(node.keys, node.values, strict=True):
@@ -848,30 +881,108 @@ def _eval_py_const(node: ast.AST, env: dict[str, object], depth: int = 0) -> tup
             ok_v, vv = _eval_py_const(v, env, depth + 1)
             if ok_k and isinstance(kv, str) and ok_v:
                 out[kv] = vv
-        return (True, out) if out else (False, None)
+        return (True, out) if (out or not node.keys) else (False, None)
     if isinstance(node, ast.DictComp):
         ok_k, kv = _eval_py_const(node.key, env, depth + 1)
         ok_v, vv = _eval_py_const(node.value, env, depth + 1)
         if ok_k and isinstance(kv, str) and ok_v:
             return True, {kv: vv}
         return False, None
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
-        out_call: dict[str, object] = {}
-        for kw in node.keywords:
-            if kw.arg is not None:
-                ok_v, vv = _eval_py_const(kw.value, env, depth + 1)
-                if ok_v:
-                    out_call[kw.arg] = vv
-        for arg in node.args:
-            if isinstance(arg, (ast.List, ast.Tuple)):
-                for elt in arg.elts:
-                    if isinstance(elt, (ast.List, ast.Tuple)) and len(elt.elts) == 2:
-                        ok_k, kv = _eval_py_const(elt.elts[0], env, depth + 1)
-                        ok_v, vv = _eval_py_const(elt.elts[1], env, depth + 1)
-                        if ok_k and isinstance(kv, str) and ok_v:
-                            out_call[kv] = vv
-        return (True, out_call) if out_call else (False, None)
+    if isinstance(node, ast.Call):
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "join"
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            ok_sep, sep_val = _eval_py_const(node.func.value, env, depth + 1)
+            ok_seq, seq_val = _eval_py_const(node.args[0], env, depth + 1)
+            if (
+                ok_sep
+                and isinstance(sep_val, str)
+                and ok_seq
+                and isinstance(seq_val, (list, tuple))
+                and all(isinstance(item, str) for item in cast(Sequence[object], seq_val))
+            ):
+                res_str = sep_val.join(cast(Sequence[str], seq_val))
+                if len(res_str) <= 1024:
+                    return True, res_str
+        if isinstance(node.func, ast.Name) and node.func.id == "dict":
+            out_call: dict[str, object] = {}
+            for kw in node.keywords:
+                if kw.arg is not None:
+                    ok_v, vv = _eval_py_const(kw.value, env, depth + 1)
+                    if ok_v:
+                        out_call[kw.arg] = vv
+            for arg in node.args:
+                if isinstance(arg, (ast.List, ast.Tuple)):
+                    for elt in arg.elts:
+                        if isinstance(elt, (ast.List, ast.Tuple)) and len(elt.elts) == 2:
+                            ok_k, kv = _eval_py_const(elt.elts[0], env, depth + 1)
+                            ok_v, vv = _eval_py_const(elt.elts[1], env, depth + 1)
+                            if ok_k and isinstance(kv, str) and ok_v:
+                                out_call[kv] = vv
+            return (True, out_call) if (out_call or (not node.args and not node.keywords)) else (False, None)
     return False, None
+
+
+def _prune_dead_py_stmts(stmts: Sequence[ast.stmt], env: dict[str, object]) -> list[ast.stmt]:
+    """Return statically reachable statements, pruning `if False:` / `while False:` / post-return dead code."""
+
+    reachable: list[ast.stmt] = []
+    local_env = dict(env)
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            ok, val = _eval_py_const(stmt.test, local_env)
+            if ok:
+                branch = stmt.body if bool(val) else stmt.orelse
+                reachable.extend(_prune_dead_py_stmts(branch, local_env))
+                continue
+            reachable.append(stmt)
+            continue
+        if isinstance(stmt, ast.While):
+            ok, val = _eval_py_const(stmt.test, local_env)
+            if ok and not bool(val):
+                reachable.extend(_prune_dead_py_stmts(stmt.orelse, local_env))
+                continue
+            reachable.append(stmt)
+            continue
+        reachable.append(stmt)
+        if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            break
+    return reachable
+
+
+def _iter_reachable_py_nodes(stmts: Sequence[ast.stmt], env: dict[str, object]) -> list[ast.AST]:
+    """Walk AST nodes strictly inside reachable statements (never entering statically dead branches)."""
+
+    nodes: list[ast.AST] = []
+    for stmt in _prune_dead_py_stmts(stmts, env):
+        if isinstance(stmt, (ast.If, ast.While)):
+            nodes.append(stmt)
+            nodes.extend(ast.walk(stmt.test))
+            nodes.extend(_iter_reachable_py_nodes(stmt.body, env))
+            nodes.extend(_iter_reachable_py_nodes(stmt.orelse, env))
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            nodes.append(stmt)
+            nodes.extend(ast.walk(stmt.iter))
+            nodes.extend(_iter_reachable_py_nodes(stmt.body, env))
+            nodes.extend(_iter_reachable_py_nodes(stmt.orelse, env))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            nodes.append(stmt)
+            for item in stmt.items:
+                nodes.extend(ast.walk(item))
+            nodes.extend(_iter_reachable_py_nodes(stmt.body, env))
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            nodes.append(stmt)
+            nodes.extend(_iter_reachable_py_nodes(stmt.body, env))
+            for handler in stmt.handlers:
+                nodes.extend(_iter_reachable_py_nodes(handler.body, env))
+            nodes.extend(_iter_reachable_py_nodes(stmt.orelse, env))
+            nodes.extend(_iter_reachable_py_nodes(stmt.finalbody, env))
+        else:
+            nodes.extend(ast.walk(stmt))
+    return nodes
 
 
 def _is_fabricated_value(key: str, val: object) -> bool:
@@ -1014,10 +1125,12 @@ def lint_python_benchmark_source(
     findings: list[LintFinding] = []
 
     time_aliases: set[str] = {"time"}
+    asyncio_aliases: set[str] = {"asyncio"}
     dt_aliases: set[str] = {"datetime"}
     wall_callables: set[str] = set()
     monotonic_callables: set[str] = set()
     sleep_callables: set[str] = set()
+    telemetry_sample_aliases: set[str] = {"BenchmarkHostSample"}
     mock_imported_names: set[str] = set()
     patch_imported_names: set[str] = set()
     unittest_aliases: set[str] = {"unittest"}
@@ -1027,6 +1140,8 @@ def lint_python_benchmark_source(
             for alias in node.names:
                 if alias.name == "time":
                     time_aliases.add(alias.asname or "time")
+                elif alias.name == "asyncio":
+                    asyncio_aliases.add(alias.asname or "asyncio")
                 elif alias.name == "unittest":
                     unittest_aliases.add(alias.asname or "unittest")
                 elif alias.name in {"unittest.mock", "mock"}:
@@ -1050,10 +1165,18 @@ def lint_python_benchmark_source(
                         wall_callables.add(local)
                     elif alias.name in _TIMER_CALL_NAMES:
                         monotonic_callables.add(local)
+            elif node.module == "asyncio":
+                for alias in node.names:
+                    if alias.name == "sleep":
+                        sleep_callables.add(alias.asname or alias.name)
             elif node.module == "datetime":
                 for alias in node.names:
                     if alias.name == "datetime":
                         dt_aliases.add(alias.asname or "datetime")
+            elif node.module.startswith(("aegis_cognition", "core.python.aegis")):
+                for alias in node.names:
+                    if alias.name == "BenchmarkHostSample":
+                        telemetry_sample_aliases.add(alias.asname or alias.name)
             elif node.module == "unittest":
                 for alias in node.names:
                     if alias.name == "mock":
@@ -1084,13 +1207,36 @@ def lint_python_benchmark_source(
                     )
                 )
 
-    # 1. Fail if PROVEN claims are emitted while importing zero AEGIS modules.
+    # Precompute module-level constants so string concatenation / variable indirection folds cleanly.
+    module_const_env: dict[str, object] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            ok, val = _eval_py_const(stmt.value, module_const_env)
+            if ok:
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        module_const_env[tgt.id] = dict(cast(dict[str, object], val)) if isinstance(val, dict) else val
+                    elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                        existing_dict = module_const_env.get(tgt.value.id)
+                        ok_k, k_val = _eval_py_const(tgt.slice, module_const_env)
+                        if isinstance(existing_dict, dict) and ok_k and isinstance(k_val, str):
+                            cast(dict[str, object], existing_dict)[k_val] = val
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
+            ok, val = _eval_py_const(stmt.value, module_const_env)
+            if ok:
+                module_const_env[stmt.target.id] = dict(cast(dict[str, object], val)) if isinstance(val, dict) else val
+
+    # 1. Fail if PROVEN claims are emitted (including folded string concat/f-string/join) while importing zero AEGIS modules.
     proven_lines: list[int] = []
     for node in ast.walk(tree):
         if id(node) in docstring_ids:
             continue
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value == "PROVEN":
             proven_lines.append(node.lineno)
+        elif isinstance(node, (ast.BinOp, ast.JoinedStr, ast.Call)):
+            ok_s, s_val = _eval_py_const(node, module_const_env)
+            if ok_s and isinstance(s_val, str) and s_val == "PROVEN":
+                proven_lines.append(node.lineno)
     if proven_lines and not has_aegis:
         findings.append(
             LintFinding(
@@ -1164,22 +1310,11 @@ def lint_python_benchmark_source(
                     )
                 )
 
-    # 4. Constant-propagation / dataflow check for fabricated host telemetry (literals, variables, **kwargs, BenchmarkHostSample).
-    module_const_env: dict[str, object] = {}
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign):
-            ok, val = _eval_py_const(stmt.value, module_const_env)
-            if ok:
-                for tgt in stmt.targets:
-                    if isinstance(tgt, ast.Name):
-                        module_const_env[tgt.id] = val
-        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
-            ok, val = _eval_py_const(stmt.value, module_const_env)
-            if ok:
-                module_const_env[stmt.target.id] = val
-
+    # 4. Constant-propagation / dataflow check for fabricated host telemetry (literals, aliases, dict mutations, **kwargs, BenchmarkHostSample).
     def _check_telemetry_in_stmts(stmts: Sequence[ast.stmt], parent_env: dict[str, object]) -> None:
-        env = dict(parent_env)
+        env: dict[str, object] = {
+            k: (dict(cast(dict[str, object], v)) if isinstance(v, dict) else v) for k, v in parent_env.items()
+        }
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 _check_telemetry_in_stmts(stmt.body, env)
@@ -1192,17 +1327,40 @@ def lint_python_benchmark_source(
                 if ok:
                     for tgt in stmt.targets:
                         if isinstance(tgt, ast.Name):
-                            env[tgt.id] = val
+                            env[tgt.id] = dict(cast(dict[str, object], val)) if isinstance(val, dict) else val
+                        elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                            target_dict = env.get(tgt.value.id)
+                            ok_k, k_val = _eval_py_const(tgt.slice, env)
+                            if isinstance(target_dict, dict) and ok_k and isinstance(k_val, str):
+                                cast(dict[str, object], target_dict)[k_val] = val
             elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
                 ok, val = _eval_py_const(stmt.value, env)
                 if ok:
-                    env[stmt.target.id] = val
+                    env[stmt.target.id] = dict(cast(dict[str, object], val)) if isinstance(val, dict) else val
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                call_node = stmt.value
+                if (
+                    isinstance(call_node.func, ast.Attribute)
+                    and call_node.func.attr == "update"
+                    and isinstance(call_node.func.value, ast.Name)
+                    and isinstance(env.get(call_node.func.value.id), dict)
+                ):
+                    target_dict = cast(dict[str, object], env[call_node.func.value.id])
+                    for arg in call_node.args:
+                        ok_u, u_val = _eval_py_const(arg, env)
+                        if ok_u and isinstance(u_val, dict):
+                            target_dict.update(cast(dict[str, object], u_val))
+                    for kw_u in call_node.keywords:
+                        if kw_u.arg is not None:
+                            ok_v, v_val = _eval_py_const(kw_u.value, env)
+                            if ok_v:
+                                target_dict[kw_u.arg] = v_val
 
             for sub in ast.walk(stmt):
                 if not isinstance(sub, ast.Call):
                     continue
                 _, sub_attr = _call_attr_and_module(sub)
-                if sub_attr == "BenchmarkHostSample":
+                if sub_attr in telemetry_sample_aliases:
                     for pos_arg in sub.args:
                         ok_p, pval = _eval_py_const(pos_arg, env)
                         if ok_p and (
@@ -1371,7 +1529,7 @@ def lint_python_benchmark_source(
                 for child in ast.walk(stmt):
                     if isinstance(child, ast.Call):
                         owner, attr = _call_attr_and_module(child)
-                        if (attr == "sleep" and owner in (time_aliases | {"asyncio"})) or (
+                        if (attr == "sleep" and owner in (time_aliases | asyncio_aliases)) or (
                             owner is None and attr in sleep_callables
                         ):
                             findings.append(
@@ -1449,60 +1607,59 @@ def lint_python_benchmark_source(
         local_dispatch_vars: dict[str, set[str]] = {}
         invoked_sut = False
         called_funcs: set[str] = set()
-        for stmt in stmts:
-            for child in ast.walk(stmt):
-                if isinstance(child, ast.Assign):
-                    # Dispatch lookup: `op = OPERATIONS[mode]`
-                    if (
-                        isinstance(child.value, ast.Subscript)
-                        and isinstance(child.value.value, ast.Name)
-                        and child.value.value.id in dispatch_tables
-                    ):
-                        for tgt in child.targets:
-                            if isinstance(tgt, ast.Name):
-                                local_dispatch_vars[tgt.id] = dispatch_tables[child.value.value.id]
-                    if _expr_references_sut(child.value, sut_vars, sut_attrs):
-                        for tgt in child.targets:
-                            if isinstance(tgt, ast.Name):
-                                sut_vars.add(tgt.id)
-                            elif (
-                                isinstance(tgt, ast.Attribute)
-                                and isinstance(tgt.value, ast.Name)
-                                and tgt.value.id == "self"
-                            ):
-                                sut_attrs.add(tgt.attr)
-                elif isinstance(child, ast.Call):
-                    owner, attr = _call_attr_and_module(child)
-                    if (owner in sut_vars) or (owner is None and attr in sut_vars):
-                        invoked_sut = True
-                    if isinstance(child.func, ast.Attribute):
-                        base: ast.AST = child.func
-                        while isinstance(base, ast.Attribute):
-                            if isinstance(base.value, ast.Name) and base.value.id == "self" and base.attr in sut_attrs:
-                                invoked_sut = True
-                            base = base.value
-                        if isinstance(base, ast.Name) and base.id in sut_vars:
+        for child in _iter_reachable_py_nodes(stmts, module_const_env):
+            if isinstance(child, ast.Assign):
+                # Dispatch lookup: `op = OPERATIONS[mode]`
+                if (
+                    isinstance(child.value, ast.Subscript)
+                    and isinstance(child.value.value, ast.Name)
+                    and child.value.value.id in dispatch_tables
+                ):
+                    for tgt in child.targets:
+                        if isinstance(tgt, ast.Name):
+                            local_dispatch_vars[tgt.id] = dispatch_tables[child.value.value.id]
+                if _expr_references_sut(child.value, sut_vars, sut_attrs):
+                    for tgt in child.targets:
+                        if isinstance(tgt, ast.Name):
+                            sut_vars.add(tgt.id)
+                        elif (
+                            isinstance(tgt, ast.Attribute)
+                            and isinstance(tgt.value, ast.Name)
+                            and tgt.value.id == "self"
+                        ):
+                            sut_attrs.add(tgt.attr)
+            elif isinstance(child, ast.Call):
+                owner, attr = _call_attr_and_module(child)
+                if (owner in sut_vars) or (owner is None and attr in sut_vars):
+                    invoked_sut = True
+                if isinstance(child.func, ast.Attribute):
+                    base: ast.AST = child.func
+                    while isinstance(base, ast.Attribute):
+                        if isinstance(base.value, ast.Name) and base.value.id == "self" and base.attr in sut_attrs:
                             invoked_sut = True
-                    if owner is None and attr in fn_defs:
-                        called_funcs.add(attr)
-                    if owner is None and attr in local_dispatch_vars:
-                        called_funcs.update(local_dispatch_vars[attr])
-                    if owner is None and attr in class_defs:
-                        for item in class_defs[attr].body:
-                            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                                called_funcs.add(f"{attr}.{item.name}")
-                    # Callables passed as arguments to helpers / OpenLoopHarness / paired_ab_ba_schedule
-                    for arg in (*child.args, *(kw.value for kw in child.keywords)):
-                        if isinstance(arg, ast.Name) and arg.id in fn_defs:
-                            called_funcs.add(arg.id)
-                        elif isinstance(arg, ast.Lambda):
-                            for lchild in ast.walk(arg):
-                                if isinstance(lchild, ast.Call):
-                                    l_owner, l_attr = _call_attr_and_module(lchild)
-                                    if (l_owner in sut_vars) or (l_owner is None and l_attr in sut_vars):
-                                        invoked_sut = True
-                                    if l_owner is None and l_attr in fn_defs:
-                                        called_funcs.add(l_attr)
+                        base = base.value
+                    if isinstance(base, ast.Name) and base.id in sut_vars:
+                        invoked_sut = True
+                if owner is None and attr in fn_defs:
+                    called_funcs.add(attr)
+                if owner is None and attr in local_dispatch_vars:
+                    called_funcs.update(local_dispatch_vars[attr])
+                if owner is None and attr in class_defs:
+                    for item in class_defs[attr].body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            called_funcs.add(f"{attr}.{item.name}")
+                # Callables passed as arguments to helpers / OpenLoopHarness / paired_ab_ba_schedule
+                for arg in (*child.args, *(kw.value for kw in child.keywords)):
+                    if isinstance(arg, ast.Name) and arg.id in fn_defs:
+                        called_funcs.add(arg.id)
+                    elif isinstance(arg, ast.Lambda):
+                        for lchild in ast.walk(arg):
+                            if isinstance(lchild, ast.Call):
+                                l_owner, l_attr = _call_attr_and_module(lchild)
+                                if (l_owner in sut_vars) or (l_owner is None and l_attr in sut_vars):
+                                    invoked_sut = True
+                                if l_owner is None and l_attr in fn_defs:
+                                    called_funcs.add(l_attr)
         return invoked_sut, called_funcs
 
     # Seed module-level SUT variables (e.g., `NATIVE = native_module()`).
@@ -1609,23 +1766,67 @@ def run_lint(root: Path = ROOT, *, target_paths: Sequence[Path | str] | None = N
     except Exception:
         rust_engine = "python_fallback"
 
+    _max_target_bytes = 4 * 1024 * 1024
+
+    def _is_redirected(p: Path) -> bool:
+        if p.is_symlink():
+            return True
+        is_junc = getattr(p, "is_junction", None)
+        if callable(is_junc):
+            try:
+                if bool(is_junc()):
+                    return True
+            except OSError:
+                return True
+        return False
+
+    def _confine_target_path(base_root: Path, raw_t: Path | str) -> Path | None:
+        resolved_root = base_root.expanduser().resolve()
+        raw_s = str(raw_t).strip()
+        if not raw_s or "\x00" in raw_s:
+            return None
+        cand = Path(raw_t)
+        if cand.drive and not cand.root:
+            return None
+        if ".." in cand.parts or ".." in Path(raw_s.replace("\\", "/")).parts:
+            return None
+        if cand.is_absolute():
+            norm_root = tuple(os.path.normcase(part) for part in resolved_root.parts)
+            norm_cand = tuple(os.path.normcase(part) for part in cand.parts)
+            if len(norm_cand) < len(norm_root) or norm_cand[: len(norm_root)] != norm_root:
+                return None
+            rel_parts = cand.parts[len(resolved_root.parts) :]
+        else:
+            rel_parts = cand.parts
+        if ".." in rel_parts:
+            return None
+        cursor = resolved_root
+        for part in rel_parts:
+            cursor = cursor / part
+            if _is_redirected(cursor):
+                return None
+        try:
+            final = cursor.resolve(strict=False)
+            final.relative_to(resolved_root)
+        except OSError, ValueError:
+            return None
+        return final
+
     if target_paths is not None:
+        resolved_root = root.expanduser().resolve()
         for raw_target in target_paths:
-            candidate = Path(raw_target)
-            if not candidate.is_absolute():
-                candidate = root / candidate
-            if candidate.is_symlink() or getattr(candidate, "is_junction", lambda: False)():
+            resolved = _confine_target_path(resolved_root, raw_target)
+            if resolved is None:
                 findings.append(
                     LintFinding(
-                        rule_id="BENCH_TARGET_MISSING",
+                        rule_id="BENCH_TARGET_PATH_ESCAPE",
                         language="unknown",
                         path=str(raw_target),
                         line=1,
-                        message=f"Explicit benchmark target refuses symlink/junction path: {raw_target}",
+                        message=f"Explicit benchmark target escapes workspace root or traverses symlink/junction: {raw_target}",
                     )
                 )
                 continue
-            resolved = candidate.resolve(strict=False)
             if not resolved.is_file():
                 findings.append(
                     LintFinding(
@@ -1638,9 +1839,29 @@ def run_lint(root: Path = ROOT, *, target_paths: Sequence[Path | str] | None = N
                 )
                 continue
             try:
-                rel = resolved.relative_to(root).as_posix()
-            except ValueError:
-                rel = resolved.as_posix()
+                if resolved.stat().st_size > _max_target_bytes:
+                    findings.append(
+                        LintFinding(
+                            rule_id="BENCH_TARGET_TOO_LARGE",
+                            language="unknown",
+                            path=resolved.relative_to(resolved_root).as_posix(),
+                            line=1,
+                            message=f"Explicit benchmark target exceeds {_max_target_bytes} byte limit",
+                        )
+                    )
+                    continue
+            except OSError:
+                findings.append(
+                    LintFinding(
+                        rule_id="BENCH_TARGET_MISSING",
+                        language="unknown",
+                        path=str(raw_target),
+                        line=1,
+                        message=f"Explicit benchmark target could not be statted: {raw_target}",
+                    )
+                )
+                continue
+            rel = resolved.relative_to(resolved_root).as_posix()
             if resolved.suffix.casefold() == ".rs":
                 rust_files.append(resolved)
                 findings.extend(lint_rust_bench_source(resolved.read_text(encoding="utf-8"), path=rel))

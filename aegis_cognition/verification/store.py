@@ -522,6 +522,31 @@ class VerificationStore:
                 "busy_timeout": busy_timeout,
             }
 
+    @staticmethod
+    def _session_state_hash(
+        *,
+        profile: ProjectProfile,
+        requirements: tuple[VerificationRequirement, ...],
+        plan: VerificationPlan,
+        session: DevelopmentVerificationSession,
+        observed_sut_paths: set[str],
+        feedback: list[dict[str, object]],
+    ) -> str:
+        return canonical_hash(
+            {
+                "session": session.contract_hash,
+                "profile": profile.contract_hash,
+                "plan": plan.contract_hash,
+                "requirements": [req.contract_hash for req in requirements],
+                "observed_sut_paths": sorted(observed_sut_paths),
+                "feedback": feedback,
+                "state": session.state,
+                "current_revision": session.current_revision,
+                "plan_hash": plan.plan_hash,
+                "policy_hash": profile.policy_hash,
+            }
+        )
+
     def save_session(
         self,
         *,
@@ -544,13 +569,13 @@ class VerificationStore:
         req_json = canonical_json([req.as_dict() for req in requirements])
         sut_json = canonical_json(sorted(observed_sut_paths))
         feedback_json = canonical_json(feedback)
-        payload_hash = canonical_hash(
-            {
-                "session": session.contract_hash,
-                "plan": plan.contract_hash,
-                "observed_sut_paths": sorted(observed_sut_paths),
-                "feedback_count": len(feedback),
-            }
+        payload_hash = self._session_state_hash(
+            profile=profile,
+            requirements=requirements,
+            plan=plan,
+            session=session,
+            observed_sut_paths=observed_sut_paths,
+            feedback=feedback,
         )
         with self._advisory_lock(), self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1066,9 +1091,13 @@ class VerificationStore:
                 expected_prev = entry_hash
                 expected_seq += 1
 
-            # Cross-verify immutable evidence tables against append-only ledger_entries
-            # so offline trigger-dropped edits or deletions in receipts/bindings/proofs/events
-            # cannot evade tamper detection.
+            # Cross-verify BOTH immutable evidence tables and mutable state tables
+            # (`sessions`, `runs`, `proposals`) against append-only `ledger_entries` so
+            # direct SQLite edits, deletions, or rollbacks to earlier revisions cannot
+            # evade tamper detection.
+            expected_sessions: dict[str, tuple[int, str]] = {}
+            expected_runs: dict[str, tuple[int, str]] = {}
+            expected_proposals: dict[str, tuple[int, str]] = {}
             expected_receipts: dict[str, tuple[int, str]] = {}
             expected_bindings: dict[str, tuple[int, str]] = {}
             expected_proofs: dict[str, tuple[int, str]] = {}
@@ -1080,7 +1109,13 @@ class VerificationStore:
                 etype = str(row["entry_type"])
                 eid = str(row["entity_id"])
                 phash = str(row["payload_hash"])
-                if etype.startswith("RECEIPT:"):
+                if etype.startswith("SESSION"):
+                    expected_sessions[eid] = (seq, phash)
+                elif etype.startswith("RUN:"):
+                    expected_runs[eid] = (seq, phash)
+                elif etype.startswith("PROPOSAL:"):
+                    expected_proposals[eid] = (seq, phash)
+                elif etype.startswith("RECEIPT:"):
                     expected_receipts[eid] = (seq, phash)
                 elif etype.startswith("OBLIGATION_BINDING:"):
                     expected_bindings[eid] = (seq, phash)
@@ -1201,7 +1236,139 @@ class VerificationStore:
                         )
                 return None
 
+            def _verify_sessions_table() -> LedgerChainVerification | None:
+                srows = conn.execute(
+                    """
+                    SELECT session_id, state, current_revision, plan_hash, policy_hash,
+                           profile_json, plan_json, session_json, requirements_json,
+                           observed_sut_paths_json, feedback_json
+                    FROM sessions
+                    """
+                ).fetchall()
+                seen_ids: set[str] = set()
+                for srow in srows:
+                    sid = str(srow["session_id"])
+                    seen_ids.add(sid)
+                    if sid not in expected_sessions:
+                        return LedgerChainVerification(
+                            valid=False,
+                            entry_count=len(rows),
+                            head_hash=expected_prev,
+                            broken_seq=None,
+                            reason=f"unlogged sessions row detected: {sid}",
+                        )
+                    seq_num, expected_hash = expected_sessions[sid]
+                    try:
+                        profile = ProjectProfile.from_dict(json.loads(str(srow["profile_json"])))
+                        plan = VerificationPlan.from_dict(json.loads(str(srow["plan_json"])))
+                        session = DevelopmentVerificationSession.from_dict(json.loads(str(srow["session_json"])))
+                        raw_reqs = cast(list[object], json.loads(str(srow["requirements_json"])))
+                        requirements = tuple(VerificationRequirement.from_dict(item) for item in raw_reqs)
+                        raw_suts = cast(list[object], json.loads(str(srow["observed_sut_paths_json"])))
+                        observed_suts = {str(p) for p in raw_suts}
+                        raw_fb = cast(list[object], json.loads(str(srow["feedback_json"])))
+                        feedback = [cast(dict[str, object], item) for item in raw_fb if isinstance(item, dict)]
+                    except Exception as exc:
+                        return LedgerChainVerification(
+                            valid=False,
+                            entry_count=len(rows),
+                            head_hash=expected_prev,
+                            broken_seq=seq_num,
+                            reason=f"sessions row {sid} failed contract validation: {exc}",
+                        )
+                    if (
+                        str(srow["state"]) != session.state
+                        or str(srow["current_revision"]) != session.current_revision
+                        or str(srow["plan_hash"]) != plan.plan_hash
+                        or str(srow["policy_hash"]) != profile.policy_hash
+                    ):
+                        return LedgerChainVerification(
+                            valid=False,
+                            entry_count=len(rows),
+                            head_hash=expected_prev,
+                            broken_seq=seq_num,
+                            reason=f"sessions row {sid} columns disagree with contract JSON vs ledger seq={seq_num}",
+                        )
+                    recomputed_state_hash = self._session_state_hash(
+                        profile=profile,
+                        requirements=requirements,
+                        plan=plan,
+                        session=session,
+                        observed_sut_paths=observed_suts,
+                        feedback=feedback,
+                    )
+                    if recomputed_state_hash != expected_hash:
+                        return LedgerChainVerification(
+                            valid=False,
+                            entry_count=len(rows),
+                            head_hash=expected_prev,
+                            broken_seq=seq_num,
+                            reason=f"sessions row {sid} state tamper or rollback detected vs ledger seq={seq_num}",
+                        )
+                for sid, (seq_num, _) in expected_sessions.items():
+                    if sid not in seen_ids:
+                        return LedgerChainVerification(
+                            valid=False,
+                            entry_count=len(rows),
+                            head_hash=expected_prev,
+                            broken_seq=seq_num,
+                            reason=f"logged sessions row {sid} missing (deleted) from table",
+                        )
+                return None
+
+            def _verify_runs_table() -> LedgerChainVerification | None:
+                rrows = conn.execute("SELECT run_id, session_id, run_json FROM runs").fetchall()
+                seen_ids: set[str] = set()
+                for rrow in rrows:
+                    rid = str(rrow["run_id"])
+                    seen_ids.add(rid)
+                    if rid not in expected_runs:
+                        return LedgerChainVerification(
+                            valid=False,
+                            entry_count=len(rows),
+                            head_hash=expected_prev,
+                            broken_seq=None,
+                            reason=f"unlogged runs row detected: {rid}",
+                        )
+                    seq_num, expected_hash = expected_runs[rid]
+                    try:
+                        parsed_run: object = json.loads(str(rrow["run_json"]))
+                    except Exception as exc:
+                        return LedgerChainVerification(
+                            valid=False,
+                            entry_count=len(rows),
+                            head_hash=expected_prev,
+                            broken_seq=seq_num,
+                            reason=f"runs row {rid} failed JSON parsing: {exc}",
+                        )
+                    if (
+                        not isinstance(parsed_run, dict)
+                        or canonical_hash(cast(dict[str, object], parsed_run)) != expected_hash
+                    ):
+                        return LedgerChainVerification(
+                            valid=False,
+                            entry_count=len(rows),
+                            head_hash=expected_prev,
+                            broken_seq=seq_num,
+                            reason=f"runs row {rid} tamper or rollback detected vs ledger seq={seq_num}",
+                        )
+                for rid, (seq_num, _) in expected_runs.items():
+                    if rid not in seen_ids:
+                        return LedgerChainVerification(
+                            valid=False,
+                            entry_count=len(rows),
+                            head_hash=expected_prev,
+                            broken_seq=seq_num,
+                            reason=f"logged runs row {rid} missing (deleted) from table",
+                        )
+                return None
+
             for mismatch in (
+                _verify_sessions_table(),
+                _verify_runs_table(),
+                _verify_immutable_table(
+                    "proposals", "proposal_id", "proposal_json", expected_proposals, TestChangeProposal.from_dict
+                ),
                 _verify_immutable_table(
                     "receipts", "receipt_id", "receipt_json", expected_receipts, ExecutionReceipt.from_dict
                 ),

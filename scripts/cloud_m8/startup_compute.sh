@@ -36,10 +36,61 @@ FUZZ_RUNS=$(get_metadata "fuzz_runs" "0")
 SCCACHE_PREFIX=$(get_metadata "sccache_prefix" "")
 SECRET_NAMES=$(get_metadata "secret_names" "")
 MAX_RUNTIME_SEC=$(get_metadata "max_runtime_sec" "3600")
+REPO_ARCHIVE_SHA256=$(get_metadata "repo_archive_sha256" "")
+RUSTUP_INIT_SHA256=$(get_metadata "rustup_init_sha256" "")
+UV_ARCHIVE_SHA256=$(get_metadata "uv_archive_sha256" "")
+WASMTIME_ARCHIVE_SHA256=$(get_metadata "wasmtime_archive_sha256" "")
 
 VM_NAME=$(curl -s -f -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/name" 2>/dev/null || hostname)
 ZONE=$(curl -s -f -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/zone" 2>/dev/null | awk -F/ '{print $NF}' || echo "us-central1-a")
 PROJECT_ID=$(curl -s -f -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/project/project-id" 2>/dev/null || get_metadata "project_id" "aegis-verification-2026")
+
+validate_metadata_field() {
+    local field_name="$1"
+    local field_val="$2"
+    local pattern="$3"
+    if [[ ! "${field_val}" =~ ${pattern} ]]; then
+        echo "[-] Fail-closed: invalid metadata value for '${field_name}'" >&2
+        exit 1
+    fi
+}
+
+validate_metadata_field "gcs_bucket" "${GCS_BUCKET}" '^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$'
+validate_metadata_field "tier" "${TIER}" '^[A-Za-z0-9_-]{1,32}$'
+validate_metadata_field "task" "${TASK}" '^[A-Za-z0-9_-]{1,64}$'
+validate_metadata_field "head_sha" "${HEAD_SHA}" '^([0-9a-fA-F]{7,40}|HEAD|UNKNOWN_HEAD)$'
+validate_metadata_field "run_id" "${RUN_ID}" '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+validate_metadata_field "zone" "${ZONE}" '^[a-z0-9-]{2,63}$'
+validate_metadata_field "project_id" "${PROJECT_ID}" '^[a-z][a-z0-9-]{1,62}$'
+validate_metadata_field "vm_name" "${VM_NAME}" '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$'
+validate_metadata_field "fuzz_max_total_time" "${FUZZ_MAX_TOTAL_TIME}" '^[0-9]{1,7}$'
+validate_metadata_field "fuzz_runs" "${FUZZ_RUNS}" '^[0-9]{1,9}$'
+validate_metadata_field "max_runtime_sec" "${MAX_RUNTIME_SEC}" '^[0-9]{1,7}$'
+if [ -n "${GCS_RUN_PREFIX}" ]; then
+    validate_metadata_field "gcs_run_prefix" "${GCS_RUN_PREFIX}" '^[A-Za-z0-9._/-]{1,256}$'
+    if [[ "${GCS_RUN_PREFIX}" == *".."* ]]; then
+        echo "[-] Fail-closed: path traversal rejected in gcs_run_prefix" >&2
+        exit 1
+    fi
+fi
+if [ -n "${ARTIFACT_REGISTRY}" ]; then
+    validate_metadata_field "artifact_registry" "${ARTIFACT_REGISTRY}" '^[A-Za-z0-9._/-]{1,256}$'
+fi
+if [ -n "${SCCACHE_PREFIX}" ]; then
+    validate_metadata_field "sccache_prefix" "${SCCACHE_PREFIX}" '^gs://[a-z0-9][a-z0-9._/-]{1,256}$'
+fi
+if [ -n "${REPO_ARCHIVE_SHA256}" ]; then
+    validate_metadata_field "repo_archive_sha256" "${REPO_ARCHIVE_SHA256}" '^[0-9a-fA-F]{64}$'
+fi
+if [ -n "${RUSTUP_INIT_SHA256}" ]; then
+    validate_metadata_field "rustup_init_sha256" "${RUSTUP_INIT_SHA256}" '^[0-9a-fA-F]{64}$'
+fi
+if [ -n "${UV_ARCHIVE_SHA256}" ]; then
+    validate_metadata_field "uv_archive_sha256" "${UV_ARCHIVE_SHA256}" '^[0-9a-fA-F]{64}$'
+fi
+if [ -n "${WASMTIME_ARCHIVE_SHA256}" ]; then
+    validate_metadata_field "wasmtime_archive_sha256" "${WASMTIME_ARCHIVE_SHA256}" '^[0-9a-fA-F]{64}$'
+fi
 
 if [ -z "${GCS_RUN_PREFIX}" ]; then
     GCS_RUN_PREFIX="runs/${RUN_ID}"
@@ -139,13 +190,21 @@ if [ -n "${ARTIFACT_REGISTRY}" ]; then
     gcloud auth configure-docker "${AR_HOST}" --quiet || true
 fi
 
-# 2. Unpack Repository from unique run-scoped GCS URI (before toolchain pin lookup)
+# 2. Unpack Repository from unique run-scoped GCS URI (with SHA-256 integrity verification)
 echo "[+] Step 2: Unpacking repository into ${WORKSPACE}..."
 if [ -f "/tmp/repo.tar.gz" ]; then
+    if [ -n "${REPO_ARCHIVE_SHA256}" ]; then
+        printf '%s  %s\n' "${REPO_ARCHIVE_SHA256}" "/tmp/repo.tar.gz" | sha256sum -c -
+    fi
     tar -xzf /tmp/repo.tar.gz -C "${WORKSPACE}"
 elif [ -n "${GCS_BUCKET}" ]; then
     echo "[+] Downloading repository archive from ${GCS_RUN_URI}/repo.tar.gz..."
     gcloud storage cp "${GCS_RUN_URI}/repo.tar.gz" /tmp/repo.tar.gz
+    if [ -z "${REPO_ARCHIVE_SHA256}" ]; then
+        echo "[-] Fail-closed: repo_archive_sha256 metadata is required before unpacking GCS repo.tar.gz." >&2
+        exit 1
+    fi
+    printf '%s  %s\n' "${REPO_ARCHIVE_SHA256}" "/tmp/repo.tar.gz" | sha256sum -c -
     tar -xzf /tmp/repo.tar.gz -C "${WORKSPACE}"
 else
     echo "[-] No repository archive found at /tmp/repo.tar.gz or ${GCS_RUN_URI}/repo.tar.gz."
@@ -154,15 +213,27 @@ fi
 
 cd "${WORKSPACE}"
 
-# 3. Runtime Secret Manager Injection (names only in metadata; never persisted/logged)
+# 3. Runtime Secret Manager Injection (strict allowlist; blocks LD_PRELOAD/PATH/PYTHONPATH/etc.)
 if [ -n "${SECRET_NAMES}" ]; then
-    echo "[+] Step 3: Loading requested secret names from GCP Secret Manager into process env..."
-    IFS='|' read -ra SEC_LIST <<< "${SECRET_NAMES}"
+    echo "[+] Step 3: Loading allowlisted secret names from GCP Secret Manager into process env..."
+    IFS='|:' read -ra SEC_LIST <<< "${SECRET_NAMES}"
     for sec_name in "${SEC_LIST[@]}"; do
         if [ -z "${sec_name}" ]; then
             continue
         fi
+        if [[ ! "${sec_name}" =~ ^[A-Za-z][A-Za-z0-9_-]{0,127}$ ]]; then
+            echo "    [BLOCKED] Invalid secret name syntax rejected" >&2
+            continue
+        fi
         env_var=$(printf '%s' "${sec_name}" | tr '[:lower:]-' '[:upper:]_')
+        case "${env_var}" in
+            OPENAI_API_KEY|ANTHROPIC_API_KEY|OPENROUTER_API_KEY|NVIDIA_API_KEY|NIM_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GROQ_API_KEY|MISTRAL_API_KEY|COHERE_API_KEY|DEEPSEEK_API_KEY|TOGETHER_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|GITHUB_TOKEN|AEGIS_*)
+                ;;
+            *)
+                echo "    [BLOCKED] Refusing to export non-allowlisted secret env var '${env_var}'" >&2
+                continue
+                ;;
+        esac
         if val=$(gcloud secrets versions access latest --secret="${sec_name}" --project="${PROJECT_ID}" 2>/dev/null); then
             export "${env_var}=${val}"
             echo "    [OK] Loaded secret resource '${sec_name}' into \$${env_var} (value redacted)"
@@ -187,8 +258,25 @@ if [ -f "${WORKSPACE}/rust-toolchain.toml" ]; then
 fi
 echo "    Pinned Rust toolchain: ${RUST_CHANNEL}"
 
+ARCH="$(uname -m)"
 if ! command -v rustup &>/dev/null; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "${RUST_CHANNEL}" --profile minimal --component rustfmt,clippy
+    RUSTUP_INIT_BIN="/tmp/rustup-init"
+    RUSTUP_URL="https://static.rust-lang.org/rustup/dist/${ARCH}-unknown-linux-gnu/rustup-init"
+    curl --proto '=https' --tlsv1.2 -fsSL "${RUSTUP_URL}" -o "${RUSTUP_INIT_BIN}"
+    if [ -n "${RUSTUP_INIT_SHA256}" ]; then
+        printf '%s  %s\n' "${RUSTUP_INIT_SHA256}" "${RUSTUP_INIT_BIN}" | sha256sum -c -
+    else
+        curl --proto '=https' --tlsv1.2 -fsSL "${RUSTUP_URL}.sha256" -o "${RUSTUP_INIT_BIN}.sha256"
+        EXPECTED_RUSTUP_SHA="$(awk '{print $1}' "${RUSTUP_INIT_BIN}.sha256")"
+        if [[ ! "${EXPECTED_RUSTUP_SHA}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "[-] Fail-closed: invalid rustup-init SHA-256 digest" >&2
+            exit 1
+        fi
+        printf '%s  %s\n' "${EXPECTED_RUSTUP_SHA}" "${RUSTUP_INIT_BIN}" | sha256sum -c -
+    fi
+    chmod 0755 "${RUSTUP_INIT_BIN}"
+    "${RUSTUP_INIT_BIN}" -y --default-toolchain "${RUST_CHANNEL}" --profile minimal --component rustfmt,clippy
+    rm -f "${RUSTUP_INIT_BIN}" "${RUSTUP_INIT_BIN}.sha256"
 fi
 
 [ -f "${CARGO_HOME}/env" ] && source "${CARGO_HOME}/env" || true
@@ -206,10 +294,28 @@ if command -v sccache &>/dev/null || cargo install --locked sccache >/dev/null 2
     export RUSTC_WRAPPER="sccache"
 fi
 
-# 5. Pinned uv + CPython 3.14.7 Environment (NO Python 3.11 syntax rewriting!)
-echo "[+] Step 5: Installing uv and pinned CPython 3.14.7..."
+# 5. Pinned uv + CPython 3.14.7 Environment (checksum-verified archive; no piped shell installer)
+echo "[+] Step 5: Installing pinned uv and CPython 3.14.7..."
+UV_VERSION="0.12.9"
 if ! command -v uv &>/dev/null; then
-    curl -LsSf https://astral.sh/uv/install.sh | sh
+    UV_ARCHIVE="/tmp/uv-${UV_VERSION}-${ARCH}-unknown-linux-gnu.tar.gz"
+    UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${ARCH}-unknown-linux-gnu.tar.gz"
+    curl --proto '=https' --tlsv1.2 -fsSL "${UV_URL}" -o "${UV_ARCHIVE}"
+    if [ -n "${UV_ARCHIVE_SHA256}" ]; then
+        printf '%s  %s\n' "${UV_ARCHIVE_SHA256}" "${UV_ARCHIVE}" | sha256sum -c -
+    else
+        curl --proto '=https' --tlsv1.2 -fsSL "${UV_URL}.sha256" -o "${UV_ARCHIVE}.sha256"
+        EXPECTED_UV_SHA="$(awk '{print $1}' "${UV_ARCHIVE}.sha256")"
+        if [[ ! "${EXPECTED_UV_SHA}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "[-] Fail-closed: invalid uv SHA-256 digest" >&2
+            exit 1
+        fi
+        printf '%s  %s\n' "${EXPECTED_UV_SHA}" "${UV_ARCHIVE}" | sha256sum -c -
+    fi
+    mkdir -p /root/.local/bin /tmp/uv-extract
+    tar -xzf "${UV_ARCHIVE}" -C /tmp/uv-extract
+    install -m 0755 "/tmp/uv-extract/uv-${ARCH}-unknown-linux-gnu/uv" /root/.local/bin/uv
+    rm -rf /tmp/uv-extract "${UV_ARCHIVE}" "${UV_ARCHIVE}.sha256"
     export PATH="/root/.local/bin:${PATH}"
 fi
 
@@ -282,7 +388,17 @@ if [ -f "scripts/linux_cgroup_live_probe.py" ]; then
 EOF
     fi
     if [ -f "${NV001_RECEIPT}" ]; then
-        python -c "import json; p='${NV001_RECEIPT}'; d = json.load(open(p)); d['truth_claim'] = False; d['verified'] = d.get('status') == 'LIVE VERIFIED'; json.dump(d, open(p, 'w'), indent=2)" || true
+        python - "${NV001_RECEIPT}" <<'PY' || true
+import json
+import sys
+from pathlib import Path
+
+receipt_path = Path(sys.argv[1])
+data = json.loads(receipt_path.read_text(encoding="utf-8"))
+data["truth_claim"] = False
+data["verified"] = data.get("status") == "LIVE VERIFIED"
+receipt_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
     fi
 fi
 
@@ -405,7 +521,7 @@ if [ -n "${WHEEL_FILE}" ]; then
     rm -rf /tmp/wheel_test_venv
     uv venv --python 3.14.7 /tmp/wheel_test_venv
     uv pip install --python /tmp/wheel_test_venv/bin/python blake3 "${WHEEL_FILE}" || true
-    if AEGIS_DESKTOP_SIDECAR=1 /tmp/wheel_test_venv/bin/python -c "import aegis_cognition; from aegis_cognition import aegis_nerve; print('Wheel and ABI loaded successfully:', dir(aegis_nerve))"; then
+    if AEGIS_DESKTOP_SIDECAR=1 /tmp/wheel_test_venv/bin/python -c 'import aegis_cognition; from aegis_cognition import aegis_nerve; print("Wheel and ABI loaded successfully:", dir(aegis_nerve))'; then
         cat <<EOF > "${WHEEL_RECEIPT}"
 {
   "schema": "aegis-wheel-parity-receipt-v1",
@@ -499,9 +615,28 @@ NV017_RECEIPT="${EVIDENCE_DIR}/quickjs_full_interpreter_cold_start_capture.json"
 if [ -f "scripts/quickjs_cold_start_gate.py" ]; then
     if [ -f "artifacts/quickjs_full_interpreter.wasm" ]; then
         if ! command -v wasmtime &>/dev/null; then
-            curl https://wasmtime.dev/install.sh -sSf | bash || true
-            export PATH="/root/.wasmtime/bin:${PATH}"
-            ln -sf /root/.wasmtime/bin/wasmtime /usr/local/bin/wasmtime 2>/dev/null || true
+            WASMTIME_VERSION="v50.0.3"
+            WASMTIME_TARBALL="wasmtime-${WASMTIME_VERSION}-${ARCH}-linux.tar.xz"
+            WASMTIME_URL="https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/${WASMTIME_TARBALL}"
+            if curl --proto '=https' --tlsv1.2 -fsSL "${WASMTIME_URL}" -o "/tmp/${WASMTIME_TARBALL}"; then
+                WASMTIME_VERIFIED=0
+                if [ -n "${WASMTIME_ARCHIVE_SHA256}" ]; then
+                    if printf '%s  %s\n' "${WASMTIME_ARCHIVE_SHA256}" "/tmp/${WASMTIME_TARBALL}" | sha256sum -c -; then
+                        WASMTIME_VERIFIED=1
+                    fi
+                elif curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/SHA256SUMS" -o /tmp/wasmtime.SHA256SUMS; then
+                    EXPECTED_WT_SHA="$(awk -v f="${WASMTIME_TARBALL}" '$2 == f || $2 == ("*" f) {print $1; exit}' /tmp/wasmtime.SHA256SUMS)"
+                    if [[ "${EXPECTED_WT_SHA}" =~ ^[0-9a-fA-F]{64}$ ]] && printf '%s  %s\n' "${EXPECTED_WT_SHA}" "/tmp/${WASMTIME_TARBALL}" | sha256sum -c -; then
+                        WASMTIME_VERIFIED=1
+                    fi
+                fi
+                if [ "${WASMTIME_VERIFIED}" -eq 1 ]; then
+                    mkdir -p /tmp/wasmtime-extract
+                    tar -xJf "/tmp/${WASMTIME_TARBALL}" -C /tmp/wasmtime-extract
+                    install -m 0755 "/tmp/wasmtime-extract/wasmtime-${WASMTIME_VERSION}-${ARCH}-linux/wasmtime" /usr/local/bin/wasmtime
+                fi
+                rm -rf /tmp/wasmtime-extract "/tmp/${WASMTIME_TARBALL}" /tmp/wasmtime.SHA256SUMS
+            fi
         fi
         if command -v wasmtime &>/dev/null; then
             cat << 'EOF_QJS' > /usr/local/bin/qjs-wasm-runner
@@ -541,72 +676,80 @@ echo "[+] [NV-020] Verifying trust policy hash across constructor matrix..."
 TRUST_RECEIPT="${EVIDENCE_DIR}/trust_policy_hash_receipt.json"
 export AEGIS_DESKTOP_SIDECAR=1
 export PYTHONPATH="${WORKSPACE}:${PYTHONPATH:-}"
-python -c "
+python - "${TRUST_RECEIPT}" <<'PY'
 import json
+import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
+trust_receipt_path = Path(sys.argv[1])
 try:
     from core.python.aegis.trust_policy import trust_policy_hash, trust_policy_payload
     from aegis_cognition.config import trust_policy_hash as config_hash
 
     matrix = {}
     all_match = True
-    for level in ('DEV', 'STAGING', 'PROD'):
+    for level in ("DEV", "STAGING", "PROD"):
         ch = config_hash(level)
         th = trust_policy_hash(level)
         payload = trust_policy_payload(level)
-        match = (ch == th)
+        match = ch == th
         if not match:
             all_match = False
         matrix[level] = {
-            'config_hash': ch,
-            'canonical_hash': th,
-            'hash_match': match,
-            'missing_artifact_policy': payload.get('missing_artifact_policy'),
+            "config_hash": ch,
+            "canonical_hash": th,
+            "hash_match": match,
+            "missing_artifact_policy": payload.get("missing_artifact_policy"),
         }
 
     receipt = {
-        'schema': 'aegis-trust-policy-cross-cell-receipt-v1',
-        'truth_claim': False,
-        'verified': all_match,
-        'status': 'PROVEN' if all_match else 'FAILED',
-        'matrix': matrix,
-        'verified_at_utc': datetime.now(UTC).replace(microsecond=0).isoformat().replace('+00:00', 'Z'),
+        "schema": "aegis-trust-policy-cross-cell-receipt-v1",
+        "truth_claim": False,
+        "verified": all_match,
+        "status": "PROVEN" if all_match else "FAILED",
+        "matrix": matrix,
+        "verified_at_utc": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
     }
 except Exception as err:
     receipt = {
-        'schema': 'aegis-trust-policy-cross-cell-receipt-v1',
-        'truth_claim': False,
-        'verified': False,
-        'status': 'FAILED',
-        'error': f'Import or execution error: {err}',
-        'matrix': {},
-        'verified_at_utc': datetime.now(UTC).replace(microsecond=0).isoformat().replace('+00:00', 'Z'),
+        "schema": "aegis-trust-policy-cross-cell-receipt-v1",
+        "truth_claim": False,
+        "verified": False,
+        "status": "FAILED",
+        "error": f"Import or execution error: {err}",
+        "matrix": {},
+        "verified_at_utc": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
     }
 
-with open('${TRUST_RECEIPT}', 'w', encoding='utf-8') as f:
-    json.dump(receipt, f, indent=2)
-print('NV-020 verification complete: status =', receipt['status'])
-"
+trust_receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+print("NV-020 verification complete: status =", receipt["status"])
+PY
 
 # Sync sccache back to GCS if enabled
 if [ -n "${SCCACHE_PREFIX}" ] && [ -d "/opt/sccache" ]; then
     gcloud storage rsync /opt/sccache "${SCCACHE_PREFIX}" --quiet >/dev/null 2>&1 || true
 fi
 
-# Generate PROVENANCE.json for evidence dir
-python -c "
+# Generate PROVENANCE.json for evidence dir (all dynamic values passed via argv; zero shell interpolation)
+python - "${EVIDENCE_DIR}" "${WORKSPACE}" "${ZONE}" "${TIER}" "${RUN_ID}" <<'PY' || true
 import json
+import sys
 from pathlib import Path
 from scripts.cloud_m8.provenance import build_provenance_manifest
+
+evidence_dir, workspace, zone, tier, run_id = sys.argv[1:6]
 manifest = build_provenance_manifest(
-    Path('${EVIDENCE_DIR}'),
-    root=Path('${WORKSPACE}'),
-    tier='gcp-${ZONE}-${TIER}',
-    exact_command='startup_compute.sh (run_id=${RUN_ID})',
+    Path(evidence_dir),
+    root=Path(workspace),
+    tier=f"gcp-{zone}-{tier}",
+    exact_command=f"startup_compute.sh (run_id={run_id})",
 )
-Path('${EVIDENCE_DIR}/PROVENANCE.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-" || true
+(Path(evidence_dir) / "PROVENANCE.json").write_text(
+    json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+    encoding="utf-8",
+)
+PY
 
 # ------------------------------------------------------------------------------
 # 8. Package and Upload Evidence to Unique Run Prefix

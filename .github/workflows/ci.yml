@@ -82,11 +82,12 @@ jobs:
                 docs/architecture/document_inventory.json|\
                 schemas/*.json|\
                 quality/registry/*.json|\
+                artifacts/*|\
                 scripts/evidence_consistency_gate.py) authority=true ;;
               esac
               case "$path" in
                 docs/*.py) runtime=true ;;
-                docs/*|*.md|.agents/*|.aegis/*|artifacts/*|.local/*) ;;
+                docs/*|*.md|.agents/*|.aegis/*|.local/*) ;;
                 *) runtime=true ;;
               esac
             done <<< "$changed_paths"
@@ -247,7 +248,7 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt, clippy
       - name: Install pinned uv
-        run: python -m pip install --upgrade pip "uv==${{ env.UV_VERSION }}"
+        run: python -m pip install --no-input "uv==${{ env.UV_VERSION }}"
       - name: Architecture fitness
         run: python scripts/architecture_fitness.py
       - name: Document consistency
@@ -378,7 +379,7 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - name: Install pinned uv
-        run: python -m pip install --upgrade pip "uv==${{ env.UV_VERSION }}"
+        run: python -m pip install --no-input "uv==${{ env.UV_VERSION }}"
       - name: Resolve locked desktop sidecar environment
         run: uv sync --locked --extra all --extra dev --group desktop
       - name: Verify selected Python runtime
@@ -464,7 +465,7 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt, clippy
       - name: Install pinned uv
-        run: python -m pip install --upgrade pip "uv==${{ env.UV_VERSION }}"
+        run: python -m pip install --no-input "uv==${{ env.UV_VERSION }}"
       - name: Resolve locked environment
         run: uv sync --locked --extra all --extra dev
       - name: Verify selected Python runtime
@@ -580,7 +581,7 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - name: Install pinned uv
-        run: python -m pip install --upgrade pip "uv==${{ env.UV_VERSION }}"
+        run: python -m pip install --no-input "uv==${{ env.UV_VERSION }}"
       - name: Resolve locked environment
         run: uv sync --locked --extra all --extra dev
       - name: Verify selected Python runtime
@@ -611,7 +612,9 @@ jobs:
           else
             python_bin="$PWD/.wheel-smoke/bin/python"
           fi
-          "$python_bin" -m pip install artifacts/wheels/*.whl
+          uv export --locked --no-dev --no-emit-project --output-file .wheel-smoke/requirements.lock.txt
+          "$python_bin" -m pip install --no-input --require-hashes -r .wheel-smoke/requirements.lock.txt
+          "$python_bin" -m pip install --no-input --no-deps artifacts/wheels/*.whl
           (
             cd .wheel-smoke
             "$python_bin" - <<'PY'

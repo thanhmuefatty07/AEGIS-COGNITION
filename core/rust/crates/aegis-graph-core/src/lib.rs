@@ -797,49 +797,401 @@ fn resolve_scoped_overlay_subset(
         .collect()
 }
 
+const MAX_GRAPH_LATEST_BYTES: usize = 256;
+static CSR_TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn is_reparse_or_symlink_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_single_normal_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 128
+        || name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name == "."
+        || name == ".."
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+fn is_safe_csr_filename(name: &str) -> bool {
+    if !is_single_normal_filename(name) {
+        return false;
+    }
+    if name == "graph.csr" {
+        return true;
+    }
+    name.strip_prefix("graph.")
+        .and_then(|rest| rest.strip_suffix(".csr"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn verify_dir_contained(canon_root: &Path, dir: &Path) -> Result<PathBuf, GraphEngineError> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+        return Err(GraphEngineError::Containment(
+            ContainmentError::ReparseOrSymlink(dir.display().to_string()),
+        ));
+    }
+    let canon_dir = std::fs::canonicalize(dir)?;
+    if canon_dir != canon_root.join(".aegis") || !canon_dir.starts_with(canon_root) {
+        return Err(GraphEngineError::Containment(
+            ContainmentError::ReparseOrSymlink(dir.display().to_string()),
+        ));
+    }
+    Ok(canon_dir)
+}
+
+fn validate_aegis_dir(root: &Path, create: bool) -> Result<Option<PathBuf>, GraphEngineError> {
+    let canon_root = validate_root_dir(root)?;
+    let dir = canon_root.join(".aegis");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+                return Err(GraphEngineError::Containment(
+                    ContainmentError::ReparseOrSymlink(dir.display().to_string()),
+                ));
+            }
+            Ok(Some(verify_dir_contained(&canon_root, &dir)?))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(GraphEngineError::Io(e)),
+            }
+            Ok(Some(verify_dir_contained(&canon_root, &dir)?))
+        }
+        Err(err) => Err(GraphEngineError::Io(err)),
+    }
+}
+
+fn reject_symlink_or_non_file_if_exists(path: &Path) -> Result<(), GraphEngineError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                return Err(GraphEngineError::Containment(
+                    ContainmentError::ReparseOrSymlink(path.display().to_string()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(GraphEngineError::Io(err)),
+    }
+}
+
+fn open_contained_aegis_file_read(
+    canon_root: &Path,
+    canon_dir: &Path,
+    name: &str,
+) -> Result<Option<std::fs::File>, GraphEngineError> {
+    if !is_single_normal_filename(name) {
+        return Err(GraphEngineError::Containment(ContainmentError::UnsafePath(
+            name.to_owned(),
+        )));
+    }
+    let _ = verify_dir_contained(canon_root, canon_dir)?;
+    let path = canon_dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                return Err(GraphEngineError::Containment(
+                    ContainmentError::ReparseOrSymlink(path.display().to_string()),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(GraphEngineError::Io(err)),
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(GraphEngineError::Containment(
+                ContainmentError::ReparseOrSymlink(path.display().to_string()),
+            ));
+        }
+        Err(err) => return Err(GraphEngineError::Io(err)),
+    };
+    let meta = file.metadata()?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+        return Err(GraphEngineError::Containment(
+            ContainmentError::ReparseOrSymlink(path.display().to_string()),
+        ));
+    }
+    let canon_file = std::fs::canonicalize(&path)?;
+    if !canon_file.starts_with(canon_dir) {
+        return Err(GraphEngineError::Containment(
+            ContainmentError::ReparseOrSymlink(path.display().to_string()),
+        ));
+    }
+    Ok(Some(file))
+}
+
+fn atomic_write_contained_aegis_file(
+    canon_root: &Path,
+    canon_dir: &Path,
+    final_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, GraphEngineError> {
+    use std::io::Write;
+
+    if !is_single_normal_filename(final_name) {
+        return Err(GraphEngineError::Containment(ContainmentError::UnsafePath(
+            final_name.to_owned(),
+        )));
+    }
+    let _ = verify_dir_contained(canon_root, canon_dir)?;
+    let final_path = canon_dir.join(final_name);
+    reject_symlink_or_non_file_if_exists(&final_path)?;
+
+    let pid = std::process::id();
+    let nonce = CSR_TMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(".{final_name}.{pid}.{nonce}.tmp");
+    let tmp_path = canon_dir.join(&tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    let write_res = (|| -> Result<(), GraphEngineError> {
+        let meta = file.metadata()?;
+        if is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+            return Err(GraphEngineError::Containment(
+                ContainmentError::ReparseOrSymlink(tmp_path.display().to_string()),
+            ));
+        }
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = verify_dir_contained(canon_root, canon_dir)
+        .and_then(|_| reject_symlink_or_non_file_if_exists(&final_path))
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(GraphEngineError::Io(err));
+    }
+    Ok(final_path)
+}
+
 fn persist_csr_generation(
     root: &Path,
     epoch: u64,
     bytes: &[u8],
-) -> Result<PathBuf, std::io::Error> {
-    let dir = root.join(".aegis");
-    std::fs::create_dir_all(&dir)?;
-    let csr_path = dir.join(format!("graph.{epoch}.csr"));
-    let tmp_path = dir.join(format!("graph.{epoch}.csr.tmp"));
-    std::fs::write(&tmp_path, bytes)?;
-    std::fs::rename(&tmp_path, &csr_path)?;
+) -> Result<PathBuf, GraphEngineError> {
+    let canon_root = validate_root_dir(root)?;
+    let canon_dir = validate_aegis_dir(&canon_root, true)?.ok_or_else(|| {
+        GraphEngineError::Containment(ContainmentError::UnsafePath(
+            canon_root.join(".aegis").display().to_string(),
+        ))
+    })?;
+    let gen_name = format!("graph.{epoch}.csr");
+    let csr_path = atomic_write_contained_aegis_file(&canon_root, &canon_dir, &gen_name, bytes)?;
 
-    // Also update `.aegis/graph.csr` when unlocked (best-effort canonical alias; Windows keeps generation files)
-    let canonical_csr = dir.join("graph.csr");
-    let canonical_tmp = dir.join("graph.csr.tmp");
-    if std::fs::write(&canonical_tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&canonical_tmp, &canonical_csr);
-        let _ = std::fs::remove_file(&canonical_tmp);
-    }
+    // Best-effort canonical alias; reject symlinks/reparse points if pre-planted at `graph.csr`.
+    reject_symlink_or_non_file_if_exists(&canon_dir.join("graph.csr"))?;
+    let _ = atomic_write_contained_aegis_file(&canon_root, &canon_dir, "graph.csr", bytes);
 
-    let head_tmp = dir.join("graph.latest.tmp");
-    let head_path = dir.join("graph.latest");
-    std::fs::write(&head_tmp, format!("graph.{epoch}.csr"))?;
-    std::fs::rename(&head_tmp, &head_path)?;
+    atomic_write_contained_aegis_file(
+        &canon_root,
+        &canon_dir,
+        "graph.latest",
+        gen_name.as_bytes(),
+    )?;
     Ok(csr_path)
 }
 
 fn try_open_latest_csr(root: &Path) -> Result<Option<Arc<MmapCsr>>, GraphEngineError> {
-    let dir = root.join(".aegis");
-    let head_path = dir.join("graph.latest");
-    if let Ok(name) = std::fs::read_to_string(&head_path) {
-        let candidate = dir.join(name.trim());
-        if candidate.is_file()
-            && let Ok(csr) = MmapCsr::open_mmap(&candidate)
+    use std::io::Read;
+
+    let canon_root = validate_root_dir(root)?;
+    let Some(canon_dir) = validate_aegis_dir(&canon_root, false)? else {
+        return Ok(None);
+    };
+
+    if let Some(head_file) =
+        open_contained_aegis_file_read(&canon_root, &canon_dir, "graph.latest")?
+    {
+        let mut buf = Vec::with_capacity(64);
+        head_file
+            .take((MAX_GRAPH_LATEST_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_GRAPH_LATEST_BYTES {
+            return Err(GraphEngineError::Containment(ContainmentError::UnsafePath(
+                "graph.latest exceeds maximum pointer size".to_owned(),
+            )));
+        }
+        let raw = std::str::from_utf8(&buf)
+            .map_err(|_| GraphEngineError::Containment(ContainmentError::UnsupportedContent))?;
+        let name = raw.trim();
+        if !is_safe_csr_filename(name) {
+            return Err(GraphEngineError::Containment(ContainmentError::UnsafePath(
+                name.to_owned(),
+            )));
+        }
+        if let Some(csr_file) = open_contained_aegis_file_read(&canon_root, &canon_dir, name)?
+            && let Ok(csr) = MmapCsr::open_mmap_file(csr_file)
         {
             return Ok(Some(Arc::new(csr)));
         }
     }
-    let canonical = dir.join("graph.csr");
-    if canonical.is_file()
-        && let Ok(csr) = MmapCsr::open_mmap(&canonical)
+
+    if let Some(canon_file) = open_contained_aegis_file_read(&canon_root, &canon_dir, "graph.csr")?
+        && let Ok(csr) = MmapCsr::open_mmap_file(canon_file)
     {
         return Ok(Some(Arc::new(csr)));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::*;
+
+    #[test]
+    fn try_open_latest_csr_rejects_path_traversal_and_absolute_pointers() {
+        let outer = tempfile::tempdir().expect("tempdir");
+        let ws = outer.path().join("ws");
+        let aegis_dir = ws.join(".aegis");
+        let outside_dir = outer.path().join("outside");
+        std::fs::create_dir_all(&aegis_dir).expect("mkdir .aegis");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+        let csr_bytes = build_csr_bytes(7, [3u8; 32], &[], &[], &[]);
+        let outside_csr = outside_dir.join("crafted.csr");
+        std::fs::write(&outside_csr, &csr_bytes).expect("write outside csr");
+
+        for bad_pointer in [
+            "../../outside/crafted.csr".to_owned(),
+            "../outside/crafted.csr".to_owned(),
+            outside_csr.display().to_string(),
+            "sub/graph.1.csr".to_owned(),
+            "graph..csr".to_owned(),
+            "evil.csr".to_owned(),
+        ] {
+            std::fs::write(aegis_dir.join("graph.latest"), &bad_pointer)
+                .expect("write poisoned graph.latest");
+            let res = try_open_latest_csr(&ws);
+            assert!(
+                matches!(res, Err(GraphEngineError::Containment(_))),
+                "expected containment error for `{bad_pointer}`, got err={:?}",
+                res.err()
+            );
+        }
+    }
+
+    #[test]
+    fn persist_and_open_reject_symlink_or_junction_aegis_dir() {
+        let outer = tempfile::tempdir().expect("tempdir");
+        let ws = outer.path().join("ws");
+        let outside_target = outer.path().join("outside_write_target");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        std::fs::create_dir_all(&outside_target).expect("mkdir outside");
+        let aegis_link = ws.join(".aegis");
+
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &aegis_link.to_string_lossy(),
+                    &outside_target.to_string_lossy(),
+                ])
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_target, &aegis_link).expect("symlink");
+        }
+
+        let csr_bytes = build_csr_bytes(9, [9u8; 32], &[], &[], &[]);
+        let persist_res = persist_csr_generation(&ws, 9, &csr_bytes);
+        assert!(
+            matches!(persist_res, Err(GraphEngineError::Containment(_))),
+            "persist must reject junction/symlink .aegis, got {persist_res:?}"
+        );
+        assert!(
+            !outside_target.join("graph.9.csr").exists(),
+            "outside target must never receive persisted CSR"
+        );
+        assert!(
+            !outside_target.join("graph.latest").exists(),
+            "outside target must never receive graph.latest"
+        );
+
+        let open_res = try_open_latest_csr(&ws);
+        assert!(
+            matches!(open_res, Err(GraphEngineError::Containment(_))),
+            "try_open_latest_csr must reject junction/symlink .aegis, got err={:?}",
+            open_res.err()
+        );
+    }
+
+    #[test]
+    fn persist_and_open_succeed_for_contained_aegis_dir() {
+        let outer = tempfile::tempdir().expect("tempdir");
+        let ws = outer.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        let csr_bytes = build_csr_bytes(4, [4u8; 32], &[], &[], &[]);
+        let written = persist_csr_generation(&ws, 4, &csr_bytes).expect("contained persist");
+        assert!(written.is_file());
+        let opened = try_open_latest_csr(&ws)
+            .expect("contained open")
+            .expect("some csr");
+        assert_eq!(opened.header().epoch, 4);
+    }
 }

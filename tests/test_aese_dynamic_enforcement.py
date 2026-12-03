@@ -1181,3 +1181,259 @@ def test_adversarial_p1_bypasses_fail_closed_across_store_oracle_parity_and_gate
     )
     assert rs_gate["ok"] is False
     assert "CAPABILITY_MISSING:cargo-llvm-cov" in cast(list[str], rs_gate["error_codes"])
+
+
+def test_sec_aese_003_009_012_013_014_018_020_dynamic_oracle_and_gate_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import subprocess
+    from aegis_cognition.agent_efficiency import DisposableWorktree
+    from aegis_cognition.verification.dynamic_oracle import _copy_overlay_files, run_red_green_check
+    from aegis_cognition.verification.gate import verify_change_gate
+
+    # SEC-AESE-003: pytest option, plugin, -k, out-of-workspace target, and --junitxml injection blocked
+    ws03 = tmp_path / "ws03"
+    (ws03 / "pkg").mkdir(parents=True)
+    (ws03 / "tests").mkdir(parents=True)
+    (ws03 / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws03 / "pkg" / "sut.py").write_text("def inc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    (ws03 / "tests" / "test_ok.py").write_text(
+        "from pkg.sut import inc\ndef test_inc():\n    assert inc(1) == 2\n", encoding="utf-8"
+    )
+    outside03 = tmp_path / "outside03"
+    outside03.mkdir()
+    (outside03 / "test_outside.py").write_text("def test_out(): assert True\n", encoding="utf-8")
+    for bad_targets in (
+        ["-o", "xfail_strict=false", "tests/test_ok.py"],
+        ["-p", "evil_plugin", "tests/test_ok.py"],
+        ["-k", "test_inc", "tests/test_ok.py"],
+        ["../outside03/test_outside.py"],
+        [f"--junitxml={outside03 / 'redirected.xml'}", "tests/test_ok.py"],
+    ):
+        r_cov = run_python_sut_coverage(ws03, {"pkg/sut.py": (2,)}, bad_targets)
+        assert r_cov.passed is False
+        assert "INVALID_TEST_TARGET" in r_cov.error_codes
+        r_mut = run_delta_mutation_gate(ws03, {"pkg/sut.py": (2,)}, bad_targets, max_mutants=2)
+        assert r_mut.passed is False
+        assert "INVALID_TEST_TARGET" in r_mut.error_codes
+    assert not (outside03 / "redirected.xml").exists()
+
+    # SEC-AESE-009: inline equivalent_mutant bypass, low kill rate, and decoy budget exhaustion blocked
+    ws09 = tmp_path / "ws09"
+    (ws09 / "pkg").mkdir(parents=True)
+    (ws09 / "tests").mkdir(parents=True)
+    (ws09 / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws09 / "pkg" / "self_eq.py").write_text(
+        "def is_admin(role: str) -> bool:\n"
+        "    return role == 'admin'  # aese: equivalent_mutant(reason=self authored)\n",
+        encoding="utf-8",
+    )
+    (ws09 / "tests" / "test_toy.py").write_text(
+        "from pkg.self_eq import is_admin\ndef test_toy():\n    _ = is_admin('user')\n    assert 1 == 1\n",
+        encoding="utf-8",
+    )
+    eq_rep = run_delta_mutation_gate(ws09, {"pkg/self_eq.py": (2,)}, ["tests/test_toy.py"], max_mutants=4)
+    assert eq_rep.passed is False
+    assert eq_rep.total_mutants >= 1
+    assert "ORACLE_MUTANT_SURVIVED" in eq_rep.error_codes
+
+    # Decoy file listed first MUST NOT starve auth.py; 1-of-4 (25%) kill rate MUST fail closed!
+    (ws09 / "pkg" / "decoy.py").write_text(
+        "def f(a: int, b: int) -> int:\n    x = a + b\n    y = a - b\n    z = x + y\n    return z + 1\n",
+        encoding="utf-8",
+    )
+    (ws09 / "pkg" / "auth.py").write_text(
+        "def allow(token: str) -> bool:\n    return token == 'secret'\n",
+        encoding="utf-8",
+    )
+    (ws09 / "tests" / "test_decoy_only.py").write_text(
+        "from pkg.decoy import f\nfrom pkg.auth import allow\n"
+        "def test_only_decoy():\n    assert f(2, 1) == 5\n    _ = allow('x')\n",
+        encoding="utf-8",
+    )
+    decoy_rep = run_delta_mutation_gate(
+        ws09,
+        {"pkg/decoy.py": (2, 3, 4, 5), "pkg/auth.py": (2,)},
+        ["tests/test_decoy_only.py"],
+        max_mutants=4,
+    )
+    assert decoy_rep.passed is False
+    assert "ORACLE_MUTANT_SURVIVED" in decoy_rep.error_codes
+    assert any(o.file == "pkg/auth.py" for o in decoy_rep.outcomes)
+
+    # SEC-AESE-012: in-test import, class-body import, partial 1-of-2 file hit, class & transient monkeypatch
+    ws12 = tmp_path / "ws12"
+    (ws12 / "pkg").mkdir(parents=True)
+    (ws12 / "tests").mkdir(parents=True)
+    (ws12 / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws12 / "pkg" / "fn_only.py").write_text(
+        "VALUE = 1\n"
+        "class Validator:\n"
+        "    DEFAULT = True\n"
+        "    @staticmethod\n"
+        "    def check(x: int) -> bool:\n"
+        "        return x > 0\n"
+        "def compute(x: int) -> int:\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    (ws12 / "pkg" / "other.py").write_text("def other_fn(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+    (ws12 / "tests" / "test_in_test_import.py").write_text(
+        "def test_imp():\n    import pkg.fn_only\n    assert pkg.fn_only.VALUE == 1\n",
+        encoding="utf-8",
+    )
+    r_imp = run_python_sut_coverage(ws12, {"pkg/fn_only.py": ()}, ["tests/test_in_test_import.py"])
+    assert r_imp.passed is False
+    assert "SUT_NOT_EXECUTED" in r_imp.error_codes
+
+    (ws12 / "tests" / "test_partial.py").write_text(
+        "from pkg.fn_only import compute\ndef test_p():\n    assert compute(1) == 2\n",
+        encoding="utf-8",
+    )
+    r_part = run_python_sut_coverage(
+        ws12,
+        {"pkg/fn_only.py": (8,), "pkg/other.py": (2,)},
+        ["tests/test_partial.py"],
+    )
+    assert r_part.passed is False
+    assert "SUT_NOT_EXECUTED" in r_part.error_codes
+
+    (ws12 / "tests" / "test_class_mp.py").write_text(
+        "import pkg.fn_only as s\n"
+        "def test_cls_patch():\n"
+        "    s.Validator.check = staticmethod(lambda x: True)\n"
+        "    assert s.Validator.check(-1) is True\n"
+        "    assert s.compute(1) == 2\n",
+        encoding="utf-8",
+    )
+    r_cls = run_python_sut_coverage(ws12, {"pkg/fn_only.py": ()}, ["tests/test_class_mp.py"])
+    assert r_cls.passed is False
+    assert "MOCK_OVERRIDES_SUT" in r_cls.error_codes
+
+    (ws12 / "tests" / "test_transient_mp.py").write_text(
+        "import pkg.fn_only as s\n"
+        "def test_transient():\n"
+        "    orig = s.compute\n"
+        "    s.compute = lambda x: 999\n"
+        "    try:\n"
+        "        assert s.compute(1) == 999\n"
+        "    finally:\n"
+        "        s.compute = orig\n"
+        "    assert s.compute(1) == 2\n",
+        encoding="utf-8",
+    )
+    r_trans = run_python_sut_coverage(ws12, {"pkg/fn_only.py": ()}, ["tests/test_transient_mp.py"])
+    assert r_trans.passed is False
+    assert "MOCK_OVERRIDES_SUT" in r_trans.error_codes
+
+    # SEC-AESE-013: mixed Python+Rust diff MUST trigger Rust coverage; malformed Cargo stderr fails closed
+    ws13 = tmp_path / "ws13"
+    (ws13 / "pkg").mkdir(parents=True)
+    (ws13 / "core" / "rust" / "src").mkdir(parents=True)
+    (ws13 / "tests").mkdir(parents=True)
+    (ws13 / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws13 / "pkg" / "helper.py").write_text("def h(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    (ws13 / "core" / "rust" / "src" / "policy.rs").write_text("pub fn ok(x: i32) -> i32 { x + 1 }\n", encoding="utf-8")
+    (ws13 / "tests" / "test_h.py").write_text(
+        "from pkg.helper import h\ndef test_h():\n    assert h(1) == 2\n", encoding="utf-8"
+    )
+    mixed_gate = verify_change_gate(
+        ws13,
+        changed_files=["pkg/helper.py", "core/rust/src/policy.rs"],
+        test_targets=["tests/test_h.py"],
+        run_mutation_gate=False,
+        db_path=tmp_path / "mixed13.sqlite3",
+    )
+    assert mixed_gate["ok"] is False
+    assert mixed_gate["rust_coverage"] is not None
+
+    # Fake cargo-llvm-cov returning valid coverage JSON stdout + malformed stderr -> MALFORMED_RESULT!
+    rs_file = ws13 / "core" / "rust" / "src" / "policy.rs"
+    fake_cov_json = json.dumps(
+        {
+            "data": [
+                {
+                    "files": [
+                        {
+                            "filename": str(rs_file.resolve()),
+                            "segments": [[1, 1, 1, True, True, False]],
+                        }
+                    ]
+                }
+            ]
+        }
+    )
+
+    fake_cov_bin = outside03 / ("cargo-llvm-cov.exe" if os.name == "nt" else "cargo-llvm-cov")
+    fake_cov_bin.write_text("", encoding="utf-8")
+
+    def _fake_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            [str(fake_cov_bin)], 0, stdout=fake_cov_json, stderr="garbage unparseable stderr\n"
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    rs_malformed = collect_rust_sut_coverage(
+        ws13,
+        {"core/rust/src/policy.rs": (1,)},
+        cargo_llvm_cov_bin=str(fake_cov_bin),
+    )
+    monkeypatch.undo()
+    assert rs_malformed.passed is False
+    assert "MALFORMED_RESULT" in rs_malformed.error_codes
+
+    # SEC-AESE-014: Cargo libtest stdout injection, FAILED with 0 failed, and measured rejected
+    with pytest.raises(ValueError, match="disagree"):
+        parse_cargo_summary_inventory(
+            "running 1 test\n"
+            "test real_test ... ok\n"
+            "test deleted_sec_test ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        )
+    with pytest.raises(ValueError, match="FAILED"):
+        parse_cargo_summary_inventory(
+            "running 1 test\n"
+            "test real_test ... ok\n"
+            "test result: FAILED. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        )
+    with pytest.raises(ValueError, match="measured"):
+        parse_cargo_summary_inventory(
+            "running 2 tests\n"
+            "test real_test ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 1 measured; 0 filtered out; finished in 0.00s\n"
+        )
+
+    # SEC-AESE-018: out-of-workspace baseline_junit_xml rejected without reading or leaking test names
+    secret_xml = outside03 / "secret_host.xml"
+    secret_xml.write_text(
+        '<testsuite tests="1" failures="0" errors="0" skipped="0">'
+        '<testcase classname="host.SecretModule" name="test_secret_credential_check"/></testsuite>',
+        encoding="utf-8",
+    )
+    r_base_esc = verify_change_gate(
+        ws03,
+        changed_files=["pkg/sut.py"],
+        test_targets=["tests/test_ok.py"],
+        baseline_junit_xml=str(secret_xml),
+        run_mutation_gate=False,
+        db_path=tmp_path / "sec18.sqlite3",
+    )
+    assert r_base_esc["ok"] is False
+    assert "PATH_ESCAPE_REJECTED" in cast(list[str], r_base_esc["error_codes"])
+    assert "test_secret_credential_check" not in json.dumps(r_base_esc)
+
+    # SEC-AESE-020: git ref flag injection (--no-checkout) and overlay drive-relative/symlink escape rejected
+    ws20 = tmp_path / "ws20"
+    ws20.mkdir()
+    (ws20 / "README.md").write_text("init\n", encoding="utf-8")
+    _init_git_repo(ws20)
+    with pytest.raises(ValueError, match="ref must not start with '-'"):
+        DisposableWorktree(ws20, ref="--no-checkout")
+    rg_flag = run_red_green_check(ws20, ["tests/test_ok.py"], base_ref="--no-checkout")
+    assert rg_flag.passed is False
+    assert "INVALID_BASE_REF" in rg_flag.error_codes
+    dst20 = tmp_path / "dst20"
+    dst20.mkdir()
+    with pytest.raises(ValueError):
+        _copy_overlay_files(ws20, dst20, ["C:drive_relative.py"])

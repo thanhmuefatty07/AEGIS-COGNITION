@@ -631,3 +631,64 @@ def test_mcp_http_provider_oauth_exchange_enforces_allowed_hosts():
         provider._mcp_oauth_exchange(
             "https://attacker-idp.example/token", "POST", {}, b"grant_type=client_credentials", 4096
         )
+
+
+def test_mcp_oauth_propagates_invalid_grant_and_purges_revoked_refresh_token() -> None:
+    """SEC-SDK-015: HTTP 400 invalid_grant preserves error.code and purges revoked tokens from secret store."""
+
+    resource_uri = "https://mcp.example"
+    secret_ref = _secret_reference("profile", "server", resource_uri)
+
+    def _seed_store(store: MemorySecretStore) -> None:
+        store.store(
+            secret_ref,
+            json.dumps(
+                {
+                    "version": 1,
+                    "resource": resource_uri,
+                    "issuer": "https://auth.example",
+                    "client_id": "client-1",
+                    "authorization_endpoint": "https://auth.example/authorize",
+                    "token_endpoint": "https://auth.example/token",
+                    "access_token": "expired-access",
+                    "refresh_token": "revoked-rt",
+                    "expires_at": time.time() - 60,
+                }
+            ),
+        )
+
+    def _invalid_grant_exchange(
+        _url: str, _method: str, _headers: dict[str, str], _body: bytes | None, _limit: int
+    ) -> OAuthHttpResponse:
+        return OAuthHttpResponse(
+            400,
+            {"content-type": "application/json"},
+            b'{"error":"invalid_grant","error_description":"refresh token revoked"}',
+        )
+
+    # 1. _form_request must preserve code='invalid_grant' on HTTP 400 JSON error body
+    store_direct = MemorySecretStore()
+    client_direct = _client(_invalid_grant_exchange, store_direct, resource_uri=resource_uri)
+    with pytest.raises(McpOAuthError) as exc_info:
+        client_direct._form_request("https://auth.example/token", {"grant_type": "refresh_token"})
+    assert exc_info.value.code == "invalid_grant"
+
+    # 2. access_token() returns None cleanly and purges revoked refresh/access tokens from store
+    store_access = MemorySecretStore()
+    _seed_store(store_access)
+    client_access = _client(_invalid_grant_exchange, store_access, resource_uri=resource_uri)
+    assert client_access.access_token() is None
+    saved_after_access = json.loads(store_access.values[secret_ref])
+    assert "refresh_token" not in saved_after_access
+    assert "access_token" not in saved_after_access
+    assert "expires_at" not in saved_after_access
+
+    # 3. refresh_after_unauthorized() returns False cleanly and purges revoked refresh/access tokens
+    store_refresh = MemorySecretStore()
+    _seed_store(store_refresh)
+    client_refresh = _client(_invalid_grant_exchange, store_refresh, resource_uri=resource_uri)
+    assert client_refresh.refresh_after_unauthorized() is False
+    saved_after_refresh = json.loads(store_refresh.values[secret_ref])
+    assert "refresh_token" not in saved_after_refresh
+    assert "access_token" not in saved_after_refresh
+    assert "expires_at" not in saved_after_refresh

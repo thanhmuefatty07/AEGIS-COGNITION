@@ -757,3 +757,101 @@ def test_paired_v3_direction_rank_biserial_holm_rehash_and_ci_enforced(tmp_path:
     live_report = OpenLoopHarness.sweep_concurrent("live-check", lambda: lambda: None, config=fast_cfg)
     assert live_report.execution_mode == "LIVE_CONCURRENT_OPEN_LOOP"
     assert live_report.points[0].completed == 32
+
+
+def test_sec_aese_010_attestation_override_subsampling_and_noop_contamination(tmp_path: Path) -> None:
+    import sys
+
+    from aegis_cognition.benchmark import (
+        BenchmarkExecutionAttestation,
+        run_verified_timed_loop,
+    )
+
+    # 1. Failed execution_attestation MUST NEVER be overridden by caller kwarg validator_passed=True.
+    failed_att = BenchmarkExecutionAttestation(
+        recorded_warmups=10,
+        recorded_paired_blocks=30,
+        output_digest="a" * 64,
+        per_iteration_digest_count=30,
+        distinct_output_digests=30,
+        validator_command=("validator",),
+        validator_exit_code=1,
+        validator_passed=False,
+        sut_provenance_hash="b" * 64,
+        canary_attestation_hash="c" * 64,
+    )
+    proto = _v3_protocol()
+    env = _clean_env()
+    single = evaluate_benchmark_v3(
+        proto,
+        [100.0 + float(i % 5) for i in range(30)],
+        warmups=10,
+        paired_blocks=30,
+        environment=env,
+        validator_passed=True,
+        execution_attestation=failed_att,
+    )
+    assert single.status != "PASS"
+    assert single.enforced_gate_passed is False
+    assert "BENCH_VALIDATOR_FAILED" in single.unverified_gates
+
+    paired = evaluate_paired_benchmark_v3(
+        proto,
+        [100.0 + float(i % 5) for i in range(30)],
+        [130.0 + float(i % 5) for i in range(30)],
+        warmups=10,
+        paired_blocks=30,
+        environment=env,
+        execution_order=["AB", "BA"] * 15,
+        validator_passed=True,
+        execution_attestation=failed_att,
+    )
+    assert paired.status != "PASS"
+    assert paired.enforced_gate_passed is False
+    assert "BENCH_VALIDATOR_FAILED" in paired.unverified_gates
+
+    # 2. run_verified_timed_loop with validator_command MUST validate 100% of iterations at N=128 (no subsampling).
+    val_script = tmp_path / "strict_val.py"
+    val_script.write_text(
+        "import json, sys\n"
+        "doc = json.load(sys.stdin)\n"
+        "iters = doc.get('iterations', [])\n"
+        "if len(iters) != 128:\n"
+        "    sys.exit(2)\n"
+        "for item in iters:\n"
+        "    if item['output'] != item['payload'] * 2:\n"
+        "        sys.exit(1)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+
+    def _corrupt_odd_sut(x: int) -> int:
+        return (x * 2) if (x % 2 == 0) else -999
+
+    _, att_corrupt = run_verified_timed_loop(
+        _corrupt_odd_sut,
+        list(range(128)),
+        warmups=2,
+        validator_command=(sys.executable, str(val_script)),
+        workspace_root=tmp_path,
+        canary_attestation_hash="c" * 64,
+    )
+    assert att_corrupt.validator_passed is False
+    assert att_corrupt.validator_exit_code != 0
+
+    _, att_clean = run_verified_timed_loop(
+        lambda x: x * 2,
+        list(range(128)),
+        warmups=2,
+        validator_command=(sys.executable, str(val_script)),
+        workspace_root=tmp_path,
+        canary_attestation_hash="c" * 64,
+    )
+    assert att_clean.validator_passed is True
+    assert att_clean.validator_exit_code == 0
+
+    # 3. BenchmarkProtocolV3 rejects arbitrary/unrecognized contamination_checks=('noop',).
+    with pytest.raises(ValueError, match="contamination_checks"):
+        replace(_v3_protocol(), contamination_checks=("noop",)).validate()
+    with pytest.raises(ValueError, match="host telemetry"):
+        replace(_v3_protocol(), contamination_checks=("leak",)).validate()

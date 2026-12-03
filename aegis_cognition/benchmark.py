@@ -1519,6 +1519,12 @@ class EnvironmentFingerprintV3:
 # ---------------------------------------------------------------------------
 
 
+_RECOGNIZED_V3_CONTAMINATION_CHECKS: frozenset[str] = frozenset(
+    {"load_avg", "thermal", "leak", "worktree_clean", "cpu_steal"}
+)
+_HOST_TELEMETRY_V3_CHECKS: frozenset[str] = frozenset({"load_avg", "thermal", "cpu_steal"})
+
+
 @dataclass(frozen=True)
 class BenchmarkProtocolV3:
     name: str
@@ -1575,6 +1581,14 @@ class BenchmarkProtocolV3:
             or any(type(item) is not str or not item.strip() for item in self.contamination_checks)
         ):
             raise ValueError("contamination_checks must be non-empty strings")
+        normalized_checks = {item.strip().casefold() for item in self.contamination_checks}
+        unknown_checks = normalized_checks - _RECOGNIZED_V3_CONTAMINATION_CHECKS
+        if unknown_checks:
+            raise ValueError(f"unrecognized V3 contamination_checks: {', '.join(sorted(unknown_checks))}")
+        if not (normalized_checks & _HOST_TELEMETRY_V3_CHECKS):
+            raise ValueError(
+                "V3 contamination_checks must include at least one host telemetry check (load_avg, thermal, or cpu_steal)"
+            )
         if self.percentile is not None and (
             not _is_exact_int(self.percentile) or self.percentile not in {50, 90, 95, 99}
         ):
@@ -1875,13 +1889,8 @@ def run_verified_timed_loop(
                 break
     else:
         _last_idx, last_payload, last_output, _last_iter_dig, _last_run_dig = recorded_iterations[-1]
-        if len(recorded_iterations) <= 64:
-            selected = recorded_iterations
-        else:
-            step = max(1, len(recorded_iterations) // 64)
-            selected = [recorded_iterations[i] for i in range(0, len(recorded_iterations), step)]
-            if selected[-1][0] != recorded_iterations[-1][0]:
-                selected.append(recorded_iterations[-1])
+        # Validate 100% of recorded timed iterations without subsampling so an iteration-aware
+        # SUT cannot corrupt intermediate iterations while only passing sampled checkpoints.
         iter_docs: list[dict[str, object]] = [
             {
                 "iteration": it_idx,
@@ -1890,7 +1899,7 @@ def run_verified_timed_loop(
                 "iter_digest": it_dig,
                 "running_digest": run_dig,
             }
-            for it_idx, it_payload, it_out, it_dig, run_dig in selected
+            for it_idx, it_payload, it_out, it_dig, run_dig in recorded_iterations
         ]
         val_ok, val_rc = _run_validator_check(
             payload=last_payload,
@@ -2065,14 +2074,21 @@ def _collect_enforced_gate_gaps(
 
     gaps: list[str] = []
     if execution_attestation is not None:
-        if not resolved_digest:
-            resolved_digest = execution_attestation.output_digest.strip()
-        if resolved_val is None:
-            resolved_val = execution_attestation.validator_passed
-        if not resolved_sut:
-            resolved_sut = execution_attestation.sut_provenance_hash.strip()
-        if not resolved_canary:
-            resolved_canary = execution_attestation.canary_attestation_hash.strip()
+        att_digest = execution_attestation.output_digest.strip()
+        att_sut = execution_attestation.sut_provenance_hash.strip()
+        att_canary = execution_attestation.canary_attestation_hash.strip()
+        att_val_ok = execution_attestation.validator_passed is True and execution_attestation.validator_exit_code == 0
+        # Caller kwargs may NEVER override a failed or disagreeing execution attestation.
+        if resolved_digest and att_digest and resolved_digest != att_digest:
+            gaps.append("unbacked_declarative_counts")
+        resolved_digest = att_digest or resolved_digest
+        if resolved_sut and att_sut and resolved_sut != att_sut:
+            gaps.append("unbacked_declarative_counts")
+        resolved_sut = att_sut or resolved_sut
+        if resolved_canary and att_canary and resolved_canary != att_canary:
+            gaps.append("unbacked_declarative_counts")
+        resolved_canary = att_canary or resolved_canary
+        resolved_val = bool(att_val_ok and resolved_val is not False)
         resolved_val_cmd = execution_attestation.validator_command
         if (
             not execution_attestation.verify_integrity()
@@ -3363,9 +3379,11 @@ class SutCanaryReport:
     sut_provenance_hash: str
     canary_attestation_hash: str
     quarantine_status: str
+    acc_n_digest: str = ""
+    acc_2n_digest: str = ""
 
     def as_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "aegis-sut-canary-report-v3",
             "passed": self.passed,
             "mode": self.mode,
@@ -3380,6 +3398,11 @@ class SutCanaryReport:
             "canary_attestation_hash": self.canary_attestation_hash,
             "quarantine_status": self.quarantine_status,
         }
+        if self.acc_n_digest:
+            payload["acc_n_digest"] = self.acc_n_digest
+        if self.acc_2n_digest:
+            payload["acc_2n_digest"] = self.acc_2n_digest
+        return payload
 
 
 def _corrupt_output_for_negative_control(output: object) -> object:
@@ -3698,6 +3721,8 @@ def run_sut_canary_check(
         sut_provenance_hash=sut_prov,
         canary_attestation_hash=att_hash_a,
         quarantine_status="SENSITIVE_OK" if passed_a else "INSENSITIVE_TOY",
+        acc_n_digest=acc_n.digest,
+        acc_2n_digest=acc_2n.digest,
     )
 
 

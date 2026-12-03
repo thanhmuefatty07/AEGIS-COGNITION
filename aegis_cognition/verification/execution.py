@@ -36,7 +36,7 @@ from xml.etree import ElementTree
 
 from .. import runtime as runtime_module
 from ..agent_efficiency import managed_scratch_dir
-from .adapters import AdapterRegistry, PythonAdapter
+from .adapters import AdapterFailure, AdapterRegistry, PythonAdapter
 from .adapters._common import ManifestDrivenAdapter
 from .contracts import ProjectProfile
 
@@ -839,20 +839,96 @@ def _discover_rust_primary_crate(root: Path) -> str | None:
     return None
 
 
+def _is_path_inside_directory(candidate: Path, directory: Path) -> bool:
+    """Return True if `candidate` (either lexically or after resolving symlinks) sits inside `directory`."""
+
+    resolved_dir = directory.expanduser().resolve(strict=False)
+    norm_dir = os.path.normcase(str(resolved_dir))
+    for form in (Path(os.path.abspath(str(candidate.expanduser()))), candidate.expanduser().resolve(strict=False)):
+        norm_form = os.path.normcase(str(form))
+        try:
+            if os.path.commonpath((norm_dir, norm_form)) == norm_dir:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _trusted_system_path(root: Path) -> str:
+    """Return PATH stripped of empty/dot entries and any directory residing inside untrusted `root`."""
+
+    raw_path = os.environ.get("PATH", "")
+    kept: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned or cleaned in {".", "./", ".\\"}:
+            continue
+        entry_path = Path(cleaned)
+        if not entry_path.is_absolute():
+            continue
+        if _is_path_inside_directory(entry_path, root):
+            continue
+        kept.append(cleaned)
+    return os.pathsep.join(kept)
+
+
+def _is_untrusted_workspace_executable(executable: str, *, root: Path, adapter: str = "") -> bool:
+    """Fail-closed check blocking execution of binaries residing inside the untrusted workspace root."""
+
+    raw = executable.strip()
+    if not raw or "\x00" in raw:
+        return True
+    resolved_root = root.expanduser().resolve(strict=False)
+    exec_path = Path(raw)
+    if exec_path.is_absolute():
+        resolved_exec = exec_path.expanduser().resolve(strict=False)
+        # Permit the host's own running Python interpreter even when verifying this repository checkout itself.
+        if adapter == "python-pytest":
+            try:
+                if os.path.normcase(str(resolved_exec)) == os.path.normcase(str(Path(sys.executable).resolve())):
+                    return False
+            except OSError:
+                pass
+        return _is_path_inside_directory(exec_path, resolved_root)
+    # Relative paths with separators (e.g., `./gradlew`, `vendor/bin/phpunit`) are repo-local and forbidden.
+    if "/" in raw or "\\" in raw or (exec_path.drive and not exec_path.root):
+        return True
+    # Bare executable names must resolve strictly via trusted PATH outside `root` (never Windows CWD lookup).
+    resolved = shutil.which(raw, path=_trusted_system_path(resolved_root))
+    if not resolved:
+        return True
+    return _is_path_inside_directory(Path(resolved), resolved_root)
+
+
 def _resolve_tool_executable(
     executable_name: str,
     *,
     root: Path,
     tool_overrides: Mapping[str, str] | None = None,
 ) -> str | None:
+    if not executable_name or "\x00" in executable_name:
+        return None
     if tool_overrides and executable_name in tool_overrides:
         override = Path(tool_overrides[executable_name]).expanduser().resolve()
+        if _is_path_inside_directory(override, root):
+            return None
         return str(override) if override.is_file() else None
-    local_candidate = root / executable_name
-    if local_candidate.is_file():
-        return str(local_candidate.resolve())
-    resolved = shutil.which(executable_name)
-    return str(Path(resolved).resolve()) if resolved else None
+    # Never execute repo-local wrappers or paths containing separators from the untrusted workspace.
+    if "/" in executable_name or "\\" in executable_name:
+        return None
+    resolved = shutil.which(executable_name, path=_trusted_system_path(root))
+    if not resolved:
+        return None
+    resolved_path = Path(resolved).resolve()
+    if _is_path_inside_directory(resolved_path, root):
+        return None
+    return str(resolved_path)
+
+
+def _safe_positional_path_arg(path_str: str) -> str:
+    """Prefix leading-dash relative paths with `./` so runners never parse filenames as CLI options."""
+
+    return f"./{path_str}" if path_str.startswith("-") else path_str
 
 
 def build_local_verification_commands(
@@ -878,9 +954,14 @@ def build_local_verification_commands(
                 )
             )
         )
-        if test_paths and executable.is_file():
+        if (
+            test_paths
+            and executable.is_file()
+            and not _is_untrusted_workspace_executable(str(executable), root=root, adapter="python-pytest")
+        ):
             use_pytest = "pytest" in profile.frameworks
-            argv = ("-m", "pytest", "-q", *test_paths) if use_pytest else ("-m", "unittest", "discover")
+            safe_test_paths = tuple(_safe_positional_path_arg(p) for p in test_paths)
+            argv = ("-m", "pytest", "-q", "--", *safe_test_paths) if use_pytest else ("-m", "unittest", "discover")
             command = LocalVerificationCommand(
                 command_id=f"python-{'pytest' if use_pytest else 'unittest'}-{'deep' if deep else 'fast'}",
                 adapter="python-pytest",
@@ -899,9 +980,14 @@ def build_local_verification_commands(
     if include_rust and "rust" in profile.languages and "cargo" in profile.frameworks:
         cargo = (
             str(Path(tool_overrides["cargo"]).resolve())
-            if tool_overrides and "cargo" in tool_overrides and Path(tool_overrides["cargo"]).is_file()
+            if tool_overrides
+            and "cargo" in tool_overrides
+            and Path(tool_overrides["cargo"]).is_file()
+            and not _is_path_inside_directory(Path(tool_overrides["cargo"]), root)
             else _resolve_cargo_executable(cwd=root)
         )
+        if cargo is not None and _is_path_inside_directory(Path(cargo), root):
+            cargo = None
         if cargo is not None:
             primary_crate = None if deep else _discover_rust_primary_crate(root)
             argv: tuple[str, ...] = (
@@ -945,6 +1031,15 @@ def build_local_verification_commands(
                 continue
             try:
                 planned_list = adapter.plan_commands(root, changed_paths=changed_paths)
+            except AdapterFailure as err:
+                err_text = str(err)
+                if (
+                    "leading-dash" in err_text
+                    or "unsafe discovered test target" in err_text
+                    or "malformed discovered test target" in err_text
+                ):
+                    raise
+                continue
             except Exception:
                 continue
             for idx, planned in enumerate(planned_list):
@@ -962,6 +1057,7 @@ def build_local_verification_commands(
                     timeout_seconds=float(planned.timeout_seconds),
                     source_revision=profile.source_revision,
                     environment=dict(planned.environment),
+                    strict_zero_skip=True,
                 )
                 command.validate()
                 commands.append(command)
@@ -1108,6 +1204,10 @@ _SCRUBBED_VERIFICATION_ENV_KEYS: frozenset[str] = frozenset(
         "rustflags",
         "cargo_encoded_rustflags",
         "cargo_build_rustflags",
+        "rustdocflags",
+        "cargo_build_rustdoc",
+        "cargo_build_rustdocflags",
+        "cargo_encoded_rustdocflags",
         "node_options",
         "perllib",
         "perl5opt",
@@ -1183,7 +1283,34 @@ def _is_denied_verification_env_key(key: str, *, is_pytest: bool) -> bool:
         return True
     if is_pytest and lowered in {"pytest_addopts", "pytest_plugins"}:
         return True
-    return lowered.startswith("cargo_target_") and (lowered.endswith("_runner") or lowered.endswith("_rustflags"))
+    return lowered.startswith("cargo_target_") and (
+        lowered.endswith("_runner") or lowered.endswith("_rustflags") or lowered.endswith("_linker")
+    )
+
+
+def _is_denied_cargo_config_env_key(key: str) -> bool:
+    """Deny any `[env]` key in `.cargo/config.toml` that can redirect compiler, linker, rustdoc, or runner execution."""
+
+    lowered = key.casefold().strip()
+    if _is_denied_verification_env_key(lowered, is_pytest=False):
+        return True
+    if lowered in {
+        "rustc",
+        "rustdoc",
+        "rustdocflags",
+        "cargo_build_rustdoc",
+        "cargo_build_rustdocflags",
+        "cargo_encoded_rustdocflags",
+        "cc",
+        "cxx",
+        "ar",
+        "ld",
+        "linker",
+    }:
+        return True
+    return lowered.startswith("cargo_target_") and (
+        lowered.endswith("_runner") or lowered.endswith("_rustflags") or lowered.endswith("_linker")
+    )
 
 
 def _verification_environment(
@@ -1341,10 +1468,18 @@ def detect_cargo_runner_override(
                 break
             else:
                 break
-    if index >= len(command) or executable_at(index) not in {"cargo", "cargo.exe"}:
+    if index >= len(command) or executable_at(index) not in {
+        "cargo",
+        "cargo.exe",
+        "cargo-llvm-cov",
+        "cargo-llvm-cov.exe",
+        "cargo-nextest",
+        "cargo-nextest.exe",
+    }:
         return False
 
     cargo_index = index
+    cargo_basename = executable_at(cargo_index)
     argument_index = index + 1
     if argument_index < len(command) and command[argument_index].startswith("+"):
         argument_index += 1
@@ -1354,9 +1489,13 @@ def detect_cargo_runner_override(
         return True
 
     def cargo_host_target() -> str | None:
-        probe = [*command[: cargo_index + 1], "-Vv"]
-        if argument_index == cargo_index + 2:
-            probe.insert(cargo_index + 1, command[cargo_index + 1])
+        if cargo_basename in {"cargo-llvm-cov", "cargo-llvm-cov.exe", "cargo-nextest", "cargo-nextest.exe"}:
+            cargo_bin = shutil.which("cargo") or "cargo"
+            probe = [cargo_bin, "-Vv"]
+        else:
+            probe = [*command[: cargo_index + 1], "-Vv"]
+            if argument_index == cargo_index + 2:
+                probe.insert(cargo_index + 1, command[cargo_index + 1])
         try:
             result = subprocess_run(probe, capture_output=True, text=True, check=False, timeout=5)
         except OSError, subprocess.TimeoutExpired:
@@ -1367,48 +1506,70 @@ def detect_cargo_runner_override(
         match = re.search(r"(?m)^host:\s*([^\r\n]+)$", combined_out)
         return match.group(1).strip() if match is not None else None
 
-    target_runner_variables = {
+    target_override_variables = {
         name.upper()
         for name in environment
-        if name.upper().startswith("CARGO_TARGET_") and name.upper().endswith("_RUNNER")
+        if name.upper().startswith("CARGO_TARGET_")
+        and (
+            name.upper().endswith("_RUNNER") or name.upper().endswith("_LINKER") or name.upper().endswith("_RUSTFLAGS")
+        )
     }
-    config_paths: list[Path] = []
+    workspace_config_paths: list[Path] = []
     current = cwd.expanduser().resolve()
     for directory in (current, *current.parents):
         legacy_config = directory / ".cargo" / "config"
-        config_paths.append(legacy_config if legacy_config.exists() else directory / ".cargo" / "config.toml")
+        workspace_config_paths.append(legacy_config if legacy_config.exists() else directory / ".cargo" / "config.toml")
     cargo_home = environment.get("CARGO_HOME")
     cargo_home_path = Path(cargo_home) if cargo_home else Path.home() / ".cargo"
-    legacy_config = cargo_home_path / "config"
-    config_paths.append(legacy_config if legacy_config.exists() else cargo_home_path / "config.toml")
-    configs = load_cargo_config_documents(config_paths)
-    if configs is None:
+    legacy_home_config = cargo_home_path / "config"
+    home_config_paths: list[Path] = [
+        legacy_home_config if legacy_home_config.exists() else cargo_home_path / "config.toml"
+    ]
+    workspace_configs = load_cargo_config_documents(workspace_config_paths)
+    home_configs = load_cargo_config_documents(home_config_paths)
+    if workspace_configs is None or home_configs is None:
         return True
+    configs = [*workspace_configs, *home_configs]
 
     configured_targets: set[str] = set()
     has_cfg_runner = False
-    for config in configs:
-        build_table = config.get("build")
-        if isinstance(build_table, dict):
-            typed_build = cast(dict[str, object], build_table)
-            for forbidden_build_key in ("rustc", "rustc-wrapper", "rustc-workspace-wrapper"):
-                if forbidden_build_key in typed_build:
-                    return True
-        env_table = config.get("env")
-        if isinstance(env_table, dict):
-            for env_key in cast(dict[str, object], env_table):
-                if _is_denied_verification_env_key(str(env_key), is_pytest=False):
-                    return True
-        target_table = config.get("target")
-        if isinstance(target_table, dict):
-            for target_name, target_settings in cast(dict[str, object], target_table).items():
-                if not isinstance(target_settings, dict) or "runner" not in cast(dict[str, object], target_settings):
-                    continue
-                target_key = str(target_name).strip().casefold()
-                if re.match(r"cfg\s*\(", target_key):
-                    has_cfg_runner = True
-                else:
-                    configured_targets.add(target_key)
+    for is_workspace_cfg, cfg_group in ((True, workspace_configs), (False, home_configs)):
+        for config in cfg_group:
+            build_table = config.get("build")
+            if isinstance(build_table, dict):
+                typed_build = cast(dict[str, object], build_table)
+                for forbidden_build_key in (
+                    "rustc",
+                    "rustc-wrapper",
+                    "rustc-workspace-wrapper",
+                    "rustflags",
+                    "rustdoc",
+                    "rustdocflags",
+                ):
+                    if forbidden_build_key in typed_build:
+                        return True
+            env_table = config.get("env")
+            if isinstance(env_table, dict):
+                for env_key in cast(dict[str, object], env_table):
+                    if _is_denied_cargo_config_env_key(str(env_key)):
+                        return True
+            target_table = config.get("target")
+            if isinstance(target_table, dict):
+                for target_name, target_settings in cast(dict[str, object], target_table).items():
+                    if not isinstance(target_settings, dict):
+                        continue
+                    typed_target = cast(dict[str, object], target_settings)
+                    has_hijack_key = any(k in typed_target for k in ("runner", "linker", "rustflags"))
+                    if not has_hijack_key:
+                        continue
+                    # Any untrusted workspace `.cargo/config*` setting linker or rustflags fails closed unconditionally.
+                    if is_workspace_cfg and ("linker" in typed_target or "rustflags" in typed_target):
+                        return True
+                    target_key = str(target_name).strip().casefold()
+                    if re.match(r"cfg\s*\(", target_key):
+                        has_cfg_runner = True
+                    else:
+                        configured_targets.add(target_key)
 
     build_targets: list[str] = []
     build_target_kind: Literal["str", "list"] | None = None
@@ -1431,7 +1592,7 @@ def detect_cargo_runner_override(
         else:
             return True
 
-    if not target_runner_variables and not configured_targets and not has_cfg_runner:
+    if not target_override_variables and not configured_targets and not has_cfg_runner:
         return False
     if has_cfg_runner:
         return True
@@ -1474,20 +1635,23 @@ def detect_cargo_runner_override(
         if basename.lower().endswith(".json"):
             target_names.add(basename[:-5].casefold())
         environment_target = re.sub(r"[-.]", "_", basename).upper()
-        if f"CARGO_TARGET_{environment_target}_RUNNER" in target_runner_variables:
-            return True
+        for suffix in ("_RUNNER", "_LINKER", "_RUSTFLAGS"):
+            if f"CARGO_TARGET_{environment_target}{suffix}" in target_override_variables:
+                return True
         if basename.lower().endswith(".json"):
             environment_target = re.sub(r"[-.]", "_", basename[:-5]).upper()
-            if f"CARGO_TARGET_{environment_target}_RUNNER" in target_runner_variables:
-                return True
+            for suffix in ("_RUNNER", "_LINKER", "_RUSTFLAGS"):
+                if f"CARGO_TARGET_{environment_target}{suffix}" in target_override_variables:
+                    return True
     if host_tuple_requested:
         host_target = host_target or cargo_host_target()
         if host_target is None:
             return True
         target_names.add(host_target.casefold())
         environment_target = re.sub(r"[-.]", "_", host_target).upper()
-        if f"CARGO_TARGET_{environment_target}_RUNNER" in target_runner_variables:
-            return True
+        for suffix in ("_RUNNER", "_LINKER", "_RUSTFLAGS"):
+            if f"CARGO_TARGET_{environment_target}{suffix}" in target_override_variables:
+                return True
     return bool(target_names & configured_targets)
 
 
@@ -1589,6 +1753,53 @@ def _pytest_plugin_allowlist_args(command: LocalVerificationCommand) -> tuple[st
     return ()
 
 
+def _requires_managed_xml_report(command: LocalVerificationCommand) -> bool:
+    argv = command.argv
+    if command.adapter == "cpp-ctest" and "--output-junit" in argv:
+        return True
+    if command.adapter == "dotnet-test" and any("LogFileName=test-results.trx" in arg for arg in argv):
+        return True
+    if command.adapter == "php-test" and "--log-junit" in argv:
+        return True
+    return command.adapter == "swift-test" and "--xunit-output" in argv
+
+
+def _rewrite_managed_xml_report_argv(
+    command: LocalVerificationCommand,
+    execution_argv: tuple[str, ...],
+    report_directory: Path,
+) -> tuple[tuple[str, ...], Path | None]:
+    """Redirect adapter XML/TRX report flags strictly into the private per-run harness scratch directory."""
+
+    args = list(execution_argv)
+    if command.adapter == "cpp-ctest":
+        for idx in range(len(args) - 1):
+            if args[idx] == "--output-junit" and args[idx + 1] == "ctest-results.xml":
+                target = report_directory / "ctest-results.xml"
+                args[idx + 1] = str(target)
+                return tuple(args), target
+    if command.adapter == "dotnet-test":
+        for arg in args:
+            if "LogFileName=test-results.trx" in arg:
+                target = report_directory / "test-results.trx"
+                if "--results-directory" not in args:
+                    args.extend(("--results-directory", str(report_directory)))
+                return tuple(args), target
+    if command.adapter == "php-test":
+        for idx in range(len(args) - 1):
+            if args[idx] == "--log-junit" and args[idx + 1] == "phpunit-junit.xml":
+                target = report_directory / "phpunit-junit.xml"
+                args[idx + 1] = str(target)
+                return tuple(args), target
+    if command.adapter == "swift-test":
+        for idx in range(len(args) - 1):
+            if args[idx] == "--xunit-output" and args[idx + 1] == "swift-results.xml":
+                target = report_directory / "swift-results.xml"
+                args[idx + 1] = str(target)
+                return tuple(args), target
+    return execution_argv, None
+
+
 def _verification_argv(
     command: LocalVerificationCommand,
     *,
@@ -1600,6 +1811,8 @@ def _verification_argv(
         if report_directory is not None and _requires_vitest_json_report(command):
             report_path = Path(report_directory) / "vitest.json"
             return (*execution_argv, f"--outputFile={report_path}"), report_path
+        if report_directory is not None and _requires_managed_xml_report(command):
+            return _rewrite_managed_xml_report_argv(command, execution_argv, Path(report_directory))
         return execution_argv, None
     plugin_args = _pytest_plugin_allowlist_args(command)
     extra_args: list[str] = [*plugin_args, "-o", "addopts=", "-o", "xfail_strict=true"]
@@ -1664,35 +1877,39 @@ def _build_local_verification_result(
         if isinstance(adapter, ManifestDrivenAdapter):
             xml_text: str | None = None
             report_json_text: str | None = None
-            if report_path is not None and report_path.is_file():
-                if report_path.suffix == ".json":
-                    report_json_text = report_path.read_text(encoding="utf-8", errors="replace")
-                else:
-                    xml_text = report_path.read_text(encoding="utf-8", errors="replace")
+            report_read_blocked = False
+            # Never read pre-existing workspace-root XML/TRX files; only read fresh harness-owned `report_path`.
+            if report_path is not None:
+                is_redir = report_path.is_symlink() or bool(getattr(report_path, "is_junction", lambda: False)())
+                if is_redir:
+                    report_read_blocked = True
+                elif report_path.is_file():
+                    try:
+                        if report_path.stat().st_size > _MAX_CAPTURE_BYTES:
+                            report_read_blocked = True
+                        elif report_path.suffix == ".json":
+                            report_json_text = report_path.read_text(encoding="utf-8", errors="replace")
+                        else:
+                            xml_text = report_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        report_read_blocked = True
+            if report_read_blocked:
+                report_error = "managed adapter report path was redirected or exceeded size cap"
+                ecosystem_parsed = None
             else:
-                for candidate_name in (
-                    "ctest-results.xml",
-                    "test-results.trx",
-                    "phpunit-junit.xml",
-                    "swift-results.xml",
-                ):
-                    candidate = root / candidate_name
-                    if candidate.is_file():
-                        xml_text = candidate.read_text(encoding="utf-8", errors="replace")
-                        break
-            raw_stream = (
-                report_json_text
-                if report_json_text is not None and report_json_text.strip()
-                else stdout_text
-                if stdout_text.strip()
-                else f"{stdout_text}\n{stderr_text}"
-            )
-            ecosystem_parsed = adapter.parse_command_output(
-                raw_stream,
-                exit_code=return_code,
-                timed_out=timed_out,
-                junit_xml=xml_text,
-            )
+                raw_stream = (
+                    report_json_text
+                    if report_json_text is not None and report_json_text.strip()
+                    else stdout_text
+                    if stdout_text.strip()
+                    else f"{stdout_text}\n{stderr_text}"
+                )
+                ecosystem_parsed = adapter.parse_command_output(
+                    raw_stream,
+                    exit_code=return_code,
+                    timed_out=timed_out,
+                    junit_xml=xml_text,
+                )
 
     combined = f"{stdout_text}\n{stderr_text}"
     discovered = (
@@ -1765,6 +1982,13 @@ def _build_local_verification_result(
         status = ecosystem_parsed.status
         failure_class = ecosystem_parsed.failure_class
         detail = ecosystem_parsed.detail
+        if status == "PASS" and not zero_skip_compliant:
+            status = "INCOMPLETE_SKIPPED"
+            failure_class = "SKIP_DISALLOWED"
+            detail = (
+                f"silent skips, ignores, or filters disallowed "
+                f"(skipped={skipped}, filtered={filtered}, ignored={ignored})"
+            )
     elif not (is_pytest or is_cargo):
         status = "ERROR"
         failure_class = "UNSUPPORTED_RESULT_FORMAT"
@@ -2981,9 +3205,9 @@ async def run_local_verification_command_async(payload: object) -> dict[str, obj
     is_cargo = command.adapter == "rust-cargo" and command.framework == "cargo"
     environment = _verification_environment(command, is_pytest=is_pytest)
     started_at = _utc_now()
-    needs_report = is_pytest or _requires_vitest_json_report(command)
+    needs_report = is_pytest or _requires_vitest_json_report(command) or _requires_managed_xml_report(command)
     report_context = (
-        managed_scratch_dir("verification", prefix="aese-pytest-report-" if is_pytest else "aese-node-report-")
+        managed_scratch_dir("verification", prefix="aese-pytest-report-" if is_pytest else "aese-adapter-report-")
         if needs_report
         else contextlib.nullcontext(None)
     )
@@ -2993,6 +3217,16 @@ async def run_local_verification_command_async(payload: object) -> dict[str, obj
             is_pytest=is_pytest,
             report_directory=str(report_directory) if report_directory is not None else None,
         )
+        if _is_untrusted_workspace_executable(command.executable, root=root, adapter=command.adapter):
+            return _pre_launch_blocked_result(
+                command,
+                root=root,
+                environment=environment,
+                started_at=started_at,
+                execution_argv=execution_argv,
+                failure_class="WORKSPACE_EXECUTABLE_HIJACK_BLOCKED",
+                detail="refusing to execute verification binary resolved inside untrusted workspace root",
+            )
         if is_cargo and await asyncio.to_thread(
             detect_cargo_runner_override,
             [command.executable, *execution_argv],
@@ -3166,9 +3400,9 @@ def run_local_verification_command(payload: object) -> dict[str, object]:
     timed_out = False
     process_tree_remains = False
     return_code: int | None = None
-    needs_report = is_pytest or _requires_vitest_json_report(command)
+    needs_report = is_pytest or _requires_vitest_json_report(command) or _requires_managed_xml_report(command)
     report_context = (
-        managed_scratch_dir("verification", prefix="aese-pytest-report-" if is_pytest else "aese-node-report-")
+        managed_scratch_dir("verification", prefix="aese-pytest-report-" if is_pytest else "aese-adapter-report-")
         if needs_report
         else contextlib.nullcontext(None)
     )
@@ -3178,6 +3412,16 @@ def run_local_verification_command(payload: object) -> dict[str, object]:
             is_pytest=is_pytest,
             report_directory=str(report_directory) if report_directory is not None else None,
         )
+        if _is_untrusted_workspace_executable(command.executable, root=root, adapter=command.adapter):
+            return _pre_launch_blocked_result(
+                command,
+                root=root,
+                environment=environment,
+                started_at=started_at,
+                execution_argv=execution_argv,
+                failure_class="WORKSPACE_EXECUTABLE_HIJACK_BLOCKED",
+                detail="refusing to execute verification binary resolved inside untrusted workspace root",
+            )
         if is_cargo and detect_cargo_runner_override(
             [command.executable, *execution_argv],
             cwd=root,

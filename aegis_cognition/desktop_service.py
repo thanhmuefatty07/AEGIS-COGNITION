@@ -3195,11 +3195,19 @@ class DesktopService:
             and len(destination_root) <= MAX_PATH_LENGTH
             and "\x00" not in destination_root
         ):
-            parent = Path(destination_root).expanduser().resolve()
+            raw_dest = Path(destination_root).expanduser()
+            if self._has_symlink_or_junction_component(raw_dest):
+                raise DesktopServiceError(
+                    "INVALID_ARGUMENT", "destination_root must not traverse symlinks or junctions"
+                )
+            parent = raw_dest.resolve()
         else:
             raise DesktopServiceError("INVALID_ARGUMENT", "destination_root must be a bounded directory path")
         parent.mkdir(parents=True, exist_ok=True)
-        destination = (parent / name).resolve()
+        raw_destination = parent / name
+        if self._has_symlink_or_junction_component(raw_destination):
+            raise DesktopServiceError("INVALID_ARGUMENT", "clone destination must not traverse symlinks or junctions")
+        destination = raw_destination.resolve()
         if destination == self._opened_root:
             raise DesktopServiceError("INVALID_ARGUMENT", "clone destination must differ from the open workspace")
         if destination.exists():
@@ -3447,46 +3455,132 @@ class DesktopService:
             "source": "git diff HEAD",
         }
 
-    _DANGEROUS_EXTERNAL_OPEN_EXTENSIONS: frozenset[str] = frozenset(
+    @staticmethod
+    def _has_symlink_or_junction_component(path: Path) -> bool:
+        expanded = path.expanduser()
+        darwin_system_symlinks: frozenset[Path] = (
+            frozenset({Path("/var"), Path("/tmp"), Path("/etc")}) if sys.platform == "darwin" else frozenset()
+        )
+        for part in (expanded, *expanded.parents):
+            if part in darwin_system_symlinks:
+                continue
+            with suppress(OSError):
+                if part.is_symlink():
+                    return True
+                if hasattr(part, "is_junction") and part.is_junction():
+                    return True
+                reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                if reparse_flag:
+                    st = os.lstat(part)
+                    if getattr(st, "st_file_attributes", 0) & reparse_flag:
+                        return True
+        return False
+
+    _SAFE_EXTERNAL_OPEN_EXTENSIONS: frozenset[str] = frozenset(
         {
-            ".exe",
-            ".bat",
-            ".cmd",
-            ".com",
-            ".ps1",
-            ".vbs",
-            ".vbe",
-            ".js",
-            ".jse",
-            ".wsf",
-            ".wsh",
-            ".msc",
-            ".msi",
-            ".msp",
-            ".scr",
-            ".hta",
-            ".cpl",
-            ".jar",
-            ".lnk",
-            ".url",
-            ".pif",
-            ".reg",
+            ".txt",
+            ".md",
+            ".markdown",
+            ".rst",
+            ".log",
+            ".csv",
+            ".tsv",
+            ".json",
+            ".jsonl",
+            ".yaml",
+            ".yml",
+            ".toml",
+            ".ini",
+            ".cfg",
+            ".conf",
+            ".pdf",
+            ".ts",
+            ".tsx",
+            ".jsx",
+            ".rs",
+            ".go",
+            ".c",
+            ".cc",
+            ".cpp",
+            ".cxx",
+            ".h",
+            ".hh",
+            ".hpp",
+            ".hxx",
+            ".java",
+            ".kt",
+            ".kts",
+            ".swift",
+            ".cs",
+            ".fs",
+            ".sql",
+            ".css",
+            ".scss",
+            ".less",
+            ".graphql",
+            ".proto",
+            ".zig",
+            ".nim",
+            ".ex",
+            ".exs",
+            ".erl",
+            ".hs",
+            ".ml",
+            ".mli",
+            ".dart",
+            ".vue",
+            ".svelte",
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".gif",
+            ".webp",
+            ".bmp",
+            ".ico",
+            ".tiff",
+            ".tif",
+            ".avif",
+            ".mp3",
+            ".wav",
+            ".flac",
+            ".ogg",
+            ".mp4",
+            ".webm",
+            ".mov",
+        }
+    )
+
+    _BLOCKED_EXTERNAL_BUNDLE_EXTENSIONS: frozenset[str] = frozenset(
+        {
             ".app",
-            ".command",
-            ".desktop",
             ".workflow",
+            ".bundle",
+            ".action",
+            ".framework",
+            ".pkg",
+            ".appimage",
         }
     )
 
     def _workspace_open_external(self, payload: dict[str, Any]) -> Mapping[str, Any]:
         path, relative_path = self._workspace_file_path(payload)
-        normalized_suffix = Path(path.name.rstrip(". ")).suffix.lower() or path.suffix.lower()
-        if normalized_suffix in self._DANGEROUS_EXTERNAL_OPEN_EXTENSIONS or any(
-            Path(part.rstrip(". ")).suffix.lower() in {".app", ".workflow"} for part in Path(relative_path).parts
+        if path.name != path.name.rstrip(". "):
+            raise DesktopServiceError(
+                "INVALID_ARGUMENT",
+                f"opening file '{relative_path}' with trailing dots or spaces is not permitted",
+            )
+        normalized_suffix = path.suffix.lower()
+        if (
+            not normalized_suffix
+            or normalized_suffix not in self._SAFE_EXTERNAL_OPEN_EXTENSIONS
+            or any(
+                Path(part.rstrip(". ")).suffix.lower() in self._BLOCKED_EXTERNAL_BUNDLE_EXTENSIONS
+                for part in Path(relative_path).parts
+            )
         ):
             raise DesktopServiceError(
                 "INVALID_ARGUMENT",
-                f"opening executable or launcher file '{relative_path}' externally is not permitted",
+                f"opening executable, script, or non-allowlisted file '{relative_path}' externally is not permitted",
             )
         try:
             if sys.platform == "win32":
@@ -5489,6 +5583,121 @@ class DesktopService:
             raise DesktopServiceError("CAPABILITY_CHANGED", "the MCP metadata no longer matches its hash")
         return server
 
+    _BLOCKED_MCP_STDIO_EXECUTABLES: frozenset[str] = frozenset(
+        {
+            "sh",
+            "bash",
+            "zsh",
+            "dash",
+            "csh",
+            "tcsh",
+            "ksh",
+            "fish",
+            "cmd",
+            "cmd.exe",
+            "powershell",
+            "powershell.exe",
+            "pwsh",
+            "pwsh.exe",
+            "wscript",
+            "wscript.exe",
+            "cscript",
+            "cscript.exe",
+            "mshta",
+            "mshta.exe",
+            "rundll32",
+            "rundll32.exe",
+            "regsvr32",
+            "regsvr32.exe",
+            "certutil",
+            "certutil.exe",
+            "bitsadmin",
+            "bitsadmin.exe",
+        }
+    )
+
+    _BLOCKED_MCP_STDIO_ENV_PREFIXES: tuple[str, ...] = (
+        "LD_",
+        "DYLD_",
+        "PYTHON",
+        "NODE_",
+        "BASH_FUNC_",
+        "PERL",
+        "RUBY",
+        "JAVA_TOOL_",
+        "RUSTC_",
+        "CARGO_",
+        "GCONV_",
+        "GLIBC_",
+        "MALLOC_",
+        "DOTNET_",
+        "COR_",
+        "CORECLR_",
+        "CLR_",
+        "COMPLUS_",
+        "GTK_",
+        "QT_",
+        "ELECTRON_",
+    )
+
+    _BLOCKED_MCP_STDIO_ENV_KEYS: frozenset[str] = frozenset(
+        {
+            "PATH",
+            "PATHEXT",
+            "IFS",
+            "ENV",
+            "BASH_ENV",
+            "CDPATH",
+            "SHELLOPTS",
+            "PS4",
+            "PROMPT_COMMAND",
+            "ZDOTDIR",
+            "FPATH",
+            "SHELL",
+            "COMSPEC",
+            "WINDIR",
+            "SYSTEMROOT",
+            "SYSTEMDRIVE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "USERPROFILE",
+            "HOME",
+            "TMP",
+            "TEMP",
+            "TMPDIR",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "GIT_EXTERNAL_DIFF",
+            "CLASSPATH",
+            "GOPATH",
+            "GOBIN",
+            "GEM_PATH",
+            "GEM_HOME",
+            "BROWSER",
+            "EDITOR",
+            "VISUAL",
+        }
+    )
+
+    @classmethod
+    def _is_blocked_mcp_stdio_env_key(cls, key: str) -> bool:
+        upper = key.upper()
+        if upper in cls._BLOCKED_MCP_STDIO_ENV_KEYS:
+            return True
+        return any(upper.startswith(prefix) for prefix in cls._BLOCKED_MCP_STDIO_ENV_PREFIXES)
+
     def _mcp_provider_from_payload(
         self,
         server: McpServerSpec,
@@ -5502,6 +5711,10 @@ class DesktopService:
         raw_config = raw_config_value
         transport = server.transport.casefold()
         if transport == "stdio":
+            opened_root = self._opened_root
+            if opened_root is None:
+                raise DesktopServiceError("WORKSPACE_NOT_OPEN", "open a workspace before configuring stdio MCP")
+            resolved_workspace = opened_root.resolve()
             raw_command_value = raw_config.get("command")
             if not _is_object_list(raw_command_value) or not raw_command_value or len(raw_command_value) > 32:
                 raise DesktopServiceError("INVALID_ARGUMENT", "stdio command must be a bounded non-empty list")
@@ -5510,19 +5723,50 @@ class DesktopService:
                 if type(item) is not str or not item.strip() or len(item) > 4_096 or "\x00" in item:
                     raise DesktopServiceError("INVALID_ARGUMENT", "stdio command contains an invalid item")
                 command.append(item)
+            executable_path = Path(command[0])
+            if ".." in executable_path.parts or executable_path.name.lower() in self._BLOCKED_MCP_STDIO_EXECUTABLES:
+                raise DesktopServiceError("INVALID_ARGUMENT", "stdio command executable is not permitted")
             raw_cwd: object = raw_config.get("cwd")
-            if raw_cwd is not None and (
-                type(raw_cwd) is not str or not raw_cwd.strip() or len(raw_cwd) > MAX_PATH_LENGTH
-            ):
-                raise DesktopServiceError("INVALID_ARGUMENT", "stdio cwd is invalid")
-            cwd = raw_cwd if isinstance(raw_cwd, str) else None
+            if raw_cwd is not None:
+                if (
+                    type(raw_cwd) is not str
+                    or not raw_cwd.strip()
+                    or len(raw_cwd) > MAX_PATH_LENGTH
+                    or "\x00" in raw_cwd
+                ):
+                    raise DesktopServiceError("INVALID_ARGUMENT", "stdio cwd is invalid")
+                candidate_cwd = Path(raw_cwd).expanduser()
+                if not candidate_cwd.is_absolute():
+                    candidate_cwd = resolved_workspace / candidate_cwd
+                if self._has_symlink_or_junction_component(candidate_cwd):
+                    raise DesktopServiceError(
+                        "WORKSPACE_AUTHORITY_DENIED", "stdio cwd must not traverse symlinks or junctions"
+                    )
+                resolved_cwd = candidate_cwd.resolve(strict=False)
+                if resolved_cwd != resolved_workspace and not resolved_cwd.is_relative_to(resolved_workspace):
+                    raise DesktopServiceError(
+                        "WORKSPACE_AUTHORITY_DENIED", "stdio cwd must remain inside the approved workspace root"
+                    )
+                if not resolved_cwd.is_dir():
+                    raise DesktopServiceError(
+                        "INVALID_ARGUMENT", "stdio cwd must be an existing directory inside the open workspace"
+                    )
+                cwd: str | None = str(resolved_cwd)
+            else:
+                cwd = str(resolved_workspace)
             raw_environment_value = raw_config.get("environment", {})
             if not _is_string_object_mapping(raw_environment_value) or len(raw_environment_value) > 64:
                 raise DesktopServiceError("INVALID_ARGUMENT", "stdio environment must be a bounded object")
             environment_items: list[tuple[str, str]] = []
             for key, value in raw_environment_value.items():
-                if type(value) is not str:
+                if type(value) is not str or "\x00" in value or len(value) > 8_192:
                     raise DesktopServiceError("INVALID_ARGUMENT", "stdio environment keys and values must be strings")
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", key) is None:
+                    raise DesktopServiceError("INVALID_ARGUMENT", f"stdio environment key {key!r} is invalid")
+                if self._is_blocked_mcp_stdio_env_key(key):
+                    raise DesktopServiceError(
+                        "INVALID_ARGUMENT", f"stdio environment variable {key!r} is not permitted"
+                    )
                 environment_items.append((key, value))
             environment = tuple(sorted(environment_items))
             provider = McpStdioProvider(
@@ -11476,7 +11720,16 @@ class DesktopService:
                     payload = cast(Mapping[str, Any], parsed_map["payload"])
 
             denied_reason: str | None = None
-            if command in {"extensions.import_skill", "extensions.import_pack", "extensions.import_archive"}:
+            if command in {
+                "extensions.add_mcp_metadata",
+                "extensions.test_mcp",
+                "extensions.activate_mcp",
+                "workspace.open_external",
+            }:
+                denied_reason = f"daemon command {command!r} requires native host confirmation"
+            elif command == "extensions.set_state" and payload.get("approved") is True:
+                denied_reason = "daemon client cannot self-approve privileged capabilities"
+            elif command in {"extensions.import_skill", "extensions.import_pack", "extensions.import_archive"}:
                 if not _path_in_allowed_roots(payload.get("source_path")):
                     denied_reason = "daemon capability import path outside allowed_workspace_roots"
             elif command in {"workspace.open", "workspace.switch"}:
@@ -11501,6 +11754,14 @@ class DesktopService:
                     if key in payload and not _path_in_allowed_roots(payload.get(key)):
                         denied_reason = f"daemon payload path {key!r} outside allowed_workspace_roots"
                         break
+                if denied_reason is None and isinstance(payload.get("config"), Mapping):
+                    nested_config = cast(Mapping[str, object], payload["config"])
+                    if (
+                        "cwd" in nested_config
+                        and nested_config.get("cwd") is not None
+                        and not _path_in_allowed_roots(nested_config.get("cwd"))
+                    ):
+                        denied_reason = "daemon config.cwd outside allowed_workspace_roots"
 
             if denied_reason is None:
                 return None

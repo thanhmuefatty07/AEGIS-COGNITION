@@ -139,14 +139,24 @@ def ed25519_sign(secret_seed: bytes, message: bytes) -> bytes:
     return r_enc + s.to_bytes(32, "little")
 
 
+def _is_small_order_point(point: tuple[int, int, int, int]) -> bool:
+    """Return True if [8]P == identity (rejects identity and all 7 non-trivial Ed25519 torsion points)."""
+    p2 = _point_add(point, point)
+    p4 = _point_add(p2, p2)
+    p8 = _point_add(p4, p4)
+    return _points_equal(p8, _ED25519_IDENTITY)
+
+
 def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
-    """Verify 64-byte RFC 8032 Ed25519 signature strictly (rejects non-canonical R/A/S)."""
+    """Verify 64-byte RFC 8032 Ed25519 signature strictly (rejects small-order points, s==0, non-canonical R/A/S)."""
     if len(public_key) != 32 or len(signature) != 64:
         return False
     a_point = _point_decode(public_key)
     r_point = _point_decode(signature[:32])
     s = int.from_bytes(signature[32:], "little")
-    if a_point is None or r_point is None or s >= _ED25519_L:
+    if a_point is None or r_point is None or not (0 < s < _ED25519_L):
+        return False
+    if _is_small_order_point(a_point) or _is_small_order_point(r_point):
         return False
     k = int.from_bytes(hashlib.sha512(signature[:32] + public_key + message).digest(), "little") % _ED25519_L
     lhs = _point_scalarmult(_ED25519_BASE, s)
@@ -183,8 +193,10 @@ def canonical_vote_payload(
     plan_hash: str,
     author_commitment: str,
     receipts_digest: str,
+    counterexample_executed: bool = False,
+    counterexample_digest: str = "",
 ) -> bytes:
-    """Serialize canonical signing payload for Ed25519 audit votes."""
+    """Serialize canonical signing payload for Ed25519 audit votes (binding counterexample evidence)."""
     if action not in {"FINALIZE_FINDING", "VETO_FINDING", "THIRD_VERIFIER_ATTEST"}:
         raise ValueError(f"invalid audit vote action: {action}")
     body = {
@@ -196,6 +208,8 @@ def canonical_vote_payload(
         "plan_hash": plan_hash,
         "author_commitment": author_commitment,
         "receipts_digest": receipts_digest,
+        "counterexample_executed": bool(counterexample_executed),
+        "counterexample_digest": str(counterexample_digest),
     }
     return canonical_hash(body).encode("ascii")
 
@@ -241,6 +255,8 @@ class AuditVote:
             plan_hash=plan_hash,
             author_commitment=author_commitment,
             receipts_digest=receipts_digest,
+            counterexample_executed=counterexample_executed,
+            counterexample_digest=counterexample_digest,
         )
         sig = ed25519_sign(secret_seed, msg)
         return cls(
@@ -271,6 +287,8 @@ class AuditVote:
                 plan_hash=self.plan_hash,
                 author_commitment=self.author_commitment,
                 receipts_digest=self.receipts_digest,
+                counterexample_executed=self.counterexample_executed,
+                counterexample_digest=self.counterexample_digest,
             )
         except ValueError:
             return False
@@ -297,12 +315,16 @@ class AdversarialAuditReceipt:
     third_verifier_verified: bool
     reasons: tuple[str, ...]
     receipt_hash: str
+    source_revision: str = ""
+    plan_hash: str = ""
 
     def as_dict(self) -> dict[str, object]:
         return {
             "gate": "GATE_5_ADVERSARIAL_AUDIT_SOD",
             "verdict": self.verdict,
             "finding_id": self.finding_id,
+            "source_revision": self.source_revision,
+            "plan_hash": self.plan_hash,
             "author_commitment": self.author_commitment,
             "receipts_digest": self.receipts_digest,
             "auditor_ids": list(self.auditor_ids),
@@ -334,7 +356,8 @@ class AdversarialAuditGate:
         material_replacement: bool = False,
     ) -> AdversarialAuditReceipt:
         reasons: list[str] = []
-        if not finding_id.strip() or not author_id.strip():
+        norm_author = author_id.strip().casefold()
+        if not finding_id.strip() or not norm_author:
             reasons.append("INVALID_FINDING_OR_AUTHOR")
         else:
             expected_commitment = make_author_commitment(
@@ -345,6 +368,9 @@ class AdversarialAuditGate:
             if not hmac.compare_digest(author_commitment, expected_commitment):
                 reasons.append("AUTHOR_COMMITMENT_MISMATCH")
 
+        if not source_revision.strip() or not plan_hash.strip():
+            reasons.append("INVALID_REVISION_OR_PLAN_HASH")
+
         if not verified_receipt_digests:
             reasons.append("MISSING_VERIFIED_RECEIPT_DIGESTS")
             expected_receipts_digest = ""
@@ -354,15 +380,26 @@ class AdversarialAuditGate:
         if not votes:
             reasons.append("MISSING_AUDITOR_VOTES")
 
+        trusted_norm: dict[str, str] | None = None
+        if trusted_auditor_keys is not None:
+            trusted_norm = {k.strip().casefold(): v.strip().lower() for k, v in trusted_auditor_keys.items()}
+
         auditor_ids: list[str] = []
-        approved_auditors: set[str] = set()
+        approved_auditors_norm: set[str] = set()
+        approved_pubkeys: set[str] = set()
+        pubkey_to_auditor: dict[str, str] = {}
+        auditor_to_pubkey: dict[str, str] = {}
         vetoed = False
         third_verifier_ok = not material_replacement
 
         for vote in votes:
+            norm_auditor = vote.auditor_id.strip().casefold()
+            norm_pk = vote.public_key_hex.strip().lower()
             if vote.finding_id != finding_id:
                 reasons.append("VOTE_FINDING_ID_MISMATCH")
-            if vote.auditor_id == author_id:
+            if not norm_auditor:
+                reasons.append("INVALID_AUDITOR_ID")
+            elif norm_auditor == norm_author:
                 reasons.append("SOD_SELF_CERTIFICATION")
             if not hmac.compare_digest(vote.source_revision, source_revision):
                 reasons.append("VOTE_SOURCE_REVISION_MISMATCH")
@@ -372,32 +409,50 @@ class AdversarialAuditGate:
                 reasons.append("VOTE_AUTHOR_COMMITMENT_MISMATCH")
             if expected_receipts_digest and not hmac.compare_digest(vote.receipts_digest, expected_receipts_digest):
                 reasons.append("RECEIPTS_DIGEST_MISMATCH")
-            if trusted_auditor_keys is not None:
-                expected_pk = trusted_auditor_keys.get(vote.auditor_id)
-                if not expected_pk or not hmac.compare_digest(expected_pk, vote.public_key_hex):
+            if trusted_norm is not None:
+                expected_pk = trusted_norm.get(norm_auditor)
+                if not expected_pk or not hmac.compare_digest(expected_pk, norm_pk):
                     reasons.append(f"UNTRUSTED_AUDITOR_KEY:{vote.auditor_id}")
-            if not vote.verify_signature():
+            if norm_pk:
+                prev_auditor = pubkey_to_auditor.get(norm_pk)
+                if prev_auditor is not None and prev_auditor != norm_auditor:
+                    reasons.append("DUPLICATE_AUDITOR_PUBLIC_KEY")
+                else:
+                    pubkey_to_auditor[norm_pk] = norm_auditor
+            if norm_auditor:
+                prev_pk = auditor_to_pubkey.get(norm_auditor)
+                if prev_pk is not None and prev_pk != norm_pk:
+                    reasons.append(f"AUDITOR_KEY_CONFLICT:{vote.auditor_id}")
+                else:
+                    auditor_to_pubkey[norm_auditor] = norm_pk
+            sig_ok = vote.verify_signature()
+            if not sig_ok:
                 reasons.append(f"INVALID_ED25519_SIGNATURE:{vote.auditor_id}")
 
             auditor_ids.append(vote.auditor_id)
             if vote.vote == "VETO":
-                if vote.counterexample_executed and len(vote.counterexample_digest) >= 32:
+                if vote.counterexample_executed and len(vote.counterexample_digest) >= 32 and sig_ok:
                     vetoed = True
                     reasons.append(f"FATAL_COUNTEREXAMPLE:{vote.auditor_id}")
                 else:
                     reasons.append(f"UNPROVEN_CLAIM:{vote.auditor_id}")
             elif vote.vote == "APPROVE" and vote.action == "FINALIZE_FINDING":
-                if vote.auditor_id != author_id:
-                    approved_auditors.add(vote.auditor_id)
+                if norm_auditor and norm_auditor != norm_author and sig_ok:
+                    approved_auditors_norm.add(norm_auditor)
+                    if norm_pk:
+                        approved_pubkeys.add(norm_pk)
             elif (
                 vote.vote == "ATTEST_REPLACEMENT"
                 and vote.action == "THIRD_VERIFIER_ATTEST"
-                and vote.auditor_id != author_id
-                and vote.auditor_id not in approved_auditors
+                and norm_auditor
+                and norm_auditor != norm_author
+                and norm_auditor not in approved_auditors_norm
+                and norm_pk not in approved_pubkeys
+                and sig_ok
             ):
                 third_verifier_ok = True
 
-        if not vetoed and not approved_auditors:
+        if not vetoed and not approved_auditors_norm:
             reasons.append("NO_INDEPENDENT_APPROVAL")
         if material_replacement:
             distinct_third = [
@@ -405,8 +460,9 @@ class AdversarialAuditGate:
                 for v in votes
                 if v.action == "THIRD_VERIFIER_ATTEST"
                 and v.vote == "ATTEST_REPLACEMENT"
-                and v.auditor_id != author_id
-                and v.auditor_id not in approved_auditors
+                and v.auditor_id.strip().casefold() not in {"", norm_author}
+                and v.auditor_id.strip().casefold() not in approved_auditors_norm
+                and v.public_key_hex.strip().lower() not in approved_pubkeys
                 and v.verify_signature()
             ]
             third_verifier_ok = bool(distinct_third)
@@ -417,6 +473,8 @@ class AdversarialAuditGate:
         receipt_body = {
             "verdict": verdict,
             "finding_id": finding_id,
+            "source_revision": source_revision,
+            "plan_hash": plan_hash,
             "author_commitment": author_commitment,
             "receipts_digest": expected_receipts_digest,
             "auditor_ids": sorted(set(auditor_ids)),
@@ -454,6 +512,8 @@ class AdversarialAuditGate:
             third_verifier_verified=third_verifier_ok,
             reasons=tuple(sorted(set(reasons))),
             receipt_hash=receipt_hash,
+            source_revision=source_revision,
+            plan_hash=plan_hash,
         )
 
     def verify_chain(self) -> bool:

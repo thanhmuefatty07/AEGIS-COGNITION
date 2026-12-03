@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from ._common import ManifestDrivenAdapter, finalize_parsed_result, parse_junit_xml
+from ._common import ManifestDrivenAdapter, finalize_parsed_result, parse_junit_xml, validate_positional_targets
 from .generic import BoundedCommand, GenericBoundedAdapter, ParsedTestResult
 
 _SUREFIRE_RE = re.compile(
@@ -35,9 +35,8 @@ class JvmAdapter(ManifestDrivenAdapter):
     ) -> tuple[BoundedCommand, ...]:
         resolved = root.expanduser().resolve()
         has_gradle = any((resolved / name).is_file() for name in ("build.gradle", "build.gradle.kts"))
-        selected_exec = executable or (
-            "./gradlew" if (resolved / "gradlew").is_file() else ("gradle" if has_gradle else "mvn")
-        )
+        # Never execute untrusted repo-local `./gradlew`; always require trusted system `gradle` or `mvn`.
+        selected_exec = executable or ("gradle" if has_gradle else "mvn")
         return super().plan_commands(
             root,
             changed_paths=changed_paths,
@@ -54,12 +53,14 @@ class JvmAdapter(ManifestDrivenAdapter):
     ) -> tuple[tuple[str, ...], ...]:
         _ = root
         names = {Path(item).name for item in files}
-        targets = self.discover_from_root(root, changed_paths=changed_paths)[:32] if changed_paths else ()
-        test_classes = [Path(t).stem for t in targets]
+        targets = (
+            validate_positional_targets(self.discover_from_root(root, changed_paths=changed_paths)[:32])
+            if changed_paths
+            else ()
+        )
+        test_classes = [Path(t).stem for t in targets if Path(t).stem and not Path(t).stem.startswith("-")]
         if "build.gradle" in names or "build.gradle.kts" in names:
-            args = ["test"]
-            for cls in test_classes:
-                args.extend(["--tests", cls])
+            args = ["test", *(f"--tests={cls}" for cls in test_classes)]
             return (tuple(args),)
         args = ["test", "-B"]
         if test_classes:

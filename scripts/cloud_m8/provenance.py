@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,12 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+_WINDOWS_CMD_UNSAFE_CHARS: frozenset[str] = frozenset('&|<>%^!"\r\n\x00')
+_INLINE_SCRIPT_METADATA_KEYS: frozenset[str] = frozenset(
+    {"startup-script", "startup-script-url", "shutdown-script", "shutdown-script-url", "user-data"}
+)
+_SAFE_METADATA_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -106,6 +113,29 @@ def resolve_cli_executable(command_name: str) -> str:
     return exe or command_name
 
 
+def _validate_cli_arguments(resolved_cmd: Sequence[str], *, is_windows_cmd: bool) -> None:
+    """Reject control characters, inline startup-script smuggling, and Windows cmd.exe metacharacters."""
+    for idx, arg in enumerate(resolved_cmd):
+        if "\x00" in arg or "\r" in arg or "\n" in arg:
+            raise ValueError(f"CLI argument {idx} contains forbidden control characters")
+        if idx == 0:
+            continue
+        if is_windows_cmd and any(ch in _WINDOWS_CMD_UNSAFE_CHARS for ch in arg):
+            raise ValueError(f"CLI argument {idx} contains unsafe Windows cmd.exe metacharacters")
+        if arg.startswith("--metadata="):
+            raw_meta = arg[len("--metadata=") :]
+            for entry in raw_meta.split(","):
+                if "=" not in entry:
+                    raise ValueError(f"Malformed --metadata entry in CLI argument {idx}")
+                key, _val = entry.split("=", 1)
+                if key.lower() in _INLINE_SCRIPT_METADATA_KEYS:
+                    raise ValueError(
+                        f"Inline metadata key {key!r} is prohibited in --metadata=; use --metadata-from-file"
+                    )
+                if _SAFE_METADATA_KEY_RE.fullmatch(key) is None:
+                    raise ValueError(f"Invalid --metadata key {key!r} in CLI argument {idx}")
+
+
 def run_cli_cmd(
     cmd: Sequence[str],
     *,
@@ -115,7 +145,7 @@ def run_cli_cmd(
     capture_output: bool = True,
     timeout: int | float | None = 300,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute CLI subprocess with consistent metrics env and Windows cmd handling."""
+    """Execute CLI subprocess with consistent metrics env and Windows cmd injection defense."""
     full_env = dict(os.environ)
     if env:
         full_env.update(env)
@@ -126,12 +156,16 @@ def run_cli_cmd(
     resolved_cmd = list(cmd)
     if resolved_cmd:
         resolved_cmd[0] = resolve_cli_executable(resolved_cmd[0])
-        if sys.platform == "win32" and resolved_cmd[0].lower().endswith((".cmd", ".bat")):
+        is_windows_cmd = sys.platform == "win32" and resolved_cmd[0].lower().endswith((".cmd", ".bat"))
+        _validate_cli_arguments(resolved_cmd, is_windows_cmd=is_windows_cmd)
+        if is_windows_cmd:
             for idx in range(1, len(resolved_cmd)):
-                if resolved_cmd[idx].startswith("--labels="):
-                    val = resolved_cmd[idx][len("--labels=") :].strip("\"'")
-                    val = val.replace("^,", ",").replace(",", "^,")
-                    resolved_cmd[idx] = f"--labels={val}"
+                for prefix in ("--labels=", "--metadata="):
+                    if resolved_cmd[idx].startswith(prefix):
+                        val = resolved_cmd[idx][len(prefix) :].strip("\"'")
+                        val = val.replace(",", "^,")
+                        resolved_cmd[idx] = f"{prefix}{val}"
+                        break
     return subprocess.run(
         resolved_cmd,
         cwd=cwd,

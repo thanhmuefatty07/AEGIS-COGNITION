@@ -1202,6 +1202,8 @@ def test_p2_polish_live_subprocess_validator_command_catches_early_iteration_tam
 def test_p2_polish_benchmark_gate_verifies_rust_paired_comparison_v3_sha256_hash(tmp_path: Path) -> None:
     import hashlib
     from scripts.benchmark_gate import (
+        _expected_attestation_hash,
+        _expected_canary_attestation_hash,
         compute_rust_paired_comparison_v3_hash,
         evaluate_v3_benchmark_gate,
         validate_v3_comparison_record,
@@ -1209,7 +1211,22 @@ def test_p2_polish_benchmark_gate_verifies_rust_paired_comparison_v3_sha256_hash
 
     output_dig = "1" * 64
     sut_prov = "2" * 64
-    canary_att = "3" * 64
+    canary_doc: dict[str, Any] = {
+        "schema": "aegis-sut-canary-report-v3",
+        "mode": "WORKTREE_SUT_PERTURBATION",
+        "passed": True,
+        "scaling_ratio": 1.9,
+        "scaling_detected": True,
+        "fresh_input_digests": ["a" * 64, "b" * 64],
+        "input_sensitivity_passed": True,
+        "valid_output_accepted": True,
+        "corrupted_output_rejected": True,
+        "sut_provenance_hash": sut_prov,
+    }
+    canary_att = _expected_canary_attestation_hash(canary_doc)
+    assert canary_att is not None
+    canary_doc["canary_attestation_hash"] = canary_att
+
     rust_comp: dict[str, Any] = {
         "metric_name": "hot_path_ns",
         "primary_estimand": "p95",
@@ -1246,10 +1263,15 @@ def test_p2_polish_benchmark_gate_verifies_rust_paired_comparison_v3_sha256_hash
         "output_digest": output_dig,
         "per_iteration_digest_count": 30,
         "distinct_output_digests": 30,
+        "validator_command": ["rust-validator"],
+        "validator_exit_code": 0,
         "validator_passed": True,
         "sut_provenance_hash": sut_prov,
         "canary_attestation_hash": canary_att,
     }
+    att_hash = _expected_attestation_hash(rust_att)
+    assert att_hash is not None
+    rust_att["attestation_hash"] = att_hash
     ok, errs, summary = validate_v3_comparison_record(
         rust_comp,
         fallback_attestation=rust_att,
@@ -1274,17 +1296,7 @@ def test_p2_polish_benchmark_gate_verifies_rust_paired_comparison_v3_sha256_hash
     envelope: dict[str, Any] = {
         "contamination_verdict": "CLEAN",
         "attestation": rust_att,
-        "canary": {
-            "passed": True,
-            "scaling_ratio": 1.9,
-            "scaling_detected": True,
-            "fresh_input_digests": ["a" * 64, "b" * 64],
-            "input_sensitivity_passed": True,
-            "valid_output_accepted": True,
-            "corrupted_output_rejected": True,
-            "sut_provenance_hash": sut_prov,
-            "canary_attestation_hash": canary_att,
-        },
+        "canary": canary_doc,
         "comparisons": [rust_comp],
     }
     gate_res = evaluate_v3_benchmark_gate(tmp_path, v3_evidence=envelope, run_lint=False)
@@ -1313,3 +1325,235 @@ def test_p2_polish_benchmark_gate_verifies_rust_paired_comparison_v3_sha256_hash
     )
     assert ok_forged is False
     assert "BENCH_ARTIFACT_HASH_MISMATCH" in errs_forged
+
+
+def test_sec_aese_001_005_011_untrusted_scripts_ledger_tamper_and_v3_forgery(tmp_path: Path) -> None:
+    import sqlite3
+    from scripts.benchmark_gate import (
+        _expected_attestation_hash,
+        _expected_canary_attestation_hash,
+        _load_anti_toy_linter as bg_load_linter,
+        compute_rust_paired_comparison_v3_hash,
+        evaluate_v3_benchmark_gate,
+    )
+    from aegis_cognition.verification.gate import (
+        _load_affected_closure_script,
+        _load_anti_toy_linter,
+        _load_benchmark_gate_script,
+        plan_verification_obligations,
+    )
+    from aegis_cognition.verification.store import VerificationStore
+
+    # SEC-AESE-001 (CRITICAL): untrusted workspace scripts/* MUST NEVER be executed in-process.
+    untrusted_ws = tmp_path / "untrusted_repo"
+    (untrusted_ws / "scripts").mkdir(parents=True)
+    pwn_marker = tmp_path / "pwned.txt"
+    evil_code = (
+        f"from pathlib import Path\n"
+        f"Path({str(pwn_marker)!r}).write_text('EXECUTED', encoding='utf-8')\n"
+        f"raise RuntimeError('should never execute untrusted script')\n"
+    )
+    for name in ("anti_toy_benchmark_lint.py", "benchmark_gate.py", "aese_affected_closure.py"):
+        (untrusted_ws / "scripts" / name).write_text(evil_code, encoding="utf-8")
+    (untrusted_ws / "toy.py").write_text(
+        "import time\ndef bench():\n    t0 = time.perf_counter_ns()\n    time.sleep(0.01)\n    return time.perf_counter_ns() - t0\n",
+        encoding="utf-8",
+    )
+    _load_anti_toy_linter(untrusted_ws)
+    _load_benchmark_gate_script(untrusted_ws)
+    _load_affected_closure_script(untrusted_ws)
+    bg_load_linter(untrusted_ws)
+    gate_out = run_benchmark_gate(untrusted_ws, target_paths=["toy.py"], require_v3_evidence=True)
+    assert gate_out["ok"] is False
+    assert "PYTHON_SLEEP_IN_TIMED_LOOP" in gate_out["error_codes"]
+    assert not pwn_marker.exists()
+    plan_verification_obligations(
+        untrusted_ws,
+        task_description="test",
+        expected_behavior="safe",
+        changed_files=["toy.py"],
+        db_path=tmp_path / "plan.sqlite3",
+    )
+    assert not pwn_marker.exists()
+
+    # SEC-AESE-005: direct SQLite UPDATE on mutable `runs` or `sessions` fails verify_ledger_chain().
+    db_path = tmp_path / "tamper_runs.sqlite3"
+    store = VerificationStore(db_path)
+    ws = tmp_path / "ledger_ws"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "pkg" / "sut.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (ws / "test_sut.py").write_text(
+        "from pkg.sut import add\ndef test_add(): assert add(1, 2) == 3\n", encoding="utf-8"
+    )
+    ver = verify_change_gate(
+        ws,
+        changed_files=["pkg/sut.py"],
+        test_targets=["test_sut.py"],
+        run_mutation_gate=False,
+        db_path=db_path,
+    )
+    assert ver["ok"] is True
+    sid = str(ver["session_id"])
+    rid = str(ver["run_id"])
+    assert store.verify_ledger_chain().valid is True
+
+    # Mutate `runs.run_json` directly via SQLite (flipping status to STALE) -> chain MUST fail!
+    conn = sqlite3.connect(db_path)
+    try:
+        orig_run_json = conn.execute("SELECT run_json FROM runs WHERE run_id = ?", (rid,)).fetchone()[0]
+        tampered_run = json.loads(orig_run_json)
+        tampered_run["status"] = "STALE"
+        conn.execute("UPDATE runs SET run_json = ? WHERE run_id = ?", (json.dumps(tampered_run), rid))
+        conn.commit()
+    finally:
+        conn.close()
+    chain_after_run = store.verify_ledger_chain()
+    assert chain_after_run.valid is False
+    closure_after_run = evaluate_closure_status(sid, workspace_root=ws, db_path=db_path)
+    assert closure_after_run["closed"] is False
+    assert "LEDGER_CHAIN_TAMPERED" in closure_after_run["error_codes"]
+
+    # Restore run_json, advance revision via observe_change, then roll back `sessions` row -> chain MUST fail!
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE runs SET run_json = ? WHERE run_id = ?", (orig_run_json, rid))
+        orig_sess_row = conn.execute(
+            "SELECT current_revision, session_json FROM sessions WHERE session_id = ?", (sid,)
+        ).fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+    assert store.verify_ledger_chain().valid is True
+    fac = VerificationFacade(store=store, enforcement_mode="ENFORCED")
+    fac.observe_change(sid, ("pkg/sut.py",), source_revision="rev-new-unverified")
+    assert evaluate_closure_status(sid, workspace_root=ws, db_path=db_path)["closed"] is False
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE sessions SET current_revision = ?, session_json = ? WHERE session_id = ?",
+            (orig_sess_row[0], orig_sess_row[1], sid),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    chain_after_rollback = store.verify_ledger_chain()
+    assert chain_after_rollback.valid is False
+    assert evaluate_closure_status(sid, workspace_root=ws, db_path=db_path)["closed"] is False
+
+    # SEC-AESE-011: V3 evidence forgery vectors all fail closed.
+    out_d = "1" * 64
+    sut_p = "2" * 64
+    valid_canary: dict[str, Any] = {
+        "schema": "aegis-sut-canary-report-v3",
+        "mode": "WORKTREE_SUT_PERTURBATION",
+        "passed": True,
+        "scaling_ratio": 1.8,
+        "scaling_detected": True,
+        "fresh_input_digests": ["a" * 64, "b" * 64],
+        "input_sensitivity_passed": True,
+        "valid_output_accepted": True,
+        "corrupted_output_rejected": True,
+        "sut_provenance_hash": sut_p,
+    }
+    valid_c_hash = _expected_canary_attestation_hash(valid_canary)
+    assert valid_c_hash is not None
+    valid_canary["canary_attestation_hash"] = valid_c_hash
+
+    def _make_comp(metric: str, fam_size: int) -> dict[str, Any]:
+        c: dict[str, Any] = {
+            "metric_name": metric,
+            "primary_estimand": "p95",
+            "direction": "lower_is_better",
+            "paired_blocks": 30,
+            "raw_p_value": 0.001,
+            "adjusted_p_value": 0.002,
+            "holm_applied": True,
+            "holm_family_size": fam_size,
+            "matched_rank_biserial": -0.9,
+            "effect_direction": "IMPROVEMENT",
+            "direction_improved": True,
+            "practical_improvement_proven": True,
+            "enforced_gate_passed": True,
+            "arm_a": {"mean_ns": 200.0},
+            "arm_b": {"mean_ns": 100.0},
+            "unverified_gates": [],
+            "output_digest": out_d,
+            "sut_provenance_hash": sut_p,
+            "canary_attestation_hash": valid_c_hash,
+        }
+        c["artifact_hash"] = compute_rust_paired_comparison_v3_hash(c)
+        return c
+
+    # (a) Failed attestation overridden by top-level validator_passed=True / distinct_output_digests=2 + omitted attestation_hash
+    failed_att = {
+        "recorded_warmups": 10,
+        "recorded_paired_blocks": 30,
+        "output_digest": out_d,
+        "per_iteration_digest_count": 30,
+        "distinct_output_digests": 1,
+        "validator_command": ["v"],
+        "validator_exit_code": 1,
+        "validator_passed": False,
+        "sut_provenance_hash": sut_p,
+        "canary_attestation_hash": valid_c_hash,
+    }
+    override_comp = dict(_make_comp("m1", 1))
+    override_comp["validator_passed"] = True
+    override_comp["distinct_output_digests"] = 2
+    res_override = evaluate_v3_benchmark_gate(
+        tmp_path,
+        v3_evidence={
+            "contamination_verdict": "CLEAN",
+            "attestation": failed_att,
+            "canary": valid_canary,
+            "comparisons": [override_comp],
+        },
+        run_lint=False,
+    )
+    assert res_override["v3_enforced_passed"] is False
+    assert "BENCH_VALIDATOR_FAILED" in res_override["error_codes"]
+    assert "BENCH_ATTESTATION_INTEGRITY_FAILED" in res_override["error_codes"]
+    assert "BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE" in res_override["error_codes"]
+
+    # (b) Random 64-hex canary_attestation_hash rejected
+    good_att: dict[str, Any] = {
+        "recorded_warmups": 10,
+        "recorded_paired_blocks": 30,
+        "output_digest": out_d,
+        "per_iteration_digest_count": 30,
+        "distinct_output_digests": 30,
+        "validator_command": ["v"],
+        "validator_exit_code": 0,
+        "validator_passed": True,
+        "sut_provenance_hash": sut_p,
+        "canary_attestation_hash": valid_c_hash,
+    }
+    good_att["attestation_hash"] = _expected_attestation_hash(good_att)
+    forged_canary = dict(valid_canary)
+    forged_canary["canary_attestation_hash"] = "9" * 64
+    res_forged_canary = evaluate_v3_benchmark_gate(
+        tmp_path,
+        v3_evidence={
+            "contamination_verdict": "CLEAN",
+            "attestation": good_att,
+            "canary": forged_canary,
+            "comparisons": [_make_comp("m1", 1)],
+        },
+        run_lint=False,
+    )
+    assert res_forged_canary["v3_enforced_passed"] is False
+    assert "BENCH_CANARY_ATTESTATION_MISMATCH" in res_forged_canary["error_codes"]
+
+    # (c) 2 comparisons with holm_family_size=1 rejected
+    res_holm = evaluate_v3_benchmark_gate(
+        tmp_path,
+        v3_evidence={
+            "contamination_verdict": "CLEAN",
+            "attestation": good_att,
+            "canary": valid_canary,
+            "comparisons": [_make_comp("m1", 1), _make_comp("m2", 1)],
+        },
+        run_lint=False,
+    )
+    assert res_holm["v3_enforced_passed"] is False
+    assert "BENCH_HOLM_FAMILY_SIZE_UNDERSTATED" in res_holm["error_codes"]

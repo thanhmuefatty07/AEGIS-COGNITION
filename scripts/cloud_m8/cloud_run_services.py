@@ -39,7 +39,7 @@ from scripts.cloud_m8.provenance import (  # noqa: E402
     run_cli_cmd,
 )
 
-CLOUD_RUN_BASE_IMAGE = "python:3.14-slim"
+CLOUD_RUN_BASE_IMAGE = "python:3.14-slim@sha256:f85c5697265c178cc6887276c55fe16cf3d14ca35c3df6a5eab3b360534a55d2"
 
 
 @dataclass(frozen=True)
@@ -185,6 +185,7 @@ import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PORT = int(os.environ.get("PORT", 8080))
+MAX_BODY_BYTES = 1024 * 1024
 
 
 class Mock429Handler(BaseHTTPRequestHandler):
@@ -199,7 +200,27 @@ class Mock429Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
-        content_length = int(self.headers.get("Content-Length", 0))
+        raw_cl = self.headers.get("Content-Length", "0")
+        try:
+            content_length = int(raw_cl)
+        except (TypeError, ValueError):
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"invalid_content_length"}\\n')
+            return
+        if content_length < 0:
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"invalid_content_length"}\\n')
+            return
+        if content_length > MAX_BODY_BYTES:
+            self.send_response(413)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"payload_too_large"}\\n')
+            return
         if content_length > 0:
             _ = self.rfile.read(content_length)
 
@@ -228,7 +249,13 @@ if __name__ == "__main__":
             encoding="utf-8",
         )
         (staging_dir / "Dockerfile").write_text(
-            f'FROM {CLOUD_RUN_BASE_IMAGE}\nWORKDIR /app\nCOPY server.py .\nCMD ["python", "server.py"]\n',
+            f"FROM {CLOUD_RUN_BASE_IMAGE}\n"
+            "WORKDIR /app\n"
+            "RUN groupadd --system aegis && useradd --system --gid aegis --home-dir /app --no-create-home aegis\n"
+            "COPY server.py .\n"
+            "RUN chown -R aegis:aegis /app\n"
+            "USER aegis\n"
+            'CMD ["python", "server.py"]\n',
             encoding="utf-8",
         )
         return staging_dir
@@ -293,7 +320,8 @@ if __name__ == "__main__":
         staging_dir = self._local_dir / "cloud_run_staging" / "otlp_collector"
         staging_dir.mkdir(parents=True, exist_ok=True)
         (staging_dir / "server.py").write_text(
-            """import json
+            """from collections import OrderedDict
+import json
 import os
 import threading
 import time
@@ -301,8 +329,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 PORT = int(os.environ.get("PORT", 8080))
+MAX_BODY_BYTES = 1024 * 1024
+MAX_RETRY_PROBES = 16
 LOCK = threading.Lock()
-STATE = {"received_spans": 0, "dropped_requests": 0, "retry_probes": {}}
+STATE = {"received_spans": 0, "dropped_requests": 0, "retry_probes": OrderedDict()}
 
 
 class OTLPHandler(BaseHTTPRequestHandler):
@@ -331,8 +361,28 @@ class OTLPHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         sim = (qs.get("simulate") or [""])[0]
-        probe_id = (qs.get("probe_id") or ["default"])[0]
-        content_length = int(self.headers.get("Content-Length", 0))
+        probe_id = ((qs.get("probe_id") or ["default"])[0])[:128]
+        raw_cl = self.headers.get("Content-Length", "0")
+        try:
+            content_length = int(raw_cl)
+        except (TypeError, ValueError):
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"invalid_content_length"}\\n')
+            return
+        if content_length < 0:
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"invalid_content_length"}\\n')
+            return
+        if content_length > MAX_BODY_BYTES:
+            self.send_response(413)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"payload_too_large"}\\n')
+            return
         raw_body = self.rfile.read(content_length) if content_length > 0 else b"{}"
 
         if sim == "slow":
@@ -349,8 +399,15 @@ class OTLPHandler(BaseHTTPRequestHandler):
 
         if sim == "retry":
             with LOCK:
-                attempts = STATE["retry_probes"].get(probe_id, 0) + 1
-                STATE["retry_probes"][probe_id] = attempts
+                probes = STATE["retry_probes"]
+                if probe_id in probes:
+                    probes.move_to_end(probe_id)
+                    attempts = probes[probe_id] + 1
+                else:
+                    while len(probes) >= MAX_RETRY_PROBES:
+                        probes.popitem(last=False)
+                    attempts = 1
+                probes[probe_id] = attempts
             if attempts == 1:
                 self.send_response(429)
                 self.send_header("Content-Type", "application/json")
@@ -398,13 +455,20 @@ class OTLPHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), OTLPHandler)
+    server.daemon_threads = True
     print(f"OTLP collector listening on port {PORT}")
     server.serve_forever()
 """,
             encoding="utf-8",
         )
         (staging_dir / "Dockerfile").write_text(
-            f'FROM {CLOUD_RUN_BASE_IMAGE}\nWORKDIR /app\nCOPY server.py .\nCMD ["python", "server.py"]\n',
+            f"FROM {CLOUD_RUN_BASE_IMAGE}\n"
+            "WORKDIR /app\n"
+            "RUN groupadd --system aegis && useradd --system --gid aegis --home-dir /app --no-create-home aegis\n"
+            "COPY server.py .\n"
+            "RUN chown -R aegis:aegis /app\n"
+            "USER aegis\n"
+            'CMD ["python", "server.py"]\n',
             encoding="utf-8",
         )
         return staging_dir
@@ -678,7 +742,14 @@ if __name__ == "__main__":
             encoding="utf-8",
         )
         (staging_dir / "Dockerfile").write_text(
-            f'FROM {CLOUD_RUN_BASE_IMAGE}\nWORKDIR /app\nCOPY operator_api.py .\nCOPY server.py .\nCMD ["python", "server.py"]\n',
+            f"FROM {CLOUD_RUN_BASE_IMAGE}\n"
+            "WORKDIR /app\n"
+            "RUN groupadd --system aegis && useradd --system --gid aegis --home-dir /app --no-create-home aegis\n"
+            "COPY operator_api.py .\n"
+            "COPY server.py .\n"
+            "RUN chown -R aegis:aegis /app\n"
+            "USER aegis\n"
+            'CMD ["python", "server.py"]\n',
             encoding="utf-8",
         )
         return staging_dir

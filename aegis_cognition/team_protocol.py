@@ -164,8 +164,19 @@ def ed25519_sign(seed_hex: str, message: bytes) -> str:
     return (r_bytes + s.to_bytes(32, "little")).hex()
 
 
+def _ed25519_is_small_order(p: tuple[int, int, int, int]) -> bool:
+    """Return True iff `p` is one of the 8 small-order torsion points (`[8]p == O`)."""
+
+    p2 = _ed25519_point_add(p, p)
+    p4 = _ed25519_point_add(p2, p2)
+    p8 = _ed25519_point_add(p4, p4)
+    x, y, z, _ = p8
+    q = _ED25519_Q
+    return (x % q == 0) and ((y - z) % q == 0)
+
+
 def ed25519_verify(public_key_hex: str, message: bytes, signature_hex: str) -> bool:
-    """Verify RFC 8032 Ed25519 signature (`[s]B == R + [k]A`, canonical `0 <= s < L`)."""
+    """Verify RFC 8032 Ed25519 signature (`[s]B == R + [k]A`, canonical `0 < s < L`, non-torsion `A`/`R`)."""
 
     try:
         pk = bytes.fromhex(public_key_hex)
@@ -176,12 +187,14 @@ def ed25519_verify(public_key_hex: str, message: bytes, signature_hex: str) -> b
         return False
     r_bytes, s_bytes = sig[:32], sig[32:]
     s = int.from_bytes(s_bytes, "little")
-    if s >= _ED25519_L:
+    if s == 0 or s >= _ED25519_L:
         return False
     try:
         a_pt = _ed25519_decode_point(pk)
         r_pt = _ed25519_decode_point(r_bytes)
     except ValueError:
+        return False
+    if _ed25519_is_small_order(a_pt) or _ed25519_is_small_order(r_pt):
         return False
     k = int.from_bytes(hashlib.sha512(r_bytes + pk + message).digest(), "little") % _ED25519_L
     lhs = _ed25519_scalar_mult(_ED25519_B, s)
@@ -1228,7 +1241,7 @@ class AdversarialAuditGate:
 
     @staticmethod
     def author_commitment_for(author_agent_id: str) -> str:
-        clean = _bounded_id(author_agent_id.strip(), "author_agent_id")
+        clean = _bounded_id(author_agent_id.strip(), "author_agent_id").casefold()
         return f"sha256:{_sha256_hex({'author_agent_id': clean})}"
 
     @staticmethod
@@ -1401,7 +1414,7 @@ class AuditCoverageLedger:
         prev = self._entries.get(sid)
         if prev is None:
             raise AgentCoordinationError(f"unknown audit scope: {sid}")
-        if prev.finder_agent_id == vid:
+        if prev.finder_agent_id.casefold() == vid.casefold():
             raise AgentCoordinationError("adversarial verifier must be independent from finder_agent_id")
         if finding.verdict == "rejected":
             updated = AuditCoverageEntry(
@@ -1434,7 +1447,7 @@ class AuditCoverageLedger:
         prev = self._entries.get(sid)
         if prev is None:
             raise AgentCoordinationError(f"unknown audit scope: {sid}")
-        if prev.finder_agent_id == vid:
+        if prev.finder_agent_id.casefold() == vid.casefold():
             raise AgentCoordinationError("adversarial verifier must be independent from finder_agent_id")
         if prev.status == "MARKED":
             raise AgentCoordinationError(f"cannot CLOSE_CLEAN scope {sid} with unresolved MARKED findings")
@@ -1491,6 +1504,11 @@ class AuditVote:
                         "reproducible_check": f.reproducible_check,
                         "exit_code": f.exit_code,
                         "output_digest": f.output_digest,
+                        "stdout_excerpt": f.stdout_excerpt,
+                        "verdict": f.verdict,
+                        "fingerprint": f.fingerprint,
+                        "trace": list(f.trace),
+                        "conditions": list(f.conditions),
                     }
                     for f in self.findings
                 ],
@@ -1672,6 +1690,7 @@ class ReconstructionObligationLedger:
             verified_receipts = dict(self._verified_receipts)
 
         seen_auditors: set[str] = set()
+        seen_pubkeys: set[str] = set()
         vetoes: list[ChallengeFinding] = []
         approved_count = 0
         receipt_attestations: dict[str, int] = {}
@@ -1684,9 +1703,17 @@ class ReconstructionObligationLedger:
                 raise AgentCoordinationError(f"author {vote.auditor_id} cannot audit or vote on own submission")
             if require_signed_votes and (not vote.auditor_pubkey_hex or not vote.signature_hex):
                 raise AgentCoordinationError(f"audit vote from {vote.auditor_id} requires an Ed25519 signature")
-            if vote.auditor_id in seen_auditors:
+            auditor_key = vote.auditor_id.strip().casefold()
+            if auditor_key in seen_auditors:
                 raise AgentCoordinationError(f"duplicate vote from auditor {vote.auditor_id}")
-            seen_auditors.add(vote.auditor_id)
+            seen_auditors.add(auditor_key)
+            if vote.auditor_pubkey_hex:
+                pub_norm = vote.auditor_pubkey_hex.casefold()
+                if pub_norm in seen_pubkeys:
+                    raise AgentCoordinationError(
+                        f"duplicate Ed25519 public key across distinct auditor votes ({vote.auditor_id})"
+                    )
+                seen_pubkeys.add(pub_norm)
             digest_map: dict[str, str] = {}
             has_forged_digest = False
             for rid, claimed_digest in vote.verified_receipt_digests:

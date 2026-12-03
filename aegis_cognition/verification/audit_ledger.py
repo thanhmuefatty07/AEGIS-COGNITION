@@ -381,11 +381,16 @@ class AuditFindingRecord:
                     "AUDIT_REJECTED_SEVERITY_FORBIDDEN",
                     "rejected finding MUST have severity=None",
                 )
-            _validate_non_empty(
+            disprover = _validate_non_empty(
                 self.disprover_id,
                 "disprover_id",
                 error_code="AUDIT_REJECTED_REQUIRES_DISPROVER",
             )
+            if disprover.casefold() == hunter.casefold():
+                raise AuditLedgerError(
+                    "AUDIT_SELF_REJECTION_FORBIDDEN",
+                    "rejected finding requires independent disprover_id != hunter_id",
+                )
             _validate_non_empty(
                 self.disproof_rationale,
                 "disproof_rationale",
@@ -696,12 +701,18 @@ class VerifiedAuditLedger:
             if self.workspace_root is None:
                 raise AuditLedgerError("AUDIT_MISSING_SHA256", "source_sha256 is required without workspace_root")
             resolved_sha = compute_file_sha256(self.workspace_root / file_path, root=self.workspace_root)
+        existing_active = tuple(
+            fid
+            for fid, rec in self.findings.items()
+            if rec.source_trace.file == file_path and rec.verdict in {"confirmed", "needs_validation"}
+        )
         entry = AuditScopeEntry(
             scope_id=scope_id,
             file_path=file_path,
             source_sha256=resolved_sha,
             hunter_id=hunter_id,
-            state="OPEN",
+            state="MARKED" if existing_active else "OPEN",
+            finding_ids=existing_active,
             note=note,
         )
         self.scopes[entry.scope_id] = entry
@@ -752,9 +763,21 @@ class VerifiedAuditLedger:
                     f"scope {scope_id} drifted on disk and cannot be closed CLEAN",
                 )
         active_findings = tuple(
-            fid
-            for fid in existing.finding_ids
-            if fid in self.findings and self.findings[fid].verdict in {"confirmed", "needs_validation"}
+            dict.fromkeys(
+                [
+                    *(
+                        fid
+                        for fid in existing.finding_ids
+                        if fid in self.findings and self.findings[fid].verdict in {"confirmed", "needs_validation"}
+                    ),
+                    *(
+                        fid
+                        for fid, rec in self.findings.items()
+                        if rec.source_trace.file == existing.file_path
+                        and rec.verdict in {"confirmed", "needs_validation"}
+                    ),
+                ]
+            )
         )
         if active_findings:
             raise AuditLedgerError(
@@ -796,6 +819,16 @@ class VerifiedAuditLedger:
             if verify_live_source and self.workspace_root is not None
             else finding
         )
+        existing_finding = self.findings.get(effective.finding_id)
+        if (
+            existing_finding is not None
+            and existing_finding.verdict == "confirmed"
+            and existing_finding.record_hash != effective.record_hash
+        ):
+            raise AuditLedgerError(
+                "AUDIT_CONFIRMED_OVERWRITE_FORBIDDEN",
+                f"confirmed finding {effective.finding_id} cannot be overwritten via record_finding",
+            )
         self.findings[effective.finding_id] = effective
         if self.store is not None:
             self.store.save_audit_finding(
@@ -806,13 +839,13 @@ class VerifiedAuditLedger:
                 finding_payload=effective.as_dict(),
             )
 
-        target_scope_id = scope_id
-        if target_scope_id is None:
-            for sid, entry in self.scopes.items():
-                if entry.file_path == effective.source_trace.file:
-                    target_scope_id = sid
-                    break
-        if target_scope_id is not None and target_scope_id in self.scopes:
+        matching_scope_ids: list[str] = []
+        if scope_id is not None and scope_id in self.scopes:
+            matching_scope_ids.append(scope_id)
+        for sid, entry in self.scopes.items():
+            if entry.file_path == effective.source_trace.file and sid not in matching_scope_ids:
+                matching_scope_ids.append(sid)
+        for target_scope_id in matching_scope_ids:
             entry = self.scopes[target_scope_id]
             merged_ids = tuple(dict.fromkeys((*entry.finding_ids, effective.finding_id)))
             next_state: AuditScopeState

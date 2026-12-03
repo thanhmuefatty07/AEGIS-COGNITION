@@ -113,6 +113,7 @@ class McpOAuthClient:
                 self._refresh(record, refresh_token)
             except McpOAuthError as error:
                 if error.code == "invalid_grant":
+                    self._purge_revoked_tokens(record)
                     return None
                 raise
             return self._string_field(self._record or {}, "access_token")
@@ -129,6 +130,7 @@ class McpOAuthClient:
                 self._refresh(record, refresh_token)
             except McpOAuthError as error:
                 if error.code == "invalid_grant":
+                    self._purge_revoked_tokens(record)
                     return False
                 raise
             return True
@@ -229,9 +231,7 @@ class McpOAuthClient:
                     except McpOAuthError as error:
                         if error.code != "invalid_grant":
                             raise
-                        record.pop("access_token", None)
-                        record.pop("refresh_token", None)
-                        record.pop("expires_at", None)
+                        self._purge_revoked_tokens(record)
 
             previous_scopes = _scope_tokens_from_record(record.get("requested_scopes")) if record else []
             scope = _requested_scope(
@@ -414,6 +414,13 @@ class McpOAuthClient:
         self._record = record
         self._save_record(record)
 
+    def _purge_revoked_tokens(self, record: dict[str, object]) -> None:
+        record.pop("access_token", None)
+        record.pop("refresh_token", None)
+        record.pop("expires_at", None)
+        self._record = record
+        self._save_record(record)
+
     def _load_record(self) -> dict[str, object] | None:
         if self._loaded:
             return self._record
@@ -578,7 +585,7 @@ class McpOAuthClient:
         )
         if response.status >= 400:
             try:
-                error = _response_json(response).get("error")
+                error = _response_json(response, allow_error_status=True).get("error")
             except McpOAuthError:
                 error = None
             raise McpOAuthError(
@@ -1009,8 +1016,8 @@ def _optional_string(value: Mapping[str, object], key: str, max_length: int) -> 
     return candidate
 
 
-def _response_json(response: OAuthHttpResponse) -> Mapping[str, object]:
-    if response.status >= 400 or len(response.body) > _MAX_JSON_BYTES:
+def _response_json(response: OAuthHttpResponse, *, allow_error_status: bool = False) -> Mapping[str, object]:
+    if (not allow_error_status and response.status >= 400) or len(response.body) > _MAX_JSON_BYTES:
         raise McpOAuthError("An OAuth metadata request failed")
     content_type = next((value for key, value in response.headers.items() if key.casefold() == "content-type"), "")
     media_type = content_type.partition(";")[0].strip().casefold()

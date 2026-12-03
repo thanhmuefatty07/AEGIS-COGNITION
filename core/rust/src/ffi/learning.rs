@@ -196,14 +196,32 @@ fn memory_scope(scope_kind: Option<String>) -> PyResult<String> {
     }
 }
 
-fn memory_subject(subject_id: Option<String>, owner_id: &str) -> PyResult<String> {
+fn bind_memory_subject(
+    subject_id: Option<&str>,
+    session: &str,
+) -> Result<String, (bool, &'static str)> {
     match subject_id {
-        None => Ok(owner_id.to_string()),
-        Some(value) if value.trim().is_empty() => Err(pyo3::exceptions::PyValueError::new_err(
-            "subject_id must be non-empty when provided",
+        None => Ok(session.to_string()),
+        Some(value) if value.trim().is_empty() => {
+            Err((false, "subject_id must be non-empty when provided"))
+        }
+        Some(value) if value != session => Err((
+            true,
+            "subject_id must match the authenticated session profile",
         )),
-        Some(value) => Ok(value),
+        Some(_) => Ok(session.to_string()),
     }
+}
+
+fn memory_subject(subject_id: Option<String>, _owner_id: &str) -> PyResult<String> {
+    let session = session_profile_id();
+    bind_memory_subject(subject_id.as_deref(), &session).map_err(|(is_perm, msg)| {
+        if is_perm {
+            pyo3::exceptions::PyPermissionError::new_err(msg)
+        } else {
+            pyo3::exceptions::PyValueError::new_err(msg)
+        }
+    })
 }
 
 fn memory_view_json(view: &crate::memory::repository::MemoryRecordView) -> serde_json::Value {
@@ -2363,6 +2381,12 @@ pub fn aegis_graph_core_query_json(
     })
 }
 
+const MAX_STATEFUL_HYPERGRAPH_HANDLES: usize = 32;
+const MAX_HYPERGRAPH_DELTA_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HYPERGRAPH_DELTA_NODES: usize = 5_000;
+const MAX_HYPERGRAPH_DELTA_EDGES: usize = 20_000;
+const MAX_HYPERGRAPH_DELTA_REMOVALS: usize = 10_000;
+
 static STATEFUL_HYPERGRAPHS: std::sync::OnceLock<
     parking_lot::Mutex<
         std::collections::HashMap<
@@ -2373,15 +2397,57 @@ static STATEFUL_HYPERGRAPHS: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 static NEXT_HYPERGRAPH_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+fn stateful_hypergraph_registry() -> &'static parking_lot::Mutex<
+    std::collections::HashMap<
+        u64,
+        std::sync::Arc<parking_lot::Mutex<crate::memory::hypergraph::StatefulHypergraphEngine>>,
+    >,
+> {
+    STATEFUL_HYPERGRAPHS.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn check_stateful_handle_capacity(current_len: usize) -> Result<(), &'static str> {
+    if current_len >= MAX_STATEFUL_HYPERGRAPH_HANDLES {
+        return Err("stateful hypergraph handle limit exceeded; close unused handles first");
+    }
+    Ok(())
+}
+
+fn validate_hypergraph_delta_limits(
+    delta_json_bytes: usize,
+    nodes_len: usize,
+    edges_len: usize,
+    remove_nodes_len: usize,
+    remove_edges_len: usize,
+) -> Result<(), &'static str> {
+    if delta_json_bytes > MAX_HYPERGRAPH_DELTA_JSON_BYTES {
+        return Err("delta_json exceeds maximum byte limit");
+    }
+    if nodes_len > MAX_HYPERGRAPH_DELTA_NODES {
+        return Err("delta exceeds maximum node count");
+    }
+    if edges_len > MAX_HYPERGRAPH_DELTA_EDGES {
+        return Err("delta exceeds maximum hyperedge count");
+    }
+    if remove_nodes_len > MAX_HYPERGRAPH_DELTA_REMOVALS
+        || remove_edges_len > MAX_HYPERGRAPH_DELTA_REMOVALS
+    {
+        return Err("delta exceeds maximum removal count");
+    }
+    Ok(())
+}
+
 fn lookup_hypergraph_handle(
     handle_id: u64,
 ) -> PyResult<std::sync::Arc<parking_lot::Mutex<crate::memory::hypergraph::StatefulHypergraphEngine>>>
 {
-    let map = STATEFUL_HYPERGRAPHS
-        .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
-    map.lock().get(&handle_id).cloned().ok_or_else(|| {
-        pyo3::exceptions::PyKeyError::new_err(format!("unknown hypergraph handle {handle_id}"))
-    })
+    stateful_hypergraph_registry()
+        .lock()
+        .get(&handle_id)
+        .cloned()
+        .ok_or_else(|| {
+            pyo3::exceptions::PyKeyError::new_err(format!("unknown hypergraph handle {handle_id}"))
+        })
 }
 
 #[pyfunction]
@@ -2393,6 +2459,9 @@ pub fn aegis_hypergraph_open(
 ) -> PyResult<u64> {
     py.detach(move || {
         py_safe(move || {
+            let map = stateful_hypergraph_registry();
+            check_stateful_handle_capacity(map.lock().len())
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
             let csr = csr_path.map(std::path::PathBuf::from);
             let mut engine = crate::memory::hypergraph::StatefulHypergraphEngine::new(csr);
             if let Some(ref db) = db_path {
@@ -2425,11 +2494,12 @@ pub fn aegis_hypergraph_open(
                     }
                 }
             }
+            let mut guard = map.lock();
+            check_stateful_handle_capacity(guard.len())
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
             let handle_id =
                 NEXT_HYPERGRAPH_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let map = STATEFUL_HYPERGRAPHS
-                .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
-            map.lock().insert(
+            guard.insert(
                 handle_id,
                 std::sync::Arc::new(parking_lot::Mutex::new(engine)),
             );
@@ -2448,6 +2518,8 @@ pub fn aegis_hypergraph_upsert_delta(
 ) -> PyResult<String> {
     py.detach(move || {
         py_safe(move || {
+            validate_hypergraph_delta_limits(delta_json.len(), 0, 0, 0, 0)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
             #[derive(serde::Deserialize)]
             struct DeltaInput {
                 #[serde(default)]
@@ -2469,6 +2541,14 @@ pub fn aegis_hypergraph_upsert_delta(
             let input: DeltaInput = serde_json::from_str(&delta_json).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("invalid delta JSON: {e}"))
             })?;
+            validate_hypergraph_delta_limits(
+                delta_json.len(),
+                input.nodes.len(),
+                input.hyperedges.len(),
+                input.remove_node_ids.len(),
+                input.remove_edge_ids.len(),
+            )
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
             let arc = lookup_hypergraph_handle(handle_id)?;
             let mut engine = arc.lock();
             let (n_up, e_up) = engine
@@ -2995,8 +3075,7 @@ pub fn aegis_hypergraph_stats(py: Python<'_>, handle_id: u64) -> PyResult<String
 pub fn aegis_hypergraph_close(py: Python<'_>, handle_id: u64) -> PyResult<bool> {
     py.detach(move || {
         py_safe(move || {
-            let map = STATEFUL_HYPERGRAPHS
-                .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+            let map = stateful_hypergraph_registry();
             Ok(map.lock().remove(&handle_id).is_some())
         })?
     })
@@ -3318,6 +3397,11 @@ pub fn aegis_agw2_encode_json(
 pub fn aegis_agw2_decode_json(py: Python<'_>, wire: String) -> PyResult<String> {
     py.detach(move || {
         py_safe(move || {
+            if wire.len() > crate::memory::wire_agw2::MAX_AGW2_WIRE_BYTES {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "agw2 wire payload exceeds maximum byte limit",
+                ));
+            }
             let decoded = crate::memory::wire_agw2::decode_agw2(&wire)
                 .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
             let nodes: Vec<serde_json::Value> = decoded
@@ -3547,5 +3631,81 @@ mod hypergraph_ffi_tests {
         let drop_res: serde_json::Value =
             serde_json::from_str(&hypergraph_analyze_json_inner(&drop_json).unwrap()).unwrap();
         assert_eq!(drop_res["dropped"], true);
+    }
+
+    #[test]
+    fn memory_subject_binds_to_session_profile_and_rejects_spoofing() {
+        assert_eq!(
+            super::bind_memory_subject(None, "session-alice").unwrap(),
+            "session-alice"
+        );
+        assert_eq!(
+            super::bind_memory_subject(Some("session-alice"), "session-alice").unwrap(),
+            "session-alice"
+        );
+        assert_eq!(
+            super::bind_memory_subject(Some("owner-bob"), "session-alice"),
+            Err((
+                true,
+                "subject_id must match the authenticated session profile"
+            ))
+        );
+        assert_eq!(
+            super::bind_memory_subject(Some("   "), "session-alice"),
+            Err((false, "subject_id must be non-empty when provided"))
+        );
+    }
+
+    #[test]
+    fn stateful_hypergraph_handle_and_delta_limits_fail_closed() {
+        assert!(super::check_stateful_handle_capacity(0).is_ok());
+        assert!(
+            super::check_stateful_handle_capacity(super::MAX_STATEFUL_HYPERGRAPH_HANDLES - 1)
+                .is_ok()
+        );
+        assert!(
+            super::check_stateful_handle_capacity(super::MAX_STATEFUL_HYPERGRAPH_HANDLES).is_err()
+        );
+        assert!(super::validate_hypergraph_delta_limits(1024, 100, 200, 10, 10).is_ok());
+        assert!(
+            super::validate_hypergraph_delta_limits(
+                super::MAX_HYPERGRAPH_DELTA_JSON_BYTES + 1,
+                0,
+                0,
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_hypergraph_delta_limits(
+                1024,
+                super::MAX_HYPERGRAPH_DELTA_NODES + 1,
+                0,
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_hypergraph_delta_limits(
+                1024,
+                0,
+                super::MAX_HYPERGRAPH_DELTA_EDGES + 1,
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_hypergraph_delta_limits(
+                1024,
+                0,
+                0,
+                super::MAX_HYPERGRAPH_DELTA_REMOVALS + 1,
+                0
+            )
+            .is_err()
+        );
     }
 }

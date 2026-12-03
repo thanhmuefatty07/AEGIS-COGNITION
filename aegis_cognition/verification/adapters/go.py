@@ -30,10 +30,12 @@ class GoAdapter(ManifestDrivenAdapter):
     ) -> tuple[tuple[str, ...], ...]:
         if changed_paths:
             pkgs = sorted({str(Path(p).parent).replace("\\", "/") for p in changed_paths if p.endswith(".go")})
-            pkg_specs = [f"./{p}" if p != "." else "." for p in pkgs]
+            pkg_specs = [
+                f"./{p}" if p != "." else "." for p in pkgs if not any(part.startswith("-") for part in Path(p).parts)
+            ]
             if pkg_specs:
-                return (("test", "-json", *pkg_specs[:32]),)
-        return (("test", "-json", "./..."),)
+                return (("test", "-json", "--", *pkg_specs[:32]),)
+        return (("test", "-json", "--", "./..."),)
 
     def parse_command_output(
         self,

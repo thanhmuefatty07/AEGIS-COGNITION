@@ -35,7 +35,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-from typing import Final, Literal, cast
+from typing import Any, Final, Literal, cast
 from urllib.parse import quote, urlsplit
 
 from .audit_ledger import (
@@ -1098,21 +1098,42 @@ def run_secret_canary_leak_guard(
 # ---------------------------------------------------------------------------
 
 
+def _is_redirected_fs_node(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if bool(is_junction()):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _safe_read_workspace_file(root: Path, rel_path: str) -> str | None:
     clean = rel_path.replace("\\", "/").strip()
     if not clean or clean.startswith("/") or ".." in Path(clean).parts or "\x00" in clean:
         return None
-    raw = root / clean
-    if raw.is_symlink() or getattr(raw, "is_junction", lambda: False)():
+    cand = Path(clean)
+    if cand.is_absolute() or (cand.drive and not cand.root):
         return None
-    resolved = raw.resolve(strict=False)
+    resolved_root = root.expanduser().resolve()
+    cursor = resolved_root
+    for part in cand.parts:
+        cursor = cursor / part
+        if _is_redirected_fs_node(cursor):
+            return None
+    resolved = cursor.resolve(strict=False)
     try:
-        resolved.relative_to(root)
+        resolved.relative_to(resolved_root)
     except ValueError:
         return None
     if not resolved.is_file():
         return None
     try:
+        if resolved.stat().st_size > 4 * 1024 * 1024:
+            return None
         return resolved.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
@@ -1222,7 +1243,222 @@ def _is_raises_call(node: ast.Call) -> str | None:
     return f"{call_name}({ast.unparse(node.args[0])})"
 
 
+_PURE_CONST_BUILTINS: Final[frozenset[str]] = frozenset(
+    {"list", "tuple", "dict", "set", "frozenset", "bool", "int", "float", "str", "bytes", "len"}
+)
+
+
+def _is_static_constant_expr(node: ast.AST, const_locals: frozenset[str]) -> bool:
+    """Return True when `node` evaluates purely from compile-time constants/containers/const locals."""
+
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.Name):
+        return node.id in const_locals or node.id in {"True", "False", "None"}
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_static_constant_expr(el, const_locals) for el in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            (k is None or _is_static_constant_expr(k, const_locals)) and _is_static_constant_expr(v, const_locals)
+            for k, v in zip(node.keys, node.values, strict=False)
+        )
+    if isinstance(node, ast.UnaryOp):
+        return _is_static_constant_expr(node.operand, const_locals)
+    if isinstance(node, ast.BinOp):
+        return _is_static_constant_expr(node.left, const_locals) and _is_static_constant_expr(node.right, const_locals)
+    if isinstance(node, ast.BoolOp):
+        return all(_is_static_constant_expr(v, const_locals) for v in node.values)
+    if isinstance(node, ast.Compare):
+        return _is_static_constant_expr(node.left, const_locals) and all(
+            _is_static_constant_expr(c, const_locals) for c in node.comparators
+        )
+    if isinstance(node, ast.Subscript):
+        return _is_static_constant_expr(node.value, const_locals) and _is_static_constant_expr(node.slice, const_locals)
+    if isinstance(node, ast.Slice):
+        return (
+            (node.lower is None or _is_static_constant_expr(node.lower, const_locals))
+            and (node.upper is None or _is_static_constant_expr(node.upper, const_locals))
+            and (node.step is None or _is_static_constant_expr(node.step, const_locals))
+        )
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _PURE_CONST_BUILTINS:
+        return all(_is_static_constant_expr(arg, const_locals) for arg in node.args) and all(
+            _is_static_constant_expr(kw.value, const_locals) for kw in node.keywords
+        )
+    return False
+
+
+def _eval_static_const_value(node: ast.AST, const_values: Mapping[str, object]) -> tuple[bool, object]:
+    """Safely evaluate simple static Python expressions for dead-branch pruning (no code execution)."""
+
+    if isinstance(node, ast.Constant):
+        return True, node.value
+    if isinstance(node, ast.Name):
+        if node.id in const_values:
+            return True, const_values[node.id]
+        if node.id == "True":
+            return True, True
+        if node.id == "False":
+            return True, False
+        if node.id == "None":
+            return True, None
+        return False, None
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        vals: list[object] = []
+        for el in node.elts:
+            ok, v = _eval_static_const_value(el, const_values)
+            if not ok:
+                return False, None
+            vals.append(v)
+        if isinstance(node, ast.Tuple):
+            return True, tuple(vals)
+        if isinstance(node, ast.Set):
+            try:
+                return True, set(vals)
+            except TypeError:
+                return False, None
+        return True, vals
+    if isinstance(node, ast.Dict):
+        out: dict[object, object] = {}
+        for k, v in zip(node.keys, node.values, strict=False):
+            if k is None:
+                return False, None
+            ok_k, kv = _eval_static_const_value(k, const_values)
+            ok_v, vv = _eval_static_const_value(v, const_values)
+            if not (ok_k and ok_v):
+                return False, None
+            try:
+                out[kv] = vv
+            except TypeError:
+                return False, None
+        return True, out
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        ok, v = _eval_static_const_value(node.operand, const_values)
+        return (True, not bool(v)) if ok else (False, None)
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            last: object = True
+            for val_node in node.values:
+                ok, v = _eval_static_const_value(val_node, const_values)
+                if not ok:
+                    return False, None
+                last = v
+                if not bool(v):
+                    return True, v
+            return True, last
+        if isinstance(node.op, ast.Or):
+            last = False
+            for val_node in node.values:
+                ok, v = _eval_static_const_value(val_node, const_values)
+                if not ok:
+                    return False, None
+                last = v
+                if bool(v):
+                    return True, v
+            return True, last
+    if isinstance(node, ast.Subscript):
+        ok_b, base_val = _eval_static_const_value(node.value, const_values)
+        ok_i, idx_val = _eval_static_const_value(node.slice, const_values)
+        if ok_b and ok_i:
+            try:
+                return True, cast(Any, base_val)[idx_val]
+            except IndexError, KeyError, TypeError:
+                return False, None
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        ok_l, lv = _eval_static_const_value(node.left, const_values)
+        ok_r, rv = _eval_static_const_value(node.comparators[0], const_values)
+        if ok_l and ok_r:
+            op = node.ops[0]
+            if isinstance(op, ast.Eq):
+                return True, lv == rv
+            if isinstance(op, ast.NotEq):
+                return True, lv != rv
+            if isinstance(op, ast.Is):
+                return True, lv is rv
+            if isinstance(op, ast.IsNot):
+                return True, lv is not rv
+    return False, None
+
+
+def _collect_reachable_statements(
+    stmts: Sequence[ast.stmt],
+    const_values: Mapping[str, object],
+) -> list[ast.stmt]:
+    """Return only statically reachable statements, pruning dead branches and post-return/raise code."""
+
+    reachable: list[ast.stmt] = []
+    local_consts = dict(const_values)
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            ok, val = _eval_static_const_value(stmt.test, local_consts)
+            if ok:
+                branch = stmt.body if bool(val) else stmt.orelse
+                reachable.extend(_collect_reachable_statements(branch, local_consts))
+                continue
+            reachable.append(stmt)
+            continue
+        if isinstance(stmt, ast.While):
+            ok, val = _eval_static_const_value(stmt.test, local_consts)
+            if ok and not bool(val):
+                reachable.extend(_collect_reachable_statements(stmt.orelse, local_consts))
+                continue
+            reachable.append(stmt)
+            continue
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            ok, val = _eval_static_const_value(stmt.value, local_consts)
+            if ok:
+                local_consts[stmt.targets[0].id] = val
+            else:
+                local_consts.pop(stmt.targets[0].id, None)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            ok, val = _eval_static_const_value(stmt.value, local_consts)
+            if ok:
+                local_consts[stmt.target.id] = val
+            else:
+                local_consts.pop(stmt.target.id, None)
+        reachable.append(stmt)
+        if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            break
+    return reachable
+
+
+def _iter_reachable_nodes(stmts: Sequence[ast.stmt], const_values: Mapping[str, object]) -> list[ast.AST]:
+    """Walk AST nodes strictly inside reachable statements (never entering statically dead branches)."""
+
+    nodes: list[ast.AST] = []
+    for stmt in _collect_reachable_statements(stmts, const_values):
+        if isinstance(stmt, (ast.If, ast.While)):
+            nodes.append(stmt)
+            nodes.extend(ast.walk(stmt.test))
+            nodes.extend(_iter_reachable_nodes(stmt.body, const_values))
+            nodes.extend(_iter_reachable_nodes(stmt.orelse, const_values))
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            nodes.append(stmt)
+            nodes.extend(ast.walk(stmt.iter))
+            nodes.extend(_iter_reachable_nodes(stmt.body, const_values))
+            nodes.extend(_iter_reachable_nodes(stmt.orelse, const_values))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            nodes.append(stmt)
+            for item in stmt.items:
+                nodes.extend(ast.walk(item))
+            nodes.extend(_iter_reachable_nodes(stmt.body, const_values))
+        elif isinstance(stmt, ast.Try):
+            nodes.append(stmt)
+            nodes.extend(_iter_reachable_nodes(stmt.body, const_values))
+            for handler in stmt.handlers:
+                nodes.extend(_iter_reachable_nodes(handler.body, const_values))
+            nodes.extend(_iter_reachable_nodes(stmt.orelse, const_values))
+            nodes.extend(_iter_reachable_nodes(stmt.finalbody, const_values))
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            # Do not blindly descend into nested uncalled function definitions here.
+            continue
+        else:
+            nodes.extend(ast.walk(stmt))
+    return nodes
+
+
 def _is_dynamic_operand(node: ast.AST, const_locals: frozenset[str]) -> bool:
+    if _is_static_constant_expr(node, const_locals):
+        return False
     if isinstance(node, (ast.Call, ast.Attribute, ast.Subscript)):
         return True
     if isinstance(node, ast.Name):
@@ -1280,7 +1516,7 @@ def _analyze_security_test_file(
     trel: str,
     tsrc: str,
 ) -> tuple[bool, list[str], str]:
-    """Return `(has_positive, negative_evidence_list, stripped_code)` using AST for Python tests."""
+    """Return `(has_positive, negative_evidence_list, reachable_code)` using AST for Python tests."""
 
     code_only = _strip_test_comments(trel, tsrc)
     if not trel.casefold().endswith(".py"):
@@ -1292,62 +1528,183 @@ def _analyze_security_test_file(
         tree = ast.parse(tsrc, filename=trel)
     except SyntaxError:
         # Fail closed on syntax errors in test files.
-        return (False, [], code_only)
+        return (False, [], "")
+
+    # Track module-level constant bindings for dead-branch pruning and constant-expression filtering.
+    module_const_values: dict[str, object] = {}
+    for top_stmt in tree.body:
+        if (
+            isinstance(top_stmt, ast.Assign)
+            and len(top_stmt.targets) == 1
+            and isinstance(top_stmt.targets[0], ast.Name)
+        ):
+            ok, val = _eval_static_const_value(top_stmt.value, module_const_values)
+            if ok:
+                module_const_values[top_stmt.targets[0].id] = val
+        elif (
+            isinstance(top_stmt, ast.AnnAssign) and isinstance(top_stmt.target, ast.Name) and top_stmt.value is not None
+        ):
+            ok, val = _eval_static_const_value(top_stmt.value, module_const_values)
+            if ok:
+                module_const_values[top_stmt.target.id] = val
+
+    # Index functions/methods and select ONLY pytest/unittest `test_*` entrypoints plus
+    # local helpers transitively called from reachable statements of those test entrypoints.
+    funcs_by_name: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    entrypoints: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    all_defs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            all_defs.append(node)
+            funcs_by_name.setdefault(node.name, []).append(node)
+            if node.name.startswith("test_"):
+                entrypoints.append(node)
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    all_defs.append(child)
+                    funcs_by_name.setdefault(child.name, []).append(child)
+                    if child.name.startswith("test_"):
+                        entrypoints.append(child)
+
+    scopes: list[list[ast.stmt]] = []
+    if entrypoints:
+        visited_ids: set[int] = set()
+        queue: list[ast.FunctionDef | ast.AsyncFunctionDef] = list(entrypoints)
+        while queue:
+            fn_node = queue.pop(0)
+            if id(fn_node) in visited_ids:
+                continue
+            visited_ids.add(id(fn_node))
+            scopes.append(fn_node.body)
+            for rnode in _iter_reachable_nodes(fn_node.body, module_const_values):
+                if isinstance(rnode, ast.Call):
+                    callee_name = (
+                        rnode.func.id
+                        if isinstance(rnode.func, ast.Name)
+                        else rnode.func.attr
+                        if isinstance(rnode.func, ast.Attribute)
+                        else None
+                    )
+                    if callee_name and callee_name in funcs_by_name:
+                        queue.extend(helper for helper in funcs_by_name[callee_name] if id(helper) not in visited_ids)
+    elif not all_defs:
+        scopes.append(tree.body)
 
     has_positive = False
     neg_evidence: list[str] = []
-
-    # Collect function bodies (test functions/methods) or module statements.
-    scopes: list[list[ast.stmt]] = [
-        node.body for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    ]
-    if not scopes:
-        scopes.append(tree.body)
+    reachable_text_parts: list[str] = []
 
     for body in scopes:
-        # Track variables assigned plain constant literals (e.g. `status = "BLOCKED"`) so
-        # toy self-referential assertions cannot impersonate real negative controls.
-        const_locals: set[str] = set()
-        for stmt in body:
-            if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        const_locals.add(target.id)
-            elif (
-                isinstance(stmt, ast.AnnAssign)
-                and isinstance(stmt.value, ast.Constant)
-                and isinstance(stmt.target, ast.Name)
-            ):
-                const_locals.add(stmt.target.id)
+        # Track variables bound to any static constant expression (literals, empty containers,
+        # constant subscripts like `[False][0]`, etc.) so toy assertions cannot impersonate controls.
+        const_locals: set[str] = set(module_const_values.keys())
+        local_vals = dict(module_const_values)
+        reachable_stmts = _collect_reachable_statements(body, local_vals)
+        for stmt in reachable_stmts:
+            if isinstance(stmt, ast.Assign):
+                if _is_static_constant_expr(stmt.value, frozenset(const_locals)):
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            const_locals.add(target.id)
+                else:
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            const_locals.discard(target.id)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                if stmt.value is not None and _is_static_constant_expr(stmt.value, frozenset(const_locals)):
+                    const_locals.add(stmt.target.id)
+                else:
+                    const_locals.discard(stmt.target.id)
         frozen_consts = frozenset(const_locals)
+        for stmt in reachable_stmts:
+            with contextlib.suppress(Exception):
+                reachable_text_parts.append(ast.unparse(stmt))
 
-        for stmt in body:
-            for node in ast.walk(stmt):
-                if isinstance(node, ast.Call):
-                    raises_hit = _is_raises_call(node)
-                    if raises_hit is not None:
-                        neg_evidence.append(f"{trel}:{raises_hit}")
-                        continue
-                    if isinstance(node.func, ast.Attribute):
-                        if node.func.attr in {"assertEqual", "assertTrue", "assertIn", "assertIsNotNone"}:
-                            has_positive = True
-                        elif (
-                            node.func.attr == "assertFalse"
-                            and node.args
-                            and _is_dynamic_operand(node.args[0], frozen_consts)
-                        ):
-                            neg_evidence.append(f"{trel}:assertFalse({ast.unparse(node.args[0])})")
-                elif isinstance(node, ast.Assert):
-                    if isinstance(node.test, ast.Constant):
-                        continue
-                    neg_hit = _is_negative_control_assert(node, frozen_consts)
-                    if neg_hit is not None:
-                        neg_evidence.append(f"{trel}:{neg_hit}")
-                    else:
+        for node in _iter_reachable_nodes(body, local_vals):
+            if isinstance(node, ast.Call):
+                raises_hit = _is_raises_call(node)
+                if raises_hit is not None:
+                    neg_evidence.append(f"{trel}:{raises_hit}")
+                    continue
+                if isinstance(node.func, ast.Attribute):
+                    if node.func.attr in {"assertEqual", "assertTrue", "assertIn", "assertIsNotNone"}:
                         has_positive = True
+                    elif (
+                        node.func.attr == "assertFalse"
+                        and node.args
+                        and _is_dynamic_operand(node.args[0], frozen_consts)
+                    ):
+                        neg_evidence.append(f"{trel}:assertFalse({ast.unparse(node.args[0])})")
+            elif isinstance(node, ast.Assert):
+                if _is_static_constant_expr(node.test, frozen_consts):
+                    continue
+                neg_hit = _is_negative_control_assert(node, frozen_consts)
+                if neg_hit is not None:
+                    neg_evidence.append(f"{trel}:{neg_hit}")
+                else:
+                    has_positive = True
 
     dedup_neg = list(dict.fromkeys(neg_evidence))
-    return (has_positive, dedup_neg[:10], code_only)
+    return (has_positive, dedup_neg[:10], "\n".join(reachable_text_parts))
+
+
+def _discover_cargo_check_dirs(root: Path, changed_files: Sequence[str]) -> tuple[Path, ...]:
+    """Return workspace root and any Cargo manifest directories (including subdirectories) to inspect."""
+
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(path: Path) -> None:
+        key = os.path.normcase(str(path.resolve(strict=False)))
+        if key not in seen and path.is_dir():
+            seen.add(key)
+            dirs.append(path)
+
+    if (
+        (root / "Cargo.toml").is_file()
+        or (root / ".cargo" / "config.toml").is_file()
+        or (root / ".cargo" / "config").is_file()
+    ):
+        _add(root)
+    for rel in changed_files:
+        clean = rel.replace("\\", "/").strip()
+        if clean.casefold().endswith(".rs") or Path(clean).name == "Cargo.toml" or ".cargo/" in clean:
+            _add(root)
+            try:
+                candidate = (root / clean).resolve(strict=False)
+                candidate.relative_to(root)
+            except OSError, ValueError:
+                continue
+            cur = candidate.parent if candidate.is_file() or not candidate.is_dir() else candidate
+            while cur != root and root in cur.parents:
+                if (
+                    (cur / "Cargo.toml").is_file()
+                    or (cur / ".cargo" / "config.toml").is_file()
+                    or (cur / ".cargo" / "config").is_file()
+                ):
+                    _add(cur)
+                cur = cur.parent
+
+    skip_dirs = {".git", ".venv", "venv", "target", "node_modules", "__pycache__", ".local", "graphify-out"}
+    for current_dir, subdirs, filenames in os.walk(root):
+        cur_path = Path(current_dir)
+        try:
+            rel_parts = cur_path.relative_to(root).parts
+        except ValueError:
+            subdirs[:] = []
+            continue
+        if len(rel_parts) >= 4:
+            subdirs[:] = []
+        else:
+            subdirs[:] = [d for d in subdirs if d not in skip_dirs and not _is_redirected_fs_node(cur_path / d)]
+        if (
+            "Cargo.toml" in filenames
+            or (cur_path / ".cargo" / "config.toml").is_file()
+            or (cur_path / ".cargo" / "config").is_file()
+        ):
+            _add(cur_path)
+    return tuple(dirs)
 
 
 def evaluate_security_boundaries(
@@ -1372,14 +1729,18 @@ def evaluate_security_boundaries(
 
     error_codes: list[str] = []
     cargo_hijack_detected = False
-    if check_cargo_config and (root / "Cargo.toml").is_file():
-        cargo_hijack_detected = detect_cargo_runner_override(
-            ("cargo", "test"),
-            cwd=root,
-            environment=dict(os.environ),
-        )
-        if cargo_hijack_detected:
-            error_codes.append("CARGO_RUNNER_HIJACK_DETECTED")
+    if check_cargo_config:
+        cargo_dirs = _discover_cargo_check_dirs(root, changed_files)
+        env_snapshot = dict(os.environ)
+        for cargo_dir in cargo_dirs:
+            if detect_cargo_runner_override(
+                ("cargo", "test"),
+                cwd=cargo_dir,
+                environment=env_snapshot,
+            ):
+                cargo_hijack_detected = True
+                error_codes.append("CARGO_RUNNER_HIJACK_DETECTED")
+                break
 
     any_positive_test = False
     any_negative_control = False
@@ -1397,20 +1758,16 @@ def evaluate_security_boundaries(
             negative_evidence.extend(neg_hits)
         analyzed_tests.append((trel, pos_ok, neg_hits, code_only))
 
-    multi_boundary = len(triggered_boundaries) >= 2
     obligations: list[dict[str, object]] = []
     all_boundaries_positive = bool(triggered_boundaries)
     all_boundaries_negative = bool(triggered_boundaries)
     for boundary_name, hits in sorted(triggered_boundaries.items()):
         signal_re = _BOUNDARY_TEST_SIGNALS[boundary_name]
-        if multi_boundary:
-            b_pos = any(pos_ok and bool(signal_re.search(code_only)) for _t, pos_ok, _n, code_only in analyzed_tests)
-            b_neg = any(
-                bool(neg_hits) and bool(signal_re.search(code_only)) for _t, _p, neg_hits, code_only in analyzed_tests
-            )
-        else:
-            b_pos = any_positive_test
-            b_neg = any_negative_control
+        # Always require boundary-relevant signals inside reachable test code, even on single-boundary diffs.
+        b_pos = any(pos_ok and bool(signal_re.search(code_only)) for _t, pos_ok, _n, code_only in analyzed_tests)
+        b_neg = any(
+            bool(neg_hits) and bool(signal_re.search(code_only)) for _t, _p, neg_hits, code_only in analyzed_tests
+        )
         if not b_pos:
             all_boundaries_positive = False
         if not b_neg:

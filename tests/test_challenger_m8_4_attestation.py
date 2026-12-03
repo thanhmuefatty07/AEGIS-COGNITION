@@ -64,7 +64,7 @@ class TestChallengerM84Attestation(unittest.TestCase):
     def setUpClass(cls) -> None:
         # Snapshot canonical artifacts for global zero-drift verification
         cls.initial_canonical_hashes = get_artifacts_hashes(ROOT / "artifacts")
-        
+
         # Set up an isolated sandbox repository with full provenance & source files
         cls.sandbox_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cls.sandbox_path = Path(cls.sandbox_dir.name)
@@ -98,7 +98,9 @@ class TestChallengerM84Attestation(unittest.TestCase):
             shutil.copytree(
                 canonical_artifacts,
                 cls.sandbox_path / "artifacts",
-                ignore=shutil.ignore_patterns(".suite-evidence.lock", ".pytest-evidence-*", "suites", "suite-status", "private"),
+                ignore=shutil.ignore_patterns(
+                    ".suite-evidence.lock", ".pytest-evidence-*", "suites", "suite-status", "private"
+                ),
             )
             cls.canonical_eval_root = ROOT
         else:
@@ -124,7 +126,8 @@ class TestChallengerM84Attestation(unittest.TestCase):
         # Global Zero-Drift assertion on canonical ROOT / artifacts
         final_canonical_hashes = get_artifacts_hashes(ROOT / "artifacts")
         modified = [
-            k for k in final_canonical_hashes
+            k
+            for k in final_canonical_hashes
             if k in cls.initial_canonical_hashes and final_canonical_hashes[k] != cls.initial_canonical_hashes[k]
         ]
         created = [k for k in final_canonical_hashes if k not in cls.initial_canonical_hashes]
@@ -182,7 +185,12 @@ class TestChallengerM84Attestation(unittest.TestCase):
         self.assertEqual(receipt.get("external_verifier"), "cosign-rekor-slsa-v1.0")
 
         # Verify cryptographic hash fields are 64-char lowercase hex
-        for field in ("expected_subject_hash", "signature_bundle_hash", "transparency_log_entry_hash", "certificate_identity_hash"):
+        for field in (
+            "expected_subject_hash",
+            "signature_bundle_hash",
+            "transparency_log_entry_hash",
+            "certificate_identity_hash",
+        ):
             val = receipt.get(field, "")
             self.assertEqual(len(val), 64, f"Field {field} must be 64 chars")
             self.assertTrue(all(c in "0123456789abcdef" for c in val), f"Field {field} must be lowercase hex")
@@ -348,11 +356,11 @@ class TestChallengerM84Attestation(unittest.TestCase):
     def test_fault_injection_malformed_hashes(self) -> None:
         """Hashes that are all-zeros, non-hex, or truncated must fail closed."""
         malformed_samples = [
-            "0" * 64,             # all zeros rejected by _nonzero_hex
-            "f" * 63,             # 63 characters (too short)
-            "f" * 65,             # 65 characters (too long)
-            "g" * 64,             # invalid hex characters
-            "",                   # empty string
+            "0" * 64,  # all zeros rejected by _nonzero_hex
+            "f" * 63,  # 63 characters (too short)
+            "f" * 65,  # 65 characters (too long)
+            "g" * 64,  # invalid hex characters
+            "",  # empty string
         ]
         for bad_hash in malformed_samples:
             mutated_verification = copy.deepcopy(self.baseline_verification)
@@ -470,6 +478,68 @@ class TestChallengerM84Attestation(unittest.TestCase):
             certificate_identity_hash=valid_cert,
         )
         self.assertFalse(res3["writer_valid"])
+
+    # =========================================================================
+    # 13. SEC-L3CI-008 & SEC-L3CI-016 Security Remediation Regression Tests
+    # =========================================================================
+    def test_sec_l3ci_008_rejects_forged_sigstore_stub_bundle(self) -> None:
+        """SEC-L3CI-008: Minimal {'verificationMaterial': true} stub must fail closed under require_external_sigstore."""
+        from scripts.cloud_m8.m8_master_runner import M8MasterRunner
+
+        isolated = self.sandbox_path / "sec_l3ci_008"
+        isolated_art = isolated / "artifacts"
+        isolated_art.mkdir(parents=True, exist_ok=True)
+        forged_bundle = isolated / "forged_bundle.json"
+        forged_bundle.write_text('{"verificationMaterial": true}', encoding="utf-8")
+
+        receipt = generate_nv004_receipts(
+            root=self.sandbox_path,
+            dry_run=False,
+            artifacts_dir=isolated_art,
+            cosign_bundle=forged_bundle,
+            require_external_sigstore=True,
+        )
+        self.assertFalse(receipt["verified"])
+        self.assertFalse(receipt["external_sigstore_verified"])
+        self.assertTrue(receipt["simulated_cryptography"])
+        self.assertNotEqual(receipt["status"], "PROVEN")
+        self.assertNotEqual(receipt["attestation_mode"], "EXTERNAL_SIGSTORE_OIDC_REKOR")
+        self.assertFalse(M8MasterRunner._is_receipt_live_verified(isolated_art / "nv004_attestation_receipt.json"))
+
+    def test_sec_l3ci_016_rejects_nonhex_and_unsigned_under_require_external_attestation(self) -> None:
+        """SEC-L3CI-016: _nonzero_hex rejects non-hex and require_external_attestation rejects unsigned local JSON."""
+        from scripts import supply_chain_gate
+
+        self.assertFalse(supply_chain_gate._nonzero_hex("z" * 64))
+        self.assertFalse(supply_chain_gate._nonzero_hex("g" * 64))
+        self.assertFalse(supply_chain_gate._nonzero_hex("0" * 64))
+        self.assertTrue(supply_chain_gate._nonzero_hex("a" * 64))
+
+        # Non-hex hashes rejected by writer
+        bad_writer = write_release_signed_attestation_artifacts(
+            root=self.sandbox_path,
+            external_verifier="cosign",
+            signature_bundle_hash="z" * 64,
+            transparency_log_entry_hash="y" * 64,
+            certificate_identity_hash="x" * 64,
+        )
+        self.assertFalse(bad_writer["writer_valid"])
+        self.assertFalse(bad_writer["artifacts_written"])
+
+        # Unsigned local hash-bound JSON (even with valid 64-char hex) must fail closed under require_external_attestation=True
+        unsigned_writer = write_release_signed_attestation_artifacts(
+            root=self.sandbox_path,
+            external_verifier="cosign",
+            signature_bundle_hash="a" * 64,
+            transparency_log_entry_hash="b" * 64,
+            certificate_identity_hash="c" * 64,
+        )
+        self.assertTrue(unsigned_writer["writer_valid"])
+        strict_report = evaluate_supply_chain_gate(self.sandbox_path, require_external_attestation=True)
+        self.assertFalse(strict_report["overall_ok"])
+        self.assertFalse(strict_report["external_signed_attestation_present"])
+        self.assertTrue(strict_report["production_release_blocked_without_external_attestation"])
+        self.assertEqual(strict_report["release_attestation"]["status"], "invalid")
 
 
 if __name__ == "__main__":

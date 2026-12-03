@@ -54,6 +54,23 @@ def safe_xml_root(xml_text: str) -> ET.Element | None:
         return None
 
 
+def validate_positional_targets(targets: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Validate discovered workspace test paths strictly against CLI option injection and traversal."""
+
+    validated: list[str] = []
+    for raw in targets:
+        clean = str(raw).replace("\\", "/").strip()
+        if not clean or "\x00" in clean or any(ord(ch) < 0x20 or ch == "\x7f" for ch in clean):
+            raise AdapterFailure(f"malformed discovered test target rejected: {raw!r}")
+        parts = Path(clean).parts
+        if ".." in parts or clean.startswith("/"):
+            raise AdapterFailure(f"unsafe discovered test target traversal rejected: {raw!r}")
+        if any(part.startswith("-") for part in parts):
+            raise AdapterFailure(f"leading-dash test path rejected (CLI flag injection defense): {raw!r}")
+        validated.append(clean)
+    return tuple(validated)
+
+
 def parse_non_negative_int(raw: str | None) -> int | None:
     """Parse a non-negative integer attribute strictly."""
     if raw is None:
@@ -169,7 +186,7 @@ def finalize_parsed_result(
             detail=f"{detail} (non-zero exit_code={exit_code} without recorded failures)",
         )
     if passed == 0:
-        return ParsedTestResult(
+        res_zero = ParsedTestResult(
             status="ZERO_TESTS",
             discovered=discovered,
             passed=0,
@@ -180,7 +197,26 @@ def finalize_parsed_result(
             failure_class="ZERO_TESTS",
             detail=detail or "all discovered tests were skipped/ignored",
         )
-    return ParsedTestResult(
+        res_zero.validate()
+        return res_zero
+    if skipped > 0 or filtered > 0 or ignored > 0:
+        res_skip = ParsedTestResult(
+            status="INCOMPLETE_SKIPPED",
+            discovered=discovered,
+            passed=passed,
+            failed=failed,
+            skipped=skipped,
+            filtered=filtered,
+            ignored=ignored,
+            failure_class="SKIP_DISALLOWED",
+            detail=(
+                f"{detail} (silent skips/ignores/filters disallowed: "
+                f"skipped={skipped}, filtered={filtered}, ignored={ignored})"
+            ),
+        )
+        res_skip.validate()
+        return res_skip
+    res_pass = ParsedTestResult(
         status="PASS",
         discovered=discovered,
         passed=passed,
@@ -191,6 +227,8 @@ def finalize_parsed_result(
         failure_class=None,
         detail=detail,
     )
+    res_pass.validate()
+    return res_pass
 
 
 def parse_junit_xml(
@@ -235,11 +273,17 @@ def parse_junit_xml(
 
     for suite in suites:
         testcases = [node for node in suite if local_xml_tag(node.tag) == "testcase"]
+        case_failed = 0
+        case_skipped = 0
         for case in testcases:
             classname = case.attrib.get("classname", "")
             child_tags = {local_xml_tag(child.tag) for child in case}
             if not classname.strip() and "error" in child_tags:
                 collection_errors += 1
+            if "failure" in child_tags or "error" in child_tags:
+                case_failed += 1
+            elif "skipped" in child_tags:
+                case_skipped += 1
         tests_attr = suite.attrib.get("tests")
         if tests_attr is not None:
             tests = parse_non_negative_int(tests_attr)
@@ -251,17 +295,23 @@ def parse_junit_xml(
             suite_failed = failures + errors
             if suite_failed + skipped > tests:
                 return GenericBoundedAdapter._malformed("JUnit suite failure+skipped exceeds tests")
+            # Fail closed when header claims tests > 0 without matching <testcase> children,
+            # or when <testcase> failure/skip tallies disagree with header attributes.
+            if tests > 0 and len(testcases) != tests:
+                return GenericBoundedAdapter._malformed(
+                    f"JUnit suite header tests={tests} disagrees with <testcase> count ({len(testcases)})"
+                )
+            if testcases and (case_failed != suite_failed or case_skipped != skipped):
+                return GenericBoundedAdapter._malformed(
+                    "JUnit <testcase> failure/skip tallies disagree with testsuite header"
+                )
             total_discovered += tests
             total_failed += suite_failed
             total_skipped += skipped
         else:
-            for case in testcases:
-                total_discovered += 1
-                child_tags = {local_xml_tag(child.tag) for child in case}
-                if "failure" in child_tags or "error" in child_tags:
-                    total_failed += 1
-                elif "skipped" in child_tags:
-                    total_skipped += 1
+            total_discovered += len(testcases)
+            total_failed += case_failed
+            total_skipped += case_skipped
 
     if collection_errors > 0:
         return ParsedTestResult(

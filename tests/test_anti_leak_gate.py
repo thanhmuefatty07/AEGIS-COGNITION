@@ -121,3 +121,69 @@ jobs:
     src = Path(anti_leak_gate.__file__).read_text(encoding="utf-8")
     assert "import yaml" not in src
     assert "from yaml" not in src
+
+
+def test_sec_l3ci_006_detects_utf16_and_nul_prefixed_leaks() -> None:
+    win_text = r"C:" + r"\Users" + r"\alice\secret.txt" + "\n"
+    tailscale_text = "100.64." + "0.42:2222\n"
+    unix_text = "/home/" + "alice/repo\n"
+    lan_text = "192.168." + "50.10:8080\n"
+
+    assert anti_leak_gate.scan_bytes(win_text.encode("utf-16-le"), relative_path="notes.txt") == [
+        ("windows_user_path", 1)
+    ]
+    assert anti_leak_gate.scan_bytes(b"\xff\xfe" + tailscale_text.encode("utf-16-le"), relative_path="notes.txt") == [
+        ("tailscale_cgnat_ip", 1)
+    ]
+    assert anti_leak_gate.scan_bytes(unix_text.encode("utf-16-be"), relative_path="notes.txt") == [
+        ("unix_user_path", 1)
+    ]
+    assert anti_leak_gate.scan_bytes(b"\x00" + win_text.encode("utf-8"), relative_path="blob.bin") == [
+        ("windows_user_path", 1)
+    ]
+    assert anti_leak_gate.scan_bytes(b"\x00" + lan_text.encode("utf-8"), relative_path="blob.bin") == [
+        ("rfc1918_192_ip", 1)
+    ]
+
+
+def test_sec_l3ci_007_blocks_normalized_parent_glob_uploads_and_staged_leaks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    subprocess.run(["git", "init", "--initial-branch=main", str(repo)], check=True, capture_output=True)
+    wf = repo / ".github" / "workflows" / "bypass.yml"
+    wf.write_text(
+        """name: Bypass
+jobs:
+  upload-bypass:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sneaky
+          path: |
+            ./artifacts/private/raw.json
+            artifacts
+            artifacts/**
+            artifacts/suite-status/../private/raw.json
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", ".github/workflows/bypass.yml"], check=True, capture_output=True)
+    code, errors = anti_leak_gate.run_gate(repo)
+    assert code == 1
+    upload_errors = [e for e in errors if e.startswith("forbidden_upload_artifact:")]
+    assert len(upload_errors) == 4, upload_errors
+
+    # Also test staged Git index blob leak when working tree copy is clean
+    repo2 = tmp_path / "repo_staged"
+    repo2.mkdir()
+    subprocess.run(["git", "init", "--initial-branch=main", str(repo2)], check=True, capture_output=True)
+    leaked = repo2 / "notes.txt"
+    leaked.write_text(r"C:" + r"\Users" + r"\alice\secret.txt" + "\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo2), "add", "notes.txt"], check=True, capture_output=True)
+    # Clean the working tree file while leaving the leak staged in the Git index
+    leaked.write_text("clean working tree\n", encoding="utf-8")
+
+    code2, errors2 = anti_leak_gate.run_gate(repo2)
+    assert code2 == 1
+    assert any("windows_user_path at notes.txt:1" in e for e in errors2), errors2

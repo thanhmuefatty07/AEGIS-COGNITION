@@ -192,3 +192,62 @@ async def test_x_error_response_is_not_treated_as_empty_success() -> None:
 
     with pytest.raises(ResearchSourceUnavailable, match="error response"):
         await provider("agent research")
+
+
+def test_research_adapters_default_fetch_ignores_ambient_https_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SEC-SDK-011: research_adapters._default_fetch ignores ambient HTTP(S)_PROXY via ProxyHandler({})."""
+
+    import contextlib
+    import http.client
+    import socket
+    import threading
+    from aegis_cognition.research_adapters import _default_fetch
+
+    proxy_hits: list[bytes] = []
+    proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    proxy_sock.bind(("127.0.0.1", 0))
+    proxy_sock.listen(4)
+    proxy_port = proxy_sock.getsockname()[1]
+    stop_proxy = threading.Event()
+
+    def _accept_loop() -> None:
+        proxy_sock.settimeout(0.1)
+        while not stop_proxy.is_set():
+            try:
+                conn, _ = proxy_sock.accept()
+            except TimeoutError, OSError:
+                continue
+            with conn:
+                conn.settimeout(0.2)
+                with contextlib.suppress(OSError):
+                    proxy_hits.append(conn.recv(4096))
+
+    proxy_thread = threading.Thread(target=_accept_loop, daemon=True)
+    proxy_thread.start()
+    direct_attempted = False
+    try:
+        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{proxy_port}")
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy_port}")
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda _host, port, *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+            ],
+        )
+
+        def _direct_connect(self: http.client.HTTPSConnection) -> None:
+            nonlocal direct_attempted
+            direct_attempted = True
+            raise OSError("blocked-outbound-in-unit-test")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", _direct_connect)
+        with pytest.raises(ResearchSourceUnavailable):
+            _default_fetch("https://api.x.com/2/tweets/search/recent", {}, 0.5, 4096)
+    finally:
+        stop_proxy.set()
+        proxy_sock.close()
+        proxy_thread.join(timeout=2.0)
+
+    assert proxy_hits == []
+    assert direct_attempted is True

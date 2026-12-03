@@ -520,73 +520,77 @@ impl ExecutionLanes {
     }
 }
 
-#[inline]
-fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
-    let h = haystack.as_bytes();
-    let p = prefix.as_bytes();
-    h.len() >= p.len() && h[..p.len()].eq_ignore_ascii_case(p)
-}
-
-#[inline]
-fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
-    let h = haystack.as_bytes();
-    let s = suffix.as_bytes();
-    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
-}
-
-fn is_blocked_untrusted_env_key(name: &str) -> bool {
-    const DANGEROUS_EXACT_VARS: &[&str] = &[
-        "LD_PRELOAD",
-        "LD_AUDIT",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "PYTHONSTARTUP",
-        "PYTHONPATH",
-        "PYTHONHOME",
-        "PYTHONUSERBASE",
-        "PYTHONINSPECT",
-        "PYTHONBREAKPOINTHOOK",
-        "RUSTC_WRAPPER",
-        "RUSTC_WORKSPACE_WRAPPER",
-        "CARGO_BUILD_RUSTC",
-        "CARGO_BUILD_RUSTC_WRAPPER",
-        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-        "RUSTFLAGS",
-        "CARGO_BUILD_RUSTFLAGS",
-        "CARGO_ENCODED_RUSTFLAGS",
-        "AEGIS_PRIVATE_ARCHIVE",
-        "AEGIS_SESSION_DB_PATH",
+/// Strict minimal environment-variable allowlist for `ExecutionLane::Untrusted` child
+/// processes (fail-closed: drops all host cloud/DB/SSH credentials, dynamic-loader hooks,
+/// interpreter options, proxy settings, and non-UTF-8 keys).
+fn is_allowed_untrusted_env_key(name: &str) -> bool {
+    const ALLOWED_COMMON_VARS: &[&str] = &[
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "TERM",
+        "NO_COLOR",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "PYTHONHASHSEED",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "PYTHONDONTWRITEBYTECODE",
     ];
-    ends_with_ignore_ascii_case(name, "_API_KEY")
-        || ends_with_ignore_ascii_case(name, "_SECRET")
-        || ends_with_ignore_ascii_case(name, "_TOKEN")
-        || ends_with_ignore_ascii_case(name, "_PASSWORD")
-        || ends_with_ignore_ascii_case(name, "_CREDENTIAL")
-        || (starts_with_ignore_ascii_case(name, "CARGO_TARGET_")
-            && (ends_with_ignore_ascii_case(name, "_RUNNER")
-                || ends_with_ignore_ascii_case(name, "_RUSTFLAGS")))
-        || DANGEROUS_EXACT_VARS
-            .iter()
-            .any(|blocked| name.eq_ignore_ascii_case(blocked))
+    #[cfg(target_os = "windows")]
+    const ALLOWED_WINDOWS_OS_VARS: &[&str] = &[
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "OS",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "PROGRAMDATA",
+        // Required by Windows `CreateProcessW(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES)`
+        // (`BasepAppContainerEnvironmentExtension` fails with ERROR_ENVVAR_NOT_FOUND=203 if absent).
+        "LOCALAPPDATA",
+    ];
+    if ALLOWED_COMMON_VARS
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+    {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if ALLOWED_WINDOWS_OS_VARS
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+    {
+        return true;
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn is_blocked_untrusted_env_key(name: &str) -> bool {
+    !is_allowed_untrusted_env_key(name)
 }
 
 #[cfg(target_os = "windows")]
 fn build_scrubbed_environment_pairs() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     std::env::vars_os()
-        .filter(|(key, _)| {
-            key.to_str()
-                .is_none_or(|name| !is_blocked_untrusted_env_key(name))
-        })
+        .filter(|(key, _)| key.to_str().is_some_and(is_allowed_untrusted_env_key))
         .collect()
 }
 
 fn scrub_untrusted_command_environment(command: &mut Command) {
-    for (key, _) in std::env::vars_os() {
-        let Some(name) = key.to_str() else {
-            continue;
-        };
-        if is_blocked_untrusted_env_key(name) {
-            command.env_remove(&key);
+    command.env_clear();
+    for (key, value) in std::env::vars_os() {
+        if key.to_str().is_some_and(is_allowed_untrusted_env_key) {
+            command.env(&key, &value);
         }
     }
 }
@@ -2406,61 +2410,60 @@ mod tests {
             "LaneGuard RAII must release slot on unwind"
         );
 
-        let cases = [
-            "",
+        // SEC-P3-002 regression: strict allowlist blocks ALL cloud/DB/SSH credentials,
+        // loader/interpreter injection hooks, proxy vars, and unknown keys while permitting
+        // only minimal OS/runtime execution variables.
+        for allowed in [
             "PATH",
-            "ld_preload",
-            "Ld_Preload",
-            "OPENAI_api_key",
-            "my_Token",
-            "db_password",
-            "aws_credential",
-            "service_secret",
-            "cargo_target_aarch64_apple_darwin_runner",
-            "Cargo_Target_X86_64_Rustflags",
-            "CARGO_TARGET_ONLY",
-            "Aegis_Private_Archive",
-            "PYTHONPATH",
+            "path",
+            "PYTHONHASHSEED",
             "pythonhashseed",
-            "utf8_π_token",
+            "TMP",
+            "TEMP",
+            "LANG",
+        ] {
+            assert!(
+                !is_blocked_untrusted_env_key(allowed),
+                "minimal allowed key {allowed:?} must be permitted"
+            );
+        }
+        for blocked in [
+            "",
+            "ld_preload",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "OPENAI_API_KEY",
+            "OPENAI_KEY",
+            "ANTHROPIC_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "DATABASE_URL",
+            "REDIS_URL",
+            "SSH_PRIVATE_KEY",
+            "SSH_AUTH_SOCK",
+            "KUBECONFIG",
+            "DOCKER_AUTH_CONFIG",
+            "GH_PAT",
+            "NODE_OPTIONS",
+            "PERL5OPT",
+            "RUBYOPT",
+            "BASH_ENV",
+            "ENV",
+            "JAVA_TOOL_OPTIONS",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_PARAMETERS",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER",
+            "CARGO_TARGET_X86_64_RUSTFLAGS",
+            "AEGIS_PRIVATE_ARCHIVE",
+            "PYTHONPATH",
             "utf8_π_safe",
-        ];
-        for key in cases {
-            let upper = key.to_ascii_uppercase();
-            let expected = upper.ends_with("_API_KEY")
-                || upper.ends_with("_SECRET")
-                || upper.ends_with("_TOKEN")
-                || upper.ends_with("_PASSWORD")
-                || upper.ends_with("_CREDENTIAL")
-                || (upper.starts_with("CARGO_TARGET_")
-                    && (upper.ends_with("_RUNNER") || upper.ends_with("_RUSTFLAGS")))
-                || matches!(
-                    upper.as_str(),
-                    "LD_PRELOAD"
-                        | "LD_AUDIT"
-                        | "DYLD_INSERT_LIBRARIES"
-                        | "DYLD_LIBRARY_PATH"
-                        | "PYTHONSTARTUP"
-                        | "PYTHONPATH"
-                        | "PYTHONHOME"
-                        | "PYTHONUSERBASE"
-                        | "PYTHONINSPECT"
-                        | "PYTHONBREAKPOINTHOOK"
-                        | "RUSTC_WRAPPER"
-                        | "RUSTC_WORKSPACE_WRAPPER"
-                        | "CARGO_BUILD_RUSTC"
-                        | "CARGO_BUILD_RUSTC_WRAPPER"
-                        | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
-                        | "RUSTFLAGS"
-                        | "CARGO_BUILD_RUSTFLAGS"
-                        | "CARGO_ENCODED_RUSTFLAGS"
-                        | "AEGIS_PRIVATE_ARCHIVE"
-                        | "AEGIS_SESSION_DB_PATH"
-                );
-            assert_eq!(
-                is_blocked_untrusted_env_key(key),
-                expected,
-                "mismatch for env key {key:?}"
+            "ARBITRARY_HOST_VAR",
+        ] {
+            assert!(
+                is_blocked_untrusted_env_key(blocked),
+                "unallowlisted/sensitive key {blocked:?} must be blocked"
             );
         }
     }

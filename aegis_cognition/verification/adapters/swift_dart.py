@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import cast
 
-from ._common import ManifestDrivenAdapter, finalize_parsed_result, parse_junit_xml
+from ._common import ManifestDrivenAdapter, finalize_parsed_result, parse_junit_xml, validate_positional_targets
 from .generic import BoundedCommand, GenericBoundedAdapter, ParsedTestResult
 
 _XCTEST_RE = re.compile(r"Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failures?", re.IGNORECASE)
@@ -34,9 +34,13 @@ class SwiftAdapter(ManifestDrivenAdapter):
         _ = (root, files)
         args = ["test", "--xunit-output", "swift-results.xml"]
         if changed_paths:
-            stems = [Path(p).stem for p in changed_paths if p.endswith(".swift")]
+            stems = [
+                Path(p).stem
+                for p in changed_paths
+                if p.endswith(".swift") and Path(p).stem and not Path(p).stem.startswith("-")
+            ]
             if stems:
-                args.extend(["--filter", "|".join(re.escape(s) for s in stems[:16])])
+                args.append(f"--filter={'|'.join(re.escape(s) for s in stems[:16])}")
         return (tuple(args),)
 
     def parse_command_output(
@@ -122,10 +126,14 @@ class DartAdapter(ManifestDrivenAdapter):
         changed_paths: tuple[str, ...],
     ) -> tuple[tuple[str, ...], ...]:
         _ = (root, files)
-        targets = self.discover_from_root(root, changed_paths=changed_paths)[:64] if changed_paths else ()
+        targets = (
+            validate_positional_targets(self.discover_from_root(root, changed_paths=changed_paths)[:64])
+            if changed_paths
+            else ()
+        )
         if self._is_flutter(root):
-            return (("test", "--machine", *targets),)
-        return (("test", "--reporter", "json", *targets),)
+            return (("test", "--machine", "--", *targets),) if targets else (("test", "--machine"),)
+        return (("test", "--reporter", "json", "--", *targets),) if targets else (("test", "--reporter", "json"),)
 
     def parse_command_output(
         self,

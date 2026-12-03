@@ -283,3 +283,87 @@ def test_healthcheck_rejects_noncontract_listener_responses(
         captured = capfd.readouterr()
         assert "snapshot_digest" not in captured.out + captured.err
         assert _HEALTH_PAYLOAD["snapshot_digest"]["hex"] not in captured.out + captured.err
+
+
+def test_sec_l3ci_013_operator_api_host_caching_concurrency_and_sanitization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SEC-L3CI-013: Reject missing/duplicate/trailing-junk Host, cache parses, bound pool, sanitize paths/errors."""
+    from core.python import operator_api
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / "run_checks_report.json").write_text(json.dumps({"overall_ok": True, "checks": []}), encoding="utf-8")
+    (artifacts / "benchmark_gate_report.json").write_text("{corrupt-json", encoding="utf-8")
+
+    # Unit checks for strict Host validation
+    assert operator_api._is_allowed_operator_host(None) is False
+    assert operator_api._is_allowed_operator_host("[::1].evil.example") is False
+    assert operator_api._is_allowed_operator_host("[::1]:notaport") is False
+    assert operator_api._is_allowed_operator_host("localhost:99999") is False
+    assert operator_api._is_allowed_operator_host("[::1]:8765") is True
+    assert operator_api._is_allowed_operator_host("127.0.0.1:8765") is True
+
+    loads_count = 0
+    real_loads = operator_api.json.loads
+
+    def _counting_loads(data: str | bytes, *args: object, **kwargs: object) -> object:
+        nonlocal loads_count
+        loads_count += 1
+        return real_loads(data, *args, **kwargs)
+
+    monkeypatch.setattr(operator_api.json, "loads", _counting_loads)
+    operator_api._ARTIFACT_SUMMARY_CACHE.clear()
+
+    server = serve_operator_evidence_api(tmp_path, "127.0.0.1", 0)
+    assert hasattr(server, "_executor")
+    assert hasattr(server, "_inflight")
+    assert getattr(server, "max_workers", 0) == operator_api.MAX_OPERATOR_CONCURRENT_REQUESTS
+    host, port = server.server_address[:2]
+    serving_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    serving_thread.start()
+    try:
+
+        def _raw_request(req_bytes: bytes) -> tuple[str, str]:
+            with socket.create_connection((host, port), timeout=3.0) as sock:
+                sock.sendall(req_bytes)
+                raw = sock.makefile("rb").read().decode("utf-8", errors="replace")
+            head, _, body = raw.partition("\r\n\r\n")
+            return head.splitlines()[0], body
+
+        # 1. Missing Host (HTTP/1.0), trailing-junk IPv6, and duplicate Host headers -> all 403
+        for bad_req in (
+            b"GET /health HTTP/1.0\r\n\r\n",
+            b"GET /health HTTP/1.1\r\nHost: [::1].evil.example\r\nConnection: close\r\n\r\n",
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+        ):
+            status_line, _ = _raw_request(bad_req)
+            assert "403" in status_line, (bad_req, status_line)
+
+        # 2. Repeated GET /health requests must use cached summaries/response (<= 2 json.loads total across 3 calls)
+        for _ in range(3):
+            status_line, _ = _raw_request(
+                f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            assert "200" in status_line
+        assert loads_count <= 2, f"Expected cached health parses <= 2, observed {loads_count}"
+
+        # 3. /snapshot must not disclose host absolute paths or raw JSONDecodeError messages
+        status_line, snap_body = _raw_request(
+            f"GET /snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert "200" in status_line
+        assert str(tmp_path.resolve()) not in snap_body
+        snap = real_loads(snap_body)
+        assert snap["root"] == "."
+        assert snap["artifacts_dir"] == "artifacts"
+        bad_entry = next(
+            item for item in snap["artifact_summaries"] if item["logical_name"] == "benchmark_gate_report.json"
+        )
+        assert bad_entry["path"] == "artifacts/benchmark_gate_report.json"
+        assert bad_entry["error"] == "invalid_json"
+    finally:
+        server.shutdown()
+        server.server_close()
+        serving_thread.join(timeout=1.0)

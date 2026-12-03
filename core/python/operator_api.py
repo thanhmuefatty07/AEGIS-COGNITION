@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+import concurrent.futures
+from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import stat
+import threading
 from typing import Any
 from urllib.parse import urlparse
 
@@ -17,6 +22,12 @@ PRODUCTION_CLOSURE_SCHEMA = "aegis-operator-production-closure-v1"
 OPERATOR_VERIFIER = "rust-replay-and-artifact-gates"
 PYTHON_OPERATOR_ROLE = "read-only-operator-summary"
 MAX_OPERATOR_ARTIFACT_BYTES = 16 * 1024 * 1024
+MAX_OPERATOR_CONCURRENT_REQUESTS = 16
+MAX_OPERATOR_INFLIGHT_REQUESTS = 32
+MAX_ARTIFACT_SUMMARY_CACHE_ENTRIES = 256
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_ARTIFACT_SUMMARY_CACHE_LOCK = threading.Lock()
+_ARTIFACT_SUMMARY_CACHE: OrderedDict[tuple[str, int, int, int], OperatorArtifactSummary] = OrderedDict()
 DEFAULT_ALLOWED_OPERATOR_HOSTS: frozenset[str] = frozenset(
     {
         "127.0.0.1",
@@ -153,13 +164,50 @@ class OperatorEvidenceApi:
     ) -> None:
         self.root = Path(root).resolve()
         self.artifact_names = tuple(dict.fromkeys(artifact_names))
+        self._cache_lock = threading.Lock()
+        self._cached_fingerprint: tuple[tuple[str, bool, int, int, int], ...] | None = None
+        self._cached_snapshot: OperatorEvidenceSnapshot | None = None
+        self._cached_health_response: OperatorApiResponse | None = None
+
+    def _artifact_stat_fingerprint(self) -> tuple[tuple[str, bool, int, int, int], ...]:
+        artifacts_dir = self.root / "artifacts"
+        entries: list[tuple[str, bool, int, int, int]] = []
+        dir_is_symlink = artifacts_dir.is_symlink()
+        for name in self.artifact_names:
+            path = artifacts_dir / name
+            if dir_is_symlink:
+                entries.append((name, False, -1, -1, -1))
+                continue
+            try:
+                st = path.lstat()
+            except OSError:
+                entries.append((name, False, 0, 0, 0))
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                entries.append((name, False, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+                continue
+            entries.append((name, True, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+        return tuple(entries)
 
     def snapshot(self) -> OperatorEvidenceSnapshot:
-        return build_operator_evidence_snapshot(self.root, self.artifact_names)
+        fingerprint = self._artifact_stat_fingerprint()
+        with self._cache_lock:
+            if self._cached_fingerprint == fingerprint and self._cached_snapshot is not None:
+                return self._cached_snapshot
+        built = build_operator_evidence_snapshot(self.root, self.artifact_names)
+        with self._cache_lock:
+            self._cached_fingerprint = fingerprint
+            self._cached_snapshot = built
+            self._cached_health_response = None
+        return built
 
     def handle_get(self, raw_path: str) -> OperatorApiResponse:
         path = urlparse(raw_path).path
         if path in ("", "/", "/health"):
+            fingerprint = self._artifact_stat_fingerprint()
+            with self._cache_lock:
+                if self._cached_fingerprint == fingerprint and self._cached_health_response is not None:
+                    return self._cached_health_response
             snapshot = self.snapshot()
             payload = {
                 "status": "ok",
@@ -172,7 +220,11 @@ class OperatorEvidenceApi:
                 "artifact_count": len(snapshot.artifact_summaries),
                 "snapshot_digest": snapshot.snapshot_digest.to_dict(),
             }
-            return _json_response(200, payload)
+            response = _json_response(200, payload)
+            with self._cache_lock:
+                if self._cached_fingerprint == fingerprint:
+                    self._cached_health_response = response
+            return response
         if path == "/snapshot":
             return _json_response(200, self.snapshot().to_dict())
         if path == "/artifacts":
@@ -208,13 +260,23 @@ def _validate_regular_artifact_file(path: Path, artifacts_dir: Path) -> tuple[Pa
         st = path.lstat()
     except FileNotFoundError:
         return None, 0, "missing artifact"
-    except OSError as exc:
-        return None, 0, str(exc)
+    except OSError:
+        return None, 0, "artifact_unreadable"
     if not stat.S_ISREG(st.st_mode):
         return None, 0, "non-regular artifact file rejected"
     if st.st_size > MAX_OPERATOR_ARTIFACT_BYTES:
         return resolved, int(st.st_size), f"artifact exceeds maximum size ({MAX_OPERATOR_ARTIFACT_BYTES} bytes)"
     return resolved, int(st.st_size), ""
+
+
+def _sanitized_artifact_error(exc: Exception) -> str:
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid_json"
+    if isinstance(exc, UnicodeDecodeError):
+        return "invalid_encoding"
+    if isinstance(exc, RecursionError):
+        return "json_nesting_limit_exceeded"
+    return "artifact_unreadable"
 
 
 def _production_closure_response(root: Path) -> tuple[int, dict[str, Any]]:
@@ -240,7 +302,7 @@ def _production_closure_response(root: Path) -> tuple[int, dict[str, Any]]:
             "schema": PRODUCTION_CLOSURE_SCHEMA,
             "truth_claim": False,
             "overall_ok": False,
-            "error": f"invalid production closure workflow artifact: {exc}",
+            "error": f"invalid production closure workflow artifact: {_sanitized_artifact_error(exc)}",
         }
     if not isinstance(payload, dict) or payload.get("schema") != "aegis-production-closure-workflow-v1":
         return 503, {
@@ -300,10 +362,12 @@ def build_operator_evidence_snapshot(
     release_gate_observed_ok = bool(required_gate_summaries) and all(
         summary.exists and summary.json_ok and summary.observed_ok is True for summary in required_gate_summaries
     )
+    logical_root = "."
+    logical_artifacts_dir = "artifacts"
     unsigned_payload = {
         "schema": SNAPSHOT_SCHEMA,
-        "root": str(root_path),
-        "artifacts_dir": str(artifacts_dir),
+        "root": logical_root,
+        "artifacts_dir": logical_artifacts_dir,
         "truth_claim": False,
         "verifier": OPERATOR_VERIFIER,
         "python_role": PYTHON_OPERATOR_ROLE,
@@ -313,8 +377,8 @@ def build_operator_evidence_snapshot(
     }
     snapshot_digest = _stable_digest_json(unsigned_payload)
     return OperatorEvidenceSnapshot(
-        root=str(root_path),
-        artifacts_dir=str(artifacts_dir),
+        root=logical_root,
+        artifacts_dir=logical_artifacts_dir,
         truth_claim=False,
         verifier=OPERATOR_VERIFIER,
         python_role=PYTHON_OPERATOR_ROLE,
@@ -331,36 +395,101 @@ def _safe_int(value: Any) -> int:
     return 0
 
 
+def _is_valid_port(port_text: str) -> bool:
+    return port_text.isdigit() and 1 <= int(port_text) <= 65535
+
+
 def _is_allowed_operator_host(host_header: str | None) -> bool:
-    if host_header is None:
-        return True
+    if host_header is None or not isinstance(host_header, str):
+        return False
+    if any(ch in host_header for ch in ("\r", "\n", "\x00")):
+        return False
     raw = host_header.strip().lower()
-    if not raw:
+    if not raw or any(ch.isspace() for ch in raw):
         return False
     if raw.startswith("["):
         bracket_end = raw.find("]")
         if bracket_end == -1:
             return False
         hostname = raw[: bracket_end + 1]
+        rest = raw[bracket_end + 1 :]
+        if rest and (not rest.startswith(":") or not _is_valid_port(rest[1:])):
+            return False
     else:
-        hostname = raw.split(":", 1)[0].strip()
+        if "[" in raw or "]" in raw or raw.count(":") > 1:
+            return False
+        if ":" in raw:
+            hostname, port_str = raw.split(":", 1)
+            if not _is_valid_port(port_str):
+                return False
+        else:
+            hostname = raw
+        if not hostname or any(ch in hostname for ch in ("/", "\\", "@", ",", ";")):
+            return False
     extra_hosts = {
-        item.strip().lower()
-        for item in os.environ.get("AEGIS_OPERATOR_ALLOWED_HOSTS", "").split(",")
-        if item.strip()
+        item.strip().lower() for item in os.environ.get("AEGIS_OPERATOR_ALLOWED_HOSTS", "").split(",") if item.strip()
     }
     if hostname in DEFAULT_ALLOWED_OPERATOR_HOSTS or hostname in extra_hosts:
         return True
     if hostname.startswith("aegis-operator-smoke-") and hostname.endswith(".run.app"):
-        return True
-    return hostname.startswith("aegis-operator-api.") and (
+        prefix_labels = hostname[: -len(".run.app")].split(".")
+        return bool(prefix_labels) and all(_DNS_LABEL_RE.fullmatch(label) for label in prefix_labels)
+    if hostname.startswith("aegis-operator-api.") and (
         hostname.endswith(".svc") or hostname.endswith(".svc.cluster.local")
-    )
+    ):
+        labels = hostname.split(".")
+        return all(_DNS_LABEL_RE.fullmatch(label) for label in labels)
+    return False
 
 
 class _OperatorThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = MAX_OPERATOR_INFLIGHT_REQUESTS
+    max_workers = MAX_OPERATOR_CONCURRENT_REQUESTS
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        bind_and_activate: bool = True,
+    ) -> None:
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="aegis-operator-api",
+        )
+        self._inflight = threading.BoundedSemaphore(MAX_OPERATOR_INFLIGHT_REQUESTS)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._inflight.acquire(blocking=False):
+            with suppress(OSError):
+                body = b'{"error":"operator api busy","schema":"aegis-operator-api-error-v1","truth_claim":false}'
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+            self.shutdown_request(request)
+            return
+
+        def _handle_bounded() -> None:
+            try:
+                self.process_request_thread(request, client_address)
+            finally:
+                self._inflight.release()
+
+        try:
+            self._executor.submit(_handle_bounded)
+        except RuntimeError:
+            self._inflight.release()
+            self.shutdown_request(request)
+
+    def server_close(self) -> None:
+        with suppress(Exception):
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        super().server_close()
 
 
 def build_operator_http_handler(api: OperatorEvidenceApi) -> type[BaseHTTPRequestHandler]:
@@ -368,7 +497,8 @@ def build_operator_http_handler(api: OperatorEvidenceApi) -> type[BaseHTTPReques
         timeout = 5.0
 
         def do_GET(self) -> None:
-            if not _is_allowed_operator_host(self.headers.get("Host")):
+            host_headers = self.headers.get_all("Host")
+            if not host_headers or len(host_headers) != 1 or not _is_allowed_operator_host(host_headers[0]):
                 response = _json_response(
                     403,
                     {
@@ -407,11 +537,12 @@ def _summarize_report_artifact(
     artifacts_dir: Path | None = None,
 ) -> OperatorArtifactSummary:
     effective_dir = artifacts_dir if artifacts_dir is not None else path.parent
+    logical_path = f"artifacts/{logical_name}"
     resolved, byte_len, validation_error = _validate_regular_artifact_file(path, effective_dir)
     if resolved is None:
         return OperatorArtifactSummary(
             logical_name=logical_name,
-            path=str(path.resolve(strict=False)),
+            path=logical_path,
             exists=False,
             byte_len=0,
             digest=None,
@@ -428,7 +559,7 @@ def _summarize_report_artifact(
     if validation_error:
         return OperatorArtifactSummary(
             logical_name=logical_name,
-            path=str(resolved),
+            path=logical_path,
             exists=True,
             byte_len=byte_len,
             digest=None,
@@ -443,14 +574,27 @@ def _summarize_report_artifact(
             error=validation_error,
         )
 
+    cache_key: tuple[str, int, int, int] | None = None
+    try:
+        st = resolved.lstat()
+        cache_key = (str(resolved), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        cache_key = None
+    if cache_key is not None:
+        with _ARTIFACT_SUMMARY_CACHE_LOCK:
+            cached = _ARTIFACT_SUMMARY_CACHE.get(cache_key)
+            if cached is not None and cached.logical_name == logical_name:
+                _ARTIFACT_SUMMARY_CACHE.move_to_end(cache_key)
+                return cached
+
     digest: EvidenceDigest | None = None
     try:
         digest = _digest_file(resolved)
         payload = json.loads(resolved.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
-        return OperatorArtifactSummary(
+        summary = OperatorArtifactSummary(
             logical_name=logical_name,
-            path=str(resolved),
+            path=logical_path,
             exists=True,
             byte_len=byte_len,
             digest=digest,
@@ -462,13 +606,20 @@ def _summarize_report_artifact(
             check_count=None,
             hash_field_count=0,
             nonzero_hash_field_count=0,
-            error=str(exc),
+            error=_sanitized_artifact_error(exc),
         )
+        if cache_key is not None:
+            with _ARTIFACT_SUMMARY_CACHE_LOCK:
+                _ARTIFACT_SUMMARY_CACHE[cache_key] = summary
+                _ARTIFACT_SUMMARY_CACHE.move_to_end(cache_key)
+                while len(_ARTIFACT_SUMMARY_CACHE) > MAX_ARTIFACT_SUMMARY_CACHE_ENTRIES:
+                    _ARTIFACT_SUMMARY_CACHE.popitem(last=False)
+        return summary
 
     hash_counts = _count_hash_fields(payload)
-    return OperatorArtifactSummary(
+    summary = OperatorArtifactSummary(
         logical_name=logical_name,
-        path=str(resolved),
+        path=logical_path,
         exists=True,
         byte_len=byte_len,
         digest=digest,
@@ -482,6 +633,13 @@ def _summarize_report_artifact(
         nonzero_hash_field_count=hash_counts[1],
         error="",
     )
+    if cache_key is not None:
+        with _ARTIFACT_SUMMARY_CACHE_LOCK:
+            _ARTIFACT_SUMMARY_CACHE[cache_key] = summary
+            _ARTIFACT_SUMMARY_CACHE.move_to_end(cache_key)
+            while len(_ARTIFACT_SUMMARY_CACHE) > MAX_ARTIFACT_SUMMARY_CACHE_ENTRIES:
+                _ARTIFACT_SUMMARY_CACHE.popitem(last=False)
+    return summary
 
 
 def _extract_schema(payload: Any) -> str:

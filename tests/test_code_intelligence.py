@@ -1941,3 +1941,31 @@ def test_compact_skeleton_compression_and_camel_case_ranking(tmp_path):
     assert "private-body-never-emitted" not in skeleton.rendered
     assert skeleton.token_count < standard.token_count
     assert skeleton.token_count <= skeleton.token_budget
+
+
+def test_expand_rust_use_handles_deep_nesting_without_recursion_error(tmp_path):
+    nested = "{" * 1200 + "foo" + "}" * 1200
+    assert isinstance(code_intelligence_module._expand_rust_use(nested), list)
+
+    normal = "std::{collections::{HashMap, BTreeSet as Set}, fs::self, io::{self as sio, Read}}"
+    expanded = code_intelligence_module._expand_rust_use(normal)
+    assert expanded == [
+        "std::collections::HashMap",
+        "std::collections::BTreeSet",
+        "std::fs::self",
+        "std::io",
+        "std::io::Read",
+    ]
+
+    (tmp_path / "nested.rs").write_text(f"use {nested};\nfn benign() {{}}\n", encoding="utf-8")
+    (tmp_path / "good.rs").write_text(
+        "use std::{collections::HashMap, io::{self, Read}};\npub fn handler() {}\n",
+        encoding="utf-8",
+    )
+    snapshot = SourceMapper(tmp_path).snapshot()
+    by_path = {entry.relative_path: entry for entry in snapshot.files}
+    assert "nested.rs" in by_path
+    assert "good.rs" in by_path
+    assert "std::collections::HashMap" in by_path["good.rs"].imports
+    assert "std::io" in by_path["good.rs"].imports
+    assert "std::io::Read" in by_path["good.rs"].imports

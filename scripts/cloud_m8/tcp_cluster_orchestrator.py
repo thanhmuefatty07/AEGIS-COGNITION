@@ -106,8 +106,23 @@ mkdir -p /opt/aegis/cluster
 echo "{encoded}" | base64 -d > /opt/aegis/cluster/worker_service.py
 
 export HOME="/root"
+ARCH="$(uname -m)"
+UV_VERSION="0.12.9"
 if ! command -v uv >/dev/null 2>&1; then
-    curl -LsSf https://astral.sh/uv/install.sh | sh
+    UV_ARCHIVE="/tmp/uv-${{UV_VERSION}}-${{ARCH}}-unknown-linux-gnu.tar.gz"
+    UV_URL="https://github.com/astral-sh/uv/releases/download/${{UV_VERSION}}/uv-${{ARCH}}-unknown-linux-gnu.tar.gz"
+    curl --proto '=https' --tlsv1.2 -fsSL "${{UV_URL}}" -o "${{UV_ARCHIVE}}"
+    curl --proto '=https' --tlsv1.2 -fsSL "${{UV_URL}}.sha256" -o "${{UV_ARCHIVE}}.sha256"
+    EXPECTED_UV_SHA="$(awk '{{print $1}}' "${{UV_ARCHIVE}}.sha256")"
+    if [[ ! "${{EXPECTED_UV_SHA}}" =~ ^[0-9a-fA-F]{{64}}$ ]]; then
+        echo "[-] Fail-closed: invalid uv SHA-256 digest" >&2
+        exit 1
+    fi
+    printf '%s  %s\n' "${{EXPECTED_UV_SHA}}" "${{UV_ARCHIVE}}" | sha256sum -c -
+    mkdir -p /root/.local/bin /tmp/uv-extract
+    tar -xzf "${{UV_ARCHIVE}}" -C /tmp/uv-extract
+    install -m 0755 "/tmp/uv-extract/uv-${{ARCH}}-unknown-linux-gnu/uv" /root/.local/bin/uv
+    rm -rf /tmp/uv-extract "${{UV_ARCHIVE}}" "${{UV_ARCHIVE}}.sha256"
     export PATH="/root/.local/bin:${{PATH}}"
 fi
 uv python install {DEFAULT_PYTHON_VERSION}
@@ -203,7 +218,8 @@ systemctl enable --now aegis-worker.service
             f"--tags={WORKER_TAG}",
             "--image-family=debian-12",
             "--image-project=debian-cloud",
-            "--scopes=cloud-platform",
+            "--no-service-account",
+            "--no-scopes",
             f"--boot-disk-type={config.boot_disk_type}",
             f"--boot-disk-size={config.boot_disk_size_gb}GB",
             f"--metadata-from-file=startup-script={startup_path}",

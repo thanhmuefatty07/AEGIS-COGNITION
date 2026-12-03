@@ -3053,3 +3053,104 @@ def test_connection_catalog_forwards_pinned_beyond_internet_endpoints_and_revisi
         "tx",
         timestamp=1_700_000_000_010,
     )
+
+
+def test_provider_http_client_ignores_ambient_proxy_and_blocks_metadata_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SEC-SDK-012: _request_json ignores ambient HTTP(S)_PROXY and blocks metadata/link-local/NAT64/CGNAT IPs."""
+
+    import contextlib
+    import http.server
+    import socket
+    import threading
+    from core.python.aegis.connection_clients import (
+        _chat_url,
+        _messages_url,
+        _request_json,
+        _responses_url,
+    )
+
+    provider_seen: list[dict[str, str]] = []
+
+    class _ProviderHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            provider_seen.append({k.lower(): v for k, v in self.headers.items()})
+            body = b'{"choices":[{"message":{"content":"ok"}}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    provider_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
+    provider_port = provider_srv.server_address[1]
+    provider_thread = threading.Thread(target=provider_srv.serve_forever, daemon=True)
+    provider_thread.start()
+
+    proxy_hits: list[bytes] = []
+    proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    proxy_sock.bind(("127.0.0.1", 0))
+    proxy_sock.listen(4)
+    proxy_port = proxy_sock.getsockname()[1]
+    stop_proxy = threading.Event()
+
+    def _proxy_loop() -> None:
+        proxy_sock.settimeout(0.1)
+        while not stop_proxy.is_set():
+            try:
+                conn, _ = proxy_sock.accept()
+            except TimeoutError, OSError:
+                continue
+            with conn:
+                conn.settimeout(0.2)
+                with contextlib.suppress(OSError):
+                    proxy_hits.append(conn.recv(4096))
+
+    proxy_thread = threading.Thread(target=_proxy_loop, daemon=True)
+    proxy_thread.start()
+    try:
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy_port}")
+        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{proxy_port}")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+
+        resp = _request_json(
+            f"http://127.0.0.1:{provider_port}/v1/chat/completions",
+            {"Authorization": "Bearer CANARY_KEY", "X-Api-Key": "CANARY_API_KEY", "Content-Type": "application/json"},
+            b"{}",
+            2.0,
+        )
+        assert resp.status == 200
+        assert len(provider_seen) == 1
+        assert proxy_hits == []
+    finally:
+        stop_proxy.set()
+        proxy_sock.close()
+        proxy_thread.join(timeout=2.0)
+        provider_srv.shutdown()
+        provider_srv.server_close()
+        provider_thread.join(timeout=2.0)
+
+    imds_cgnat_ip = ".".join(("100", "100", "100", "200"))
+    for forbidden_endpoint in (
+        "https://169.254.169.254/v1",
+        "https://[::ffff:169.254.169.254]/v1",
+        f"https://{imds_cgnat_ip}/v1",
+        "https://[64:ff9b::169.254.169.254]/v1",
+        "https://[fd00:ec2::254]/v1",
+        "https://[fe80::1]/v1",
+        "https://0251.0376.0251.0376/v1",
+        "https://2852039166/v1",
+        "https://[2002:a9fe:a9fe::1]/v1",
+    ):
+        for builder in (_chat_url, _messages_url, _responses_url):
+            with pytest.raises(ConnectionClientError):
+                builder(forbidden_endpoint)
+        with pytest.raises(ConnectionClientError):
+            _request_json(forbidden_endpoint + "/chat/completions", {}, b"{}", 1.0)

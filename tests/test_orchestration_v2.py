@@ -1082,3 +1082,103 @@ def test_desktop_lifted_budgets_allow_multiple_delegations_and_coder_worktree(tm
             _ACTIVE_PROVIDER_TOOL_SCOPE.reset(tok_h)
     finally:
         svc_hook.close()
+
+
+def test_ed25519_verify_rejects_small_order_torsion_points_and_non_canonical_s() -> None:
+    """SEC-SDK-003: ed25519_verify must reject identity/small-order torsion points, s==0, and s>=L."""
+
+    from aegis_cognition.team_protocol import _ED25519_L
+
+    identity_pt = bytes([1]) + bytes(31)
+    order2_pt = bytes([0xEC]) + bytes([0xFF] * 30) + bytes([0x7F])
+    # Known order-4 / order-8 low-order Edwards25519 canonical encodings
+    order4_pt = bytes(32)
+    zero_s = bytes(32)
+
+    identity_hex = identity_pt.hex()
+    order2_hex = order2_pt.hex()
+    order4_hex = order4_pt.hex()
+    zero_s_hex = zero_s.hex()
+
+    for msg in (b"msg1", b"msg2", b"msg3"):
+        assert ed25519_verify(identity_hex, msg, identity_hex + zero_s_hex) is False
+        assert ed25519_verify(order2_hex, msg, identity_hex + zero_s_hex) is False
+        assert ed25519_verify(order2_hex, msg, order2_hex + zero_s_hex) is False
+        assert ed25519_verify(order4_hex, msg, identity_hex + zero_s_hex) is False
+
+    # Valid signature positive control vs non-canonical s >= L
+    priv_hex, pub_hex = generate_ed25519_keypair()
+    sig_hex = ed25519_sign(priv_hex, b"valid-message")
+    assert ed25519_verify(pub_hex, b"valid-message", sig_hex) is True
+    sig_s_ge_l = sig_hex[:64] + _ED25519_L.to_bytes(32, "little").hex()
+    assert ed25519_verify(pub_hex, b"valid-message", sig_s_ge_l) is False
+    # Forged R=identity on valid pubkey must also fail
+    assert ed25519_verify(pub_hex, b"valid-message", identity_hex + sig_hex[64:]) is False
+
+    # End-to-end MCP aegis_audit_cast_vote rejects identity-point forgery
+    srv = AegisMcpServer()
+    opened = _mcp_tool_call(
+        srv,
+        "aegis_audit_open_packet",
+        {
+            "spec_text": "Verify Ed25519 torsion rejection",
+            "diff_hunks": ["+ safe()"],
+            "evidence_handles": ["@patch:" + "f" * 32],
+            "author_agent_id": "author-torsion",
+            "total_auditors": 1,
+        },
+    )
+    forged_res = _mcp_tool_call(
+        srv,
+        "aegis_audit_cast_vote",
+        {
+            "packet_id": opened["packet_id"],
+            "auditor_id": "aud-forger",
+            "approved": True,
+            "auditor_pubkey_hex": identity_pt.hex(),
+            "signature_hex": (identity_pt + zero_s).hex(),
+        },
+    )
+    assert forged_res.get("isError") is True
+
+
+def test_audit_vote_signature_binds_finding_verdict_fingerprint_trace_conditions_and_stdout() -> None:
+    """SEC-SDK-005: mutating verdict/fingerprint/trace/conditions/stdout_excerpt invalidates AuditVote signature."""
+
+    from dataclasses import replace
+
+    priv_hex, _pub_hex = generate_ed25519_keypair()
+    finding = ChallengeFinding(
+        severity="MINOR_RISK",
+        description="edge case observed",
+        reproducible_check="pytest tests/test_edge.py",
+        exit_code=1,
+        stdout_excerpt="AssertionError: expected 1",
+        verdict="confirmed",
+        fingerprint="fp-edge-001",
+        trace=("step-a", "step-b"),
+        conditions=("under_load",),
+    )
+    vote = AuditVote.signed(
+        auditor_id="aud-sig-1",
+        submission_digest="a" * 64,
+        approved=True,
+        private_key_hex=priv_hex,
+        findings=(finding,),
+    )
+    assert vote.verify_signature() is True
+    vote.validate()
+
+    tampered_findings = [
+        replace(finding, verdict="rejected"),
+        replace(finding, fingerprint="fp-tampered"),
+        replace(finding, trace=()),
+        replace(finding, conditions=()),
+        replace(finding, stdout_excerpt="all clean"),
+    ]
+    for mutated in tampered_findings:
+        tampered_vote = replace(vote, findings=(mutated,))
+        assert tampered_vote.signing_bytes() != vote.signing_bytes()
+        assert tampered_vote.verify_signature() is False
+        with pytest.raises(AgentCoordinationError, match=r"Ed25519|trace"):
+            tampered_vote.validate()

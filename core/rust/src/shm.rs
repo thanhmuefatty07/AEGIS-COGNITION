@@ -1,6 +1,6 @@
 use memmap2::{MmapMut, MmapOptions};
 use std::fs::OpenOptions;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 pub const SEQLOCK_HEADER_BYTES: usize = if cfg!(target_arch = "aarch64") {
     128
@@ -68,13 +68,41 @@ pub fn create_region(
         return Err("invalid region parameters");
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|_| "failed to open backing file")?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).map_err(|_| "failed to open backing file")?;
+
+    let meta = file.metadata().map_err(|_| "failed to stat backing file")?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("backing path must be a regular non-symlink file");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err("backing path must not be a reparse point");
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // Enforce owner-only 0o600 permissions on fd even if file pre-existed.
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err("failed to tighten backing file permissions");
+        }
+    }
 
     file.set_len(size as u64)
         .map_err(|_| "failed to set region size")?;
@@ -245,8 +273,8 @@ pub struct SeqlockRegionHeader {
 const _: () = assert!(std::mem::size_of::<SeqlockRegionHeader>() == SEQLOCK_HEADER_BYTES);
 
 /// Publish `payload` into `region` using an odd/even atomic seqlock protocol
-/// with `AtomicU64` word stores + `AtomicU8` tail stores (100% data-race-free
-/// in the Rust memory model) and BLAKE3 integrity tag binding.
+/// with uniform `AtomicU64`-only body slots (zero mixed-size atomic UB in the
+/// Rust/LLVM/C++20 memory model) and BLAKE3 integrity tag binding.
 ///
 /// # Safety
 ///
@@ -265,7 +293,8 @@ pub unsafe fn write_seqlock_frame(
     if region.size <= SEQLOCK_HEADER_BYTES {
         return Err("region too small for seqlock header");
     }
-    let max_payload = region.size - SEQLOCK_HEADER_BYTES;
+    let slot_count = (region.size - SEQLOCK_HEADER_BYTES) / 8;
+    let max_payload = slot_count * 8;
     if payload.len() > max_payload {
         return Err("payload exceeds seqlock region capacity");
     }
@@ -286,7 +315,7 @@ pub unsafe fn write_seqlock_frame(
     // `region.size > SEQLOCK_HEADER_BYTES` guarantees the header fits inside the mapping.
     let header = unsafe { &*(region.ptr as *const SeqlockRegionHeader) };
     // SAFETY: `SEQLOCK_HEADER_BYTES` is divisible by 8 (64 or 128), so `body_ptr` is
-    // 8-byte aligned and covers `max_payload` bytes within the live mapping.
+    // 8-byte aligned and covers `slot_count * 8` bytes within the live mapping.
     let body_ptr = unsafe { region.ptr.add(SEQLOCK_HEADER_BYTES) };
 
     let prev = header.sequence.load(Ordering::Relaxed);
@@ -304,29 +333,30 @@ pub unsafe fn write_seqlock_frame(
     // 2. Final `sequence.store(even_seq, Ordering::Release)` synchronizes with readers'
     //    initial `seq1 = sequence.load(Ordering::Acquire)`, making all body/metadata stores
     //    happen-before the reader's loads.
+    // 3. Every body byte is accessed strictly via aligned 8-byte `AtomicU64` slots (tail
+    //    bytes 1..=7 are packed into the next `AtomicU64` slot zero-padded), eliminating
+    //    overlapping mixed-size `AtomicU64`/`AtomicU8` Undefined Behavior across frames.
     header.sequence.store(odd_seq, Ordering::Relaxed);
     fence(Ordering::Release);
     header.magic.store(SEQLOCK_MAGIC, Ordering::Relaxed);
 
-    let word_count = payload.len() / 8;
-    let word_bytes = word_count * 8;
-    if word_count > 0 {
-        // SAFETY: `body_ptr` is 8-byte aligned and `word_bytes <= payload.len() <= max_payload`.
+    let full_words = payload.len() / 8;
+    let word_bytes = full_words * 8;
+    let tail_len = payload.len() - word_bytes;
+    let needed_slots = full_words + usize::from(tail_len > 0);
+    if needed_slots > 0 {
+        // SAFETY: `body_ptr` is 8-byte aligned and `needed_slots <= slot_count` because
+        // `payload.len() <= slot_count * 8`.
         let body_words =
-            unsafe { core::slice::from_raw_parts(body_ptr as *const AtomicU64, word_count) };
-        let (word_chunks, _) = payload[..word_bytes].as_chunks::<8>();
-        for (slot, chunk) in body_words.iter().zip(word_chunks.iter()) {
+            unsafe { core::slice::from_raw_parts(body_ptr as *const AtomicU64, needed_slots) };
+        let (word_chunks, tail_slice) = payload.as_chunks::<8>();
+        for (slot, chunk) in body_words[..full_words].iter().zip(word_chunks.iter()) {
             slot.store(u64::from_ne_bytes(*chunk), Ordering::Relaxed);
         }
-    }
-    let tail_len = payload.len() - word_bytes;
-    if tail_len > 0 {
-        // SAFETY: `word_bytes + tail_len == payload.len() <= max_payload`.
-        let body_tail = unsafe {
-            core::slice::from_raw_parts(body_ptr.add(word_bytes) as *const AtomicU8, tail_len)
-        };
-        for (slot, byte) in body_tail.iter().zip(payload[word_bytes..].iter()) {
-            slot.store(*byte, Ordering::Relaxed);
+        if tail_len > 0 {
+            let mut tail_word = [0u8; 8];
+            tail_word[..tail_len].copy_from_slice(tail_slice);
+            body_words[full_words].store(u64::from_ne_bytes(tail_word), Ordering::Relaxed);
         }
     }
     header
@@ -342,8 +372,8 @@ pub unsafe fn write_seqlock_frame(
 }
 
 /// Read a consistent, untorn snapshot from a seqlock-protected `SharedMemoryRegion`
-/// into a caller-supplied `scratch` buffer using `AtomicU64` word loads + `AtomicU8`
-/// tail loads, reusing scratch capacity across retries and successive calls.
+/// into a caller-supplied `scratch` buffer using uniform `AtomicU64`-only body loads,
+/// reusing scratch capacity across retries and successive calls.
 ///
 /// # Safety
 ///
@@ -361,13 +391,14 @@ pub unsafe fn read_seqlock_frame_into(
     if region.size <= SEQLOCK_HEADER_BYTES {
         return Err("region too small for seqlock header");
     }
-    let max_payload = region.size - SEQLOCK_HEADER_BYTES;
+    let slot_count = (region.size - SEQLOCK_HEADER_BYTES) / 8;
+    let max_payload = slot_count * 8;
     let retries = max_retries.max(1);
 
     // SAFETY: `validate_region` and the `align_of::<SeqlockRegionHeader>()` check
     // verified non-null header alignment and `region.size` covers the header and body.
     let header = unsafe { &*(region.ptr as *const SeqlockRegionHeader) };
-    // SAFETY: `SEQLOCK_HEADER_BYTES` is 8-byte aligned and `max_payload` fits within mapping.
+    // SAFETY: `SEQLOCK_HEADER_BYTES` is 8-byte aligned and `slot_count * 8` fits within mapping.
     let body_ptr = unsafe { region.ptr.add(SEQLOCK_HEADER_BYTES) };
 
     for _ in 0..retries {
@@ -385,25 +416,22 @@ pub unsafe fn read_seqlock_frame_into(
             continue;
         }
         scratch.resize(len, 0);
-        let word_count = len / 8;
-        let word_bytes = word_count * 8;
-        if word_count > 0 {
-            // SAFETY: `body_ptr` is 8-byte aligned and `word_bytes <= len <= max_payload`.
+        let full_words = len / 8;
+        let word_bytes = full_words * 8;
+        let tail_len = len - word_bytes;
+        let needed_slots = full_words + usize::from(tail_len > 0);
+        if needed_slots > 0 {
+            // SAFETY: `body_ptr` is 8-byte aligned and `needed_slots <= slot_count` because
+            // `len <= max_payload == slot_count * 8`.
             let body_words =
-                unsafe { core::slice::from_raw_parts(body_ptr as *const AtomicU64, word_count) };
-            let (dst_chunks, _) = scratch[..word_bytes].as_chunks_mut::<8>();
-            for (dst_chunk, slot) in dst_chunks.iter_mut().zip(body_words.iter()) {
+                unsafe { core::slice::from_raw_parts(body_ptr as *const AtomicU64, needed_slots) };
+            let (dst_chunks, dst_tail) = scratch[..len].as_chunks_mut::<8>();
+            for (dst_chunk, slot) in dst_chunks.iter_mut().zip(body_words[..full_words].iter()) {
                 *dst_chunk = slot.load(Ordering::Relaxed).to_ne_bytes();
             }
-        }
-        let tail_len = len - word_bytes;
-        if tail_len > 0 {
-            // SAFETY: `word_bytes + tail_len == len <= max_payload`.
-            let body_tail = unsafe {
-                core::slice::from_raw_parts(body_ptr.add(word_bytes) as *const AtomicU8, tail_len)
-            };
-            for (dst, src) in scratch[word_bytes..len].iter_mut().zip(body_tail.iter()) {
-                *dst = src.load(Ordering::Relaxed);
+            if tail_len > 0 {
+                let tail_word = body_words[full_words].load(Ordering::Relaxed).to_ne_bytes();
+                dst_tail.copy_from_slice(&tail_word[..tail_len]);
             }
         }
         let mut expected_digest = [0u8; 32];

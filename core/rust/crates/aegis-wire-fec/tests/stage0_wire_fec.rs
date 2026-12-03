@@ -508,6 +508,28 @@ fn single_bit_tamper_rejection_is_100_percent_and_replay_window_is_tamper_proof(
     let (_flags, dec_len) = sess_r.open_frame(&frame[..len], &mut scratch).unwrap();
     assert_eq!(&scratch[..dec_len], &pt);
 
+    // SEC-P3-006 regression: rewriting a 10-byte short transport frame into a non-canonical
+    // 11-byte extended header (setting FLAG_EXTENDED_LEN = 0x08 and inserting 0x00 before length)
+    // MUST fail closed and MUST NOT burn the replay nonce.
+    let mut short_frame = [0u8; 128];
+    let pt2 = [0x42u8; 32];
+    let slen = sess_i.seal_frame(0, &pt2, &mut short_frame).unwrap();
+    assert_eq!(slen, 10 + 32 + 16);
+    let mut malleated = Vec::with_capacity(slen + 1);
+    malleated.push(short_frame[0] | aegis_wire_fec::FLAG_EXTENDED_LEN);
+    malleated.extend_from_slice(&short_frame[1..9]);
+    malleated.push(0x00);
+    malleated.extend_from_slice(&short_frame[9..slen]);
+    assert_eq!(
+        sess_r.open_frame(&malleated, &mut scratch),
+        Err(WireError::AuthenticationFailed)
+    );
+    let (opened_flags, opened_len) = sess_r
+        .open_frame(&short_frame[..slen], &mut scratch)
+        .unwrap();
+    assert_eq!(opened_flags, 0);
+    assert_eq!(&scratch[..opened_len], &pt2);
+
     // Duplicate replay at nonce 0 MUST be rejected!
     assert_eq!(
         sess_r.open_frame(&frame[..len], &mut scratch),

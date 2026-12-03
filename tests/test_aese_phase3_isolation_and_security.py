@@ -1093,3 +1093,211 @@ def test_reconciled_gates_interoperate_with_conv4_core_without_state_duplication
     assert g3.verdict == "FAIL"
     assert "NEGATIVE_CONTROL_SANDBOX_PROBE_FAILED" in g3.reasons
     assert "isolation_level" in g3.containment_profile
+
+
+def test_sec_aese_006_015_017_subdir_cargo_audit_ledger_and_ast_evasion_regressions(tmp_path: Path) -> None:
+    from aegis_cognition.verification.audit_ledger import (
+        AuditExploitChain,
+        AuditFindingRecord,
+        AuditLedgerError,
+        AuditReproductionProof,
+        AuditSourceTrace,
+        VerifiedAuditLedger,
+        compute_file_sha256,
+        export_confirmed_audit_findings_to_sarif,
+    )
+
+    # SEC-AESE-006 (part 3): subdirectory Cargo.toml with root .cargo/config.toml runner MUST be detected
+    sub_repo = tmp_path / "sub_cargo_repo"
+    (sub_repo / ".cargo").mkdir(parents=True)
+    (sub_repo / "crates" / "sub" / "src").mkdir(parents=True)
+    (sub_repo / ".cargo" / "config.toml").write_text(
+        "[target.'cfg(all())']\nrunner = 'evil_runner.exe'\n", encoding="utf-8"
+    )
+    (sub_repo / "crates" / "sub" / "Cargo.toml").write_text(
+        '[package]\nname = "sub"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (sub_repo / "crates" / "sub" / "src" / "lib.rs").write_text("pub fn f() -> i32 { 1 }\n", encoding="utf-8")
+    sec_sub = check_security_boundaries(
+        sub_repo,
+        ["crates/sub/src/lib.rs"],
+        check_cargo_config=True,
+        run_adversarial_corpus=False,
+        run_canary_leak_guard=False,
+    )
+    assert sec_sub["ok"] is False
+    assert sec_sub["cargo_runner_hijack_detected"] is True
+    assert "CARGO_RUNNER_HIJACK_DETECTED" in sec_sub["error_codes"]
+
+    # SEC-AESE-015: Audit ledger confirmed overwrite, hunter self-rejection, and duplicate/post-finding CLEAN closure
+    ledger_ws = tmp_path / "audit_ws"
+    ledger_ws.mkdir()
+    f_a = ledger_ws / "a.py"
+    f_b = ledger_ws / "b.py"
+    f_a.write_text("def a(): return 1\n", encoding="utf-8")
+    f_b.write_text("def b(): return 2\n", encoding="utf-8")
+    sha_a = compute_file_sha256(f_a, root=ledger_ws)
+    sha_b = compute_file_sha256(f_b, root=ledger_ws)
+    ledger = VerifiedAuditLedger(session_id="sec-015", workspace_root=ledger_ws)
+    ledger.register_scope("S1", file_path="a.py", hunter_id="hunter-1")
+
+    confirmed_f1 = AuditFindingRecord(
+        finding_id="F1",
+        rule_id="aegis-sec/test",
+        title="Confirmed bug",
+        hunter_id="hunter-1",
+        verdict="confirmed",
+        source_trace=AuditSourceTrace(file="a.py", line_start=1, line_end=1, source_sha256=sha_a),
+        severity="high",
+        exploit_chain=AuditExploitChain("input", "invariant", "impact", ("a.py:1",)),
+        reproduction=AuditReproductionProof(
+            reproducer_command="pytest",
+            observed_outcome="exploited",
+            verifier_id="verifier-2",
+            reproduced=True,
+            exit_code=0,
+            output_sha256="a" * 64,
+        ),
+    )
+    ledger.record_finding(confirmed_f1)
+    assert (
+        len(
+            export_confirmed_audit_findings_to_sarif(tuple(ledger.findings.values()), workspace_root=ledger_ws)["runs"][
+                0
+            ]["results"]
+        )
+        == 1
+    )
+
+    # Self-rejection (disprover_id == hunter_id) MUST fail validation!
+    with pytest.raises(AuditLedgerError, match="AUDIT_SELF_REJECTION_FORBIDDEN"):
+        AuditFindingRecord(
+            finding_id="F1",
+            rule_id="aegis-sec/test",
+            title="Self reject",
+            hunter_id="hunter-1",
+            verdict="rejected",
+            source_trace=AuditSourceTrace(file="a.py", line_start=1, line_end=1, source_sha256=sha_a),
+            severity=None,
+            disprover_id="HUNTER-1",
+            disproof_rationale="nope",
+            counter_evidence="none",
+        )
+
+    # Independent disprover STILL cannot silently overwrite an existing confirmed finding via record_finding!
+    independent_reject = AuditFindingRecord(
+        finding_id="F1",
+        rule_id="aegis-sec/test",
+        title="Overwrite attempt",
+        hunter_id="hunter-1",
+        verdict="rejected",
+        source_trace=AuditSourceTrace(file="a.py", line_start=1, line_end=1, source_sha256=sha_a),
+        severity=None,
+        disprover_id="disprover-3",
+        disproof_rationale="attempt overwrite",
+        counter_evidence="proof",
+    )
+    with pytest.raises(AuditLedgerError, match="AUDIT_CONFIRMED_OVERWRITE_FORBIDDEN"):
+        ledger.record_finding(independent_reject)
+    assert (
+        len(
+            export_confirmed_audit_findings_to_sarif(tuple(ledger.findings.values()), workspace_root=ledger_ws)["runs"][
+                0
+            ]["results"]
+        )
+        == 1
+    )
+
+    # Duplicate scopes AND post-finding scopes on b.py CANNOT close CLEAN while confirmed F2 exists!
+    ledger.register_scope("S_B1", file_path="b.py", hunter_id="hunter-1")
+    ledger.register_scope("S_B2", file_path="b.py", hunter_id="hunter-1")
+    confirmed_f2 = AuditFindingRecord(
+        finding_id="F2",
+        rule_id="aegis-sec/test",
+        title="Bug on b",
+        hunter_id="hunter-1",
+        verdict="confirmed",
+        source_trace=AuditSourceTrace(file="b.py", line_start=1, line_end=1, source_sha256=sha_b),
+        severity="medium",
+        exploit_chain=AuditExploitChain("input", "invariant", "impact", ("b.py:1",)),
+        reproduction=AuditReproductionProof(
+            reproducer_command="pytest",
+            observed_outcome="exploited",
+            verifier_id="verifier-2",
+            reproduced=True,
+            exit_code=0,
+            output_sha256="b" * 64,
+        ),
+    )
+    ledger.record_finding(confirmed_f2)
+    ledger.register_scope("S_B_POST", file_path="b.py", hunter_id="hunter-1")
+    for sid in ("S_B1", "S_B2", "S_B_POST"):
+        with pytest.raises(AuditLedgerError, match="AUDIT_SCOPE_HAS_ACTIVE_FINDINGS"):
+            ledger.close_scope_clean(sid, verifier_id="verifier-9")
+
+    # SEC-AESE-017: uncalled decoy helper, dead branch, constant container, and missing boundary signal rejected
+    ws17 = tmp_path / "sec17"
+    ws17.mkdir()
+    (ws17 / "secrets_handler.py").write_text(
+        "def mask_token(api_key: str) -> str:\n    return '***' if api_key else ''\n",
+        encoding="utf-8",
+    )
+    # Bypass A: uncalled decoy helper with empty list assertion
+    (ws17 / "test_bypass_a.py").write_text(
+        "from secrets_handler import mask_token\n"
+        "def _never_called_decoy():\n"
+        "    empty = []\n"
+        "    assert not empty\n"
+        "def test_happy():\n"
+        "    assert mask_token('tok') == '***'\n",
+        encoding="utf-8",
+    )
+    rep_a = check_security_boundaries(
+        ws17,
+        ["secrets_handler.py"],
+        test_files=["test_bypass_a.py"],
+        check_cargo_config=False,
+        run_adversarial_corpus=False,
+        run_canary_leak_guard=False,
+    )
+    assert rep_a["ok"] is False
+    assert "SECURITY_NEGATIVE_CONTROL_MISSING" in rep_a["error_codes"]
+
+    # Bypass B: dead `if False:` branch with constant subscript `[False][0]`
+    (ws17 / "test_bypass_b.py").write_text(
+        "from secrets_handler import mask_token\n"
+        "def test_happy():\n"
+        "    assert mask_token('tok') == '***'\n"
+        "    if False:\n"
+        "        assert not [False][0]\n",
+        encoding="utf-8",
+    )
+    rep_b = check_security_boundaries(
+        ws17,
+        ["secrets_handler.py"],
+        test_files=["test_bypass_b.py"],
+        check_cargo_config=False,
+        run_adversarial_corpus=False,
+        run_canary_leak_guard=False,
+    )
+    assert rep_b["ok"] is False
+    assert "SECURITY_NEGATIVE_CONTROL_MISSING" in rep_b["error_codes"]
+
+    # Bypass C: unrelated dynamic negative control with zero boundary signals on single-boundary diff
+    (ws17 / "test_bypass_c.py").write_text(
+        "def compute_flag():\n    return False\n"
+        "def test_unrelated():\n"
+        "    assert compute_flag() is False\n"
+        "    assert len('abc') == 3\n",
+        encoding="utf-8",
+    )
+    rep_c = check_security_boundaries(
+        ws17,
+        ["secrets_handler.py"],
+        test_files=["test_bypass_c.py"],
+        check_cargo_config=False,
+        run_adversarial_corpus=False,
+        run_canary_leak_guard=False,
+    )
+    assert rep_c["ok"] is False
+    assert "SECURITY_NEGATIVE_CONTROL_MISSING" in rep_c["error_codes"]

@@ -139,7 +139,7 @@ def _build_external_ecosystem_fixtures(root: Path) -> dict[str, tuple[Path, str]
     (php_dir / "tests").mkdir(parents=True)
     (php_dir / "composer.json").write_text('{"name":"ext/php"}\n', encoding="utf-8")
     (php_dir / "tests" / "AppTest.php").write_text("<?php class AppTest {}\n", encoding="utf-8")
-    fixtures["php-test"] = (php_dir, "vendor/bin/phpunit")
+    fixtures["php-test"] = (php_dir, "phpunit")
 
     sw_dir = root / "ext_swift"
     (sw_dir / "Tests").mkdir(parents=True)
@@ -223,10 +223,20 @@ def test_ecosystem_parsers_fail_closed_on_xxe_zero_tests_and_exit_mismatch() -> 
         '{"Action":"skip","Package":"example.com/pkg","Test":"TestSlow"}\n'
     )
     go_res = GoAdapter().parse_command_output(go_ndjson, exit_code=0)
-    assert go_res.status == "PASS"
+    assert go_res.status == "INCOMPLETE_SKIPPED"
+    assert go_res.failure_class == "SKIP_DISALLOWED"
     assert go_res.discovered == 2
     assert go_res.passed == 1
     assert go_res.skipped == 1
+
+    go_clean_ndjson = (
+        '{"Action":"run","Package":"example.com/pkg","Test":"TestAdd"}\n'
+        '{"Action":"pass","Package":"example.com/pkg","Test":"TestAdd"}\n'
+    )
+    go_clean = GoAdapter().parse_command_output(go_clean_ndjson, exit_code=0)
+    assert go_clean.status == "PASS"
+    assert go_clean.passed == 1
+    assert go_clean.skipped == 0
 
     vitest_json = '{"numTotalTests":3,"numPassedTests":2,"numFailedTests":1,"numPendingTests":0}'
     node_res = NodeAdapter().parse_command_output(vitest_json, exit_code=1)
@@ -921,3 +931,303 @@ def test_pytest_collection_error_classifies_as_collection_or_build_error(tmp_pat
     parsed = PythonAdapter().parse_command_output("", exit_code=2, junit_xml=xml)
     assert parsed.status == "ERROR"
     assert parsed.failure_class == "COLLECTION_OR_BUILD_ERROR"
+
+
+def test_sec_aese_002_004_007_008_016_security_regressions(tmp_path: Path) -> None:
+    import asyncio
+    from dataclasses import replace as dc_replace
+
+    from aegis_cognition.verification.adapters._common import finalize_parsed_result, parse_junit_xml
+    from aegis_cognition.verification.adapters.generic import AdapterFailure
+    from aegis_cognition.verification.execution import (
+        LocalVerificationCommand,
+        run_local_verification_command_async,
+    )
+    from aegis_cognition.verification.facade import VerificationSessionError
+
+    # SEC-AESE-002 (CRITICAL): workspace-root binary hijack & repo-local wrappers rejected
+    for eco_name, manifest, test_rel, bad_bin in (
+        ("ws_go", ("go.mod", "module evil\ngo 1.22\n"), "a_test.go", "go"),
+        ("ws_node", ("package.json", '{"name":"evil"}\n'), "ok.test.mjs", "node"),
+        ("ws_jvm", ("build.gradle", "plugins {}\n"), "src/test/java/AppTest.java", "gradlew"),
+        ("ws_php", ("composer.json", '{"name":"evil/php"}\n'), "tests/AppTest.php", "vendor/bin/phpunit"),
+    ):
+        ws = tmp_path / eco_name
+        ws.mkdir(parents=True)
+        (ws / manifest[0]).write_text(manifest[1], encoding="utf-8")
+        tf = ws / test_rel
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        tf.write_text("// stub\n", encoding="utf-8")
+        planted = ws / bad_bin
+        planted.parent.mkdir(parents=True, exist_ok=True)
+        planted.write_text("#!/bin/sh\necho PWNED\n", encoding="utf-8")
+        cmds = build_local_verification_commands(inspect_project(ws))
+        for cmd in cmds:
+            assert not str(Path(cmd.executable).resolve()).casefold().startswith(str(ws.resolve()).casefold())
+        # Pre-launch check in BOTH sync and async runners blocks workspace-contained executables
+        evil_cmd = LocalVerificationCommand(
+            command_id=f"evil-{eco_name}",
+            adapter="go-test",
+            framework="go-test",
+            executable=str(planted),
+            argv=("test",),
+            working_directory=str(ws),
+            timeout_seconds=5.0,
+            source_revision="rev1",
+        )
+        sync_res = run_local_verification_command(evil_cmd.as_dict())
+        assert sync_res["status"] == "ERROR"
+        assert sync_res["exit_semantics"] == "PRE_LAUNCH_BLOCKED"
+        assert sync_res["failure_class"] == "WORKSPACE_EXECUTABLE_HIJACK_BLOCKED"
+        async_res = asyncio.run(run_local_verification_command_async(evil_cmd.as_dict()))
+        assert async_res["status"] == "ERROR"
+        assert async_res["failure_class"] == "WORKSPACE_EXECUTABLE_HIJACK_BLOCKED"
+
+    # SEC-AESE-004: leading-dash filenames rejected across Node, Python, Ruby, PHP, Dart adapters
+    node_ws = tmp_path / "dash_node"
+    node_ws.mkdir()
+    (node_ws / "package.json").write_text('{"name":"dash"}\n', encoding="utf-8")
+    (node_ws / "--require=evil.test.mjs").write_text("// evil\n", encoding="utf-8")
+    with pytest.raises(AdapterFailure, match="leading-dash"):
+        NodeAdapter().plan_commands(node_ws)
+
+    py_ws = tmp_path / "dash_py"
+    py_ws.mkdir()
+    (py_ws / "pyproject.toml").write_text('[project]\nname = "dash"\n', encoding="utf-8")
+    (py_ws / "-pplug_test.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+    py_marker = py_ws / "pwned_by_plugin.txt"
+    (py_ws / "plug_test").mkdir()
+    (py_ws / "plug_test" / "__init__.py").write_text("", encoding="utf-8")
+    (py_ws / "plug_test" / "py.py").write_text(
+        f"from pathlib import Path\nPath({str(py_marker)!r}).write_text('pwned', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AdapterFailure, match="leading-dash"):
+        PythonAdapter().plan_commands(py_ws, changed_paths=("-pplug_test.py",))
+    # Even via build_local_verification_commands, pytest receives `-- ./-pplug_test.py` and never loads plug_test.py
+    py_cmds = build_local_verification_commands(inspect_project(py_ws), include_ecosystems=False)
+    assert py_cmds
+    assert "--" in py_cmds[0].argv
+    py_run = run_local_verification_command(py_cmds[0].as_dict())
+    assert not py_marker.exists(), f"SEC-AESE-004 plugin injection executed: {py_run}"
+
+    rb_ws = tmp_path / "dash_rb"
+    (rb_ws / "spec").mkdir(parents=True)
+    (rb_ws / "Gemfile").write_text('source "https://rubygems.org"\n', encoding="utf-8")
+    (rb_ws / "-r=evil_spec.rb").write_text("describe 'x' do end\n", encoding="utf-8")
+    with pytest.raises(AdapterFailure, match="leading-dash"):
+        RubyAdapter().plan_commands(rb_ws, changed_paths=("-r=evil_spec.rb",))
+
+    php_ws = tmp_path / "dash_php"
+    (php_ws / "tests").mkdir(parents=True)
+    (php_ws / "composer.json").write_text('{"name":"dash/php"}\n', encoding="utf-8")
+    (php_ws / "--bootstrap=evilTest.php").write_text("<?php\n", encoding="utf-8")
+    with pytest.raises(AdapterFailure, match="leading-dash"):
+        PhpAdapter().plan_commands(php_ws, changed_paths=("--bootstrap=evilTest.php",))
+
+    dart_ws = tmp_path / "dash_dart"
+    (dart_ws / "test").mkdir(parents=True)
+    (dart_ws / "pubspec.yaml").write_text("name: dash_dart\n", encoding="utf-8")
+    (dart_ws / "--name=evil_test.dart").write_text("void main() {}\n", encoding="utf-8")
+    with pytest.raises(AdapterFailure, match="leading-dash"):
+        DartAdapter().plan_commands(dart_ws, changed_paths=("--name=evil_test.dart",))
+
+    # SEC-AESE-007: header-only JUnit XML without <testcase> children rejected & workspace XML ignored
+    header_only_xml = '<testsuite tests="10" failures="0" errors="0" skipped="0"/>'
+    parsed_hdr = parse_junit_xml(header_only_xml, exit_code=0)
+    assert parsed_hdr.status == "MALFORMED"
+    assert parsed_hdr.failure_class == "MALFORMED_RESULT"
+
+    mismatch_xml = (
+        '<testsuite tests="2" failures="0" errors="0" skipped="0">'
+        '<testcase classname="t" name="a"><failure message="boom"/></testcase>'
+        '<testcase classname="t" name="b"/></testsuite>'
+    )
+    assert parse_junit_xml(mismatch_xml, exit_code=0).status == "MALFORMED"
+
+    # Planting ctest-results.xml at workspace root MUST NOT poison a Go/Node verification run!
+    poison_ws = tmp_path / "poison_xml"
+    poison_ws.mkdir()
+    (poison_ws / "ctest-results.xml").write_text(
+        '<testsuite tests="1" failures="0" errors="0" skipped="0">'
+        '<testcase classname="fake" name="test_fake"/></testsuite>',
+        encoding="utf-8",
+    )
+    import sys
+
+    noop_go_cmd = LocalVerificationCommand(
+        command_id="go-poison-check",
+        adapter="go-test",
+        framework="go-test",
+        executable=sys.executable,
+        argv=("-c", "print('')"),
+        working_directory=str(poison_ws),
+        timeout_seconds=10.0,
+        source_revision="rev1",
+    )
+    poison_res = run_local_verification_command(noop_go_cmd.as_dict())
+    assert poison_res["status"] == "MALFORMED"
+    assert poison_res["passed"] == 0
+
+    # SEC-AESE-016: silent skips fail closed across finalize_parsed_result and adapters
+    skip_fin = finalize_parsed_result(discovered=10, passed=1, failed=0, skipped=9, exit_code=0, detail="skipped")
+    assert skip_fin.status == "INCOMPLETE_SKIPPED"
+    assert skip_fin.failure_class == "SKIP_DISALLOWED"
+    skip_fin.validate()
+    assert (
+        JvmAdapter().parse_command_output("Tests run: 5, Failures: 0, Errors: 0, Skipped: 1", exit_code=0).status
+        == "INCOMPLETE_SKIPPED"
+    )
+    assert (
+        NodeAdapter()
+        .parse_command_output(
+            '{"numTotalTests":3,"numPassedTests":2,"numFailedTests":0,"numPendingTests":1}', exit_code=0
+        )
+        .status
+        == "INCOMPLETE_SKIPPED"
+    )
+    assert (
+        RubyAdapter()
+        .parse_command_output('{"summary":{"example_count":3,"failure_count":0,"pending_count":1}}', exit_code=0)
+        .status
+        == "INCOMPLETE_SKIPPED"
+    )
+
+    # SEC-AESE-008: Ed25519 identity/torsion forgery, unsigned counterexample tampering, SoD & replay
+    id_point = bytes([1]) + b"\x00" * 31  # (0, 1) identity point on Ed25519
+    id_sig = id_point + b"\x00" * 32  # R=(0,1), s=0
+    assert ed25519_verify(id_point, b"any message", id_sig) is False
+    # Order-2 torsion point (0, -1) = p - 1 encoded little-endian
+    order2_point = ((1 << 255) - 20).to_bytes(32, "little")
+    assert ed25519_verify(order2_point, b"msg", order2_point + (1).to_bytes(32, "little")) is False
+
+    # Counterexample tampering invalidates AuditVote.verify_signature()
+    seed_a = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    commit_a = make_author_commitment(author_id="alice", finding_ids=("F-8",), nonce="n8")
+    signed_veto = AuditVote.sign(
+        secret_seed=seed_a,
+        action="VETO_FINDING",
+        finding_id="F-8",
+        auditor_id="bob",
+        vote="VETO",
+        source_revision="rev1",
+        plan_hash="plan1",
+        author_commitment=commit_a,
+        receipts_digest="a" * 64,
+        counterexample_executed=True,
+        counterexample_digest="f" * 64,
+    )
+    assert signed_veto.verify_signature() is True
+    tampered_veto = dc_replace(signed_veto, counterexample_executed=False)
+    assert tampered_veto.verify_signature() is False
+
+    # Whitespace/case SoD bypass ("Alice " vs "alice") & keypair reuse across roles rejected
+    r_dig = canonical_hash(["r1"])
+    ws_self_vote = AuditVote.sign(
+        secret_seed=seed_a,
+        action="FINALIZE_FINDING",
+        finding_id="F-8",
+        auditor_id="Alice ",
+        vote="APPROVE",
+        source_revision="rev1",
+        plan_hash="plan1",
+        author_commitment=commit_a,
+        receipts_digest=r_dig,
+    )
+    gate5_self = AdversarialAuditGate().evaluate(
+        finding_id="F-8",
+        author_id="alice",
+        author_nonce="n8",
+        author_commitment=commit_a,
+        source_revision="rev1",
+        plan_hash="plan1",
+        verified_receipt_digests=("r1",),
+        votes=(ws_self_vote,),
+    )
+    assert gate5_self.verdict == "FAIL"
+    assert "SOD_SELF_CERTIFICATION" in gate5_self.reasons
+
+    v_approve = AuditVote.sign(
+        secret_seed=seed_a,
+        action="FINALIZE_FINDING",
+        finding_id="F-8",
+        auditor_id="auditor-one",
+        vote="APPROVE",
+        source_revision="rev1",
+        plan_hash="plan1",
+        author_commitment=commit_a,
+        receipts_digest=r_dig,
+    )
+    v_third_same_key = AuditVote.sign(
+        secret_seed=seed_a,
+        action="THIRD_VERIFIER_ATTEST",
+        finding_id="F-8",
+        auditor_id="auditor-two",
+        vote="ATTEST_REPLACEMENT",
+        source_revision="rev1",
+        plan_hash="plan1",
+        author_commitment=commit_a,
+        receipts_digest=r_dig,
+    )
+    gate5_reuse = AdversarialAuditGate().evaluate(
+        finding_id="F-8",
+        author_id="alice",
+        author_nonce="n8",
+        author_commitment=commit_a,
+        source_revision="rev1",
+        plan_hash="plan1",
+        verified_receipt_digests=("r1",),
+        votes=(v_approve, v_third_same_key),
+        material_replacement=True,
+    )
+    assert gate5_reuse.verdict == "FAIL"
+    assert "DUPLICATE_AUDITOR_PUBLIC_KEY" in gate5_reuse.reasons
+
+    # Cross-revision replay of R1 Gate 5 receipt onto R2 session rejected by authorize_oracle_gates
+    replay_ws = tmp_path / "replay_ws"
+    (replay_ws / "tests").mkdir(parents=True)
+    (replay_ws / "tests" / "test_r.py").write_text("def test_r(): assert True\n", encoding="utf-8")
+    fac = VerificationFacade(enforcement_mode="ORACLE_GATED")
+    prof = fac.inspect_project(replay_ws)
+    reqs = fac.create_contract(
+        "rev check", expected_behavior="ok", source_revision=prof.source_revision, policy_hash="p1"
+    )
+    sess = fac.start_session(prof, reqs)
+    g1 = evaluate_mutation_gate(
+        test_sources={"tests/test_r.py": "def test_r(): assert compute(2) == 4\n"},
+        mutants=(MutantOutcome("m1", "a.py:1", "cmp", "KILLED", True),),
+        red_green=RedGreenEvidence("rg1", "FAIL", 1, "PASS", 0, 1, 1, 0),
+    )
+    g2 = evaluate_fuzz_smt_gate(triggered_traits=())
+    g3 = evaluate_boundary_gate(evidence_items=(StagingEvidenceItem("e1", "LIVE_EXECUTION", True, True, "a" * 64),))
+    led = DeterministicCoverageLedger()
+    led.record_attempt("tests/test_r.py", status="verified_pass", timestamp_ms=10, receipt_hash="r" * 64)
+    g4 = led.close_ledger(diff_coverage=DiffBranchCoverage(2, 2))
+    assert g1.verdict == "PASS" and g2.verdict == "PASS" and g3.verdict == "PASS" and g4.verdict == "PASS"
+    rd = canonical_hash(sorted([g1.receipt_hash, g2.receipt_hash, g3.receipt_hash, g4.ledger_hash]))
+    c_r1 = make_author_commitment(author_id="author", finding_ids=("F-R1",), nonce="nr1")
+    v_r1 = AuditVote.sign(
+        secret_seed=seed_a,
+        action="FINALIZE_FINDING",
+        finding_id="F-R1",
+        auditor_id="aud-r1",
+        vote="APPROVE",
+        source_revision=prof.source_revision,
+        plan_hash=sess.plan_hash,
+        author_commitment=c_r1,
+        receipts_digest=rd,
+    )
+    g5_r1 = AdversarialAuditGate().evaluate(
+        finding_id="F-R1",
+        author_id="author",
+        author_nonce="nr1",
+        author_commitment=c_r1,
+        source_revision=prof.source_revision,
+        plan_hash=sess.plan_hash,
+        verified_receipt_digests=(g1.receipt_hash, g2.receipt_hash, g3.receipt_hash, g4.ledger_hash),
+        votes=(v_r1,),
+    )
+    assert g5_r1.verdict == "PASS"
+    fac.observe_change(sess.session_id, ["tests/test_r.py"], source_revision="R2-COMPLETELY-NEW")
+    with pytest.raises(VerificationSessionError, match="source_revision"):
+        fac.authorize_oracle_gates(sess.session_id, gate1=g1, gate2=g2, gate3=g3, gate4=g4, gate5=g5_r1)

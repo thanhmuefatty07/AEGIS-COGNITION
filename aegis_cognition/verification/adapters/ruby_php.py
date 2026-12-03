@@ -6,7 +6,13 @@ import re
 from pathlib import Path
 from typing import cast
 
-from ._common import ManifestDrivenAdapter, extract_json_object, finalize_parsed_result, parse_junit_xml
+from ._common import (
+    ManifestDrivenAdapter,
+    extract_json_object,
+    finalize_parsed_result,
+    parse_junit_xml,
+    validate_positional_targets,
+)
 from .generic import GenericBoundedAdapter, ParsedTestResult
 
 _RSPEC_SUMMARY_RE = re.compile(
@@ -38,9 +44,15 @@ class RubyAdapter(ManifestDrivenAdapter):
         files: tuple[str, ...],
         changed_paths: tuple[str, ...],
     ) -> tuple[tuple[str, ...], ...]:
-        targets = self.discover_from_root(root, changed_paths=changed_paths)[:64] if changed_paths else ()
+        targets = (
+            validate_positional_targets(self.discover_from_root(root, changed_paths=changed_paths)[:64])
+            if changed_paths
+            else ()
+        )
         if any("spec" in f for f in files):
-            return (("exec", "rspec", "--format", "json", *targets),)
+            if targets:
+                return (("exec", "rspec", "--format", "json", "--", *targets),)
+            return (("exec", "rspec", "--format", "json"),)
         return (("exec", "rake", "test"),)
 
     def parse_command_output(
@@ -109,7 +121,7 @@ class PhpAdapter(ManifestDrivenAdapter):
     frameworks = ("phpunit", "pest")
     supported_manifests = ("composer.json", "phpunit.xml", "phpunit.xml.dist")
     test_globs = ("tests/**/*Test.php", "*Test.php")
-    default_executable = "vendor/bin/phpunit"
+    default_executable = "phpunit"
 
     def _build_argv(
         self,
@@ -119,8 +131,14 @@ class PhpAdapter(ManifestDrivenAdapter):
         changed_paths: tuple[str, ...],
     ) -> tuple[tuple[str, ...], ...]:
         _ = files
-        targets = self.discover_from_root(root, changed_paths=changed_paths)[:64] if changed_paths else ()
-        return (("--log-junit", "phpunit-junit.xml", *targets),)
+        targets = (
+            validate_positional_targets(self.discover_from_root(root, changed_paths=changed_paths)[:64])
+            if changed_paths
+            else ()
+        )
+        if targets:
+            return (("--log-junit", "phpunit-junit.xml", "--", *targets),)
+        return (("--log-junit", "phpunit-junit.xml"),)
 
     def parse_command_output(
         self,

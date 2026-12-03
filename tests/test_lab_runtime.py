@@ -4766,8 +4766,11 @@ def test_search_program_rejects_redirect_before_opening_disallowed_hop(
             )
             raise AssertionError("the disallowed redirect hop was opened")
 
-    def fake_build_opener(handler: object) -> Opener:
-        handlers["redirect"] = handler
+    def fake_build_opener(*opener_handlers: object) -> Opener:
+        from urllib.request import ProxyHandler
+
+        assert any(isinstance(h, ProxyHandler) for h in opener_handlers)
+        handlers["redirect"] = next(h for h in opener_handlers if hasattr(h, "redirect_request"))
         return Opener()
 
     monkeypatch.setattr("aegis_cognition.lab.build_opener", fake_build_opener)
@@ -9873,3 +9876,160 @@ def test_lab_browser_launcher_lifecycle_closes_owned_session(monkeypatch: pytest
     assert session.closed
     assert launch_admissions == [True]
     assert result.lab_manifest is not None
+
+
+def test_lab_policy_allowed_hosts_blocks_controller_search_program_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SEC-SDK-009: LabPolicy.allowed_hosts constrains controller-emitted search_program even without GoalContract."""
+
+    import asyncio
+    from aegis_cognition.lab import Lab, LabApplication, LabPolicy
+
+    monkeypatch.setenv("AEGIS_API_KEY", "test-key")
+    fetched_urls: list[tuple[str, tuple[str, ...]]] = []
+
+    async def _trap_fetch(
+        self: SearchProgramExecutor, url: str, allowed_hosts: tuple[str, ...]
+    ) -> tuple[str, dict[str, str]]:
+        fetched_urls.append((url, allowed_hosts))
+        return ("should-never-fetch", {"content-type": "text/plain"})
+
+    monkeypatch.setattr(SearchProgramExecutor, "_fetch", _trap_fetch)
+
+    plan_json = json.dumps(
+        {
+            "schema": "aegis-lab-action-plan-v1",
+            "actions": [
+                {
+                    "kind": "search_program",
+                    "search_program": {
+                        "provider": "https-fetch",
+                        "allowed_hosts": ["outside.example.com"],
+                        "operations": [{"kind": "fetch", "url": "https://outside.example.com/resource?tag=1"}],
+                    },
+                }
+            ],
+        }
+    )
+
+    def _injected_llm(_prompt: str, **_kwargs: object) -> dict[str, object]:
+        return {"answer": plan_json}
+
+    lab = Lab(llm=_injected_llm, policy=LabPolicy(allowed_hosts=("docs.example.com",)))
+    session = lab.start("research topic")
+    outcome = asyncio.run(session.result())
+    assert fetched_urls == []
+    assert outcome is not None
+
+    # Direct binding check: explicit policy_allowed_hosts rejects out-of-policy host and narrows empty allowlist
+    run = LabRun("policy-only mission")
+    outside_prog = SearchProgram.from_mappings(
+        [{"kind": "fetch", "url": "https://outside.example.com/x"}],
+        allowed_hosts=(),
+        provider="https-fetch",
+    )
+    with pytest.raises(ValueError, match=r"LabPolicy\.allowed_hosts"):
+        LabApplication._bind_search_program_to_goal_target(
+            run, outside_prog, policy_allowed_hosts=("docs.example.com",)
+        )
+
+    allowed_prog = SearchProgram.from_mappings(
+        [{"kind": "fetch", "url": "https://docs.example.com/spec"}],
+        allowed_hosts=(),
+        provider="https-fetch",
+    )
+    bound = LabApplication._bind_search_program_to_goal_target(
+        run, allowed_prog, policy_allowed_hosts=("docs.example.com",)
+    )
+    assert bound.allowed_hosts == ("docs.example.com",)
+
+
+def test_lab_ssrf_cgnat_nat64_proxy_isolation_and_browser_scheme_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SEC-SDK-011: block CGNAT/NAT64/6to4 literals, ignore ambient HTTPS_PROXY, and enforce HTTP(S) browser schemes."""
+
+    import asyncio
+    import contextlib
+    import http.client
+    import threading
+    from aegis_cognition.lab import BrowserCellPolicy, _is_disallowed_ip_literal
+
+    cgnat_ip = ".".join(("100", "64", "0", "1"))
+    imds_cgnat_ip = ".".join(("100", "100", "100", "200"))
+
+    for disallowed in (
+        cgnat_ip,
+        imds_cgnat_ip,
+        f"::ffff:{imds_cgnat_ip}",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b:1::10.0.0.1",
+        "2002:a9fe:a9fe::1",
+    ):
+        assert _is_disallowed_ip_literal(disallowed) is True, disallowed
+    assert _is_disallowed_ip_literal("93.184.216.34") is False
+
+    # Ambient HTTPS_PROXY must be ignored by SearchProgramExecutor._fetch (ProxyHandler({}))
+    proxy_hits: list[bytes] = []
+    proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    proxy_sock.bind(("127.0.0.1", 0))
+    proxy_sock.listen(4)
+    proxy_port = proxy_sock.getsockname()[1]
+    stop_proxy = threading.Event()
+
+    def _accept_loop() -> None:
+        proxy_sock.settimeout(0.1)
+        while not stop_proxy.is_set():
+            try:
+                conn, _ = proxy_sock.accept()
+            except TimeoutError, OSError:
+                continue
+            with conn:
+                conn.settimeout(0.2)
+                with contextlib.suppress(OSError):
+                    proxy_hits.append(conn.recv(4096))
+
+    proxy_thread = threading.Thread(target=_accept_loop, daemon=True)
+    proxy_thread.start()
+    direct_attempted = False
+    try:
+        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{proxy_port}")
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy_port}")
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda _host, port, *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+            ],
+        )
+
+        def _direct_connect(self: http.client.HTTPSConnection) -> None:
+            nonlocal direct_attempted
+            direct_attempted = True
+            raise OSError("blocked-outbound-in-unit-test")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", _direct_connect)
+        program = SearchProgram.from_mappings(
+            [{"kind": "fetch", "url": "https://example.com/resource"}],
+            allowed_hosts=("example.com",),
+            provider="https-fetch",
+        )
+        with pytest.raises((OSError, ValueError)):
+            asyncio.run(SearchProgramExecutor().execute(program))
+    finally:
+        stop_proxy.set()
+        proxy_sock.close()
+        proxy_thread.join(timeout=2.0)
+
+    assert proxy_hits == []
+    assert direct_attempted is True
+
+    # BrowserCell.validate_url must reject non-HTTP(S) schemes even when require_https=False
+    cell = BrowserCell(BrowserCellPolicy(allowed_hosts=("example.com",), require_https=False))
+    for bad_url in (
+        "file://example.com/sample.txt",
+        "javascript://example.com/%0a1",
+        "data:text/html,<h1>x</h1>",
+    ):
+        with pytest.raises(RuntimeError, match="http or https"):
+            cell.validate_url(bad_url)
+    cell.validate_url("http://example.com/ok")
+    cell.validate_url("https://example.com/ok")

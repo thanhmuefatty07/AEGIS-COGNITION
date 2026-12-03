@@ -10,22 +10,24 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import hmac
 import http.server
-import io
 import ipaddress
 import json
 import math
 from pathlib import Path
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Literal, TextIO, cast
+from urllib.parse import urlsplit
 import uuid
 
 from .agent_efficiency import DisposableWorktree
@@ -479,12 +481,14 @@ class HarnessDelegationAdapter:
             raise ExtensionError(f"unsupported delegation harness: {harness!r}")
         if not prompt.strip() or "\x00" in prompt or len(prompt) > 16_384:
             raise ExtensionError("delegation prompt must be bounded non-empty text")
+        if norm in {"claude_code", "antigravity", "cursor"} and prompt.lstrip().startswith("-"):
+            raise ExtensionError(f"delegation prompt for {norm} must not begin with '-' option prefix")
         if norm == "claude_code":
             exe = executable_override or "claude"
             return (exe, "-p", prompt, "--output-format", "json")
         if norm == "codex":
             exe = executable_override or "codex"
-            return (exe, "exec", "--json", "--ephemeral", prompt)
+            return (exe, "exec", "--json", "--ephemeral", "--", prompt)
         if norm == "antigravity":
             exe = executable_override or "agy"
             return (exe, "-p", prompt)
@@ -501,7 +505,7 @@ class HarnessDelegationAdapter:
             exe = executable_override or "aegis"
             return (exe, "acp-serve")
         exe = executable_override or "dsh"
-        return (exe, "run", "--non-interactive", prompt)
+        return (exe, "run", "--non-interactive", "--", prompt)
 
     @staticmethod
     def _default_subprocess_runner(
@@ -895,6 +899,224 @@ def render_harness_mcp_config_snippet(
     raise ExtensionError(f"unsupported harness for snippet generation: {harness!r}")
 
 
+class _SafeCodeModeNamespace:
+    """Immutable allowlisted helper namespace that exposes zero live Python module objects."""
+
+    __slots__ = ("_entries",)
+
+    def __init__(self, entries: Mapping[str, object]) -> None:
+        object.__setattr__(self, "_entries", dict(entries))
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("_"):
+            raise AttributeError(f"private attribute access denied: {name!r}")
+        entries = cast(dict[str, object], object.__getattribute__(self, "_entries"))
+        if name not in entries:
+            raise AttributeError(f"disallowed helper attribute: {name!r}")
+        return entries[name]
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("sandbox namespace is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("sandbox namespace is immutable")
+
+    def __dir__(self) -> list[str]:
+        entries = cast(dict[str, object], object.__getattribute__(self, "_entries"))
+        return sorted(entries)
+
+
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^][A-Za-z0-9._/\-~^]{0,127}$")
+_CARGO_FLAG_WITH_VALUE = frozenset({"-p", "--package", "--test", "--bin", "--features", "-j", "--jobs", "--build-jobs"})
+_CARGO_FLAG_NO_VALUE = frozenset(
+    {
+        "--lib",
+        "--bins",
+        "--tests",
+        "--doc",
+        "--no-default-features",
+        "--all-features",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--release",
+        "--",
+    }
+)
+_CARGO_FORBIDDEN_PREFIXES = (
+    "--manifest-path",
+    "--output-path",
+    "--config",
+    "--target-dir",
+    "--out-dir",
+    "--lcov",
+    "--html",
+    "--json",
+    "--cobertura",
+    "--text",
+    "--rustc",
+    "--rustdoc",
+    "-Z",
+    "--remap-path-prefix",
+)
+
+
+def _validate_loopback_host_header(raw_hosts: list[str] | None, bound_port: int) -> bool:
+    if not raw_hosts or len(raw_hosts) != 1:
+        return False
+    value = raw_hosts[0].strip()
+    if not value or any(ch.isspace() or ch in "/\\@?" for ch in value):
+        return False
+    if value.startswith("["):
+        if "]" not in value:
+            return False
+        host_part, rest = value[1:].split("]", 1)
+        if host_part != "::1":
+            return False
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+            return int(rest[1:]) == bound_port
+        return True
+    if ":" in value:
+        host_part, port_part = value.rsplit(":", 1)
+        if not port_part.isdigit() or int(port_part) != bound_port:
+            return False
+    else:
+        host_part = value
+    return host_part.casefold() in {"127.0.0.1", "localhost"}
+
+
+def _validate_loopback_origin_header(raw_origins: list[str] | None, bound_port: int) -> bool:
+    if not raw_origins:
+        return True
+    if len(raw_origins) != 1:
+        return False
+    origin = raw_origins[0].strip()
+    if not origin or origin.casefold() == "null":
+        return False
+    parsed = urlsplit(origin)
+    if parsed.scheme != "http" or parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        return False
+    hostname = (parsed.hostname or "").casefold()
+    if hostname not in {"127.0.0.1", "localhost", "::1"}:
+        return False
+    return parsed.port == bound_port
+
+
+def _validate_workspace_confined_path(
+    workspace_root: Path,
+    raw_path: str,
+    *,
+    field_name: str,
+    allow_absolute_inside: bool = False,
+) -> str:
+    text = raw_path.strip()
+    if not text or "\x00" in text or "\n" in text or "\r" in text:
+        raise ExtensionError(f"{field_name} must be a non-empty single-line path")
+    if text.startswith("-"):
+        raise ExtensionError(f"{field_name} must not start with '-' option prefix: {text!r}")
+    candidate = Path(text)
+    if candidate.is_absolute():
+        if not allow_absolute_inside:
+            raise ExtensionError(f"{field_name} must be workspace-relative: {text!r}")
+        full_path = candidate
+    else:
+        if any(part == ".." for part in candidate.parts) or ":" in candidate.parts[0]:
+            raise ExtensionError(f"{field_name} must not traverse outside workspace: {text!r}")
+        full_path = workspace_root / candidate
+    # Reject symlinks anywhere along the target path inside the workspace
+    if full_path.is_symlink():
+        raise ExtensionError(f"{field_name} must not be a symlink: {text!r}")
+    try:
+        resolved = full_path.resolve()
+        ws_resolved = workspace_root.resolve()
+    except OSError as error:
+        raise ExtensionError(f"{field_name} cannot be resolved safely: {text!r}") from error
+    if not resolved.is_relative_to(ws_resolved):
+        raise ExtensionError(f"{field_name} escapes workspace_root: {text!r}")
+    rel = resolved.relative_to(ws_resolved).as_posix()
+    return rel or "."
+
+
+def _validate_pytest_target_arg(workspace_root: Path, raw_target: str) -> str:
+    text = raw_target.strip()
+    if not text or "\x00" in text or "\n" in text or "\r" in text:
+        raise ExtensionError("test_target must be non-empty single-line text")
+    if text.startswith("-"):
+        raise ExtensionError(f"test_target must not inject CLI flags: {text!r}")
+    path_part, sep, node_part = text.partition("::")
+    if not path_part or path_part.startswith("-"):
+        raise ExtensionError(f"test_target path must be non-empty and not a flag: {text!r}")
+    if sep and (not node_part or node_part.startswith("-") or "\x00" in node_part):
+        raise ExtensionError(f"test_target nodeid is invalid: {text!r}")
+    rel_path = _validate_workspace_confined_path(workspace_root, path_part, field_name="test_target")
+    return f"{rel_path}::{node_part}" if sep else rel_path
+
+
+def _validate_cargo_args_list(raw_args: Sequence[str]) -> list[str]:
+    validated: list[str] = []
+    expect_value = False
+    after_double_dash = False
+    for item in raw_args:
+        arg = item.strip()
+        if not arg or "\x00" in arg or "\n" in arg or "\r" in arg:
+            raise ExtensionError("cargo_args entries must be non-empty single-line strings")
+        lower = arg.casefold()
+        for bad in _CARGO_FORBIDDEN_PREFIXES:
+            if lower == bad.casefold() or lower.startswith(bad.casefold() + "="):
+                raise ExtensionError(f"disallowed cargo flag in cargo_args: {arg!r}")
+        if after_double_dash:
+            if arg.startswith("-"):
+                raise ExtensionError(f"disallowed test-runner flag after '--' in cargo_args: {arg!r}")
+            if ".." in Path(arg).parts or Path(arg).is_absolute():
+                raise ExtensionError(f"invalid filter token in cargo_args: {arg!r}")
+            validated.append(arg)
+            continue
+        if expect_value:
+            if arg.startswith("-") or ".." in Path(arg).parts or Path(arg).is_absolute():
+                raise ExtensionError(f"invalid value in cargo_args: {arg!r}")
+            validated.append(arg)
+            expect_value = False
+            continue
+        if arg == "--":
+            after_double_dash = True
+            validated.append(arg)
+            continue
+        if arg in _CARGO_FLAG_NO_VALUE:
+            validated.append(arg)
+            continue
+        if arg in _CARGO_FLAG_WITH_VALUE:
+            validated.append(arg)
+            expect_value = True
+            continue
+        if "=" in arg:
+            flag, val = arg.split("=", 1)
+            if flag in _CARGO_FLAG_WITH_VALUE and val and not val.startswith("-") and ".." not in Path(val).parts:
+                validated.append(arg)
+                continue
+        raise ExtensionError(f"disallowed or unsupported cargo_args token: {arg!r}")
+    if expect_value:
+        raise ExtensionError("cargo_args ends with a flag expecting a value")
+    return validated
+
+
+def _validate_git_base_ref(raw_ref: str) -> str:
+    ref = raw_ref.strip()
+    if (
+        not ref
+        or ref.startswith("-")
+        or ".." in ref
+        or "//" in ref
+        or "@{" in ref
+        or not _SAFE_GIT_REF_RE.fullmatch(ref)
+    ):
+        raise ExtensionError(f"invalid git base_ref: {raw_ref!r}")
+    return ref
+
+
 class AegisMcpServer:
     """Bidirectional MCP Hub Server supporting `stdio` and loopback `streamable-http`."""
 
@@ -910,6 +1132,7 @@ class AegisMcpServer:
         delegation_adapter: HarnessDelegationAdapter | None = None,
         catalog_mode: Literal["full", "hot-cold"] = "hot-cold",
         verification_db_path: Path | None = None,
+        trusted_auditor_keys: Mapping[str, str] | None = None,
     ) -> None:
         self.workspace_root = (workspace_root or Path.cwd()).resolve()
         self.verification_db_path = (
@@ -931,12 +1154,27 @@ class AegisMcpServer:
         self._sessions: dict[str, _McpSessionState] = {}
         self._audit_packets: dict[str, tuple[BlindedAuditPacket, dict[str, AuditVote], int]] = {}
         self._audit_submissions: dict[str, dict[str, Any]] = {}
+        self._trusted_auditor_keys: dict[str, str] = {}
+        self._pinned_auditor_pubkeys: dict[str, str] = {}
+        if trusted_auditor_keys:
+            for aid, pk_hex in trusted_auditor_keys.items():
+                self.register_trusted_auditor_key(aid, pk_hex)
         self._external_to_int_id: dict[str, int] = {}
         self._int_to_external_id: dict[int, str] = {}
         self._next_node_id = max(self.hypergraph.nodes.keys(), default=0) + 1
         self._next_edge_id = max(self.hypergraph.hyperedges.keys(), default=0) + 1
         self._lock = threading.RLock()
         self._register_builtin_tools()
+
+    def register_trusted_auditor_key(self, auditor_id: str, pubkey_hex: str) -> None:
+        """Pin an auditor identity to a server-trusted Ed25519 public key (host-only API)."""
+
+        clean_id = auditor_id.strip().casefold()
+        clean_pk = pubkey_hex.strip().casefold()
+        if not clean_id or len(clean_pk) != 64 or any(c not in "0123456789abcdef" for c in clean_pk):
+            raise ExtensionError("trusted auditor key requires non-empty auditor_id and 64-hex Ed25519 pubkey")
+        self._trusted_auditor_keys[clean_id] = clean_pk
+        self._pinned_auditor_pubkeys[clean_id] = clean_pk
 
     def _resolve_or_assign_node_id(self, ext_id: str) -> int:
         key = ext_id.strip()
@@ -1983,21 +2221,33 @@ class AegisMcpServer:
             {
                 "__import__",
                 "breakpoint",
+                "bytearray",
+                "bytes",
+                "callable",
                 "classmethod",
                 "compile",
+                "copyright",
+                "credits",
                 "delattr",
                 "dir",
                 "eval",
                 "exec",
+                "exit",
                 "format",
                 "getattr",
                 "globals",
                 "hasattr",
+                "help",
+                "id",
                 "input",
+                "issubclass",
+                "license",
                 "locals",
+                "memoryview",
                 "object",
                 "open",
                 "property",
+                "quit",
                 "setattr",
                 "staticmethod",
                 "super",
@@ -2033,18 +2283,49 @@ class AegisMcpServer:
                 "func_globals",
                 "func_code",
                 "_getframe",
+                "codecs",
+                "sys",
+                "os",
+                "modules",
             }
         )
+        disallowed_nodes = (
+            ast.Import,
+            ast.ImportFrom,
+            ast.Global,
+            ast.Nonlocal,
+            ast.ClassDef,
+            ast.AsyncFunctionDef,
+            ast.Await,
+            ast.AsyncFor,
+            ast.AsyncWith,
+            ast.With,
+            ast.Delete,
+            ast.Yield,
+            ast.YieldFrom,
+            ast.Match,
+            ast.MatchClass,
+            ast.MatchAs,
+            ast.MatchMapping,
+            ast.MatchSequence,
+            ast.MatchStar,
+            ast.MatchOr,
+            ast.MatchSingleton,
+            ast.MatchValue,
+            ast.TryStar,
+            ast.Raise,
+        )
         for node in ast.walk(tree):
-            if isinstance(
-                node,
-                (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef, ast.Await),
-            ):
+            if isinstance(node, disallowed_nodes):
                 raise ExtensionError(f"aegis.code_mode disallows AST node {type(node).__name__}")
-            if isinstance(node, ast.Attribute) and (node.attr.startswith("__") or node.attr in banned_attrs):
+            if isinstance(node, ast.Attribute) and (node.attr.startswith("_") or node.attr in banned_attrs):
                 raise ExtensionError(f"aegis.code_mode disallows attribute access {node.attr!r}")
-            if isinstance(node, ast.Name) and (node.id.startswith("__") or node.id in banned_calls):
+            if isinstance(node, ast.Name) and (node.id.startswith("_") or node.id in banned_calls):
                 raise ExtensionError(f"aegis.code_mode disallows identifier {node.id}")
+            if isinstance(node, ast.keyword) and node.arg is not None and node.arg.startswith("_"):
+                raise ExtensionError(f"aegis.code_mode disallows private keyword {node.arg!r}")
+            if isinstance(node, ast.arg) and node.arg.startswith("_"):
+                raise ExtensionError(f"aegis.code_mode disallows private parameter {node.arg!r}")
             if isinstance(node, ast.FormattedValue) and node.format_spec is not None:
                 if "{" in ast.unparse(node.format_spec):
                     raise ExtensionError("aegis.code_mode disallows dynamic/braced format_spec")
@@ -2078,7 +2359,104 @@ class AegisMcpServer:
             if not tool_def.read_only:
                 raise ExtensionError(f"aegis.code_mode only permits read-only hub tools, rejected {tool_name}")
             call_log.append(tool_name)
-            return tool_def.handler(dict(tool_args or {}), session)
+            raw_out = tool_def.handler(dict(tool_args or {}), session)
+            # Round-trip through JSON so no live host object references can cross into sandbox globals.
+            return cast(dict[str, Any], json.loads(json.dumps(raw_out, ensure_ascii=False, default=str)))
+
+        stdout_chunks: list[str] = []
+        stdout_chars = 0
+        max_stdout_chars = 65_536
+
+        def sandbox_print(*values: object, sep: str = " ", end: str = "\n") -> None:
+            nonlocal stdout_chars
+            piece = str(sep).join(str(v) for v in values) + str(end)
+            remaining = max_stdout_chars - stdout_chars
+            if remaining <= 0:
+                return
+            if len(piece) > remaining:
+                piece = piece[:remaining]
+            stdout_chunks.append(piece)
+            stdout_chars += len(piece)
+
+        def sandbox_range(*r_args: int) -> range:
+            rng = range(*r_args)
+            if len(rng) > 100_000:
+                raise ExtensionError("aegis.code_mode range size limit (100000) exceeded")
+            return rng
+
+        def safe_json_loads(s: str) -> object:
+            if type(s) is not str or len(s) > 1_048_576:
+                raise ExtensionError("json.loads requires bounded str input")
+            return cast(object, json.loads(s))
+
+        def safe_json_dumps(obj: object, *, sort_keys: bool = False, indent: int | None = None) -> str:
+            return json.dumps(obj, ensure_ascii=False, sort_keys=bool(sort_keys), indent=indent)
+
+        def _bounded_re_text(pattern: str, text: str) -> tuple[str, str]:
+            if type(pattern) is not str or type(text) is not str or len(pattern) > 512 or len(text) > 65_536:
+                raise ExtensionError("re helper requires bounded str pattern (<=512) and text (<=65536)")
+            return pattern, text
+
+        def safe_re_findall(pattern: str, text: str) -> list[object]:
+            pat, txt = _bounded_re_text(pattern, text)
+            return cast(list[object], re.findall(pat, txt))
+
+        def safe_re_sub(pattern: str, repl: str, text: str, count: int = 0) -> str:
+            pat, txt = _bounded_re_text(pattern, text)
+            if type(repl) is not str or len(repl) > 4_096:
+                raise ExtensionError("re.sub requires bounded str replacement")
+            return re.sub(pat, repl, txt, count=int(count))
+
+        def safe_re_split(pattern: str, text: str, maxsplit: int = 0) -> list[str]:
+            pat, txt = _bounded_re_text(pattern, text)
+            return re.split(pat, txt, maxsplit=int(maxsplit))
+
+        def safe_re_search(pattern: str, text: str) -> str | None:
+            pat, txt = _bounded_re_text(pattern, text)
+            m = re.search(pat, txt)
+            return m.group(0) if m is not None else None
+
+        def safe_re_match(pattern: str, text: str) -> str | None:
+            pat, txt = _bounded_re_text(pattern, text)
+            m = re.match(pat, txt)
+            return m.group(0) if m is not None else None
+
+        def safe_re_fullmatch(pattern: str, text: str) -> str | None:
+            pat, txt = _bounded_re_text(pattern, text)
+            m = re.fullmatch(pat, txt)
+            return m.group(0) if m is not None else None
+
+        safe_json_ns = _SafeCodeModeNamespace({"loads": safe_json_loads, "dumps": safe_json_dumps})
+        safe_math_ns = _SafeCodeModeNamespace(
+            {
+                "ceil": math.ceil,
+                "floor": math.floor,
+                "sqrt": math.sqrt,
+                "fabs": math.fabs,
+                "isfinite": math.isfinite,
+                "isnan": math.isnan,
+                "log": math.log,
+                "log2": math.log2,
+                "log10": math.log10,
+                "exp": math.exp,
+                "pow": math.pow,
+                "gcd": math.gcd,
+                "isclose": math.isclose,
+                "pi": math.pi,
+                "e": math.e,
+            }
+        )
+        safe_re_ns = _SafeCodeModeNamespace(
+            {
+                "search": safe_re_search,
+                "match": safe_re_match,
+                "fullmatch": safe_re_fullmatch,
+                "findall": safe_re_findall,
+                "sub": safe_re_sub,
+                "split": safe_re_split,
+                "escape": re.escape,
+            }
+        )
 
         safe_builtins = {
             "abs": abs,
@@ -2094,8 +2472,8 @@ class AegisMcpServer:
             "list": list,
             "max": max,
             "min": min,
-            "print": print,
-            "range": range,
+            "print": sandbox_print,
+            "range": sandbox_range,
             "round": round,
             "set": set,
             "sorted": sorted,
@@ -2107,25 +2485,40 @@ class AegisMcpServer:
         sandbox_globals: dict[str, Any] = {
             "__builtins__": safe_builtins,
             "call_tool": sandboxed_call_tool,
-            "json": json,
-            "math": math,
-            "re": re,
+            "json": safe_json_ns,
+            "math": safe_math_ns,
+            "re": safe_re_ns,
         }
         result_box: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
+        deadline = time.monotonic() + timeout_s
 
         def run_cell() -> None:
-            stdout_buf = io.StringIO()
+            steps = 0
+            max_steps = 100_000
+
+            def _trace_guard(_frame: Any, event: str, _arg: Any) -> Any:
+                nonlocal steps
+                if event in {"line", "call"}:
+                    steps += 1
+                    if steps > max_steps:
+                        raise TimeoutError("aegis.code_mode step budget exceeded")
+                    if (steps & 63) == 0 and time.monotonic() > deadline:
+                        raise TimeoutError(f"aegis.code_mode timed out after {timeout_s}s")
+                return _trace_guard
+
             try:
-                with redirect_stdout(stdout_buf):
-                    exec(compiled, sandbox_globals, sandbox_globals)
+                sys.settrace(_trace_guard)
+                exec(compiled, sandbox_globals, sandbox_globals)
                 out_obj = sandbox_globals.get("result", sandbox_globals.get("output"))
-                result_box.put((True, (stdout_buf.getvalue(), out_obj)))
+                result_box.put((True, ("".join(stdout_chunks), out_obj)))
             except Exception as exc:
                 result_box.put((False, f"{type(exc).__name__}: {exc}"))
+            finally:
+                sys.settrace(None)
 
         worker = threading.Thread(target=run_cell, name="aegis-code-mode-cell", daemon=True)
         worker.start()
-        worker.join(timeout=timeout_s)
+        worker.join(timeout=timeout_s + 0.25)
         if worker.is_alive():
             raise ExtensionError(f"aegis.code_mode timed out after {timeout_s}s")
         ok, outcome = result_box.get_nowait()
@@ -2186,13 +2579,11 @@ class AegisMcpServer:
         }
 
     def _tool_audit_open_packet(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
-        for raw_rcpt in cast(Sequence[object], args.get("verified_receipts", [])):
-            if isinstance(raw_rcpt, Mapping):
-                rcpt_map = cast(Mapping[str, object], raw_rcpt)
-                self.audit_ledger.record_verified_receipt(
-                    str(rcpt_map["receipt_id"]),
-                    output_digest=str(rcpt_map["output_digest"]),
-                )
+        raw_receipts = cast(Sequence[object], args.get("verified_receipts", ()))
+        if raw_receipts:
+            raise ExtensionError(
+                "verified_receipts are host-recorded only and cannot be injected via aegis_audit_open_packet"
+            )
         for raw_obl in cast(Sequence[object], args.get("obligations", [])):
             if isinstance(raw_obl, Mapping):
                 obl_map = cast(Mapping[str, object], raw_obl)
@@ -2274,7 +2665,27 @@ class AegisMcpServer:
             if packet.is_author(vote.auditor_id):
                 raise ExtensionError("author cannot vote on their own submission packet")
             vote.validate()
-            candidate_votes = {**vote_map, vote.auditor_id: vote}
+            auditor_key = vote.auditor_id.strip().casefold()
+            if auditor_key in vote_map:
+                raise ExtensionError(f"vote for auditor {vote.auditor_id} is immutable and already recorded")
+            pub_norm = vote.auditor_pubkey_hex.casefold()
+            if self._trusted_auditor_keys:
+                expected_pub = self._trusted_auditor_keys.get(auditor_key)
+                if expected_pub is None or not hmac.compare_digest(expected_pub, pub_norm):
+                    raise ExtensionError(f"untrusted or mismatched Ed25519 key for auditor {vote.auditor_id}")
+            pinned_pub = self._pinned_auditor_pubkeys.get(auditor_key)
+            if pinned_pub is not None and not hmac.compare_digest(pinned_pub, pub_norm):
+                raise ExtensionError(f"auditor {vote.auditor_id} public key does not match pinned key")
+            for existing_id, existing_pub in self._pinned_auditor_pubkeys.items():
+                if existing_id != auditor_key and hmac.compare_digest(existing_pub, pub_norm):
+                    raise ExtensionError(f"Ed25519 public key already bound to another auditor ({existing_id})")
+            if any(
+                existing.auditor_pubkey_hex.casefold() == pub_norm
+                for existing in vote_map.values()
+                if existing.auditor_pubkey_hex
+            ):
+                raise ExtensionError("duplicate Ed25519 public key across distinct auditors in packet")
+            candidate_votes = {**vote_map, auditor_key: vote}
             verdict = self.audit_ledger.evaluate_consensus(
                 packet=packet,
                 votes=list(candidate_votes.values()),
@@ -2285,6 +2696,8 @@ class AegisMcpServer:
                 require_distinct_author=True,
             )
             self._audit_packets[packet_id] = (packet, candidate_votes, total_auditors)
+            if pub_norm:
+                self._pinned_auditor_pubkeys[auditor_key] = pub_norm
         return {
             "packet_id": packet_id,
             "vote_recorded_for": vote.auditor_id,
@@ -2388,7 +2801,7 @@ class AegisMcpServer:
                 if not self.audit_ledger.verify_receipt_digest(rid, digest):
                     raise AgentCoordinationError(f"forged or unverified receipt digest for {rid}")
             votes_list = cast(list[AuditVote], sub["votes"])
-            if any(existing.auditor_id == auditor_id for existing in votes_list):
+            if any(existing.auditor_id.strip().casefold() == auditor_id.casefold() for existing in votes_list):
                 raise AgentCoordinationError("duplicate vote from the same auditor_id")
             candidate_votes = [*votes_list, vote]
             verdict = self.audit_ledger.evaluate_consensus(
@@ -2471,6 +2884,9 @@ class AegisMcpServer:
                     severity=sev,
                     description=str(fmap.get("description", "")),
                     reproducible_check=str(fmap.get("reproducible_check", "")),
+                    exit_code=int(fmap["exit_code"]) if fmap.get("exit_code") is not None else None,
+                    output_digest=str(fmap.get("output_digest", "")),
+                    stdout_excerpt=str(fmap.get("stdout_excerpt", "")),
                     verdict=verdict_val,
                     fingerprint=str(fmap.get("fingerprint", "")),
                     trace=tuple(str(step) for step in cast(Sequence[object], fmap.get("trace", []))),
@@ -2482,6 +2898,13 @@ class AegisMcpServer:
             if author_clean and auditor_id.casefold() == author_clean.casefold():
                 raise AgentCoordinationError("author cannot self-vote on their own submission")
             approved_flag = bool(vote_map["approved"])
+            raw_vote_role = str(vote_map.get("voter_role", "unspecified"))
+            vote_role = cast(
+                Literal["auditor", "challenger", "verifier", "unspecified"],
+                raw_vote_role
+                if raw_vote_role in {"auditor", "challenger", "verifier", "unspecified"}
+                else "unspecified",
+            )
             votes.append(
                 AuditVote(
                     auditor_id=auditor_id,
@@ -2494,16 +2917,17 @@ class AegisMcpServer:
                     verified_receipt_digests=self._parse_receipt_digests(vote_map.get("verified_receipt_digests")),
                     auditor_pubkey_hex=str(vote_map.get("auditor_pubkey_hex", "")),
                     signature_hex=str(vote_map.get("signature_hex", "")),
+                    voter_role=vote_role,
                 )
             )
             vote_scope_findings.append((auditor_id, vote_scope, scoped_findings, approved_flag))
-        # Server-authoritative policy: never allow client-supplied promotion_mode=False to weaken consensus.
-        promotion_mode = (not bool(raw_scopes)) or bool(args.get("promotion_mode", False))
+        # Server-authoritative policy: NEVER allow client-supplied promotion_mode=False or dummy
+        # coverage_scopes to weaken consensus, empty-obligation guards, or receipt-digest verification.
         verdict = self.audit_ledger.evaluate_consensus(
             packet=packet,
             votes=votes,
             total_auditors=int(args["total_auditors"]),
-            promotion_mode=promotion_mode,
+            promotion_mode=True,
         )
         status: str = verdict.status
         admitted: bool = verdict.admitted
@@ -2536,7 +2960,7 @@ class AegisMcpServer:
                 for sid in target_scopes:
                     if sid in marked_set:
                         # Still enforce finder != verifier even if already marked
-                        if auditor_id == finder_id:
+                        if auditor_id.casefold() == finder_id.casefold():
                             raise AgentCoordinationError(
                                 "adversarial verifier must be independent from finder_agent_id"
                             )
@@ -2579,12 +3003,20 @@ class AegisMcpServer:
     def _tool_aese_plan_obligations(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
         raw_mode = str(args.get("enforcement_mode", "ENFORCED")).strip().upper()
         mode: Literal["SHADOW", "ENFORCED"] = "SHADOW" if raw_mode == "SHADOW" else "ENFORCED"
+        changed_files = [
+            _validate_workspace_confined_path(self.workspace_root, str(p), field_name="changed_files")
+            for p in cast(Sequence[object], args.get("changed_files", ()))
+        ]
+        test_files = [
+            _validate_workspace_confined_path(self.workspace_root, str(p), field_name="test_files")
+            for p in cast(Sequence[object], args.get("test_files", ()))
+        ]
         return plan_verification_obligations(
             self.workspace_root,
             task_description=str(args["task_description"]),
             expected_behavior=str(args["expected_behavior"]),
-            changed_files=[str(p) for p in cast(Sequence[object], args.get("changed_files", ()))],
-            test_files=[str(p) for p in cast(Sequence[object], args.get("test_files", ()))],
+            changed_files=changed_files,
+            test_files=test_files,
             enforcement_mode=mode,
             db_path=self.verification_db_path,
         )
@@ -2592,22 +3024,42 @@ class AegisMcpServer:
     def _tool_aese_verify_change(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
         raw_mode = str(args.get("enforcement_mode", "ENFORCED")).strip().upper()
         mode: Literal["SHADOW", "ENFORCED"] = "SHADOW" if raw_mode == "SHADOW" else "ENFORCED"
+        changed_files = [
+            _validate_workspace_confined_path(self.workspace_root, str(p), field_name="changed_files")
+            for p in cast(Sequence[object], args["changed_files"])
+        ]
+        test_targets = [
+            _validate_pytest_target_arg(self.workspace_root, str(t))
+            for t in cast(Sequence[object], args["test_targets"])
+        ]
         raw_lines = args.get("changed_lines")
         changed_lines_map: dict[str, tuple[int, ...]] | None = None
         if isinstance(raw_lines, Mapping):
             changed_lines_map = {
-                str(k): tuple(int(x) for x in cast(Sequence[int], v))
+                _validate_workspace_confined_path(self.workspace_root, str(k), field_name="changed_lines"): tuple(
+                    int(x) for x in cast(Sequence[int], v)
+                )
                 for k, v in cast(Mapping[object, object], raw_lines).items()
                 if isinstance(v, (list, tuple))
             }
         raw_sid = args.get("session_id")
         session_id = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
         raw_baseline = args.get("baseline_junit_xml")
-        baseline_xml = str(raw_baseline) if isinstance(raw_baseline, str) and raw_baseline.strip() else None
+        baseline_xml: str | None = None
+        if isinstance(raw_baseline, str) and raw_baseline.strip():
+            baseline_rel = _validate_workspace_confined_path(
+                self.workspace_root,
+                raw_baseline,
+                field_name="baseline_junit_xml",
+                allow_absolute_inside=True,
+            )
+            baseline_xml = str((self.workspace_root / baseline_rel).resolve())
+        cargo_args = _validate_cargo_args_list([str(a) for a in cast(Sequence[object], args.get("cargo_args", ()))])
+        base_ref = _validate_git_base_ref(str(args.get("base_ref", "HEAD")))
         return verify_change_gate(
             self.workspace_root,
-            changed_files=[str(p) for p in cast(Sequence[object], args["changed_files"])],
-            test_targets=[str(t) for t in cast(Sequence[object], args["test_targets"])],
+            changed_files=changed_files,
+            test_targets=test_targets,
             changed_lines=changed_lines_map,
             session_id=session_id,
             task_description=str(args.get("task_description", "verify changed code behavior")),
@@ -2620,8 +3072,8 @@ class AegisMcpServer:
             run_mutation_gate=bool(args.get("run_mutation_gate", True)),
             run_red_green=bool(args.get("run_red_green", False)),
             run_rust_coverage=bool(args.get("run_rust_coverage", False)),
-            cargo_args=[str(a) for a in cast(Sequence[object], args.get("cargo_args", ()))],
-            base_ref=str(args.get("base_ref", "HEAD")),
+            cargo_args=cargo_args,
+            base_ref=base_ref,
             baseline_junit_xml=baseline_xml,
             max_mutants=int(args.get("max_mutants", 12)),
             timeout_seconds=float(args.get("timeout_seconds", 60.0)),
@@ -2827,7 +3279,13 @@ class AegisMcpServer:
             out_stream.flush()
 
     @contextmanager
-    def serve_loopback_http(self, *, host: str = "127.0.0.1", port: int = 0) -> Generator[str]:
+    def serve_loopback_http(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        auth_token: str | None = None,
+    ) -> Generator[str]:
         """Start a bounded loopback-only Streamable HTTP MCP endpoint, yielding its URL."""
 
         try:
@@ -2838,49 +3296,134 @@ class AegisMcpServer:
             raise ExtensionError("AegisMcpServer HTTP transport is restricted to loopback addresses")
 
         hub = self
+        issued_http_sessions: set[str] = set()
+        expected_bearer = f"Bearer {auth_token}" if auth_token else None
+        bound_port_holder: list[int] = [0]
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:
                 return
 
+            def _reject(self, status: int, message: str) -> None:
+                body = json.dumps({"error": message}, separators=(",", ":")).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _validate_http_boundary(self) -> bool:
+                bound_port = bound_port_holder[0]
+                if not _validate_loopback_host_header(self.headers.get_all("Host"), bound_port):
+                    self._reject(403, "invalid or non-loopback Host header")
+                    return False
+                if not _validate_loopback_origin_header(self.headers.get_all("Origin"), bound_port):
+                    self._reject(403, "cross-origin requests are forbidden")
+                    return False
+                if expected_bearer is not None:
+                    auth_headers = self.headers.get_all("Authorization") or []
+                    if len(auth_headers) != 1 or not hmac.compare_digest(auth_headers[0].strip(), expected_bearer):
+                        self._reject(401, "missing or invalid Authorization header")
+                        return False
+                return True
+
             def do_DELETE(self) -> None:
+                if not self._validate_http_boundary():
+                    return
+                session_headers = self.headers.get_all("Mcp-Session-Id") or []
+                if len(session_headers) != 1:
+                    self._reject(403, "valid server-issued Mcp-Session-Id required")
+                    return
+                sid = session_headers[0].strip()
+                with hub._lock:
+                    if sid not in issued_http_sessions:
+                        self._reject(403, "unknown Mcp-Session-Id")
+                        return
+                    issued_http_sessions.discard(sid)
                 self.send_response(204)
                 self.end_headers()
 
             def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
+                if not self._validate_http_boundary():
+                    return
+                content_types = self.headers.get_all("Content-Type") or []
+                media_type = content_types[0].split(";", 1)[0].strip().casefold() if len(content_types) == 1 else ""
+                if media_type != "application/json":
+                    self._reject(415, "Content-Type must be application/json")
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._reject(400, "invalid Content-Length")
+                    return
                 if length <= 0 or length > 4 * 1024 * 1024:
-                    self.send_response(400)
-                    self.end_headers()
+                    self._reject(400, "invalid request body length")
                     return
                 body = self.rfile.read(length)
                 try:
                     payload = json.loads(body.decode("utf-8"))
                 except UnicodeDecodeError, json.JSONDecodeError:
-                    self.send_response(400)
-                    self.end_headers()
+                    self._reject(400, "invalid JSON payload")
                     return
                 if not isinstance(payload, Mapping):
-                    self.send_response(400)
-                    self.end_headers()
+                    self._reject(400, "JSON-RPC payload must be an object")
                     return
-                sid = self.headers.get("Mcp-Session-Id") or f"http-{uuid.uuid4().hex[:12]}"
+                payload_map = cast(Mapping[str, Any], payload)
+
+                session_headers = self.headers.get_all("Mcp-Session-Id") or []
+                if len(session_headers) > 1:
+                    self._reject(400, "duplicate Mcp-Session-Id header")
+                    return
+                client_sid = session_headers[0].strip() if session_headers else ""
+                req_method = payload_map.get("method")
+
+                emit_session_header = True
+                if req_method == "initialize":
+                    if client_sid:
+                        self._reject(403, "client-chosen Mcp-Session-Id is forbidden on initialize")
+                        return
+                    sid = f"http-{secrets.token_hex(16)}"
+                    with hub._lock:
+                        issued_http_sessions.add(sid)
+                elif req_method == "server/discover":
+                    if client_sid:
+                        with hub._lock:
+                            if client_sid not in issued_http_sessions:
+                                self._reject(403, "unknown Mcp-Session-Id")
+                                return
+                        sid = client_sid
+                    else:
+                        sid = f"probe-{secrets.token_hex(8)}"
+                        emit_session_header = False
+                else:
+                    if not client_sid:
+                        self._reject(403, "server-issued Mcp-Session-Id required; call initialize first")
+                        return
+                    with hub._lock:
+                        if client_sid not in issued_http_sessions:
+                            self._reject(403, "unknown or forged Mcp-Session-Id")
+                            return
+                    sid = client_sid
+
                 response, _notes = hub.handle_jsonrpc_message(cast(Mapping[str, Any], payload), session_id=sid)
                 if response is None:
                     self.send_response(202)
-                    self.send_header("Mcp-Session-Id", sid)
+                    if emit_session_header:
+                        self.send_header("Mcp-Session-Id", sid)
                     self.end_headers()
                     return
                 encoded = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(encoded)))
-                self.send_header("Mcp-Session-Id", sid)
+                if emit_session_header:
+                    self.send_header("Mcp-Session-Id", sid)
                 self.end_headers()
                 self.wfile.write(encoded)
 
         httpd = http.server.ThreadingHTTPServer((host, port), _Handler)
         bound_host, bound_port = httpd.server_address[:2]
+        bound_port_holder[0] = int(bound_port)
         thread = threading.Thread(target=httpd.serve_forever, name="aegis-mcp-http", daemon=True)
         thread.start()
         try:

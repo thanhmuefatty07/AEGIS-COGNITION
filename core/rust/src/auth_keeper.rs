@@ -223,9 +223,24 @@ pub fn verify_pkce_s256(verifier: &str, expected_challenge: &str) -> bool {
     }
 }
 
+/// Injective length-prefixed UTF-8 framing (`SEC-L0-008` / `SEC-SDK-013` parity with
+/// `core/python/aegis/oauth_keeper.py`):
+/// `b"aegis-oauth-secret-ref-v2:" || len(pk_utf8): || pk_utf8 || len(aid_utf8): || aid_utf8`
 pub fn account_digest(provider_kind: &str, account_id: &str) -> String {
-    let input = format!("{provider_kind}:{account_id}");
-    sha256_hex(input.as_bytes())[..24].to_string()
+    let pk = provider_kind.as_bytes();
+    let aid = account_id.as_bytes();
+    let pk_len = pk.len().to_string();
+    let aid_len = aid.len().to_string();
+    let mut input =
+        Vec::with_capacity(26 + pk_len.len() + 1 + pk.len() + aid_len.len() + 1 + aid.len());
+    input.extend_from_slice(b"aegis-oauth-secret-ref-v2:");
+    input.extend_from_slice(pk_len.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(pk);
+    input.extend_from_slice(aid_len.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(aid);
+    sha256_hex(&input)[..24].to_string()
 }
 
 pub fn secret_ref(provider_kind: &str, account_id: &str) -> String {
@@ -634,6 +649,8 @@ fn reject_symlink_path(path: &Path) -> Result<(), AuthKeeperError> {
     Ok(())
 }
 
+const MAX_AUTH_STATE_FILE_BYTES: u64 = 1024 * 1024;
+
 fn read_regular_file_nofollow(path: &Path) -> Option<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -646,14 +663,35 @@ fn read_regular_file_nofollow(path: &Path) -> Option<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = opts.open(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).ok()?;
     let opened_meta = file.metadata().ok()?;
-    if !opened_meta.is_file() {
+    if !opened_meta.is_file() || opened_meta.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (opened_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
+    if opened_meta.len() > MAX_AUTH_STATE_FILE_BYTES {
         return None;
     }
     use std::io::Read as _;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
+    let mut buf = Vec::with_capacity(opened_meta.len().min(MAX_AUTH_STATE_FILE_BYTES) as usize);
+    let mut limited = file.take(MAX_AUTH_STATE_FILE_BYTES + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if (buf.len() as u64) > MAX_AUTH_STATE_FILE_BYTES {
+        return None;
+    }
     Some(buf)
 }
 
@@ -690,6 +728,12 @@ impl CrossProcessFileLock {
             opts.mode(0o600);
             opts.custom_flags(libc::O_NOFOLLOW);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let file = opts.open(lock_path).map_err(|e| {
             #[cfg(unix)]
             if e.raw_os_error() == Some(libc::ELOOP) {
@@ -700,6 +744,20 @@ impl CrossProcessFileLock {
             }
             AuthKeeperError::new("lock_io_error", format!("Failed to open lock file: {e}"))
         })?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            let meta = file.metadata().map_err(|e| {
+                AuthKeeperError::new("lock_io_error", format!("Failed to stat lock file: {e}"))
+            })?;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(AuthKeeperError::new(
+                    "symlink_forbidden",
+                    "Refusing to follow reparse point for private auth state",
+                ));
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1175,6 +1233,43 @@ pub fn parse_manual_callback_url(
     Ok(code)
 }
 
+fn is_valid_ssh_remote_target(target: &str) -> bool {
+    if target.is_empty() || target.len() > 253 || target.starts_with('-') {
+        return false;
+    }
+    let (user_opt, host) = match target.split_once('@') {
+        Some((u, h)) => {
+            if h.contains('@') {
+                return false;
+            }
+            (Some(u), h)
+        }
+        None => (None, target),
+    };
+    if let Some(user) = user_opt
+        && (user.is_empty()
+            || user.starts_with('-')
+            || !user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    {
+        return false;
+    }
+    if host.is_empty() || host.starts_with('-') {
+        return false;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        !inner.is_empty()
+            && inner.contains(':')
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+    } else {
+        host.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+}
+
 pub fn build_ssh_port_forward_hint(
     port: u16,
     remote_host: &str,
@@ -1186,12 +1281,7 @@ pub fn build_ssh_port_forward_hint(
         ));
     }
     let host_clean = remote_host.trim();
-    if host_clean.is_empty()
-        || host_clean.starts_with('-')
-        || host_clean.chars().any(|ch| {
-            ch.is_whitespace() || matches!(ch, '\0' | '|' | '&' | '$' | '`' | '\'' | '"' | '\\')
-        })
-    {
+    if !is_valid_ssh_remote_target(host_clean) {
         return Err(AuthKeeperError::new(
             "invalid_remote_host",
             "remote_host contains invalid characters",
@@ -1405,6 +1495,60 @@ pub struct DeviceAuthorizationPrompt {
     pub interval: u64,
 }
 
+fn validate_device_verification_uri(uri: &str, field: &str) -> Result<String, AuthKeeperError> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(AuthKeeperError::new(
+            "invalid_verification_uri",
+            format!("{field} must be a single-line HTTPS URL without control characters"),
+        ));
+    }
+    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return Err(AuthKeeperError::new(
+            "invalid_verification_uri",
+            format!("{field} must use strict https:// scheme"),
+        ));
+    }
+    let after_scheme = &trimmed[8..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('.') {
+        return Err(AuthKeeperError::new(
+            "invalid_verification_uri",
+            format!("{field} has invalid HTTPS authority"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_device_code_field(
+    val: &str,
+    field: &str,
+    max_len: usize,
+    ascii_printable_only: bool,
+) -> Result<String, AuthKeeperError> {
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || trimmed.chars().any(|ch| {
+            ch.is_control() || (ascii_printable_only && !(ch.is_ascii_graphic() || ch == ' '))
+        })
+    {
+        return Err(AuthKeeperError::new(
+            "invalid_response",
+            format!("Device authorization response {field} contains invalid or control characters"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Parse and validate an RFC 8628 Device Authorization Endpoint HTTP response.
 pub fn validate_device_auth_prompt(
     status: u16,
@@ -1451,13 +1595,23 @@ pub fn validate_device_auth_prompt(
             })
     };
 
-    let device_code = req_str("device_code")?;
-    let user_code = req_str("user_code")?;
-    let verification_uri = req_str("verification_uri")?;
-    let verification_uri_complete = obj
-        .get("verification_uri_complete")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    let device_code =
+        validate_device_code_field(&req_str("device_code")?, "device_code", 4096, false)?;
+    let user_code = validate_device_code_field(&req_str("user_code")?, "user_code", 128, true)?;
+    let verification_uri =
+        validate_device_verification_uri(&req_str("verification_uri")?, "verification_uri")?;
+    let verification_uri_complete = match obj.get("verification_uri_complete") {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(
+            validate_device_verification_uri(s, "verification_uri_complete")?,
+        ),
+        Some(serde_json::Value::Null) | None => None,
+        Some(_) => {
+            return Err(AuthKeeperError::new(
+                "invalid_verification_uri",
+                "verification_uri_complete must be a valid https:// URL string",
+            ));
+        }
+    };
     let json_i64 = |key: &str, default_val: i64| -> i64 {
         obj.get(key)
             .and_then(|v| {
@@ -2240,6 +2394,48 @@ mod tests {
         assert!(quarantine_corrupt_file(&sub_dir).is_none());
         assert!(read_private_json_or_quarantine(&sub_dir).is_empty());
         assert!(sub_dir.is_dir());
+
+        // SEC-L0-008 regressions:
+        // 1. SSH hint strict allowlist rejects `;`, subshells, redirects, globs, control chars.
+        for bad_host in [
+            "host;id",
+            "host$(id)",
+            "host(1)",
+            "host>out",
+            "host<in",
+            "host*glob",
+            "host#comment",
+            "host\x1b[31m",
+            "-oProxyCommand=id",
+            "user@host;id",
+            "-user@host",
+        ] {
+            assert!(
+                build_ssh_port_forward_hint(8080, bad_host).is_err(),
+                "SSH hint must reject {bad_host:?}"
+            );
+        }
+        assert!(build_ssh_port_forward_hint(8080, "alice@worker-1.example.test").is_ok());
+        assert!(build_ssh_port_forward_hint(8080, "alice@[2001:db8::1]").is_ok());
+
+        // 2. Device auth prompt rejects non-HTTPS schemes & ANSI ESC control sequences.
+        for bad_body in [
+            br#"{"device_code":"dc","user_code":"ABCD-1234","verification_uri":"javascript:alert(1)"}"#.as_slice(),
+            br#"{"device_code":"dc","user_code":"ABCD-1234","verification_uri":"file:///etc/passwd"}"#.as_slice(),
+            br#"{"device_code":"dc","user_code":"ABCD-1234","verification_uri":"http://auth.example.test"}"#.as_slice(),
+            br#"{"device_code":"dc","user_code":"ABCD-1234","verification_uri":"https://auth.example.test","verification_uri_complete":"javascript:alert(1)"}"#.as_slice(),
+            br#"{"device_code":"dc","user_code":"\u001b[31mFAKE","verification_uri":"https://auth.example.test"}"#.as_slice(),
+        ] {
+            assert!(
+                validate_device_auth_prompt(200, bad_body).is_err(),
+                "device auth prompt must fail closed on {:?}",
+                String::from_utf8_lossy(bad_body)
+            );
+        }
+
+        // 3. secret_ref length-prefixed framing prevents cross-provider delimiter collisions.
+        assert_ne!(secret_ref("a:b", "c"), secret_ref("a", "b:c"));
+        assert!(secret_ref("a:b", "c").starts_with("os-keyring:oauth-keeper:"));
     }
 
     #[cfg(unix)]

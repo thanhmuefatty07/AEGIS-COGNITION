@@ -267,6 +267,45 @@ fn eval_const_i64(expr: &Expr, env: &HashMap<String, i64>, depth: usize) -> Opti
             let ident = p.path.get_ident()?.to_string();
             env.get(&ident).copied()
         }
+        Expr::Call(call) => {
+            if let Expr::Path(p) = &*call.func
+                && call.args.len() == 1
+            {
+                let segs = path_segments_str(&p.path);
+                let tail = segs.last().map(String::as_str).unwrap_or("");
+                if matches!(tail, "from" | "try_from") {
+                    return eval_const_i64(call.args.first()?, env, depth + 1);
+                }
+            }
+            None
+        }
+        Expr::MethodCall(mc) => {
+            let m = mc.method.to_string();
+            match m.as_str() {
+                "into" if mc.args.is_empty() => eval_const_i64(&mc.receiver, env, depth + 1),
+                "max" if mc.args.len() == 1 => {
+                    let a = eval_const_i64(&mc.receiver, env, depth + 1)?;
+                    let b = eval_const_i64(mc.args.first()?, env, depth + 1)?;
+                    Some(a.max(b))
+                }
+                "min" if mc.args.len() == 1 => {
+                    let a = eval_const_i64(&mc.receiver, env, depth + 1)?;
+                    let b = eval_const_i64(mc.args.first()?, env, depth + 1)?;
+                    Some(a.min(b))
+                }
+                "clamp" if mc.args.len() == 2 => {
+                    let v = eval_const_i64(&mc.receiver, env, depth + 1)?;
+                    let lo = eval_const_i64(&mc.args[0], env, depth + 1)?;
+                    let hi = eval_const_i64(&mc.args[1], env, depth + 1)?;
+                    if lo <= hi {
+                        Some(v.clamp(lo, hi))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -303,10 +342,115 @@ fn expr_contains_quick_literal(expr: &Expr) -> bool {
     finder.found
 }
 
+fn is_falsy_str_lit(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Lit(ExprLit { lit: Lit::Str(s), .. })
+            if matches!(s.value().trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off")
+    )
+}
+
+fn pat_is_falsy_str_lit(pat: &Pat) -> bool {
+    match pat {
+        Pat::Lit(pl) => matches!(
+            &pl.lit,
+            Lit::Str(s) if matches!(s.value().trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off")
+        ),
+        Pat::Paren(pp) => pat_is_falsy_str_lit(&pp.pat),
+        Pat::Reference(pr) => pat_is_falsy_str_lit(&pr.pat),
+        _ => false,
+    }
+}
+
+fn expr_is_positive_env_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(p) => expr_is_positive_env_value(&p.expr),
+        Expr::Group(g) => expr_is_positive_env_value(&g.expr),
+        Expr::Reference(r) => expr_is_positive_env_value(&r.expr),
+        Expr::Call(call) => {
+            if let Expr::Path(p) = &*call.func
+                && matches!(path_tail_ident(&p.path).as_deref(), Some("Ok" | "Some"))
+            {
+                return call.args.first().is_none_or(|arg| !is_falsy_str_lit(arg));
+            }
+            false
+        }
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(s), ..
+        }) => !matches!(
+            s.value().trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        ),
+        _ => false,
+    }
+}
+
+fn expr_is_negative_env_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(p) => expr_is_negative_env_value(&p.expr),
+        Expr::Group(g) => expr_is_negative_env_value(&g.expr),
+        Expr::Reference(r) => expr_is_negative_env_value(&r.expr),
+        Expr::Path(p) => matches!(path_tail_ident(&p.path).as_deref(), Some("None")),
+        Expr::Call(call) => {
+            if let Expr::Path(p) = &*call.func {
+                match path_tail_ident(&p.path).as_deref() {
+                    Some("Err") => return true,
+                    Some("Ok" | "Some") => {
+                        return call.args.first().is_some_and(is_falsy_str_lit);
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(s), ..
+        }) => matches!(
+            s.value().trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        ),
+        _ => false,
+    }
+}
+
+struct MatchesMacroArgs {
+    expr: Expr,
+    pat: Pat,
+    has_guard: bool,
+}
+
+impl syn::parse::Parse for MatchesMacroArgs {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let expr: Expr = input.parse()?;
+        let _comma: syn::Token![,] = input.parse()?;
+        let pat = Pat::parse_multi_with_leading_vert(input)?;
+        let has_guard = if input.peek(syn::Token![if]) {
+            let _if: syn::Token![if] = input.parse()?;
+            let _guard: Expr = input.parse()?;
+            true
+        } else {
+            false
+        };
+        let _trailing: Option<syn::Token![,]> = input.parse()?;
+        if !input.is_empty() {
+            return Err(input.error("unexpected trailing tokens in matches!"));
+        }
+        Ok(Self {
+            expr,
+            pat,
+            has_guard,
+        })
+    }
+}
+
 fn pat_matches_positive_variant(pat: &Pat) -> bool {
     match pat {
         Pat::TupleStruct(pts) => {
             matches!(path_tail_ident(&pts.path).as_deref(), Some("Ok" | "Some"))
+                && pts
+                    .elems
+                    .first()
+                    .is_none_or(|inner| !pat_is_falsy_str_lit(inner))
         }
         Pat::Path(pp) => matches!(path_tail_ident(&pp.path).as_deref(), Some("Ok" | "Some")),
         Pat::Lit(pl) => matches!(&pl.lit, Lit::Bool(b) if b.value),
@@ -432,35 +576,53 @@ fn classify_quick_guard(
             BinOp::Eq(_) => {
                 let l = classify_quick_guard(&b.left, quick_vars, depth + 1);
                 let r = classify_quick_guard(&b.right, quick_vars, depth + 1);
-                if l == QuickGuardPolarity::RawEnvResult || r == QuickGuardPolarity::RawEnvResult {
-                    QuickGuardPolarity::Positive
+                let other = if l == QuickGuardPolarity::RawEnvResult {
+                    Some(&*b.right)
+                } else if r == QuickGuardPolarity::RawEnvResult {
+                    Some(&*b.left)
                 } else {
-                    QuickGuardPolarity::None
+                    None
+                };
+                match other {
+                    Some(rhs) if expr_is_positive_env_value(rhs) => QuickGuardPolarity::Positive,
+                    Some(rhs) if expr_is_negative_env_value(rhs) => QuickGuardPolarity::Negative,
+                    _ => QuickGuardPolarity::None,
                 }
             }
             BinOp::Ne(_) => {
                 let l = classify_quick_guard(&b.left, quick_vars, depth + 1);
                 let r = classify_quick_guard(&b.right, quick_vars, depth + 1);
-                if l == QuickGuardPolarity::RawEnvResult || r == QuickGuardPolarity::RawEnvResult {
-                    QuickGuardPolarity::Negative
+                let other = if l == QuickGuardPolarity::RawEnvResult {
+                    Some(&*b.right)
+                } else if r == QuickGuardPolarity::RawEnvResult {
+                    Some(&*b.left)
                 } else {
-                    QuickGuardPolarity::None
+                    None
+                };
+                match other {
+                    Some(rhs) if expr_is_negative_env_value(rhs) => QuickGuardPolarity::Positive,
+                    Some(rhs) if expr_is_positive_env_value(rhs) => QuickGuardPolarity::Negative,
+                    _ => QuickGuardPolarity::None,
                 }
             }
             _ => QuickGuardPolarity::None,
         },
         Expr::Macro(mac) => {
             let tail = path_tail_ident(&mac.mac.path);
-            let toks = mac.mac.tokens.to_string();
             if tail.as_deref() == Some("matches")
-                && toks.contains("AEGIS_BENCH_QUICK")
-                && (toks.contains("Ok") || toks.contains("Some"))
-                && !toks.contains("Err")
+                && let Ok(parsed) = syn::parse2::<MatchesMacroArgs>(mac.mac.tokens.clone())
+                && !parsed.has_guard
+                && classify_quick_guard(&parsed.expr, quick_vars, depth + 1)
+                    == QuickGuardPolarity::RawEnvResult
             {
-                QuickGuardPolarity::Positive
-            } else {
-                QuickGuardPolarity::None
+                if pat_matches_positive_variant(&parsed.pat) {
+                    return QuickGuardPolarity::Positive;
+                }
+                if pat_matches_negative_variant(&parsed.pat) {
+                    return QuickGuardPolarity::Negative;
+                }
             }
+            QuickGuardPolarity::None
         }
         _ => QuickGuardPolarity::None,
     }
@@ -479,17 +641,29 @@ fn arm_is_quick_only(pat: &Pat, scrutinee_pol: QuickGuardPolarity) -> bool {
     }
 }
 
+#[derive(Default)]
+struct SampleSizeOutcomes {
+    values: Vec<i64>,
+    has_unknown: bool,
+}
+
 fn collect_non_quick_i64_values(
     expr: &Expr,
     env: &HashMap<String, i64>,
     quick_vars: &HashSet<String>,
     depth: usize,
-) -> Vec<i64> {
+) -> SampleSizeOutcomes {
     if depth > 16 {
-        return Vec::new();
+        return SampleSizeOutcomes {
+            values: Vec::new(),
+            has_unknown: true,
+        };
     }
     if let Some(v) = eval_const_i64(expr, env, depth) {
-        return vec![v];
+        return SampleSizeOutcomes {
+            values: vec![v],
+            has_unknown: false,
+        };
     }
     match expr {
         Expr::Paren(p) => collect_non_quick_i64_values(&p.expr, env, quick_vars, depth + 1),
@@ -499,50 +673,49 @@ fn collect_non_quick_i64_values(
             if let Some(Stmt::Expr(tail, None)) = b.block.stmts.last() {
                 collect_non_quick_i64_values(tail, env, quick_vars, depth + 1)
             } else {
-                Vec::new()
+                SampleSizeOutcomes {
+                    values: Vec::new(),
+                    has_unknown: true,
+                }
             }
         }
         Expr::If(eif) => {
             let pol = classify_quick_guard(&eif.cond, quick_vars, 0);
-            let mut vals = Vec::new();
-            if pol != QuickGuardPolarity::Positive
-                && let Some(Stmt::Expr(tail, None)) = eif.then_branch.stmts.last()
-            {
-                vals.extend(collect_non_quick_i64_values(
-                    tail,
-                    env,
-                    quick_vars,
-                    depth + 1,
-                ));
+            let mut out = SampleSizeOutcomes::default();
+            if pol != QuickGuardPolarity::Positive {
+                if let Some(Stmt::Expr(tail, None)) = eif.then_branch.stmts.last() {
+                    let sub = collect_non_quick_i64_values(tail, env, quick_vars, depth + 1);
+                    out.values.extend(sub.values);
+                    out.has_unknown |= sub.has_unknown;
+                } else {
+                    out.has_unknown = true;
+                }
             }
             if pol != QuickGuardPolarity::Negative
                 && let Some((_, else_expr)) = &eif.else_branch
             {
-                vals.extend(collect_non_quick_i64_values(
-                    else_expr,
-                    env,
-                    quick_vars,
-                    depth + 1,
-                ));
+                let sub = collect_non_quick_i64_values(else_expr, env, quick_vars, depth + 1);
+                out.values.extend(sub.values);
+                out.has_unknown |= sub.has_unknown;
             }
-            vals
+            out
         }
         Expr::Match(em) => {
             let pol = classify_quick_guard(&em.expr, quick_vars, 0);
-            let mut vals = Vec::new();
+            let mut out = SampleSizeOutcomes::default();
             for arm in &em.arms {
                 if !arm_is_quick_only(&arm.pat, pol) {
-                    vals.extend(collect_non_quick_i64_values(
-                        &arm.body,
-                        env,
-                        quick_vars,
-                        depth + 1,
-                    ));
+                    let sub = collect_non_quick_i64_values(&arm.body, env, quick_vars, depth + 1);
+                    out.values.extend(sub.values);
+                    out.has_unknown |= sub.has_unknown;
                 }
             }
-            vals
+            out
         }
-        _ => Vec::new(),
+        _ => SampleSizeOutcomes {
+            values: Vec::new(),
+            has_unknown: true,
+        },
     }
 }
 
@@ -749,6 +922,48 @@ impl<'a> RustBenchVisitor<'a> {
     }
 
     fn scan_shadowed_black_box(&mut self, file: &syn::File) {
+        fn is_canonical_black_box_import(prefix: &[String], orig: &str) -> bool {
+            if orig != "black_box" {
+                return false;
+            }
+            matches!(
+                prefix
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                ["criterion"] | ["std", "hint"] | ["core", "hint"]
+            )
+        }
+        fn check_use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, shadowed: &mut bool) {
+            match tree {
+                syn::UseTree::Path(up) => {
+                    prefix.push(up.ident.to_string());
+                    check_use_tree(&up.tree, prefix, shadowed);
+                    prefix.pop();
+                }
+                syn::UseTree::Name(un) => {
+                    if un.ident == "black_box"
+                        && !is_canonical_black_box_import(prefix, "black_box")
+                    {
+                        *shadowed = true;
+                    }
+                }
+                syn::UseTree::Rename(ur) => {
+                    if ur.rename == "black_box"
+                        && !is_canonical_black_box_import(prefix, &ur.ident.to_string())
+                    {
+                        *shadowed = true;
+                    }
+                }
+                syn::UseTree::Group(ug) => {
+                    for item in &ug.items {
+                        check_use_tree(item, prefix, shadowed);
+                    }
+                }
+                syn::UseTree::Glob(_) => {}
+            }
+        }
         struct ShadowScanner {
             shadowed: bool,
         }
@@ -767,6 +982,29 @@ impl<'a> RustBenchVisitor<'a> {
                 }
                 visit::visit_item_macro(self, node);
             }
+            fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+                if node.ident == "black_box" {
+                    self.shadowed = true;
+                }
+                visit::visit_item_const(self, node);
+            }
+            fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+                if node.ident == "black_box" {
+                    self.shadowed = true;
+                }
+                visit::visit_item_static(self, node);
+            }
+            fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+                if node.ident == "black_box" {
+                    self.shadowed = true;
+                }
+                visit::visit_pat_ident(self, node);
+            }
+            fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+                let mut prefix = Vec::new();
+                check_use_tree(&node.tree, &mut prefix, &mut self.shadowed);
+                visit::visit_item_use(self, node);
+            }
         }
         let mut scanner = ShadowScanner { shadowed: false };
         scanner.visit_file(file);
@@ -775,7 +1013,7 @@ impl<'a> RustBenchVisitor<'a> {
             self.emit(
                 "RUST_SHADOWED_BLACK_BOX",
                 "black_box",
-                "Local definition shadows `criterion::black_box` / `std::hint::black_box` optimization barrier.",
+                "Local definition, binding, or non-canonical import shadows `criterion::black_box` / `std::hint::black_box`.",
             );
         }
     }
@@ -814,9 +1052,9 @@ impl<'ast> Visit<'ast> for RustBenchVisitor<'_> {
                 _ => None,
             };
             if let Some(ident) = ident_opt {
-                let non_quick_vals =
+                let outcomes =
                     collect_non_quick_i64_values(&init.expr, &self.consts, &self.quick_vars, 0);
-                if let Some(&min_val) = non_quick_vals.iter().min() {
+                if let Some(&min_val) = outcomes.values.iter().min() {
                     self.consts.insert(ident.clone(), min_val);
                 }
                 if classify_quick_guard(&init.expr, &self.quick_vars, 0)
@@ -885,15 +1123,20 @@ impl<'ast> Visit<'ast> for RustBenchVisitor<'_> {
             && self.in_quick_guard == 0
             && let Some(arg) = node.args.first()
         {
-            let non_quick_vals =
-                collect_non_quick_i64_values(arg, &self.consts, &self.quick_vars, 0);
-            if let Some(&min_bad) = non_quick_vals.iter().filter(|&&v| v < 100).min() {
+            let outcomes = collect_non_quick_i64_values(arg, &self.consts, &self.quick_vars, 0);
+            if let Some(&min_bad) = outcomes.values.iter().filter(|&&v| v < 100).min() {
                 self.emit(
                     "RUST_SMALL_SAMPLE_SIZE",
                     "sample_size",
                     format!(
                         "Criterion sample_size({min_bad}) < 100 is rejected outside an AST AEGIS_BENCH_QUICK guard."
                     ),
+                );
+            } else if outcomes.has_unknown || outcomes.values.is_empty() {
+                self.emit(
+                    "RUST_UNPROVEN_SAMPLE_SIZE",
+                    "sample_size",
+                    "Criterion sample_size(...) outside an AEGIS_BENCH_QUICK guard must be statically provable >= 100 (fail-closed).",
                 );
             }
         }
@@ -1265,5 +1508,83 @@ pub fn threshold_ok(x: i64, limit: i64) -> bool {
             .filter(|f| f.rule_id == "RUST_SMALL_SAMPLE_SIZE")
             .count();
         assert_eq!(small_count, 4, "findings={findings:?}");
+    }
+
+    #[test]
+    fn syn_linter_blocks_sec_l0_005_all_four_ast_bypasses() {
+        // Bypass 1: inverted `== Err(VarError::NotPresent)` polarity
+        let b1 = r#"
+            fn bench_b1(c: &mut Criterion) {
+                let mut g = c.benchmark_group("b1");
+                if std::env::var("AEGIS_BENCH_QUICK") == Err(std::env::VarError::NotPresent) {
+                    g.sample_size(10);
+                }
+                g.bench_function("f", |b| b.iter(|| std::hint::black_box(1 + 1)));
+            }
+        "#;
+        let f1 = lint_rust_bench_source_ast(b1, "benches/b1.rs");
+        assert!(
+            f1.iter().any(|f| f.rule_id == "RUST_SMALL_SAMPLE_SIZE"),
+            "inverted == Err must be flagged: {f1:?}"
+        );
+
+        // Bypass 2: tautological `matches!(..., Ok(_) | _)`
+        let b2 = r#"
+            fn bench_b2(c: &mut Criterion) {
+                let mut g = c.benchmark_group("b2");
+                if matches!(std::env::var("AEGIS_BENCH_QUICK"), Ok(_) | _) {
+                    g.sample_size(10);
+                }
+                g.bench_function("f", |b| b.iter(|| std::hint::black_box(1 + 1)));
+            }
+        "#;
+        let f2 = lint_rust_bench_source_ast(b2, "benches/b2.rs");
+        assert!(
+            f2.iter().any(|f| f.rule_id == "RUST_SMALL_SAMPLE_SIZE"),
+            "tautological matches! must be flagged: {f2:?}"
+        );
+
+        // Bypass 3: non-literal const conversion `usize::from(10u8)` AND opaque dynamic `get_n()`
+        let b3 = r#"
+            fn bench_b3(c: &mut Criterion) {
+                let mut g = c.benchmark_group("b3");
+                g.sample_size(usize::from(10u8));
+                g.sample_size(get_dynamic_n());
+                g.bench_function("f", |b| b.iter(|| std::hint::black_box(1 + 1)));
+            }
+        "#;
+        let f3 = lint_rust_bench_source_ast(b3, "benches/b3.rs");
+        assert!(
+            f3.iter().any(|f| f.rule_id == "RUST_SMALL_SAMPLE_SIZE"),
+            "usize::from(10u8) must be caught: {f3:?}"
+        );
+        assert!(
+            f3.iter().any(|f| f.rule_id == "RUST_UNPROVEN_SAMPLE_SIZE"),
+            "opaque dynamic sample_size must fail closed: {f3:?}"
+        );
+
+        // Bypass 4: `let black_box = |x| x;` closure shadowing AND `use noop as black_box;`
+        let b4a = r#"
+            fn bench_b4a(c: &mut Criterion) {
+                let black_box = |x: i32| x;
+                c.bench_function("f", |b| b.iter(|| black_box(1 + 1)));
+            }
+        "#;
+        let f4a = lint_rust_bench_source_ast(b4a, "benches/b4a.rs");
+        assert!(
+            f4a.iter().any(|f| f.rule_id == "RUST_SHADOWED_BLACK_BOX"),
+            "closure black_box shadow must be flagged: {f4a:?}"
+        );
+        let b4b = r#"
+            use crate::noop as black_box;
+            fn bench_b4b(c: &mut Criterion) {
+                c.bench_function("f", |b| b.iter(|| black_box(1 + 1)));
+            }
+        "#;
+        let f4b = lint_rust_bench_source_ast(b4b, "benches/b4b.rs");
+        assert!(
+            f4b.iter().any(|f| f.rule_id == "RUST_SHADOWED_BLACK_BOX"),
+            "aliased use black_box shadow must be flagged: {f4b:?}"
+        );
     }
 }

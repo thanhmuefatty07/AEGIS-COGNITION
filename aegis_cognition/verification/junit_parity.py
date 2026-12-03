@@ -323,6 +323,7 @@ def parse_cargo_summary_inventory(source: str | bytes | Path) -> ExecutionInvent
     payload = _read_bounded_bytes(source)
     text = payload.decode("utf-8", errors="replace")
     cases: list[TestCaseRecord] = []
+    suite_cases: list[TestCaseRecord] = []
     suite_index = 0
     pending_run_count: int | None = None
     reading_failures = False
@@ -340,12 +341,14 @@ def parse_cargo_summary_inventory(source: str | bytes | Path) -> ExecutionInvent
                 raise ValueError("Cargo libtest header is malformed or overlapping")
             pending_run_count = int(match.group("count"), 10)
             suite_index += 1
+            suite_cases = []
             reading_failures = False
             continue
         if line.startswith("test result:"):
             match = _CARGO_RESULT_RE.fullmatch(line)
             if match is None or pending_run_count is None:
                 raise ValueError("Cargo libtest result summary is malformed or unbound")
+            summary_result = match.group("result")
             c_passed = int(match.group("passed"), 10)
             c_failed = int(match.group("failed"), 10)
             c_ignored = int(match.group("ignored"), 10)
@@ -353,12 +356,33 @@ def parse_cargo_summary_inventory(source: str | bytes | Path) -> ExecutionInvent
             c_filtered = int(match.group("filtered"), 10)
             if c_passed + c_failed + c_ignored + c_measured != pending_run_count:
                 raise ValueError("Cargo libtest running count disagrees with summary")
+            if summary_result == "FAILED" and c_failed == 0:
+                raise ValueError("Cargo libtest summary reported FAILED with 0 failed tests")
+            if summary_result == "ok" and c_failed > 0:
+                raise ValueError("Cargo libtest summary reported ok with non-zero failed tests")
+            if c_measured > 0:
+                raise ValueError("Cargo libtest summary contains unverified measured entries")
+            if suite_cases:
+                itemized_passed = sum(1 for item in suite_cases if item.status == "passed")
+                itemized_failed = sum(1 for item in suite_cases if item.status == "failed")
+                itemized_skipped = sum(1 for item in suite_cases if item.status == "skipped")
+                if (
+                    len(suite_cases) != pending_run_count
+                    or itemized_passed != c_passed
+                    or itemized_failed != c_failed
+                    or itemized_skipped != c_ignored
+                ):
+                    raise ValueError("Cargo libtest itemized test cases disagree with suite summary counts")
+            elif pending_run_count > 0:
+                raise ValueError("Cargo libtest summary is missing itemized test case lines")
+            cases.extend(suite_cases)
             passed += c_passed
             failed += c_failed
             skipped += c_ignored
             filtered += c_filtered
             summary_seen += 1
             pending_run_count = None
+            suite_cases = []
             reading_failures = False
             continue
         if pending_run_count is not None and line:
@@ -372,7 +396,7 @@ def parse_cargo_summary_inventory(source: str | bytes | Path) -> ExecutionInvent
                 continue
             raw_res = case_match.group("result")
             status: CaseStatus = "passed" if raw_res == "ok" else "failed" if raw_res == "FAILED" else "skipped"
-            cases.append(
+            suite_cases.append(
                 TestCaseRecord(
                     file="",
                     classname=f"cargo-suite-{suite_index}",
@@ -388,7 +412,7 @@ def parse_cargo_summary_inventory(source: str | bytes | Path) -> ExecutionInvent
     return ExecutionInventory(
         format="cargo-libtest",
         cases=tuple(cases),
-        total=max(len(cases), passed + failed + skipped),
+        total=passed + failed + skipped,
         passed=passed,
         failed=failed,
         errors=0,

@@ -143,13 +143,21 @@ pub mod linux_policy {
     pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
     pub const BPF_LD_W_ABS: u16 = 0x20;
     pub const BPF_JMP_JEQ_K: u16 = 0x15;
+    pub const BPF_JMP_JGE_K: u16 = 0x35;
     pub const BPF_RET_K: u16 = 0x06;
+    pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     pub const SECCOMP_DATA_OFFSET_NR: u32 = 0;
     pub const SECCOMP_DATA_OFFSET_ARCH: u32 = 4;
     pub const SECCOMP_DATA_OFFSET_ARG0: u32 = 16;
     pub const AF_UNIX: u32 = 1;
     pub const EPERM_ERRNO: u32 = 1;
     pub const EACCES_ERRNO: u32 = 13;
+
+    // Landlock ABI v4 network and ABI v6 IPC scope flags.
+    pub const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+    pub const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+    pub const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+    pub const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
     pub enum LinuxSeccompArch {
@@ -191,6 +199,21 @@ pub mod linux_policy {
                 Self::X86_64 => 311,
                 Self::Aarch64 => 271,
             }
+        }
+
+        pub const fn nr_io_uring_setup(self) -> u32 {
+            let _ = self;
+            425
+        }
+
+        pub const fn nr_io_uring_enter(self) -> u32 {
+            let _ = self;
+            426
+        }
+
+        pub const fn nr_io_uring_register(self) -> u32 {
+            let _ = self;
+            427
         }
     }
 
@@ -248,14 +271,14 @@ pub mod linux_policy {
         LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
     }
 
-    /// Build a deterministic seccomp-bpf filter denying ptrace/process_vm_* and,
-    /// when `allow_network == false`, denying all non-`AF_UNIX` `socket()` families
-    /// (blocking IPv4, IPv6, loopback, raw, netlink, and packet sockets at the kernel).
+    /// Build a deterministic seccomp-bpf filter denying x32 ABI syscalls (on x86_64),
+    /// ptrace/process_vm_*, io_uring_{setup,enter,register}, and, when
+    /// `allow_network == false`, all non-`AF_UNIX` `socket()` families.
     pub fn build_seccomp_socket_ptrace_filter(
         arch: LinuxSeccompArch,
         allow_network: bool,
     ) -> Vec<SeccompSockFilter> {
-        let mut prog = Vec::with_capacity(16);
+        let mut prog = Vec::with_capacity(24);
         // 0: load arch
         prog.push(SeccompSockFilter {
             code: BPF_LD_W_ABS,
@@ -285,11 +308,31 @@ pub mod linux_policy {
             k: SECCOMP_DATA_OFFSET_NR,
         });
 
-        // Deny ptrace, process_vm_readv, process_vm_writev with EPERM.
+        // Reject x32 ABI syscalls (`nr >= 0x4000_0000`) on x86_64 so an untrusted child
+        // cannot bypass syscall-number checks via `__X32_SYSCALL_BIT | nr`.
+        if arch == LinuxSeccompArch::X86_64 {
+            prog.push(SeccompSockFilter {
+                code: BPF_JMP_JGE_K,
+                jt: 0,
+                jf: 1,
+                k: X32_SYSCALL_BIT,
+            });
+            prog.push(SeccompSockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_KILL_PROCESS,
+            });
+        }
+
+        // Deny ptrace, process_vm_*, and io_uring_{setup,enter,register} with EPERM.
         let deny_nrs = [
             arch.nr_ptrace(),
             arch.nr_process_vm_readv(),
             arch.nr_process_vm_writev(),
+            arch.nr_io_uring_setup(),
+            arch.nr_io_uring_enter(),
+            arch.nr_io_uring_register(),
         ];
         // Layout: for each denied nr -> JEQ -> jump to deny_eperm block;
         // then if !allow_network -> check nr_socket -> load arg0 -> allow if AF_UNIX else EACCES;
@@ -945,6 +988,15 @@ mod linux {
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
+        handled_access_net: u64,
+        scoped: u64,
+    }
+
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
     }
 
     #[repr(C, packed)]
@@ -1012,6 +1064,8 @@ mod linux {
     pub struct PreparedLinuxSandbox {
         abi: u32,
         handled_fs: u64,
+        handled_net: u64,
+        scoped: u64,
         ro_dir_access: u64,
         ro_file_access: u64,
         rw_dir_access: u64,
@@ -1026,6 +1080,18 @@ mod linux {
             let abi =
                 probe_landlock_abi().ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSYS))?;
             let handled_fs = super::linux_policy::handled_fs_access_for_abi(abi);
+            let handled_net = if abi >= 4 && !policy.allow_network {
+                super::linux_policy::LANDLOCK_ACCESS_NET_BIND_TCP
+                    | super::linux_policy::LANDLOCK_ACCESS_NET_CONNECT_TCP
+            } else {
+                0
+            };
+            let scoped = if abi >= 6 {
+                super::linux_policy::LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+                    | super::linux_policy::LANDLOCK_SCOPE_SIGNAL
+            } else {
+                0
+            };
             let ro_dir_access = super::linux_policy::read_only_access_for_abi(abi);
             let ro_file_access = super::linux_policy::LANDLOCK_ACCESS_FS_EXECUTE
                 | super::linux_policy::LANDLOCK_ACCESS_FS_READ_FILE;
@@ -1069,6 +1135,8 @@ mod linux {
             Ok(Self {
                 abi,
                 handled_fs,
+                handled_net,
+                scoped,
                 ro_dir_access,
                 ro_file_access,
                 rw_dir_access: handled_fs,
@@ -1086,6 +1154,8 @@ mod linux {
         /// Async-signal-safe Landlock + seccomp-bpf enforcement inside `pre_exec`
         /// (zero heap allocations; only raw kernel syscalls).
         pub fn apply_prepared_pre_exec(&self) -> io::Result<()> {
+            const SYS_OPENAT2: libc::c_long = 437;
+            const RESOLVE_NO_SYMLINKS: u64 = 0x04;
             const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
             const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
             const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
@@ -1093,13 +1163,22 @@ mod linux {
 
             let attr = LandlockRulesetAttr {
                 handled_access_fs: self.handled_fs,
+                handled_access_net: self.handled_net,
+                scoped: self.scoped,
             };
-            // SAFETY: Valid `LandlockRulesetAttr` pointer and size.
+            let attr_size = if self.abi >= 6 {
+                std::mem::size_of::<LandlockRulesetAttr>()
+            } else if self.abi >= 4 {
+                std::mem::size_of::<u64>() * 2
+            } else {
+                std::mem::size_of::<u64>()
+            };
+            // SAFETY: Valid `LandlockRulesetAttr` pointer and ABI-matched prefix size.
             let ruleset_fd = unsafe {
                 libc::syscall(
                     SYS_LANDLOCK_CREATE_RULESET,
                     &attr as *const LandlockRulesetAttr,
-                    std::mem::size_of::<LandlockRulesetAttr>(),
+                    attr_size,
                     0u32,
                 )
             };
@@ -1113,11 +1192,39 @@ mod linux {
                                   file_access: u64,
                                   nofollow: bool|
              -> io::Result<()> {
-                let mut open_flags = libc::O_PATH | libc::O_CLOEXEC;
-                if nofollow {
-                    open_flags |= libc::O_NOFOLLOW;
-                }
-                let fd = unsafe { libc::open(path_c.as_ptr(), open_flags) };
+                let fd = if nofollow {
+                    let how = OpenHow {
+                        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+                        mode: 0,
+                        resolve: RESOLVE_NO_SYMLINKS,
+                    };
+                    let fd2 = unsafe {
+                        libc::syscall(
+                            SYS_OPENAT2,
+                            libc::AT_FDCWD,
+                            path_c.as_ptr(),
+                            &how as *const OpenHow,
+                            std::mem::size_of::<OpenHow>(),
+                        )
+                    };
+                    if fd2 >= 0 {
+                        fd2 as RawFd
+                    } else {
+                        let err2 = io::Error::last_os_error();
+                        if err2.raw_os_error() == Some(libc::ENOSYS) {
+                            unsafe {
+                                libc::open(
+                                    path_c.as_ptr(),
+                                    libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                                )
+                            }
+                        } else {
+                            return Err(err2);
+                        }
+                    }
+                } else {
+                    unsafe { libc::open(path_c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) }
+                };
                 if fd < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -1129,7 +1236,22 @@ mod linux {
                     }
                     return Err(err);
                 }
-                let allowed_access = if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                let mode_type = st.st_mode & libc::S_IFMT;
+                if nofollow {
+                    if mode_type == libc::S_IFLNK {
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    if mode_type != libc::S_IFDIR {
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                }
+                let allowed_access = if mode_type == libc::S_IFDIR {
                     dir_access
                 } else {
                     file_access
@@ -1998,17 +2120,22 @@ mod windows {
             self.sid
         }
 
-        /// Grant RWX access strictly on `scratch_dir`, verifying `scratch_dir` is
-        /// non-reparse, strictly confined beneath `owned_scratch_root`, and inside an
-        /// AEGIS-owned `.local/` directory or isolated OS temp scratch root (NEVER
-        /// mutating global system, program, repository source, or user-profile ACLs).
+        /// Grant RWX access strictly on `scratch_dir`, holding an open non-reparse
+        /// directory handle (`READ_CONTROL | WRITE_DAC`, no `FILE_SHARE_DELETE`) across
+        /// canonical verification and handle-based `GetSecurityInfo`/`SetSecurityInfo`
+        /// (eliminating the path-based reparse-point TOCTOU window).
         pub fn grant_scoped_scratch_acl(
             &self,
             scratch_dir: &Path,
             owned_scratch_root: &Path,
         ) -> Result<(), ResourceError> {
-            let root_canon = verify_non_reparse_dir_canonical(owned_scratch_root)?;
-            let dir_canon = verify_non_reparse_dir_canonical(scratch_dir)?;
+            const READ_CONTROL: u32 = 0x0002_0000;
+            const WRITE_DAC: u32 = 0x0004_0000;
+
+            let (_root_guard, root_canon) =
+                open_verified_non_reparse_dir(owned_scratch_root, 0, true)?;
+            let (dir_guard, dir_canon) =
+                open_verified_non_reparse_dir(scratch_dir, READ_CONTROL | WRITE_DAC, false)?;
             let mut root_prefix = root_canon.clone();
             if !root_prefix.ends_with('\\') {
                 root_prefix.push('\\');
@@ -2018,22 +2145,23 @@ mod windows {
                     "refusing AppContainer ACL mutation outside owned scratch root".to_string(),
                 ));
             }
-            validate_safe_appcontainer_scratch_canonical(&dir_canon)?;
-            validate_safe_appcontainer_scratch_canonical(&root_canon)?;
-            self.apply_scratch_dacl(scratch_dir)
+            validate_safe_appcontainer_scratch_canonical(&dir_canon, false)?;
+            validate_safe_appcontainer_scratch_canonical(&root_canon, true)?;
+            self.apply_scratch_dacl_handle(dir_guard.0)
         }
 
-        /// Strict `.local/`-only AppContainer scratch ACL grant for runtime callers
-        /// (`ADR-020`): resolves the owning `.local` ancestor of `scratch_dir` and
-        /// refuses any path not strictly beneath a `.local/` directory.
+        /// Strict `.local/tmp/`-only AppContainer scratch ACL grant for runtime callers
+        /// (`ADR-020`): resolves the owning `.local/tmp` ancestor of `scratch_dir` and
+        /// refuses any path not strictly beneath `.local/tmp/` (rejecting `~/.local/bin`,
+        /// `~/.local/share`, etc.).
         pub fn grant_local_scratch_acl(&self, scratch_dir: &Path) -> Result<(), ResourceError> {
-            let local_root = find_aegis_local_ancestor(scratch_dir).ok_or_else(|| {
+            let local_tmp_root = find_aegis_local_tmp_ancestor(scratch_dir).ok_or_else(|| {
                 ResourceError::UnsupportedControl(
-                    "OS_SANDBOX_SCRATCH_OUTSIDE_LOCAL_ROOT: refusing AppContainer ACL mutation outside AEGIS .local/ scratch root"
+                    "OS_SANDBOX_SCRATCH_OUTSIDE_LOCAL_ROOT: refusing AppContainer ACL mutation outside AEGIS .local/tmp/ scratch root"
                         .to_string(),
                 )
             })?;
-            let local_canon = verify_non_reparse_dir_canonical(&local_root)?;
+            let local_canon = verify_non_reparse_dir_canonical(&local_tmp_root)?;
             let dir_canon = verify_non_reparse_dir_canonical(scratch_dir)?;
             let mut local_prefix = local_canon.clone();
             if !local_prefix.ends_with('\\') {
@@ -2041,16 +2169,16 @@ mod windows {
             }
             if !dir_canon.starts_with(&local_prefix) {
                 return Err(ResourceError::UnsupportedControl(
-                    "OS_SANDBOX_SCRATCH_OUTSIDE_LOCAL_ROOT: scratch directory must be strictly beneath .local/"
+                    "OS_SANDBOX_SCRATCH_OUTSIDE_LOCAL_ROOT: scratch directory must be strictly beneath .local/tmp/"
                         .to_string(),
                 ));
             }
-            self.grant_scoped_scratch_acl(scratch_dir, &local_root)
+            self.grant_scoped_scratch_acl(scratch_dir, &local_tmp_root)
         }
 
-        fn apply_scratch_dacl(&self, scratch_dir: &Path) -> Result<(), ResourceError> {
-            type GetNamedSecurityInfoWFn = unsafe extern "system" fn(
-                *const u16,
+        fn apply_scratch_dacl_handle(&self, dir_handle: HANDLE) -> Result<(), ResourceError> {
+            type GetSecurityInfoFn = unsafe extern "system" fn(
+                HANDLE,
                 u32,
                 u32,
                 *mut *mut c_void,
@@ -2065,8 +2193,8 @@ mod windows {
                 *mut c_void,
                 *mut *mut c_void,
             ) -> u32;
-            type SetNamedSecurityInfoWFn = unsafe extern "system" fn(
-                *mut u16,
+            type SetSecurityInfoFn = unsafe extern "system" fn(
+                HANDLE,
                 u32,
                 u32,
                 *mut c_void,
@@ -2075,12 +2203,12 @@ mod windows {
                 *mut c_void,
             ) -> u32;
 
-            let get_sec: GetNamedSecurityInfoWFn =
-                unsafe { std::mem::transmute(self._advapi.symbol("GetNamedSecurityInfoW")?) };
+            let get_sec: GetSecurityInfoFn =
+                unsafe { std::mem::transmute(self._advapi.symbol("GetSecurityInfo")?) };
             let set_entries: SetEntriesInAclWFn =
                 unsafe { std::mem::transmute(self._advapi.symbol("SetEntriesInAclW")?) };
-            let set_sec: SetNamedSecurityInfoWFn =
-                unsafe { std::mem::transmute(self._advapi.symbol("SetNamedSecurityInfoW")?) };
+            let set_sec: SetSecurityInfoFn =
+                unsafe { std::mem::transmute(self._advapi.symbol("SetSecurityInfo")?) };
 
             const SE_FILE_OBJECT: u32 = 1;
             const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
@@ -2090,16 +2218,11 @@ mod windows {
             const TRUSTEE_IS_UNKNOWN: u32 = 0;
             const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 
-            let mut path_w: Vec<u16> = scratch_dir
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
             let mut old_dacl: *mut c_void = null_mut();
             let mut sec_desc: *mut c_void = null_mut();
             let rc_get = unsafe {
                 get_sec(
-                    path_w.as_ptr(),
+                    dir_handle,
                     SE_FILE_OBJECT,
                     DACL_SECURITY_INFORMATION,
                     null_mut(),
@@ -2111,7 +2234,7 @@ mod windows {
             };
             if rc_get != 0 {
                 return Err(ResourceError::UnsupportedControl(format!(
-                    "GetNamedSecurityInfoW failed: {rc_get}"
+                    "GetSecurityInfo failed: {rc_get}"
                 )));
             }
             struct LocalMemGuard(*mut c_void);
@@ -2149,7 +2272,7 @@ mod windows {
 
             let rc_set = unsafe {
                 set_sec(
-                    path_w.as_mut_ptr(),
+                    dir_handle,
                     SE_FILE_OBJECT,
                     DACL_SECURITY_INFORMATION,
                     null_mut(),
@@ -2160,7 +2283,7 @@ mod windows {
             };
             if rc_set != 0 {
                 return Err(ResourceError::UnsupportedControl(format!(
-                    "SetNamedSecurityInfoW failed: {rc_set}"
+                    "SetSecurityInfo failed: {rc_set}"
                 )));
             }
             Ok(())
@@ -2175,22 +2298,26 @@ mod windows {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn find_aegis_local_ancestor(path: &Path) -> Option<PathBuf> {
+    fn find_aegis_local_tmp_ancestor(path: &Path) -> Option<PathBuf> {
         let mut cur = path;
+        let mut child_name: Option<&str> = None;
         loop {
-            if cur
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(".local"))
-            {
-                return Some(cur.to_path_buf());
+            let cur_name = cur.file_name().and_then(|n| n.to_str());
+            if cur_name.is_some_and(|n| n.eq_ignore_ascii_case(".local")) {
+                if child_name.is_some_and(|c| c.eq_ignore_ascii_case("tmp")) {
+                    return Some(cur.join("tmp"));
+                }
+                // Innermost `.local` ancestor is NOT `.local/tmp` (e.g. `~/.local/bin`): refuse.
+                return None;
             }
+            child_name = cur_name;
             cur = cur.parent()?;
         }
     }
 
     fn validate_safe_appcontainer_scratch_canonical(
         canonical_lower: &str,
+        allow_root_itself: bool,
     ) -> Result<(), ResourceError> {
         let lower = canonical_lower.trim_end_matches('\\').to_ascii_lowercase();
         let stripped = lower.strip_prefix("\\\\?\\").unwrap_or(&lower);
@@ -2225,9 +2352,27 @@ mod windows {
                     .to_string(),
             ));
         }
-        // Only permit scoped scratch ACL grants inside an owned `.local` subtree OR strictly
-        // beneath the OS temp directory (never arbitrary user Desktop/Documents/repo source dirs).
-        let under_aegis_local = segments.iter().any(|seg| *seg == ".local");
+        // Reject any `.local` segment whose immediate child is not `tmp` (e.g. `~/.local/bin`,
+        // `~/.local/share`, `~/.local/lib`, or `.local` itself).
+        if let Some(last_local_idx) = segments.iter().rposition(|seg| *seg == ".local") {
+            let next_is_tmp = segments.get(last_local_idx + 1).copied() == Some("tmp");
+            if !next_is_tmp {
+                return Err(ResourceError::UnsupportedControl(
+                    "OS_SANDBOX_SCRATCH_OUTSIDE_LOCAL_ROOT: refusing AppContainer ACL mutation under non-tmp .local directory"
+                        .to_string(),
+                ));
+            }
+        }
+        // Only permit scoped scratch ACL grants inside an AEGIS `.local\tmp\...` subtree
+        // OR strictly beneath the OS temp directory.
+        let local_tmp_pos = segments
+            .windows(2)
+            .rposition(|pair| pair[0] == ".local" && pair[1] == "tmp");
+        let under_aegis_local_tmp = match local_tmp_pos {
+            Some(idx) if allow_root_itself => idx + 2 <= segments.len(),
+            Some(idx) => idx + 2 < segments.len(),
+            None => false,
+        };
         let under_os_temp = verify_non_reparse_dir_canonical(&std::env::temp_dir())
             .ok()
             .is_some_and(|temp_canon| {
@@ -2235,9 +2380,9 @@ mod windows {
                 temp_prefix.push('\\');
                 lower.starts_with(&temp_prefix)
             });
-        if !under_aegis_local && !under_os_temp {
+        if !under_aegis_local_tmp && !under_os_temp {
             return Err(ResourceError::UnsupportedControl(
-                "OS_SANDBOX_SCRATCH_OUTSIDE_LOCAL_ROOT: refusing AppContainer ACL mutation outside AEGIS .local/ or isolated OS temp scratch root"
+                "OS_SANDBOX_SCRATCH_OUTSIDE_LOCAL_ROOT: refusing AppContainer ACL mutation outside AEGIS .local/tmp/ or isolated OS temp scratch root"
                     .to_string(),
             ));
         }
@@ -2271,13 +2416,22 @@ mod windows {
         elapsed < Duration::from_millis(1_500)
     }
 
-    fn verify_non_reparse_dir_canonical(path: &Path) -> Result<String, ResourceError> {
+    fn open_verified_non_reparse_dir(
+        path: &Path,
+        desired_access: u32,
+        allow_delete_share: bool,
+    ) -> Result<(RawHandleGuard, String), ResourceError> {
         let wide = encode_wide_nul_os(path.as_os_str());
+        let share_mode = if allow_delete_share {
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        } else {
+            FILE_SHARE_READ | FILE_SHARE_WRITE
+        };
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                desired_access,
+                share_mode,
                 null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -2319,7 +2473,15 @@ mod windows {
         if written == 0 || (written as usize) >= buf.len() {
             return Err(last_error("GetFinalPathNameByHandleW"));
         }
-        Ok(String::from_utf16_lossy(&buf[..written as usize]).to_lowercase())
+        Ok((
+            guard,
+            String::from_utf16_lossy(&buf[..written as usize]).to_lowercase(),
+        ))
+    }
+
+    fn verify_non_reparse_dir_canonical(path: &Path) -> Result<String, ResourceError> {
+        let (_guard, canonical) = open_verified_non_reparse_dir(path, 0, true)?;
+        Ok(canonical)
     }
 
     fn quote_windows_arg(arg: &OsStr) -> String {
@@ -2622,7 +2784,7 @@ mod windows {
             let cwd_w = cwd.map(|p| encode_wide_nul_os(p.as_os_str()));
             let env_w = env.map(build_windows_env_block);
 
-            let mut si_ex = STARTUPINFOEXW {
+            let si_ex = STARTUPINFOEXW {
                 StartupInfo: STARTUPINFOW {
                     cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
                     dwFlags: STARTF_USESTDHANDLES,
@@ -2670,7 +2832,7 @@ mod windows {
                         flags,
                         env_w.as_ref().map_or(null(), |b| b.as_ptr().cast()),
                         cwd_w.as_ref().map_or(null(), |c| c.as_ptr()),
-                        &mut si_ex.StartupInfo,
+                        &si_ex.StartupInfo,
                         &mut pi,
                     )
                 };
@@ -3675,10 +3837,25 @@ mod windows {
                 );
                 assert!(
                     profile.grant_local_scratch_acl(bad_target).is_err(),
-                    "must refuse grant_local_scratch_acl outside .local/: {}",
+                    "must refuse grant_local_scratch_acl outside .local/tmp/: {}",
                     bad_target.display()
                 );
             }
+            // SEC-L0-003 regression: non-scratch `.local/bin` / `.local/share` directories MUST be denied.
+            let fake_home_local_bin = scoped.path().join("fake_home").join(".local").join("bin");
+            std::fs::create_dir_all(&fake_home_local_bin).expect("create fake .local/bin");
+            assert!(
+                profile
+                    .grant_local_scratch_acl(&fake_home_local_bin)
+                    .is_err(),
+                "must refuse grant_local_scratch_acl on ~/.local/bin"
+            );
+            let fake_local_share = scoped.path().join("fake_home").join(".local").join("share");
+            std::fs::create_dir_all(&fake_local_share).expect("create fake .local/share");
+            assert!(
+                profile.grant_local_scratch_acl(&fake_local_share).is_err(),
+                "must refuse grant_local_scratch_acl on ~/.local/share"
+            );
 
             // Oracle discrimination check: curl timeout (rc=28) and NTSTATUS crashes MUST NOT pass as kernel denial!
             assert!(!is_curl_kernel_connect_denied(
@@ -4010,6 +4187,9 @@ mod portable_isolation_tests {
                     linux_policy::BPF_JMP_JEQ_K => {
                         pc += 1 + usize::from(if acc == ins.k { ins.jt } else { ins.jf });
                     }
+                    linux_policy::BPF_JMP_JGE_K => {
+                        pc += 1 + usize::from(if acc >= ins.k { ins.jt } else { ins.jf });
+                    }
                     linux_policy::BPF_RET_K => return ins.k,
                     other => panic!("unexpected BPF opcode {other:#x}"),
                 }
@@ -4080,6 +4260,42 @@ mod portable_isolation_tests {
                 eval_seccomp_bpf(&net_prog, arch.audit_arch(), arch.nr_ptrace(), 0),
                 linux_policy::SECCOMP_RET_ERRNO | linux_policy::EPERM_ERRNO
             );
+            // SEC-L0-002 regressions: io_uring_{setup,enter,register} denied on all arches,
+            // and x32 ABI syscalls (0x4000_0000 | nr) killed on x86_64.
+            for uring_nr in [
+                arch.nr_io_uring_setup(),
+                arch.nr_io_uring_enter(),
+                arch.nr_io_uring_register(),
+            ] {
+                assert_eq!(
+                    eval_seccomp_bpf(&strict_prog, arch.audit_arch(), uring_nr, 0),
+                    linux_policy::SECCOMP_RET_ERRNO | linux_policy::EPERM_ERRNO
+                );
+                assert_eq!(
+                    eval_seccomp_bpf(&net_prog, arch.audit_arch(), uring_nr, 0),
+                    linux_policy::SECCOMP_RET_ERRNO | linux_policy::EPERM_ERRNO
+                );
+            }
+            if arch == linux_policy::LinuxSeccompArch::X86_64 {
+                assert_eq!(
+                    eval_seccomp_bpf(
+                        &strict_prog,
+                        arch.audit_arch(),
+                        linux_policy::X32_SYSCALL_BIT | arch.nr_socket(),
+                        2
+                    ),
+                    linux_policy::SECCOMP_RET_KILL_PROCESS
+                );
+                assert_eq!(
+                    eval_seccomp_bpf(
+                        &strict_prog,
+                        arch.audit_arch(),
+                        linux_policy::X32_SYSCALL_BIT | arch.nr_ptrace(),
+                        0
+                    ),
+                    linux_policy::SECCOMP_RET_KILL_PROCESS
+                );
+            }
         }
     }
 

@@ -1,10 +1,27 @@
+import base64
+import binascii
 import hashlib
 import json
+import re
 import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+_HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _as_dict(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return cast(dict[str, Any], value)
+    return None
+
+
+def _as_list(value: Any) -> list[Any] | None:
+    if isinstance(value, list):
+        return cast(list[Any], value)
+    return None
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,7 +89,9 @@ class CargoPackage:
         return payload
 
 
-def evaluate_supply_chain_gate(root: str | Path = ROOT, *, require_external_attestation: bool = False) -> dict[str, Any]:
+def evaluate_supply_chain_gate(
+    root: str | Path = ROOT, *, require_external_attestation: bool = False
+) -> dict[str, Any]:
     root_path = Path(root)
     cargo_lock = _read_toml(root_path / "Cargo.lock")
     rust_manifest = _read_toml(root_path / "core" / "rust" / "Cargo.toml")
@@ -83,7 +102,7 @@ def evaluate_supply_chain_gate(root: str | Path = ROOT, *, require_external_atte
     rust_direct = _dependency_names(_all_dependencies(rust_manifest))
     python_direct = tuple(str(dep) for dep in python_manifest.get("project", {}).get("dependencies", []))
     package_records = tuple(package.record() for package in packages)
-    sbom_index = {
+    sbom_index: dict[str, Any] = {
         "schema": "aegis-internal-sbom-index-v1",
         "rust_lock_package_count": len(package_records),
         "rust_direct_dependencies": rust_direct,
@@ -95,7 +114,13 @@ def evaluate_supply_chain_gate(root: str | Path = ROOT, *, require_external_atte
     sbom_index["sbom_index_hash"] = _stable_hash(sbom_index)
     provenance = _provenance(root_path)
     wasi = _wasi_deny_evidence(root_path)
-    release_attestation = _release_attestation_evidence(root_path, sbom_index, provenance, wasi)
+    release_attestation = _release_attestation_evidence(
+        root_path,
+        sbom_index,
+        provenance,
+        wasi,
+        require_external_attestation=require_external_attestation,
+    )
     external_signed_attestation_present = release_attestation["external_signed_attestation_present"]
     checks = (
         _check("cargo_lock_present", bool(sbom_index["cargo_lock_hash"])),
@@ -156,12 +181,13 @@ def evaluate_supply_chain_gate(root: str | Path = ROOT, *, require_external_atte
 
 
 def _cargo_package(entry: Any) -> CargoPackage | None:
-    if not isinstance(entry, dict):
+    entry_dict = _as_dict(entry)
+    if entry_dict is None:
         return None
-    name = entry.get("name")
-    version = entry.get("version")
-    source = entry.get("source", "")
-    checksum = entry.get("checksum", "")
+    name = entry_dict.get("name")
+    version = entry_dict.get("version")
+    source = entry_dict.get("source", "")
+    checksum = entry_dict.get("checksum", "")
     if not isinstance(name, str) or not isinstance(version, str):
         return None
     return CargoPackage(
@@ -173,17 +199,24 @@ def _cargo_package(entry: Any) -> CargoPackage | None:
 
 
 def _dependency_names(dependencies: Any) -> tuple[str, ...]:
-    if not isinstance(dependencies, dict):
+    dep_dict = _as_dict(dependencies)
+    if dep_dict is None:
         return ()
-    return tuple(sorted(str(name) for name in dependencies))
+    return tuple(sorted(str(name) for name in dep_dict))
 
 
 def _all_dependencies(manifest: dict[str, Any]) -> dict[str, Any]:
-    dependencies = dict(manifest.get("dependencies", {}))
-    for target in manifest.get("target", {}).values():
-        if isinstance(target, dict):
-            for name, value in target.get("dependencies", {}).items():
-                dependencies.setdefault(name, value)
+    raw_deps = _as_dict(manifest.get("dependencies"))
+    dependencies: dict[str, Any] = dict(raw_deps) if raw_deps is not None else {}
+    targets = _as_dict(manifest.get("target"))
+    if targets is not None:
+        for raw_target in targets.values():
+            target = _as_dict(raw_target)
+            if target is not None:
+                target_deps = _as_dict(target.get("dependencies"))
+                if target_deps is not None:
+                    for name, value in target_deps.items():
+                        dependencies.setdefault(name, value)
     return dependencies
 
 
@@ -226,11 +259,134 @@ def _wasi_deny_evidence(root_path: Path) -> dict[str, Any]:
     }
 
 
+def _decode_b64(raw: Any) -> bytes | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return base64.b64decode(raw.encode("ascii"), validate=True)
+    except UnicodeEncodeError, binascii.Error, ValueError:
+        return None
+
+
+def _verify_sigstore_bundle_proof(
+    root_path: Path,
+    verification: dict[str, Any],
+    expected_subject_hash: str,
+) -> bool:
+    if verification.get("cryptographically_verified") is not True:
+        return False
+    if verification.get("simulated_cryptography") is True:
+        return False
+    if verification.get("attestation_mode") != "EXTERNAL_SIGSTORE_OIDC_REKOR":
+        return False
+    if verification.get("cryptographic_verifier_exit_code") != 0:
+        return False
+    signer = verification.get("verified_signer_identity")
+    if not isinstance(signer, str) or not signer.strip():
+        return False
+    bundle_rel = verification.get("sigstore_bundle_path")
+    if not isinstance(bundle_rel, str) or not bundle_rel.strip():
+        return False
+    try:
+        resolved_root = root_path.resolve(strict=True)
+        bundle_path = (resolved_root / bundle_rel).resolve(strict=True)
+        if bundle_path.is_symlink() or not bundle_path.is_file():
+            return False
+        bundle_path.relative_to(resolved_root)
+        raw = bundle_path.read_bytes()
+    except OSError, ValueError:
+        return False
+    if hashlib.sha256(raw).hexdigest() != verification.get("signature_bundle_hash"):
+        return False
+    try:
+        bundle = _as_dict(json.loads(raw.decode("utf-8")))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        return False
+    if bundle is None:
+        return False
+    media_type = bundle.get("mediaType")
+    if not isinstance(media_type, str) or "sigstore.bundle" not in media_type:
+        return False
+    vm = _as_dict(bundle.get("verificationMaterial"))
+    if vm is None:
+        return False
+    cert_bytes: bytes | None = None
+    cert_obj = _as_dict(vm.get("certificate"))
+    if cert_obj is not None:
+        cert_bytes = _decode_b64(cert_obj.get("rawBytes"))
+    else:
+        cert_chain = _as_dict(vm.get("x509CertificateChain"))
+        if cert_chain is not None:
+            certs = _as_list(cert_chain.get("certificates"))
+            first_cert = _as_dict(certs[0]) if certs else None
+            if first_cert is not None:
+                cert_bytes = _decode_b64(first_cert.get("rawBytes"))
+    if cert_bytes is None or len(cert_bytes) < 256 or cert_bytes[0] != 0x30:
+        return False
+    if hashlib.sha256(cert_bytes).hexdigest() != verification.get("certificate_identity_hash"):
+        return False
+    tlog_entries = _as_list(vm.get("tlogEntries"))
+    entry = _as_dict(tlog_entries[0]) if tlog_entries else None
+    if entry is None:
+        return False
+    log_id = _as_dict(entry.get("logId"))
+    key_id = _decode_b64(log_id.get("keyId")) if log_id is not None else None
+    canon_body = _decode_b64(entry.get("canonicalizedBody"))
+    if key_id is None or len(key_id) != 32 or canon_body is None or len(canon_body) < 16:
+        return False
+    has_inclusion = False
+    promise = _as_dict(entry.get("inclusionPromise"))
+    if promise is not None:
+        set_bytes = _decode_b64(promise.get("signedEntryTimestamp"))
+        has_inclusion = set_bytes is not None and len(set_bytes) >= 64
+    proof = _as_dict(entry.get("inclusionProof"))
+    if not has_inclusion and proof is not None:
+        root_hash = proof.get("rootHash")
+        has_inclusion = isinstance(root_hash, str) and bool(root_hash)
+    if not has_inclusion:
+        return False
+    if hashlib.sha256(canon_body).hexdigest() != verification.get("transparency_log_entry_hash"):
+        return False
+    subject_bound = False
+    dsse = _as_dict(bundle.get("dsseEnvelope"))
+    msg_sig = _as_dict(bundle.get("messageSignature"))
+    if dsse is not None:
+        payload_bytes = _decode_b64(dsse.get("payload"))
+        sigs = _as_list(dsse.get("signatures"))
+        first_sig = _as_dict(sigs[0]) if sigs else None
+        sig_bytes = _decode_b64(first_sig.get("sig")) if first_sig is not None else None
+        sig_ok = sig_bytes is not None and len(sig_bytes) >= 64
+        if payload_bytes is not None and sig_ok:
+            try:
+                stmt = _as_dict(json.loads(payload_bytes.decode("utf-8")))
+            except UnicodeDecodeError, json.JSONDecodeError:
+                stmt = None
+            if stmt is not None:
+                subjects = _as_list(stmt.get("subject"))
+                if subjects is not None:
+                    for raw_sub in subjects:
+                        sub = _as_dict(raw_sub)
+                        digest_obj = _as_dict(sub.get("digest")) if sub is not None else None
+                        if digest_obj is not None and digest_obj.get("sha256") == expected_subject_hash:
+                            subject_bound = True
+                            break
+    elif msg_sig is not None:
+        md = _as_dict(msg_sig.get("messageDigest"))
+        sig_bytes = _decode_b64(msg_sig.get("signature"))
+        if md is not None and md.get("algorithm") == "SHA2_256" and sig_bytes is not None and len(sig_bytes) >= 64:
+            digest_bytes = _decode_b64(md.get("digest"))
+            if digest_bytes is not None and digest_bytes.hex() == expected_subject_hash.lower():
+                subject_bound = True
+    return subject_bound
+
+
 def _release_attestation_evidence(
     root_path: Path,
     sbom_index: dict[str, Any],
     provenance: dict[str, Any],
     wasi: dict[str, Any],
+    *,
+    require_external_attestation: bool = False,
 ) -> dict[str, Any]:
     artifacts_dir = root_path / "artifacts"
     attestation_path = artifacts_dir / "release_signed_attestation.json"
@@ -248,20 +404,26 @@ def _release_attestation_evidence(
     attestation_file_hash = _file_hash(attestation_path)
     verification_file_hash = _file_hash(verification_path)
     attestation_payload_hash = _stable_hash(attestation) if attestation else ""
-    signature = attestation.get("signature", {}) if isinstance(attestation.get("signature"), dict) else {}
-    verification_ok = (
+    signature: dict[str, Any] = _as_dict(attestation.get("signature")) or {}
+    sig_bundle_hash = verification.get("signature_bundle_hash")
+    tlog_hash = verification.get("transparency_log_entry_hash")
+    cert_hash = verification.get("certificate_identity_hash")
+    verification_ok: bool = (
         verification.get("schema") == "aegis-release-signed-attestation-verification-v1"
         and verification.get("verified") is True
         and isinstance(verification.get("external_verifier"), str)
-        and bool(verification.get("external_verifier", "").strip())
+        and bool(str(verification.get("external_verifier", "")).strip())
         and verification.get("verified_subject_hash") == expected_subject_hash
         and verification.get("attestation_hash") == attestation_payload_hash
-        and verification.get("signature_bundle_hash") == signature.get("signature_bundle_hash")
-        and verification.get("transparency_log_entry_hash") == signature.get("transparency_log_entry_hash")
-        and verification.get("certificate_identity_hash") == signature.get("certificate_identity_hash")
-        and _nonzero_hex(str(verification.get("signature_bundle_hash", "")))
-        and _nonzero_hex(str(verification.get("transparency_log_entry_hash", "")))
-        and _nonzero_hex(str(verification.get("certificate_identity_hash", "")))
+        and isinstance(sig_bundle_hash, str)
+        and isinstance(tlog_hash, str)
+        and isinstance(cert_hash, str)
+        and sig_bundle_hash == signature.get("signature_bundle_hash")
+        and tlog_hash == signature.get("transparency_log_entry_hash")
+        and cert_hash == signature.get("certificate_identity_hash")
+        and _nonzero_hex(sig_bundle_hash)
+        and _nonzero_hex(tlog_hash)
+        and _nonzero_hex(cert_hash)
     )
     attestation_ok = (
         attestation.get("schema") == "aegis-release-signed-attestation-v1"
@@ -269,19 +431,33 @@ def _release_attestation_evidence(
         and _nonzero_hex(attestation_payload_hash)
         and _nonzero_hex(attestation_file_hash)
     )
+    claims_external_crypto = (
+        verification.get("cryptographically_verified") is True
+        or verification.get("external_sigstore_verified") is True
+        or verification.get("simulated_cryptography") is False
+        or verification.get("attestation_mode") == "EXTERNAL_SIGSTORE_OIDC_REKOR"
+    )
+    crypto_proof_valid = _verify_sigstore_bundle_proof(root_path, verification, expected_subject_hash)
 
     if not attestation and not verification:
         status = "missing"
         external_signed_attestation_present = False
         error = "release signed attestation and external verification artifacts missing"
-    elif attestation_ok and verification_ok:
+    elif (
+        attestation_ok
+        and verification_ok
+        and (crypto_proof_valid if (require_external_attestation or claims_external_crypto) else True)
+    ):
         status = "verified"
         external_signed_attestation_present = True
         error = ""
     else:
         status = "invalid"
         external_signed_attestation_present = False
-        error = "release attestation present but not externally verified against expected subject"
+        if attestation_ok and verification_ok and not crypto_proof_valid:
+            error = "release attestation lacks cryptographically verified external Sigstore/Cosign bundle"
+        else:
+            error = "release attestation present but not externally verified against expected subject"
 
     evidence = {
         "schema": "aegis-release-attestation-admission-evidence-v1",
@@ -292,6 +468,7 @@ def _release_attestation_evidence(
         "verification_file_hash": verification_file_hash,
         "verification_payload_hash": _stable_hash(verification) if verification else "",
         "external_signed_attestation_present": external_signed_attestation_present,
+        "cryptographic_sigstore_verified": crypto_proof_valid,
         "attestation_state_recorded": True,
     }
     evidence["release_attestation_evidence_hash"] = _stable_hash(evidence)
@@ -312,6 +489,7 @@ def write_release_signed_attestation_artifacts(
     signature_bundle_hash: str,
     transparency_log_entry_hash: str,
     certificate_identity_hash: str,
+    sigstore_bundle_proof: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     root_path = Path(root)
     report = evaluate_supply_chain_gate(root_path)
@@ -332,17 +510,32 @@ def write_release_signed_attestation_artifacts(
         "signature": signature,
     }
     attestation_hash = _stable_hash(attestation)
-    verification = {
+    verification: dict[str, Any] = {
         "schema": "aegis-release-signed-attestation-verification-v1",
         "truth_claim": False,
         "verified": True,
         "external_verifier": external_verifier,
         "verified_subject_hash": subject_hash,
         "attestation_hash": attestation_hash,
+        "cryptographically_verified": False,
+        "simulated_cryptography": True,
+        "attestation_mode": "LOCAL_HASH_BOUND_UNVERIFIED",
         **signature,
     }
+    if isinstance(sigstore_bundle_proof, dict):
+        verification.update(
+            {
+                "cryptographically_verified": bool(sigstore_bundle_proof.get("cryptographically_verified")),
+                "simulated_cryptography": not bool(sigstore_bundle_proof.get("cryptographically_verified")),
+                "external_sigstore_verified": bool(sigstore_bundle_proof.get("cryptographically_verified")),
+                "attestation_mode": str(sigstore_bundle_proof.get("attestation_mode", "LOCAL_HASH_BOUND_UNVERIFIED")),
+                "sigstore_bundle_path": str(sigstore_bundle_proof.get("sigstore_bundle_path", "")),
+                "verified_signer_identity": str(sigstore_bundle_proof.get("verified_signer_identity", "")),
+                "cryptographic_verifier_exit_code": sigstore_bundle_proof.get("cryptographic_verifier_exit_code"),
+            }
+        )
     writer_valid = (
-        bool(external_verifier.strip())
+        _nonempty_str(external_verifier)
         and _nonzero_hex(signature_bundle_hash)
         and _nonzero_hex(transparency_log_entry_hash)
         and _nonzero_hex(certificate_identity_hash)
@@ -385,10 +578,10 @@ def _check(name: str, ok: bool) -> dict[str, Any]:
 
 def _read_toml(path: Path) -> dict[str, Any]:
     try:
-        payload = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+        payload: Any = tomllib.loads(path.read_text(encoding="utf-8"))
+    except OSError, tomllib.TOMLDecodeError:
         return {}
-    return payload if isinstance(payload, dict) else {}
+    return _as_dict(payload) or {}
 
 
 def _read_text(path: Path) -> str:
@@ -400,10 +593,10 @@ def _read_text(path: Path) -> str:
 
 def _read_json(path: Path) -> dict[str, Any]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        payload: Any = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, json.JSONDecodeError, UnicodeDecodeError:
         return {}
-    return payload if isinstance(payload, dict) else {}
+    return _as_dict(payload) or {}
 
 
 def _file_hash(path: Path) -> str:
@@ -419,8 +612,12 @@ def _file_hash(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def _nonzero_hex(value: str) -> bool:
-    return len(value) == 64 and any(char != "0" for char in value)
+def _nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _nonzero_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(_HEX_64_RE.fullmatch(value)) and any(char != "0" for char in value)
 
 
 def _stable_hash(payload: Any) -> str:

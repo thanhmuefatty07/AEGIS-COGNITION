@@ -151,9 +151,7 @@ def test_cloudflare_3_verdict_findings_coverage_ledger_and_mcp_audit(tmp_path: P
     assert structured["admitted"] is False
 
 
-def test_48_pattern_secret_detector_and_macos_seatbelt_guard(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_48_pattern_secret_detector_and_macos_seatbelt_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(SECRET_PATTERNS) == 48
 
     # Construct synthetic test fixtures dynamically so no raw credential literal exists in source
@@ -223,10 +221,7 @@ def test_hashed_shingle_identifier_hygiene_and_sandbox_profiles(tmp_path: Path) 
     seccomp = json.loads((repo_root / "deploy" / "sandbox" / "aegis-seccomp.json").read_text(encoding="utf-8"))
     assert seccomp["defaultAction"] == "SCMP_ACT_ERRNO"
     denied_syscalls = {
-        name
-        for rule in seccomp["syscalls"]
-        if rule["action"] == "SCMP_ACT_ERRNO"
-        for name in rule["names"]
+        name for rule in seccomp["syscalls"] if rule["action"] == "SCMP_ACT_ERRNO" for name in rule["names"]
     }
     assert {"ptrace", "mount", "unshare", "bpf", "keyctl", "io_uring_setup"}.issubset(denied_syscalls)
     # `clone` MUST NOT be unconditionally allowed; it must gate namespace-creation flags via SCMP_CMP_MASKED_EQ
@@ -320,6 +315,11 @@ def test_audit_fail_closed_verdicts_coverage_ledger_and_scan_read_edge_cases(tmp
     )
     assert self_verify_resp is not None and self_verify_resp["result"]["isError"] is True
 
+    # Register an obligation and host-verified receipt on hub.audit_ledger for strict promotion_mode=True
+    receipt_digest = "ab" * 32
+    hub.audit_ledger.register_obligation("verify scan_read scope", required_receipt_ids=["rcpt-scan-read"])
+    hub.audit_ledger.record_verified_receipt("rcpt-scan-read", output_digest=receipt_digest)
+
     # Independent auditor marking a confirmed finding keeps scope MARKED -> COVERAGE_INCOMPLETE (admitted=False)
     marked_resp, _ = hub.handle_jsonrpc_message(
         {
@@ -332,11 +332,13 @@ def test_audit_fail_closed_verdicts_coverage_ledger_and_scan_read_edge_cases(tmp
                     "spec_text": "Spec",
                     "author_agent_id": "agent-a",
                     "coverage_scopes": ["core/rust/src/security/scan_read.rs"],
-                    "total_auditors": 1,
+                    "total_auditors": 2,
                     "votes": [
                         {
                             "auditor_id": "aud-b",
                             "approved": True,
+                            "verified_receipt_ids": ["rcpt-scan-read"],
+                            "verified_receipt_digests": {"rcpt-scan-read": receipt_digest},
                             "findings": [
                                 {
                                     "severity": "MINOR_RISK",
@@ -345,7 +347,13 @@ def test_audit_fail_closed_verdicts_coverage_ledger_and_scan_read_edge_cases(tmp
                                     "trace": ["entry -> check -> sink"],
                                 }
                             ],
-                        }
+                        },
+                        {
+                            "auditor_id": "aud-c",
+                            "approved": True,
+                            "verified_receipt_ids": ["rcpt-scan-read"],
+                            "verified_receipt_digests": {"rcpt-scan-read": receipt_digest},
+                        },
                     ],
                 },
             },
@@ -357,7 +365,7 @@ def test_audit_fail_closed_verdicts_coverage_ledger_and_scan_read_edge_cases(tmp
     assert marked_sc["admitted"] is False
     assert marked_sc["coverage_ledger"]["marked_scopes"] == ["core/rust/src/security/scan_read.rs"]
 
-    # Independent auditor approving cleanly closes scope CLOSE_CLEAN -> QUORUM_ADMITTED
+    # Independent auditors approving cleanly close scope CLOSE_CLEAN -> QUORUM_ADMITTED
     clean_resp, _ = hub.handle_jsonrpc_message(
         {
             "jsonrpc": "2.0",
@@ -369,8 +377,21 @@ def test_audit_fail_closed_verdicts_coverage_ledger_and_scan_read_edge_cases(tmp
                     "spec_text": "Spec",
                     "author_agent_id": "agent-a",
                     "coverage_scopes": ["core/rust/src/security/scan_read.rs"],
-                    "total_auditors": 1,
-                    "votes": [{"auditor_id": "aud-b", "approved": True}],
+                    "total_auditors": 2,
+                    "votes": [
+                        {
+                            "auditor_id": "aud-b",
+                            "approved": True,
+                            "verified_receipt_ids": ["rcpt-scan-read"],
+                            "verified_receipt_digests": {"rcpt-scan-read": receipt_digest},
+                        },
+                        {
+                            "auditor_id": "aud-c",
+                            "approved": True,
+                            "verified_receipt_ids": ["rcpt-scan-read"],
+                            "verified_receipt_digests": {"rcpt-scan-read": receipt_digest},
+                        },
+                    ],
                 },
             },
         }
@@ -380,3 +401,44 @@ def test_audit_fail_closed_verdicts_coverage_ledger_and_scan_read_edge_cases(tmp
     assert clean_sc["status"] == "QUORUM_ADMITTED"
     assert clean_sc["admitted"] is True
     assert clean_sc["coverage_ledger"]["can_close"] is True
+
+
+def test_sec_l3ci_014_and_015_release_oidc_isolation_and_ci_wheel_lock() -> None:
+    """SEC-L3CI-014 & SEC-L3CI-015: Isolate OIDC permissions in release.yml and lock PR wheel-parity & artifacts/* scope."""
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # SEC-L3CI-014: release.yml least-privilege top-level permissions and isolated attest job
+    release_wf = yaml.safe_load((repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+    assert release_wf["permissions"] == {"contents": "read"}
+    jobs = release_wf["jobs"]
+    assert "build" in jobs and "attest" in jobs
+    build_perms = jobs["build"].get("permissions", {})
+    assert "id-token" not in build_perms and "attestations" not in build_perms
+    for step in jobs["build"]["steps"]:
+        if str(step.get("uses", "")).startswith("actions/checkout@"):
+            assert step.get("with", {}).get("persist-credentials") is False
+        assert "--upgrade pip" not in str(step.get("run", ""))
+    attest_perms = jobs["attest"].get("permissions", {})
+    assert attest_perms.get("id-token") == "write"
+    assert attest_perms.get("attestations") == "write"
+    assert jobs["attest"].get("needs") == "build"
+    for step in jobs["attest"]["steps"]:
+        run_cmd = str(step.get("run", ""))
+        assert "pytest" not in run_cmd and "cargo test" not in run_cmd and "pip install" not in run_cmd
+    assert any(
+        str(step.get("uses", "")).startswith("actions/attest-build-provenance@") for step in jobs["attest"]["steps"]
+    )
+
+    # SEC-L3CI-015: ci.yml wheel-parity uses --require-hashes and --no-deps, and change-scope routes artifacts/*
+    ci_wf = yaml.safe_load((repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    wheel_steps = ci_wf["jobs"]["wheel-parity"]["steps"]
+    smoke_step = next(s for s in wheel_steps if s.get("name") == "Clean install/import/native metadata smoke")
+    smoke_run = str(smoke_step["run"])
+    assert "--require-hashes" in smoke_run
+    assert "--no-deps artifacts/wheels/*.whl" in smoke_run
+    classify_step = next(s for s in ci_wf["jobs"]["change-scope"]["steps"] if s.get("id") == "classify")
+    classify_run = str(classify_step["run"])
+    assert "artifacts/*|" in classify_run
+    assert ".aegis/*|artifacts/*|.local/*" not in classify_run

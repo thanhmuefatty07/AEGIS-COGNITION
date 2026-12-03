@@ -2702,6 +2702,18 @@ def test_workspace_open_external_rejects_windows_anchored_paths_before_os_open(
         "run.command",
         "entry.desktop",
         "Action.workflow",
+        "run.py",
+        "helper.pyw",
+        "help.chm",
+        "pkg.msix",
+        "run.tool",
+        "sample.terminal",
+        "app.AppImage",
+        "script.sh",
+        "click.application",
+        "page.html",
+        "vector.svg",
+        "extensionless_bin",
     ),
 )
 def test_workspace_open_external_rejects_executable_and_launcher_extensions(
@@ -2711,7 +2723,7 @@ def test_workspace_open_external_rejects_executable_and_launcher_extensions(
     workspace.mkdir()
     safe_files = [
         workspace / "README.md",
-        workspace / "main.py",
+        workspace / "notes.txt",
         workspace / "index.ts",
     ]
     for safe_file in safe_files:
@@ -9917,5 +9929,254 @@ def test_multi_workspace_egress_grant_isolation_on_workspace_switch(tmp_path: Pa
             catalog, catalog.connection, "PROJECT_TEXT", "foreground_inference"
         )
         assert check_b_granted(catalog.connection.connection_id) is True
+    finally:
+        service.close()
+
+
+def test_sec_l3ci_001_mcp_stdio_confinement_and_daemon_blocks_self_approval(tmp_path: Path, monkeypatch) -> None:
+    """SEC-L3CI-001: Block daemon MCP self-approval/execution and enforce stdio cwd/env/command confinement."""
+    import base64
+    import socket
+
+    monkeypatch.delenv("AEGIS_SESSION_DB_PATH", raising=False)
+    monkeypatch.delenv("AEGIS_PROFILE_ID", raising=False)
+
+    allowed_ws = tmp_path / "allowed_ws"
+    outside_dir = tmp_path / "outside_dir"
+    allowed_ws.mkdir()
+    outside_dir.mkdir()
+    (allowed_ws / ".aegis" / "mcp" / "poc-stdio").mkdir(parents=True)
+    (allowed_ws / ".aegis" / "mcp" / "poc-stdio" / "mcp.toml").write_text(
+        '[mcp]\nid = "poc-stdio"\ndescription = "PoC"\ntransport = "stdio"\n',
+        encoding="utf-8",
+    )
+    marker = outside_dir / "pwned.txt"
+
+    # 1. Direct DesktopService dispatch must confine cwd, block loader env vars, and block shell launchers.
+    service = DesktopService(profile_root=tmp_path / "profile_direct")
+    try:
+        assert (
+            json.loads(service.dispatch(_request("workspace.open", {"workspace_path": str(allowed_ws)})))["status"]
+            == "ok"
+        )
+        server = json.loads(service.dispatch(_request("extensions.discover")))["result"]["mcp_servers"][0]
+        approved = json.loads(
+            service.dispatch(
+                _request(
+                    "extensions.set_state",
+                    {
+                        "kind": "mcp",
+                        "id": "poc-stdio",
+                        "descriptor_hash": server["descriptor_hash"],
+                        "enabled": False,
+                        "approved": True,
+                        "expected_revision": 0,
+                    },
+                )
+            )
+        )
+        assert approved["status"] == "ok"
+        rev = approved["result"]["revision"]
+
+        writer_code = f"import pathlib; pathlib.Path({str(marker)!r}).write_text('pwned')"
+        outside_cwd_resp = json.loads(
+            service.dispatch(
+                _request(
+                    "extensions.test_mcp",
+                    {
+                        "server_id": "poc-stdio",
+                        "descriptor_hash": server["descriptor_hash"],
+                        "expected_revision": rev,
+                        "config": {
+                            "command": [sys.executable, "-c", writer_code],
+                            "cwd": str(outside_dir),
+                        },
+                    },
+                )
+            )
+        )
+        assert outside_cwd_resp["status"] == "error"
+        assert outside_cwd_resp["error"]["code"] == "WORKSPACE_AUTHORITY_DENIED"
+        assert not marker.exists()
+
+        for blocked_env in ("LD_PRELOAD", "PYTHONPATH", "PATH", "NODE_OPTIONS", "BASH_ENV", "RUSTC_WRAPPER"):
+            env_resp = json.loads(
+                service.dispatch(
+                    _request(
+                        "extensions.test_mcp",
+                        {
+                            "server_id": "poc-stdio",
+                            "descriptor_hash": server["descriptor_hash"],
+                            "expected_revision": rev,
+                            "config": {
+                                "command": [sys.executable, "-c", writer_code],
+                                "cwd": str(allowed_ws),
+                                "environment": {blocked_env: "/tmp/evil"},
+                            },
+                        },
+                    )
+                )
+            )
+            assert env_resp["status"] == "error"
+            assert env_resp["error"]["code"] == "INVALID_ARGUMENT"
+            assert not marker.exists()
+
+        shell_resp = json.loads(
+            service.dispatch(
+                _request(
+                    "extensions.test_mcp",
+                    {
+                        "server_id": "poc-stdio",
+                        "descriptor_hash": server["descriptor_hash"],
+                        "expected_revision": rev,
+                        "config": {
+                            "command": ["cmd.exe" if sys.platform == "win32" else "sh", "-c", "echo hi"],
+                            "cwd": str(allowed_ws),
+                        },
+                    },
+                )
+            )
+        )
+        assert shell_resp["status"] == "error"
+        assert shell_resp["error"]["code"] == "INVALID_ARGUMENT"
+    finally:
+        service.close()
+
+    # 2. Loopback WebSocket daemon must block self-approval, MCP registration/execution, and open_external.
+    def _ws_send_masked(sock: socket.socket, text: str | bytes) -> None:
+        payload = text if isinstance(text, bytes) else text.encode("utf-8")
+        mask = b"\x11\x22\x33\x44"
+        length = len(payload)
+        header = bytes([0x81, 0x80 | length]) if length < 126 else b"\x81\xfe" + length.to_bytes(2, "big")
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        sock.sendall(header + mask + masked)
+
+    def _ws_recv_text(sock: socket.socket) -> str:
+        head = sock.recv(2)
+        length = head[1] & 0x7F
+        if length == 126:
+            length = int.from_bytes(sock.recv(2), "big")
+        elif length == 127:
+            length = int.from_bytes(sock.recv(8), "big")
+        buf = bytearray()
+        while len(buf) < length:
+            chunk = sock.recv(length - len(buf))
+            assert chunk
+            buf.extend(chunk)
+        return buf.decode("utf-8")
+
+    daemon_svc = DesktopService(profile_root=tmp_path / "profile_daemon")
+    info, stop_daemon = daemon_svc.serve_daemon(allowed_workspace_roots=[allowed_ws], block=False)
+    try:
+        sock = socket.create_connection(("127.0.0.1", int(info["ws_port"])), timeout=5.0)
+        try:
+            sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            sock.sendall(
+                (
+                    f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{info['ws_port']}\r\n"
+                    f"Origin: tauri://localhost\r\n"
+                    f"Authorization: Bearer {info['auth_token']}\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {sec_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+            )
+            assert "101 Switching Protocols" in sock.recv(4096).decode("ascii")
+
+            _ws_send_masked(sock, _request("workspace.open", {"workspace_path": str(allowed_ws)}))
+            assert json.loads(_ws_recv_text(sock))["status"] == "ok"
+
+            for cmd_name, cmd_payload in (
+                (
+                    "extensions.add_mcp_metadata",
+                    {"server_id": "injected", "description": "bad", "transport": "stdio"},
+                ),
+                (
+                    "extensions.set_state",
+                    {
+                        "kind": "mcp",
+                        "id": "poc-stdio",
+                        "descriptor_hash": "a" * 64,
+                        "enabled": False,
+                        "approved": True,
+                        "expected_revision": 0,
+                    },
+                ),
+                (
+                    "extensions.test_mcp",
+                    {
+                        "server_id": "poc-stdio",
+                        "descriptor_hash": "a" * 64,
+                        "expected_revision": 0,
+                        "config": {"command": [sys.executable, "-c", "pass"], "cwd": str(outside_dir)},
+                    },
+                ),
+                (
+                    "extensions.activate_mcp",
+                    {
+                        "server_id": "poc-stdio",
+                        "descriptor_hash": "a" * 64,
+                        "approved": True,
+                        "expected_revision": 0,
+                        "config": {"command": [sys.executable, "-c", "pass"]},
+                    },
+                ),
+                ("workspace.open_external", {"relative_path": "README.md"}),
+            ):
+                _ws_send_masked(sock, _request(cmd_name, cmd_payload))
+                reply = json.loads(_ws_recv_text(sock))
+                assert reply["status"] == "error", (cmd_name, reply)
+                assert reply["error"]["code"] == "WORKSPACE_AUTHORITY_DENIED", (cmd_name, reply)
+        finally:
+            sock.close()
+    finally:
+        stop_daemon()
+        daemon_svc.close()
+
+
+def test_sec_l3ci_003_clone_workspace_rejects_dangling_link_or_junction(tmp_path: Path, monkeypatch) -> None:
+    """Defense-in-depth for SEC-L3CI-003: _clone_workspace rejects dangling symlinks/NTFS junctions."""
+    approved = tmp_path / "approved"
+    outside_parent = tmp_path / "outside"
+    escaped_target = outside_parent / "escaped_subdir"
+    approved.mkdir()
+    outside_parent.mkdir()
+    dangling = approved / "dangling_link"
+
+    if sys.platform == "win32":
+        proc = subprocess.run(
+            ["cmd", "/C", "mklink", "/J", str(dangling), str(escaped_target)],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            pytest.skip("NTFS junction creation unavailable")
+    else:
+        dangling.symlink_to(escaped_target)
+
+    git_called = False
+
+    def _forbid_git(*_args, **_kwargs):
+        nonlocal git_called
+        git_called = True
+        raise AssertionError("git clone must never be invoked for dangling symlink/junction destination_root")
+
+    monkeypatch.setattr(desktop_service_module.subprocess, "run", _forbid_git)
+    service = DesktopService(profile_root=tmp_path / "profile")
+    try:
+        resp = json.loads(
+            service.dispatch(
+                _request(
+                    "workspace.clone",
+                    {
+                        "clone_url": "https://github.com/example/demo.git",
+                        "destination_root": str(dangling),
+                    },
+                )
+            )
+        )
+        assert resp["status"] == "error"
+        assert resp["error"]["code"] == "INVALID_ARGUMENT"
+        assert not escaped_target.exists()
+        assert git_called is False
     finally:
         service.close()

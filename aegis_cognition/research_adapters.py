@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import IO, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .lab import SearchProgram, SearchProgramExecutor, _assert_research_host_egress
 from .subagents import AgentClaim, AgentHandler, AgentTaskContext
@@ -84,7 +84,7 @@ def _default_fetch(
     _assert_research_host_egress(expected_host, port=443)
     request = Request(url, headers=dict(headers), method="GET")
     try:
-        with build_opener(_NoRedirectHandler).open(request, timeout=timeout_seconds) as response:
+        with build_opener(ProxyHandler({}), _NoRedirectHandler).open(request, timeout=timeout_seconds) as response:
             final_url = response.geturl()
             _validate_endpoint_shape(final_url, expected_host)
             _assert_research_host_egress(expected_host, port=443)

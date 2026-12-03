@@ -7,6 +7,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 import importlib.util
 import math
+import os
 from pathlib import Path
 import sys
 from typing import Any, Literal, cast
@@ -32,49 +33,110 @@ from .security_harness import evaluate_security_boundaries
 from .store import VerificationStore, default_verification_db_path
 
 
+_TRUSTED_HARNESS_ROOT = Path(__file__).resolve().parents[2]
+_MAX_WORKSPACE_TEXT_BYTES = 4 * 1024 * 1024
+_MAX_BASELINE_JUNIT_BYTES = 16 * 1024 * 1024
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _is_redirected_fs_node(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if bool(is_junction()):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _resolve_confined_workspace_path(
+    root: Path,
+    raw_path: str | Path,
+    *,
+    allow_absolute: bool = False,
+) -> Path | None:
+    """Resolve a path strictly inside `root`, rejecting traversal, drive-relative paths, and ancestor symlinks/junctions."""
+
+    resolved_root = root.expanduser().resolve()
+    raw_text = str(raw_path).strip()
+    if not raw_text or "\x00" in raw_text:
+        return None
+    normalized_text = raw_text.replace("\\", "/")
+    candidate_raw = Path(raw_path)
+    # Reject Windows drive-relative paths (e.g., `C:relative.py` where drive is set without root).
+    if candidate_raw.drive and not candidate_raw.root:
+        return None
+    if not allow_absolute and (candidate_raw.is_absolute() or normalized_text.startswith("/")):
+        return None
+    if ".." in candidate_raw.parts or ".." in Path(normalized_text).parts:
+        return None
+    if candidate_raw.is_absolute():
+        norm_root_parts = tuple(os.path.normcase(p) for p in resolved_root.parts)
+        norm_cand_parts = tuple(os.path.normcase(p) for p in candidate_raw.parts)
+        if len(norm_cand_parts) < len(norm_root_parts) or norm_cand_parts[: len(norm_root_parts)] != norm_root_parts:
+            return None
+        rel_parts = candidate_raw.parts[len(resolved_root.parts) :]
+    else:
+        rel_parts = candidate_raw.parts
+    if ".." in rel_parts:
+        return None
+    # Walk every ancestor component inside `resolved_root` and fail closed on any symlink or NTFS junction.
+    cursor = resolved_root
+    for part in rel_parts:
+        cursor = cursor / part
+        if _is_redirected_fs_node(cursor):
+            return None
+    try:
+        resolved = cursor.resolve(strict=False)
+        resolved.relative_to(resolved_root)
+    except OSError, ValueError:
+        return None
+    return resolved
+
+
 def _safe_read_workspace_file(root: Path, rel_path: str) -> str | None:
-    clean = rel_path.replace("\\", "/").strip()
-    if not clean or clean.startswith("/") or ".." in Path(clean).parts or "\x00" in clean:
-        return None
-    raw = root / clean
-    if raw.is_symlink() or getattr(raw, "is_junction", lambda: False)():
-        return None
-    resolved = raw.resolve(strict=False)
-    try:
-        resolved.relative_to(root)
-    except ValueError:
-        return None
-    if not resolved.is_file():
+    resolved = _resolve_confined_workspace_path(root, rel_path, allow_absolute=False)
+    if resolved is None or not resolved.is_file():
         return None
     try:
+        if resolved.stat().st_size > _MAX_WORKSPACE_TEXT_BYTES:
+            return None
         return resolved.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
 
 
-def _load_repo_script(workspace_root: Path, script_name: str, module_name: str) -> Any:
-    candidates = (
-        workspace_root / "scripts" / script_name,
-        Path(__file__).resolve().parents[2] / "scripts" / script_name,
-    )
-    script_path = next((p for p in candidates if p.is_file()), None)
-    if script_path is None:
-        raise FileNotFoundError(f"scripts/{script_name} not found")
-    repo_root_str = str(script_path.parent.parent)
-    scripts_dir_str = str(script_path.parent)
+def _load_repo_script(_workspace_root: Path, script_name: str, module_name: str) -> Any:
+    """Load a trusted AEGIS harness script exclusively from the harness root, never from untrusted workspaces."""
+
+    if not script_name or Path(script_name).name != script_name or not script_name.endswith(".py"):
+        raise ValueError(f"invalid harness script name: {script_name!r}")
+    trusted_scripts_dir = (_TRUSTED_HARNESS_ROOT / "scripts").resolve()
+    if _is_redirected_fs_node(_TRUSTED_HARNESS_ROOT / "scripts"):
+        raise RuntimeError("trusted harness scripts directory must not be a symlink or junction")
+    script_path = trusted_scripts_dir / script_name
+    if _is_redirected_fs_node(script_path):
+        raise RuntimeError(f"trusted harness script must not be a symlink or junction: {script_name}")
+    resolved_script = script_path.resolve(strict=False)
+    if resolved_script.parent != trusted_scripts_dir or not resolved_script.is_file():
+        raise FileNotFoundError(f"trusted scripts/{script_name} not found")
+    repo_root_str = str(_TRUSTED_HARNESS_ROOT)
+    scripts_dir_str = str(trusted_scripts_dir)
     added_paths: list[str] = []
     for candidate_dir in (repo_root_str, scripts_dir_str):
         if candidate_dir not in sys.path:
             sys.path.insert(0, candidate_dir)
             added_paths.append(candidate_dir)
     try:
-        spec = importlib.util.spec_from_file_location(module_name, script_path)
+        spec = importlib.util.spec_from_file_location(module_name, resolved_script)
         if spec is None or spec.loader is None:
-            raise RuntimeError(f"unable to load script module from {script_path}")
+            raise RuntimeError(f"unable to load script module from {resolved_script}")
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
         spec.loader.exec_module(module)
@@ -287,7 +349,7 @@ def verify_change_gate(
             rs_sut_map[clean] = tuple(int(x) for x in lines)
 
     rust_only_change = bool(rs_sut_map and not py_sut_map)
-    effective_run_rust_cov = run_rust_coverage or rust_only_change
+    effective_run_rust_cov = run_rust_coverage or bool(rs_sut_map)
     started_at = _utc_now()
     sut_cov = (
         collect_rust_sut_coverage(
@@ -330,7 +392,7 @@ def verify_change_gate(
         "toolchain": "cargo-llvm-cov" if is_rust_primary else sys.version.split()[0],
         "platform": sys.platform,
         "executable": "cargo" if is_rust_primary else python_executable,
-        "argv": ("llvm-cov", "--json", *cargo_args) if is_rust_primary else ("-m", "pytest", *test_targets),
+        "argv": ("llvm-cov", "--json", *cargo_args) if is_rust_primary else ("-m", "pytest", "--", *test_targets),
         "working_directory": str(root),
         "environment_fingerprint": {} if is_rust_primary else {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
         "timeout_seconds": float(timeout_seconds),
@@ -368,6 +430,7 @@ def verify_change_gate(
     proof_ids.append(cov_proof.proof_id)
 
     rust_cov_dict: dict[str, object] | None = sut_cov.as_dict() if is_rust_primary else None
+    rust_cov_passed = True
     if effective_run_rust_cov and rs_sut_map and not is_rust_primary:
         rs_cov = collect_rust_sut_coverage(
             root,
@@ -376,6 +439,8 @@ def verify_change_gate(
             timeout_seconds=timeout_seconds,
         )
         rust_cov_dict = rs_cov.as_dict()
+        rust_cov_passed = rs_cov.passed
+        rs_errors = tuple(rs_cov.error_codes) or (() if rs_cov.passed else ("RUST_SUT_COVERAGE_FAILED",))
         rs_proof = facade.record_dynamic_proof(
             active_session_id,
             receipt_id,
@@ -384,45 +449,85 @@ def verify_change_gate(
             passed=rs_cov.passed,
             evidence_summary=rust_cov_dict,
             requirement_ids=req_ids,
-            error_codes=rs_cov.error_codes,
+            error_codes=rs_errors,
         )
         proof_ids.append(rs_proof.proof_id)
-        for code in rs_cov.error_codes:
+        for code in rs_errors:
             if code not in all_errors:
                 all_errors.append(code)
 
     junit_parity_dict: dict[str, object] | None = None
     if baseline_junit_xml is not None:
-        if sut_cov.junit_xml is None:
-            if "MALFORMED_RESULT" not in all_errors:
-                all_errors.append("MALFORMED_RESULT")
-            junit_parity_dict = {"ok": False, "error_codes": ["MALFORMED_RESULT"]}
-        else:
-            base_src: str | Path = (
-                baseline_junit_xml
-                if isinstance(baseline_junit_xml, Path)
-                else (
-                    Path(baseline_junit_xml) if not baseline_junit_xml.lstrip().startswith("<") else baseline_junit_xml
+        is_inline_xml = isinstance(baseline_junit_xml, str) and baseline_junit_xml.lstrip().startswith("<")
+        confined_base_path: Path | None = None
+        if not is_inline_xml:
+            confined_base_path = _resolve_confined_workspace_path(root, baseline_junit_xml, allow_absolute=True)
+            if confined_base_path is None or not confined_base_path.is_file():
+                parity_err = "PATH_ESCAPE_REJECTED" if confined_base_path is None else "BASELINE_JUNIT_MISSING"
+                junit_parity_dict = {"ok": False, "error_codes": [parity_err]}
+                parity_proof = facade.record_dynamic_proof(
+                    active_session_id,
+                    receipt_id,
+                    proof_kind="JUNIT_PARITY",
+                    observer_boundary="STATIC_AND_HOST_REPORT",
+                    passed=False,
+                    evidence_summary=junit_parity_dict,
+                    requirement_ids=req_ids,
+                    error_codes=(parity_err,),
                 )
-            )
-            base_inv = parse_junit_xml_inventory(base_src)
-            cand_inv = parse_junit_xml_inventory(sut_cov.junit_xml)
-            parity = compare_execution_inventories(base_inv, cand_inv, allow_skips=False)
-            junit_parity_dict = parity.as_dict()
-            parity_proof = facade.record_dynamic_proof(
-                active_session_id,
-                receipt_id,
-                proof_kind="JUNIT_PARITY",
-                observer_boundary="STATIC_AND_HOST_REPORT",
-                passed=parity.ok,
-                evidence_summary=junit_parity_dict,
-                requirement_ids=req_ids,
-                error_codes=parity.error_codes,
-            )
-            proof_ids.append(parity_proof.proof_id)
-            for code in parity.error_codes:
-                if code not in all_errors:
-                    all_errors.append(code)
+                proof_ids.append(parity_proof.proof_id)
+                if parity_err not in all_errors:
+                    all_errors.append(parity_err)
+            else:
+                try:
+                    if confined_base_path.stat().st_size > _MAX_BASELINE_JUNIT_BYTES:
+                        junit_parity_dict = {"ok": False, "error_codes": ["BASELINE_JUNIT_TOO_LARGE"]}
+                        parity_proof = facade.record_dynamic_proof(
+                            active_session_id,
+                            receipt_id,
+                            proof_kind="JUNIT_PARITY",
+                            observer_boundary="STATIC_AND_HOST_REPORT",
+                            passed=False,
+                            evidence_summary=junit_parity_dict,
+                            requirement_ids=req_ids,
+                            error_codes=("BASELINE_JUNIT_TOO_LARGE",),
+                        )
+                        proof_ids.append(parity_proof.proof_id)
+                        if "BASELINE_JUNIT_TOO_LARGE" not in all_errors:
+                            all_errors.append("BASELINE_JUNIT_TOO_LARGE")
+                        confined_base_path = None
+                except OSError:
+                    junit_parity_dict = {"ok": False, "error_codes": ["BASELINE_JUNIT_MISSING"]}
+                    confined_base_path = None
+                    if "BASELINE_JUNIT_MISSING" not in all_errors:
+                        all_errors.append("BASELINE_JUNIT_MISSING")
+        if junit_parity_dict is None:
+            if sut_cov.junit_xml is None:
+                if "MALFORMED_RESULT" not in all_errors:
+                    all_errors.append("MALFORMED_RESULT")
+                junit_parity_dict = {"ok": False, "error_codes": ["MALFORMED_RESULT"]}
+            else:
+                base_src: str | Path = (
+                    cast(str, baseline_junit_xml) if is_inline_xml else cast(Path, confined_base_path)
+                )
+                base_inv = parse_junit_xml_inventory(base_src)
+                cand_inv = parse_junit_xml_inventory(sut_cov.junit_xml)
+                parity = compare_execution_inventories(base_inv, cand_inv, allow_skips=False)
+                junit_parity_dict = parity.as_dict()
+                parity_proof = facade.record_dynamic_proof(
+                    active_session_id,
+                    receipt_id,
+                    proof_kind="JUNIT_PARITY",
+                    observer_boundary="STATIC_AND_HOST_REPORT",
+                    passed=parity.ok,
+                    evidence_summary=junit_parity_dict,
+                    requirement_ids=req_ids,
+                    error_codes=parity.error_codes,
+                )
+                proof_ids.append(parity_proof.proof_id)
+                for code in parity.error_codes:
+                    if code not in all_errors:
+                        all_errors.append(code)
 
     mutation_dict: dict[str, object] | None = None
     combined_sut_map: dict[str, Sequence[int]] = {**py_sut_map, **rs_sut_map}
@@ -548,6 +653,7 @@ def verify_change_gate(
     ok = (
         not all_errors
         and sut_cov.passed
+        and rust_cov_passed
         and (
             bool(assessment.get("final_assurance", False))
             if enforcement_mode == "ENFORCED"
@@ -734,8 +840,25 @@ def run_benchmark_gate(
 
     root = Path(workspace_root).expanduser().resolve()
     linter = _load_anti_toy_linter(root)
-    lint_report = linter.run_lint(root, target_paths=target_paths)
-    findings = [asdict(f) for f in lint_report.findings]
+    confined_targets: list[str] | None = None
+    escaped_target_findings: list[dict[str, object]] = []
+    if target_paths is not None:
+        confined_targets = []
+        for raw_target in target_paths:
+            resolved_target = _resolve_confined_workspace_path(root, raw_target, allow_absolute=True)
+            if resolved_target is None:
+                escaped_target_findings.append(
+                    {
+                        "file": str(raw_target),
+                        "line": 1,
+                        "rule_id": "BENCH_TARGET_PATH_ESCAPE",
+                        "message": "target_paths entry escapes workspace_root or traverses a symlink/junction",
+                    }
+                )
+            else:
+                confined_targets.append(str(resolved_target.relative_to(root).as_posix()))
+    lint_report = linter.run_lint(root, target_paths=confined_targets)
+    findings = [*escaped_target_findings, *(asdict(f) for f in lint_report.findings)]
     error_codes: list[str] = []
     for item in findings:
         rid = str(item["rule_id"])

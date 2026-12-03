@@ -419,17 +419,21 @@ def _is_safe_evidence_file(path: Path, root: Path) -> bool:
     return resolved.is_file()
 
 
-def _load_anti_toy_linter(root: Path) -> Any:
-    candidates = (
-        root / "scripts" / "anti_toy_benchmark_lint.py",
-        ROOT / "scripts" / "anti_toy_benchmark_lint.py",
-    )
-    script_path = next((p for p in candidates if p.is_file()), None)
-    if script_path is None:
-        raise FileNotFoundError("scripts/anti_toy_benchmark_lint.py not found")
-    spec = importlib.util.spec_from_file_location("aegis_bench_gate_anti_toy_lint", script_path)
+def _load_anti_toy_linter(_root: Path) -> Any:
+    """Load the trusted harness anti-toy benchmark linter strictly from `ROOT`, never untrusted workspaces."""
+
+    scripts_dir = (ROOT / "scripts").resolve()
+    if (ROOT / "scripts").is_symlink() or getattr(ROOT / "scripts", "is_junction", lambda: False)():
+        raise RuntimeError("trusted scripts directory must not be a symlink or junction")
+    script_path = scripts_dir / "anti_toy_benchmark_lint.py"
+    if script_path.is_symlink() or getattr(script_path, "is_junction", lambda: False)():
+        raise RuntimeError("trusted anti_toy_benchmark_lint.py must not be a symlink or junction")
+    resolved = script_path.resolve(strict=False)
+    if resolved.parent != scripts_dir or not resolved.is_file():
+        raise FileNotFoundError("trusted scripts/anti_toy_benchmark_lint.py not found")
+    spec = importlib.util.spec_from_file_location("aegis_bench_gate_anti_toy_lint", resolved)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load anti_toy_benchmark_lint from {script_path}")
+        raise RuntimeError(f"unable to load anti_toy_benchmark_lint from {resolved}")
     module = importlib.util.module_from_spec(spec)
     sys.modules["aegis_bench_gate_anti_toy_lint"] = module
     spec.loader.exec_module(module)
@@ -597,27 +601,54 @@ def validate_v3_comparison_record(
     att: Mapping[str, object] | None = (
         cast(Mapping[str, object], att_obj) if isinstance(att_obj, Mapping) else fallback_attestation
     )
-    in_loop_digest = str(
-        record.get("in_loop_output_digest")
-        or record.get("output_digest")
-        or (att.get("in_loop_output_digest") if att else "")
-        or (att.get("output_digest") if att else "")
-        or ""
-    ).strip()
-    sut_prov = str(record.get("sut_provenance_hash") or (att.get("sut_provenance_hash") if att else "") or "").strip()
-    canary_att = str(
-        record.get("canary_attestation_hash") or (att.get("canary_attestation_hash") if att else "") or ""
-    ).strip()
-    validator_passed = (
-        record.get("validator_passed")
-        if "validator_passed" in record
-        else (att.get("validator_passed") if att is not None else None)
+    rec_digest = str(record.get("in_loop_output_digest") or record.get("output_digest") or "").strip()
+    rec_sut_prov = str(record.get("sut_provenance_hash") or "").strip()
+    rec_canary_att = str(record.get("canary_attestation_hash") or "").strip()
+    att_digest = (
+        str(att.get("in_loop_output_digest") or att.get("output_digest") or "").strip() if att is not None else ""
     )
-    distinct_digests = (
-        record.get("distinct_output_digests")
-        if "distinct_output_digests" in record
-        else (att.get("distinct_output_digests") if att is not None else None)
-    )
+    att_sut_prov = str(att.get("sut_provenance_hash") or "").strip() if att is not None else ""
+    att_canary_att = str(att.get("canary_attestation_hash") or "").strip() if att is not None else ""
+
+    # Attestation fields are authoritative; top-level comparison fields may NEVER override a failed
+    # or disagreeing attestation record.
+    in_loop_digest = att_digest or rec_digest
+    sut_prov = att_sut_prov or rec_sut_prov
+    canary_att = att_canary_att or rec_canary_att
+
+    if att is not None:
+        if rec_digest and att_digest and rec_digest != att_digest:
+            errors.append("BENCH_ATTESTATION_INTEGRITY_FAILED")
+        if rec_sut_prov and att_sut_prov and rec_sut_prov != att_sut_prov:
+            errors.append("BENCH_ATTESTATION_INTEGRITY_FAILED")
+        if rec_canary_att and att_canary_att and rec_canary_att != att_canary_att:
+            errors.append("BENCH_ATTESTATION_INTEGRITY_FAILED")
+
+        att_val_passed = att.get("validator_passed")
+        att_val_rc = att.get("validator_exit_code")
+        rec_val_passed = record.get("validator_passed") if "validator_passed" in record else None
+        validator_passed: bool | None = (
+            att_val_passed is True
+            and _is_exact_int(att_val_rc)
+            and int(cast(int, att_val_rc)) == 0
+            and rec_val_passed is not False
+        )
+        if rec_val_passed is True and att_val_passed is not True:
+            errors.append("BENCH_ATTESTATION_INTEGRITY_FAILED")
+
+        att_distinct = att.get("distinct_output_digests")
+        rec_distinct = record.get("distinct_output_digests") if "distinct_output_digests" in record else None
+        if (
+            rec_distinct is not None
+            and _is_exact_int(rec_distinct)
+            and _is_exact_int(att_distinct)
+            and int(cast(int, rec_distinct)) != int(cast(int, att_distinct))
+        ):
+            errors.append("BENCH_ATTESTATION_INTEGRITY_FAILED")
+        distinct_digests = att_distinct
+    else:
+        validator_passed = False
+        distinct_digests = None
 
     if not _is_sha256_hex(in_loop_digest) or validator_passed is not True:
         errors.append("BENCH_VALIDATOR_FAILED")
@@ -639,11 +670,11 @@ def validate_v3_comparison_record(
             or int(cast(int, rec_iters)) < int(cast(int, rec_blocks))
         ):
             errors.append("BENCH_ENFORCED_ATTESTATION_MISSING")
-        if "attestation_hash" in att:
-            att_hash_val = att.get("attestation_hash")
-            expected_att = _expected_attestation_hash(att)
-            if not _is_sha256_hex(att_hash_val) or expected_att is None or att_hash_val != expected_att:
-                errors.append("BENCH_ATTESTATION_INTEGRITY_FAILED")
+        # Require cryptographic `attestation_hash` unconditionally (never skip when absent).
+        att_hash_val = att.get("attestation_hash")
+        expected_att = _expected_attestation_hash(att)
+        if not _is_sha256_hex(att_hash_val) or expected_att is None or att_hash_val != expected_att:
+            errors.append("BENCH_ATTESTATION_INTEGRITY_FAILED")
     else:
         errors.append("BENCH_ENFORCED_ATTESTATION_MISSING")
 
@@ -705,6 +736,48 @@ def validate_v3_comparison_record(
     return (not dedup_errors, dedup_errors, summary)
 
 
+def _expected_canary_attestation_hash(canary: Mapping[str, object]) -> str | None:
+    """Recompute the canonical BLAKE2b canary attestation hash matching `run_sut_canary_check`."""
+
+    mode = str(canary.get("mode", "")).strip()
+    if mode not in {"WORKLOAD_SCALING", "WORKTREE_SUT_PERTURBATION"}:
+        return None
+    sut_prov = str(canary.get("sut_provenance_hash", "")).strip()
+    if not _is_sha256_hex(sut_prov):
+        return None
+    raw_ratio = canary.get("scaling_ratio")
+    if (
+        type(raw_ratio) not in (int, float)
+        or isinstance(raw_ratio, bool)
+        or not math.isfinite(float(cast(int | float, raw_ratio)))
+    ):
+        return None
+    raw_fresh = canary.get("fresh_input_digests")
+    if not isinstance(raw_fresh, (list, tuple)):
+        return None
+    fresh_list = [str(d) for d in cast(Sequence[object], raw_fresh) if type(d) is str]
+    if len(fresh_list) != len(cast(Sequence[object], raw_fresh)):
+        return None
+    payload: dict[str, object] = {
+        "schema": "aegis-sut-canary-attestation-v3",
+        "mode": mode,
+        "sut_provenance_hash": sut_prov,
+        "passed": bool(canary.get("passed") is True),
+        "scaling_ratio": round(float(cast(int | float, raw_ratio)), 6),
+        "fresh_input_digests": fresh_list,
+        "valid_output_accepted": bool(canary.get("valid_output_accepted") is True),
+        "corrupted_output_rejected": bool(canary.get("corrupted_output_rejected") is True),
+    }
+    if mode == "WORKLOAD_SCALING":
+        acc_n = str(canary.get("acc_n_digest", "")).strip()
+        acc_2n = str(canary.get("acc_2n_digest", "")).strip()
+        if not (_is_sha256_hex(acc_n) and _is_sha256_hex(acc_2n)):
+            return None
+        payload["acc_n_digest"] = acc_n
+        payload["acc_2n_digest"] = acc_2n
+    return _benchmark_blake2b_digest(payload)
+
+
 def validate_v3_canary_record(
     canary: Mapping[str, object],
     *,
@@ -747,6 +820,10 @@ def validate_v3_canary_record(
     canary_att = str(canary.get("canary_attestation_hash", "")).strip()
     if not _is_sha256_hex(sut_prov) or not _is_sha256_hex(canary_att):
         errors.append("BENCH_CANARY_ATTESTATION_MISSING")
+    else:
+        expected_canary = _expected_canary_attestation_hash(canary)
+        if expected_canary is None or canary_att != expected_canary:
+            errors.append("BENCH_CANARY_ATTESTATION_MISMATCH")
 
     dedup_errors = list(dict.fromkeys(errors))
     summary: dict[str, object] = {
@@ -852,8 +929,10 @@ def evaluate_v3_benchmark_gate(
 
         raw_comparisons = evidence_doc.get("comparisons") or evidence_doc.get("paired_comparisons")
         if isinstance(raw_comparisons, (list, tuple)) and len(cast(Sequence[object], raw_comparisons)) > 0:
+            typed_comparisons = cast(Sequence[object], raw_comparisons)
+            expected_holm_family_size = len(typed_comparisons)
             all_validators_ok = True
-            for raw_comp in cast(Sequence[object], raw_comparisons):
+            for raw_comp in typed_comparisons:
                 if not isinstance(raw_comp, Mapping):
                     error_codes.append("BENCH_V3_EVIDENCE_MALFORMED")
                     all_validators_ok = False
@@ -863,6 +942,15 @@ def evaluate_v3_benchmark_gate(
                     fallback_attestation=shared_att,
                     fallback_contamination_verdict=env_contam,
                 )
+                comp_family = comp_sum.get("holm_family_size")
+                if not _is_exact_int(comp_family) or int(cast(int, comp_family)) < expected_holm_family_size:
+                    comp_ok = False
+                    if "BENCH_HOLM_FAMILY_SIZE_UNDERSTATED" not in comp_errs:
+                        comp_errs.append("BENCH_HOLM_FAMILY_SIZE_UNDERSTATED")
+                    if "BENCH_HOLM_NOT_APPLIED" not in comp_errs:
+                        comp_errs.append("BENCH_HOLM_NOT_APPLIED")
+                    comp_sum["ok"] = False
+                    comp_sum["error_codes"] = list(dict.fromkeys(comp_errs))
                 comparison_summaries.append(comp_sum)
                 if comp_ok:
                     comparisons_passed += 1

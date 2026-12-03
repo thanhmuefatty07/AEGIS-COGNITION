@@ -285,13 +285,14 @@ pub fn hydrate_handles(
         if lines.is_empty() {
             continue;
         }
+        let max_lines = lines.len();
         let s_line = sym.start_line.saturating_sub(context_lines).max(1);
         let e_line = sym
             .end_line
             .saturating_add(context_lines)
-            .min(lines.len() as u32);
-        let start_idx = (s_line as usize).saturating_sub(1);
-        let end_idx = (e_line as usize).min(lines.len());
+            .min(max_lines as u32);
+        let start_idx = (s_line as usize).saturating_sub(1).min(max_lines);
+        let end_idx = (e_line as usize).min(max_lines).max(start_idx);
         let mut snippet = lines[start_idx..end_idx].join("\n");
         let mut truncated = false;
         if snippet.len() > remaining {
@@ -397,4 +398,57 @@ pub fn render_l2_blast_radius(
 
     let rendered = lines.join("\n");
     (blast, rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Lang, SymKind};
+    use crate::store::format::{FileBuildRecord, SymBuildRecord, build_csr_bytes};
+    use crate::store::mmap_csr::MmapCsr;
+    use crate::store::overlay::DeltaOverlay;
+    use std::sync::Arc;
+
+    #[test]
+    fn hydrate_handles_clamps_out_of_range_and_inverted_line_spans_without_panicking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("short.rs");
+        let body = b"line1\nline2\nline3\n";
+        std::fs::write(&src_path, body).expect("write short.rs");
+        let hash = *blake3::hash(body).as_bytes();
+
+        let files = vec![FileBuildRecord {
+            rel_path: "short.rs".to_owned(),
+            lang: Lang::Rust,
+            flags: 0,
+            blake3_hash: hash,
+        }];
+        let syms = vec![SymBuildRecord {
+            file_id: 0,
+            parent_sym_id: u32::MAX,
+            short_name: "oob_fn".to_owned(),
+            qualname: "short::oob_fn".to_owned(),
+            signature: "fn oob_fn()".to_owned(),
+            start_line: 50,
+            end_line: 55,
+            kind: SymKind::Fn,
+            lang: Lang::Rust,
+            flags: 0,
+            community_id: 0,
+            ast_hash: 7,
+        }];
+        let csr_bytes = build_csr_bytes(1, [0u8; 32], &files, &syms, &[]);
+        let csr = Arc::new(MmapCsr::from_vec(csr_bytes).expect("valid csr"));
+        let overlay = DeltaOverlay::for_base(Some(&csr));
+        let snap = GraphSnapshot {
+            epoch: 1,
+            merkle_root: [0u8; 32],
+            base: Some(csr),
+            overlay: Arc::new(overlay),
+        };
+
+        let spans = hydrate_handles(dir.path(), &snap, &[0], 1, 4096).expect("must not panic");
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].text.is_empty());
+    }
 }

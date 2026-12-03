@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,10 +44,57 @@ from scripts.cloud_m8.provenance import (  # noqa: E402
     get_git_head_sha,
     resolve_cli_executable,
     run_cli_cmd,
+    sha256_file,
 )
 
 STARTUP_SCRIPT = Path(__file__).resolve().parent / "startup_compute.sh"
 DEFAULT_BUCKET = DEFAULT_RESEARCH_BUCKET
+SPOT_MINIMAL_SCOPES = (
+    "https://www.googleapis.com/auth/devstorage.read_write,"
+    "https://www.googleapis.com/auth/compute,"
+    "https://www.googleapis.com/auth/logging.write"
+)
+
+_PROJECT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+_ZONE_RE = re.compile(r"^[a-z0-9-]{2,63}$")
+_TIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_VM_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+_MACHINE_TYPE_RE = re.compile(r"^[a-z0-9-]{1,63}$")
+_HEAD_SHA_RE = re.compile(r"^([0-9a-fA-F]{7,40}|HEAD|UNKNOWN_HEAD)$")
+_REGISTRY_RE = re.compile(r"^[A-Za-z0-9._/-]{1,256}$")
+_SECRET_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,127}$")
+_SERVICE_ACCOUNT_RE = re.compile(r"^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_BLOCKED_SECRET_ENV_PREFIXES: tuple[str, ...] = (
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "NODE_",
+    "BASH_FUNC_",
+    "RUSTC_",
+    "CARGO_",
+)
+_BLOCKED_SECRET_ENV_NAMES: frozenset[str] = frozenset(
+    {"PATH", "IFS", "ENV", "BASH_ENV", "SHELL", "HOME", "USER", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}
+)
+
+
+def _validate_safe_field(name: str, value: object, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or pattern.fullmatch(value) is None:
+        raise ValueError(f"Invalid or unsafe SpotVMConfig field {name!r}: {value!r}")
+    return value
+
+
+def _validate_secret_name(name: object) -> str:
+    if not isinstance(name, str) or _SECRET_NAME_RE.fullmatch(name) is None:
+        raise ValueError(f"Invalid or unsafe secret name: {name!r}")
+    env_var = name.upper().replace("-", "_")
+    if env_var in _BLOCKED_SECRET_ENV_NAMES or any(env_var.startswith(p) for p in _BLOCKED_SECRET_ENV_PREFIXES):
+        raise ValueError(f"Forbidden loader/runtime secret environment name: {name!r}")
+    return name
+
 
 TIER_MACHINE_MAP: dict[str, str] = {
     "h1": "e2-standard-2",
@@ -79,6 +127,8 @@ class SpotVMConfig:
     secret_names: tuple[str, ...] = ()
     sccache_enabled: bool = True
     max_runtime_seconds: int = 3600
+    service_account: str = ""
+    repo_archive_sha256: str = ""
 
     def __post_init__(self) -> None:
         if not self.gcs_bucket:
@@ -93,6 +143,31 @@ class SpotVMConfig:
         if not 60 <= int(self.max_runtime_seconds) <= 14_400:
             raise ValueError("max_runtime_seconds must be between 60 and 14400")
         object.__setattr__(self, "max_runtime_seconds", int(self.max_runtime_seconds))
+        _validate_safe_field("project_id", self.project_id, _PROJECT_ID_RE)
+        _validate_safe_field("zone", self.zone, _ZONE_RE)
+        _validate_safe_field("tier", self.tier, _TIER_RE)
+        _validate_safe_field("gcs_bucket", self.gcs_bucket, _BUCKET_RE)
+        _validate_safe_field("run_id", self.run_id, _RUN_ID_RE)
+        if self.vm_name:
+            _validate_safe_field("vm_name", self.vm_name, _VM_NAME_RE)
+        _validate_safe_field("machine_type", self.machine_type, _MACHINE_TYPE_RE)
+        _validate_safe_field("boot_disk_type", self.boot_disk_type, _MACHINE_TYPE_RE)
+        if self.head_sha:
+            _validate_safe_field("head_sha", self.head_sha, _HEAD_SHA_RE)
+        if self.artifact_registry:
+            _validate_safe_field("artifact_registry", self.artifact_registry, _REGISTRY_RE)
+        if self.service_account:
+            _validate_safe_field("service_account", self.service_account, _SERVICE_ACCOUNT_RE)
+        if self.repo_archive_sha256:
+            _validate_safe_field("repo_archive_sha256", self.repo_archive_sha256, _SHA256_HEX_RE)
+        for sec in self.secret_names:
+            _validate_secret_name(sec)
+
+    @property
+    def resolved_service_account(self) -> str:
+        if self.service_account:
+            return self.service_account
+        return f"aegis-m8-spot-runner@{self.project_id}.iam.gserviceaccount.com"
 
     @property
     def region(self) -> str:
@@ -239,7 +314,7 @@ class GCPSpotOrchestrator:
         return f"gs://{config.gcs_bucket}/runs/{config.resolved_run_prefix}/evidence-{config.resolved_vm_name}.tar.gz"
 
     def package_repository(self, output_tar: Path) -> Path:
-        """Package repository files including `.git` and `desktop/`, excluding build caches."""
+        """Package repository sources while strictly excluding secrets, private agent state, and build caches."""
         output_tar.parent.mkdir(parents=True, exist_ok=True)
         exclude_top_dirs = {
             ".venv",
@@ -248,9 +323,19 @@ class GCPSpotOrchestrator:
             "__pycache__",
             ".pytest_cache",
             ".agents",
+            ".aegis",
+            ".codex",
+            ".cursor",
+            ".cursorrules",
+            ".serena",
+            ".sixth",
+            ".claude",
+            ".gemini",
+            "graphify-out",
             "node_modules",
             ".local",
             "dist",
+            ".wheel-smoke",
         }
         exclude_any_parts = {
             ".venv",
@@ -261,18 +346,85 @@ class GCPSpotOrchestrator:
             ".mypy_cache",
             ".ruff_cache",
             "node_modules",
+            ".agents",
+            ".aegis",
+            ".codex",
+            ".cursor",
+            ".cursorrules",
+            ".serena",
+            ".sixth",
+            ".claude",
+            ".gemini",
+            "graphify-out",
+            ".local",
+            ".wheel-smoke",
         }
         exclude_artifact_subdirs = {"suites", "suite-status", "evidence", "private"}
+        allowed_env_templates = {".env.example", ".env.template", ".env.sample"}
+        excluded_git_children = {
+            "config",
+            "credentials",
+            "hooks",
+            "logs",
+            "worktrees",
+            "modules",
+            "fetch_head",
+            "commit_editmsg",
+            "info",
+        }
+        excluded_secret_filenames = {
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            "credentials.json",
+            "application_default_credentials.json",
+            ".htpasswd",
+        }
+        excluded_secret_suffixes = (
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".jks",
+            ".kdbx",
+            ".ppk",
+            ".sqlite",
+            ".sqlite3",
+            ".db",
+            ".db-wal",
+            ".db-shm",
+            ".wal",
+            ".shm",
+        )
+
+        def _is_excluded_env_name(name_lower: str) -> bool:
+            if name_lower in allowed_env_templates:
+                return False
+            return name_lower == ".env" or name_lower.startswith(".env.")
 
         def _filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            if tarinfo.issym() or tarinfo.islnk():
+                return None
             parts = Path(tarinfo.name).parts
-            for part in parts:
-                if part in exclude_any_parts:
+            lower_parts: list[str] = [part.casefold() for part in parts]
+            if not lower_parts:
+                return None
+            for part in lower_parts:
+                if part in exclude_any_parts or _is_excluded_env_name(part):
                     return None
-            if len(parts) >= 2 and parts[0] == "artifacts" and parts[1] in exclude_artifact_subdirs:
+            if lower_parts[0] == ".git" and len(lower_parts) >= 2 and lower_parts[1] in excluded_git_children:
+                return None
+            leaf = lower_parts[-1]
+            if leaf in excluded_secret_filenames or leaf.endswith(excluded_secret_suffixes):
+                return None
+            if len(lower_parts) >= 2 and lower_parts[0] == "artifacts" and lower_parts[1] in exclude_artifact_subdirs:
                 return None
             if (
-                (tarinfo.name.endswith(".pyc") or tarinfo.name.endswith(".lock"))
+                (leaf.endswith(".pyc") or leaf.endswith(".lock"))
                 and "uv.lock" not in tarinfo.name
                 and "Cargo.lock" not in tarinfo.name
             ):
@@ -281,7 +433,10 @@ class GCPSpotOrchestrator:
 
         with tarfile.open(output_tar, "w:gz") as tar:
             for item in sorted(self.root.iterdir(), key=lambda p: p.name):
-                if item.name in exclude_top_dirs:
+                lower_name = item.name.casefold()
+                if lower_name in exclude_top_dirs or _is_excluded_env_name(lower_name):
+                    continue
+                if item.is_symlink():
                     continue
                 tar.add(item, arcname=item.name, filter=_filter)
         return output_tar
@@ -314,25 +469,47 @@ class GCPSpotOrchestrator:
         self,
         config: SpotVMConfig,
         startup_script_path: Path,
+        *,
+        repo_archive_sha256: str = "",
     ) -> list[str]:
-        """Build strict gcloud compute instances create arguments (no-address + IAP + NAT ready)."""
+        """Build strict gcloud compute instances create arguments (no-address + IAP + NAT + minimal IAM)."""
+        _validate_safe_field("project_id", config.project_id, _PROJECT_ID_RE)
+        _validate_safe_field("zone", config.zone, _ZONE_RE)
+        _validate_safe_field("tier", config.tier, _TIER_RE)
+        _validate_safe_field("gcs_bucket", config.gcs_bucket, _BUCKET_RE)
+        _validate_safe_field("run_id", config.run_id, _RUN_ID_RE)
+        _validate_safe_field("machine_type", config.machine_type, _MACHINE_TYPE_RE)
+        _validate_safe_field("boot_disk_type", config.boot_disk_type, _MACHINE_TYPE_RE)
+        head_sha = config.head_sha or get_git_head_sha(self.root)
+        _validate_safe_field("head_sha", head_sha, _HEAD_SHA_RE)
+        if config.artifact_registry:
+            _validate_safe_field("artifact_registry", config.artifact_registry, _REGISTRY_RE)
+        for sec in config.secret_names:
+            _validate_secret_name(sec)
+        effective_repo_sha = repo_archive_sha256 or config.repo_archive_sha256
+        if effective_repo_sha:
+            _validate_safe_field("repo_archive_sha256", effective_repo_sha, _SHA256_HEX_RE)
+        service_account = _validate_safe_field("service_account", config.resolved_service_account, _SERVICE_ACCOUNT_RE)
+
         metadata = [
             f"gcs_bucket={config.gcs_bucket}",
             f"gcs_run_prefix=runs/{config.resolved_run_prefix}",
             f"tier={config.tier}",
             f"run_id={config.run_id}",
-            f"head_sha={config.head_sha or get_git_head_sha(self.root)}",
+            f"head_sha={head_sha}",
             "task=verification",
             f"artifact_registry={config.artifact_registry}",
             f"fuzz_max_total_time={max(1, int(config.fuzz_seconds))}",
             f"fuzz_runs={max(0, int(config.fuzz_runs))}",
             f"max_runtime_sec={int(config.max_runtime_seconds)}",
         ]
+        if effective_repo_sha:
+            metadata.append(f"repo_archive_sha256={effective_repo_sha}")
         if config.sccache_enabled and config.gcs_bucket:
             metadata.append(f"sccache_prefix=gs://{config.gcs_bucket}/sccache")
         if config.secret_names:
-            # Secret NAMES only; payloads are retrieved inside VM via GCP Secret Manager.
-            metadata.append(f"secret_names={'|'.join(config.secret_names)}")
+            # Secret NAMES only (colon-separated to avoid Windows cmd.exe '|' pipe metacharacter).
+            metadata.append(f"secret_names={':'.join(config.secret_names)}")
 
         cmd = [
             "gcloud",
@@ -354,7 +531,8 @@ class GCPSpotOrchestrator:
                 f"--labels={LABEL_ATTRIBUTION}",
                 f"--metadata={','.join(metadata)}",
                 f"--metadata-from-file=startup-script={startup_script_path}",
-                "--scopes=cloud-platform",
+                f"--service-account={service_account}",
+                f"--scopes={SPOT_MINIMAL_SCOPES}",
                 "--image-family=debian-12",
                 "--image-project=debian-cloud",
                 f"--boot-disk-size={config.boot_disk_size_gb}GB",
@@ -398,12 +576,14 @@ class GCPSpotOrchestrator:
         config: SpotVMConfig,
         startup_script_path: Path,
         dry_run: bool = False,
+        *,
+        repo_archive_sha256: str = "",
     ) -> dict[str, Any]:
         """Provision VM without modifying tracked startup_compute.sh on disk."""
         effective_script = (
             startup_script_path if dry_run else self._stage_lf_startup_script(config, startup_script_path)
         )
-        cmd = self.build_create_command(config, effective_script)
+        cmd = self.build_create_command(config, effective_script, repo_archive_sha256=repo_archive_sha256)
         if dry_run:
             print(f"[DRY-RUN] Proposing VM creation command:\n  {' '.join(cmd)}")
             return {
@@ -532,15 +712,22 @@ class GCPSpotOrchestrator:
                 raise RuntimeError(f"GCP regional quota guard blocked launch: {quota_detail}")
 
         archive_path = self._local_dir / f"repo-{config.run_id}.tar.gz"
+        archive_sha256 = config.repo_archive_sha256
         if not dry_run:
             archive_path.parent.mkdir(parents=True, exist_ok=True)
             print(f"[+] Packaging repository to {archive_path}...")
             self.package_repository(archive_path)
+            archive_sha256 = sha256_file(archive_path)
             if config.gcs_bucket:
                 self.upload_archive(archive_path, config.gcs_bucket, dry_run=False, config=config)
 
         try:
-            prov = self.provision_spot_vm(config, STARTUP_SCRIPT, dry_run=dry_run)
+            prov = self.provision_spot_vm(
+                config,
+                STARTUP_SCRIPT,
+                dry_run=dry_run,
+                repo_archive_sha256=archive_sha256,
+            )
             if not dry_run:
                 completed = self.monitor_execution(config, timeout_seconds=timeout)
                 receipts = self.retrieve_evidence(config, self.artifacts_dir)

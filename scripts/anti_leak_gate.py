@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fnmatch
+import posixpath
 import re
 import subprocess
 from pathlib import Path
@@ -31,7 +33,7 @@ LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "tailscale_cgnat_ip",
-        re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
+        re.compile(r"\b(?!100\.64\.0\.0/10\b)100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
     ),
     ("rfc1918_192_ip", re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")),
 )
@@ -90,21 +92,37 @@ def scan_bytes(data: bytes, relative_path: str | None = None) -> list[tuple[str,
 
     if len(data) > MAX_TEXT_BYTES:
         return [("file_too_large", 0)]
-    if b"\x00" in data[:4096]:
-        return []
-    text = data.decode("utf-8", errors="replace")
+    texts = [data.decode("utf-8", errors="replace")]
+    if b"\x00" in data:
+        texts.append(data.decode("latin-1"))
+    encoding: str | None = None
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    elif b"\x00" in data:
+        even_nuls = sum(byte == 0 for byte in data[::2])
+        odd_nuls = sum(byte == 0 for byte in data[1::2])
+        pair_count = len(data) // 2
+        threshold = max(1, pair_count // 4)
+        if even_nuls >= threshold and even_nuls > odd_nuls * 2:
+            encoding = "utf-16-be"
+        elif odd_nuls >= threshold and odd_nuls > even_nuls * 2:
+            encoding = "utf-16-le"
+    if encoding is not None:
+        texts.append(data.decode(encoding, errors="replace"))
+
     findings: list[tuple[str, int]] = []
     seen: set[tuple[str, int]] = set()
-    for line_number, line in enumerate(text.splitlines(), start=1):
-        for rule_name, pattern in LEAK_RULES:
-            finding = (rule_name, line_number)
-            if finding in seen:
-                continue
-            if pattern.search(line):
-                if _is_synthetic_fixture_match(relative_path, line):
+    for text in texts:
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            for rule_name, pattern in LEAK_RULES:
+                finding = (rule_name, line_number)
+                if finding in seen:
                     continue
-                findings.append(finding)
-                seen.add(finding)
+                if pattern.search(line):
+                    if _is_synthetic_fixture_match(relative_path, line):
+                        continue
+                    findings.append(finding)
+                    seen.add(finding)
     return findings
 
 
@@ -293,6 +311,53 @@ def _extract_workflow_upload_paths(workflow_text: str) -> list[tuple[str, str]]:
     return results
 
 
+def _is_forbidden_upload_path(raw_entry: str) -> tuple[bool, str]:
+    cleaned = raw_entry.strip().replace("\\", "/")
+    if not cleaned:
+        return False, ""
+    raw_parts = [part for part in cleaned.split("/") if part]
+    if ".." in raw_parts:
+        return True, cleaned
+    stripped = cleaned
+    while stripped.startswith("./"):
+        stripped = stripped[2:]
+    normalized = posixpath.normpath(stripped) if stripped else "."
+    if normalized in {".", "/", "*", "**"} or normalized.startswith(("/", "../")) or normalized == "..":
+        return True, normalized
+    if any(
+        normalized == prefix or normalized.startswith(f"{prefix}/") or prefix.startswith(f"{normalized}/")
+        for prefix in FORBIDDEN_ARTIFACT_PREFIXES
+    ):
+        return True, normalized
+    glob_base = normalized
+    while glob_base.endswith(("/**", "/*")):
+        glob_base = glob_base.rsplit("/", 1)[0] if "/" in glob_base else ""
+    if glob_base != normalized and (
+        glob_base in {"", "."}
+        or any(prefix == glob_base or prefix.startswith(f"{glob_base}/") for prefix in FORBIDDEN_ARTIFACT_PREFIXES)
+    ):
+        return True, normalized
+    if any(ch in normalized for ch in ("*", "?", "[")):
+        glob_pat = normalized.replace("**", "*")
+        if any(
+            fnmatch.fnmatchcase(prefix, glob_pat) or fnmatch.fnmatchcase(f"{prefix}/x", glob_pat)
+            for prefix in FORBIDDEN_ARTIFACT_PREFIXES
+        ):
+            return True, normalized
+    if any(pattern.search(normalized) for pattern in FORBIDDEN_ARTIFACT_PATTERNS):
+        return True, normalized
+    return False, normalized
+
+
+def _scan_workflow_text(rel_wf: str, text: str) -> list[tuple[str, str]]:
+    violations: list[tuple[str, str]] = []
+    for job_id, raw_entry in _extract_workflow_upload_paths(text):
+        forbidden, label = _is_forbidden_upload_path(raw_entry)
+        if forbidden:
+            violations.append((f"{rel_wf}:{job_id}", f"forbidden_upload_artifact:{label}"))
+    return violations
+
+
 def _scan_workflow_uploads(root: Path) -> list[tuple[str, str]]:
     violations: list[tuple[str, str]] = []
     workflows_dir = root / ".github" / "workflows"
@@ -305,23 +370,62 @@ def _scan_workflow_uploads(root: Path) -> list[tuple[str, str]]:
     for workflow_path in workflow_files:
         rel_wf = workflow_path.relative_to(root).as_posix()
         text = workflow_path.read_text(encoding="utf-8")
-        for job_id, raw_entry in _extract_workflow_upload_paths(text):
-            normalized = raw_entry.strip().replace("\\", "/")
-            if not normalized:
-                continue
-            if any(
-                normalized == prefix or normalized.startswith(f"{prefix}/") for prefix in FORBIDDEN_ARTIFACT_PREFIXES
-            ) or any(pattern.search(normalized) for pattern in FORBIDDEN_ARTIFACT_PATTERNS):
-                violations.append((f"{rel_wf}:{job_id}", f"forbidden_upload_artifact:{normalized}"))
+        violations.extend(_scan_workflow_text(rel_wf, text))
     return violations
 
 
+def _staged_paths(root: Path) -> list[str]:
+    result = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    return [raw for raw in result.stdout.decode("utf-8", errors="replace").split("\0") if raw]
+
+
+def _scan_staged_blob(relative_path: str, root: Path) -> tuple[list[tuple[str, int]], bytes | None]:
+    process: subprocess.Popen[bytes] | None = None
+    try:
+        process = subprocess.Popen(
+            ["git", "show", f":{relative_path}"],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        if process.stdout is None:
+            process.kill()
+            process.wait()
+            return [("unreadable_staged_file", 0)], None
+        data = process.stdout.read(MAX_TEXT_BYTES + 1)
+        if len(data) > MAX_TEXT_BYTES:
+            process.stdout.close()
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            return [("file_too_large", 0)], None
+        process.stdout.close()
+        return_code = process.wait()
+    except OSError:
+        if process is not None:
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        return [("unreadable_staged_file", 0)], None
+    if return_code != 0:
+        return [("unreadable_staged_file", 0)], None
+    return scan_bytes(data, relative_path=relative_path), data
+
+
 def run_gate(root: Path = ROOT) -> tuple[int, list[str]]:
-    """Run tracked/untracked path leak and workflow upload-artifact checks."""
+    """Run tracked/untracked/staged path leak and workflow upload-artifact checks."""
 
     repo_root = root.resolve()
     tracked = _repository_paths(repo_root, [])
     untracked = _repository_paths(repo_root, ["--others", "--exclude-standard"])
+    staged = _staged_paths(repo_root)
     candidate_paths = list(dict.fromkeys([*tracked, *untracked]))
 
     errors: list[str] = []
@@ -336,16 +440,31 @@ def run_gate(root: Path = ROOT) -> tuple[int, list[str]]:
             errors.append(f"unresolvable_path at {rel_path}:0")
             continue
         try:
-            data = resolved.read_bytes()
+            with resolved.open("rb") as handle:
+                data = handle.read(MAX_TEXT_BYTES + 1)
         except OSError:
             errors.append(f"unreadable_file at {rel_path}:0")
             continue
         for rule_name, line_number in scan_bytes(data, relative_path=rel_path):
             errors.append(f"{rule_name} at {rel_path}:{line_number}")
 
+    for rel_path in staged:
+        staged_findings, staged_bytes = _scan_staged_blob(rel_path, repo_root)
+        for rule_name, line_number in staged_findings:
+            errors.append(f"{rule_name} at {rel_path}:{line_number}")
+        normalized_rel = rel_path.replace("\\", "/")
+        if (
+            staged_bytes is not None
+            and normalized_rel.startswith(".github/workflows/")
+            and normalized_rel.endswith((".yml", ".yaml"))
+        ):
+            for location, reason in _scan_workflow_text(normalized_rel, staged_bytes.decode("utf-8", errors="replace")):
+                errors.append(f"{reason} at {location}")
+
     for location, reason in _scan_workflow_uploads(repo_root):
         errors.append(f"{reason} at {location}")
 
+    errors = list(dict.fromkeys(errors))
     return (1 if errors else 0), errors
 
 

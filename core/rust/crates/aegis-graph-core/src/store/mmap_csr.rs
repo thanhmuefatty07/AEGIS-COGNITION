@@ -68,11 +68,66 @@ pub struct MmapCsr {
 }
 
 impl MmapCsr {
-    /// Open and integrity-verify a `.aegis/graph.csr` file via `memmap2::Mmap`.
+    /// Open and integrity-verify a `.aegis/graph.csr` file via `memmap2::Mmap`,
+    /// refusing symlinks and Windows reparse points.
     pub fn open_mmap(path: &Path) -> Result<Self, CsrError> {
-        let file = File::open(path)?;
-        // SAFETY: The file is opened read-only and we verify full-file length and BLAKE3 digest
-        // before exposing any slices; atomic compaction uses epoch-stamped files on write.
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CsrError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to mmap non-regular file or symlink",
+            )));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(CsrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to mmap Windows reparse point",
+                )));
+            }
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = opts.open(path)?;
+        Self::open_mmap_file(file)
+    }
+
+    /// Integrity-verify and mmap an already-opened regular CSR file descriptor/handle.
+    pub fn open_mmap_file(file: File) -> Result<Self, CsrError> {
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CsrError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to mmap non-regular file handle",
+            )));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(CsrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to mmap Windows reparse point handle",
+                )));
+            }
+        }
+        // SAFETY: The file handle is verified read-only regular non-reparse and we validate full
+        // length, BLAKE3 digest, and all internal table bounds before exposing any slices.
         let mmap = unsafe { Mmap::map(&file)? };
         Self::validate_and_wrap(CsrBacking::Mmap(mmap))
     }
@@ -95,7 +150,7 @@ impl MmapCsr {
         }
 
         let header = GraphHeader::from_bytes(bytes).ok_or(CsrError::CorruptImage)?;
-        validate_section_bounds(&header, body_len)?;
+        validate_section_bounds(&header, bytes, body_len)?;
         Ok(Self { backing, header })
     }
 
@@ -321,11 +376,31 @@ impl MmapCsr {
                 return Vec::new();
             }
             if h == target_hash {
+                let Some(end) = start.checked_add(count) else {
+                    return Vec::new();
+                };
+                if end > self.header.ident_item_count {
+                    return Vec::new();
+                }
+                let Some(byte_start) = (start as usize)
+                    .checked_mul(4)
+                    .and_then(|o| items_off.checked_add(o))
+                else {
+                    return Vec::new();
+                };
+                let Some(byte_end) = (end as usize)
+                    .checked_mul(4)
+                    .and_then(|o| items_off.checked_add(o))
+                else {
+                    return Vec::new();
+                };
+                let Some(item_slice) = bytes.get(byte_start..byte_end) else {
+                    return Vec::new();
+                };
                 let mut matched = Vec::new();
-                for i in 0..count {
-                    if let Some(sid) = read_u32(bytes, items_off + ((start + i) as usize) * 4)
-                        && let Some(sv) = self.sym(sid)
-                    {
+                for chunk in item_slice.as_chunks::<4>().0 {
+                    let sid = u32::from_le_bytes(*chunk);
+                    if let Some(sv) = self.sym(sid) {
                         let short = sv.qualname.rsplit(['.', ':']).next().unwrap_or(sv.qualname);
                         if short.eq_ignore_ascii_case(&lower) {
                             matched.push(sid);
@@ -351,36 +426,205 @@ impl MmapCsr {
     }
 }
 
-fn validate_section_bounds(h: &GraphHeader, body_len: usize) -> Result<(), CsrError> {
-    let check_range = |off: u64, bytes: usize| -> Result<(), CsrError> {
-        if !off.is_multiple_of(64) {
-            return Err(CsrError::CorruptImage);
-        }
-        let end = (off as usize)
-            .checked_add(bytes)
-            .ok_or(CsrError::CorruptImage)?;
-        if end > body_len {
-            return Err(CsrError::CorruptImage);
-        }
-        Ok(())
-    };
+fn validate_section_bounds(h: &GraphHeader, bytes: &[u8], body_len: usize) -> Result<(), CsrError> {
+    let check_range =
+        |off: u64, count: usize, elem_size: usize| -> Result<(usize, usize), CsrError> {
+            if off < HEADER_BYTES as u64 || !off.is_multiple_of(64) {
+                return Err(CsrError::CorruptImage);
+            }
+            let start = usize::try_from(off).map_err(|_| CsrError::CorruptImage)?;
+            let byte_len = count.checked_mul(elem_size).ok_or(CsrError::CorruptImage)?;
+            let end = start.checked_add(byte_len).ok_or(CsrError::CorruptImage)?;
+            if end > body_len {
+                return Err(CsrError::CorruptImage);
+            }
+            Ok((start, end))
+        };
+    if h.sym_count == u32::MAX {
+        return Err(CsrError::CorruptImage);
+    }
     let n_syms = h.sym_count as usize;
-    check_range(h.sec_files_off, (h.file_count as usize) * FILE_ENTRY_BYTES)?;
-    check_range(h.sec_syms_off, n_syms * SYM_ENTRY_BYTES)?;
-    check_range(h.sec_fwd_offsets_off, (n_syms + 1) * 4)?;
-    check_range(h.sec_fwd_targets_off, (h.fwd_edge_count as usize) * 4)?;
-    check_range(h.sec_fwd_meta_off, (h.fwd_edge_count as usize) * 4)?;
-    check_range(h.sec_rev_offsets_off, (n_syms + 1) * 4)?;
-    check_range(h.sec_rev_targets_off, (h.rev_edge_count as usize) * 4)?;
-    check_range(h.sec_rev_meta_off, (h.rev_edge_count as usize) * 4)?;
-    check_range(
+    let n_offsets = n_syms.checked_add(1).ok_or(CsrError::CorruptImage)?;
+    let arena_len = usize::try_from(h.arena_len).map_err(|_| CsrError::CorruptImage)?;
+    let (files_start, files_end) =
+        check_range(h.sec_files_off, h.file_count as usize, FILE_ENTRY_BYTES)?;
+    let (syms_start, syms_end) = check_range(h.sec_syms_off, n_syms, SYM_ENTRY_BYTES)?;
+    let (fwd_off_start, fwd_off_end) = check_range(h.sec_fwd_offsets_off, n_offsets, 4)?;
+    check_range(h.sec_fwd_targets_off, h.fwd_edge_count as usize, 4)?;
+    check_range(h.sec_fwd_meta_off, h.fwd_edge_count as usize, 4)?;
+    let (rev_off_start, rev_off_end) = check_range(h.sec_rev_offsets_off, n_offsets, 4)?;
+    check_range(h.sec_rev_targets_off, h.rev_edge_count as usize, 4)?;
+    check_range(h.sec_rev_meta_off, h.rev_edge_count as usize, 4)?;
+    let (ht_start, ht_end) = check_range(
         h.sec_ident_ht_off,
-        (h.ident_bucket_count as usize) * IDENT_BUCKET_BYTES,
+        h.ident_bucket_count as usize,
+        IDENT_BUCKET_BYTES,
     )?;
-    check_range(h.sec_ident_items_off, (h.ident_item_count as usize) * 4)?;
-    check_range(h.sec_arena_off, h.arena_len as usize)?;
+    check_range(h.sec_ident_items_off, h.ident_item_count as usize, 4)?;
+    check_range(h.sec_arena_off, arena_len, 1)?;
     if h.ident_bucket_count == 0 || !h.ident_bucket_count.is_power_of_two() {
         return Err(CsrError::CorruptImage);
     }
+
+    // Validate every ident_ht bucket (start, count) stays within ident_item_count (blocks u32 overflow & spin DoS).
+    let ht_slice = bytes.get(ht_start..ht_end).ok_or(CsrError::CorruptImage)?;
+    for bucket in ht_slice.as_chunks::<IDENT_BUCKET_BYTES>().0 {
+        let start = u32::from_le_bytes([bucket[8], bucket[9], bucket[10], bucket[11]]);
+        let count = u32::from_le_bytes([bucket[12], bucket[13], bucket[14], bucket[15]]);
+        if count > 0 {
+            let end = start.checked_add(count).ok_or(CsrError::CorruptImage)?;
+            if end > h.ident_item_count {
+                return Err(CsrError::CorruptImage);
+            }
+        }
+    }
+
+    // Validate monotone CSR offset tables bounded by edge counts.
+    let validate_offsets = |start: usize, end: usize, edge_cap: u32| -> Result<(), CsrError> {
+        let slice = bytes.get(start..end).ok_or(CsrError::CorruptImage)?;
+        let mut prev = 0u32;
+        for chunk in slice.as_chunks::<4>().0 {
+            let cur = u32::from_le_bytes(*chunk);
+            if cur < prev || cur > edge_cap {
+                return Err(CsrError::CorruptImage);
+            }
+            prev = cur;
+        }
+        Ok(())
+    };
+    validate_offsets(fwd_off_start, fwd_off_end, h.fwd_edge_count)?;
+    validate_offsets(rev_off_start, rev_off_end, h.rev_edge_count)?;
+
+    // Validate file arena slices and symbol line spans / arena slices.
+    let files_slice = bytes
+        .get(files_start..files_end)
+        .ok_or(CsrError::CorruptImage)?;
+    for entry in files_slice.as_chunks::<FILE_ENTRY_BYTES>().0 {
+        let poff = u32::from_le_bytes([entry[32], entry[33], entry[34], entry[35]]) as usize;
+        let plen = u16::from_le_bytes([entry[36], entry[37]]) as usize;
+        let end = poff.checked_add(plen).ok_or(CsrError::CorruptImage)?;
+        if end > arena_len {
+            return Err(CsrError::CorruptImage);
+        }
+    }
+
+    let syms_slice = bytes
+        .get(syms_start..syms_end)
+        .ok_or(CsrError::CorruptImage)?;
+    for entry in syms_slice.as_chunks::<SYM_ENTRY_BYTES>().0 {
+        let file_id = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
+        if h.file_count > 0 && file_id >= h.file_count {
+            return Err(CsrError::CorruptImage);
+        }
+        let qoff = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]) as usize;
+        let soff = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]) as usize;
+        let start_line = u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]);
+        let end_line = u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]);
+        let qlen = u16::from_le_bytes([entry[36], entry[37]]) as usize;
+        let slen = u16::from_le_bytes([entry[38], entry[39]]) as usize;
+        if start_line > end_line {
+            return Err(CsrError::CorruptImage);
+        }
+        if qoff.checked_add(qlen).is_none_or(|e| e > arena_len)
+            || soff.checked_add(slen).is_none_or(|e| e > arena_len)
+        {
+            return Err(CsrError::CorruptImage);
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Lang, SymKind};
+    use crate::store::format::{FileBuildRecord, SymBuildRecord, build_csr_bytes};
+
+    fn resign_csr(buf: &mut [u8]) {
+        let body_len = buf.len() - TRAILER_BLAKE3_BYTES;
+        let digest = blake3::hash(&buf[..body_len]);
+        buf[body_len..].copy_from_slice(digest.as_bytes());
+    }
+
+    fn minimal_csr_bytes() -> Vec<u8> {
+        let files = vec![FileBuildRecord {
+            rel_path: "src/lib.rs".to_owned(),
+            lang: Lang::Rust,
+            flags: 0,
+            blake3_hash: *blake3::hash(b"fn foo() {}\n").as_bytes(),
+        }];
+        let syms = vec![SymBuildRecord {
+            file_id: 0,
+            parent_sym_id: u32::MAX,
+            short_name: "foo".to_owned(),
+            qualname: "foo".to_owned(),
+            signature: "fn foo()".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            kind: SymKind::Fn,
+            lang: Lang::Rust,
+            flags: 0,
+            community_id: 0,
+            ast_hash: 1,
+        }];
+        build_csr_bytes(1, [1u8; 32], &files, &syms, &[])
+    }
+
+    #[test]
+    fn rejects_crafted_ident_ht_overflow_and_massive_count_dos() {
+        let base = minimal_csr_bytes();
+        let hdr = GraphHeader::from_bytes(&base).expect("valid header");
+        let ht_off = hdr.sec_ident_ht_off as usize;
+        let target_h = ident_hash("foo");
+        let mask = (hdr.ident_bucket_count as usize) - 1;
+        let slot = (target_h as usize) & mask;
+        let b_off = ht_off + slot * IDENT_BUCKET_BYTES;
+
+        // 1. Massive count = u32::MAX (4.29B-iteration DoS attempt)
+        let mut dos = base.clone();
+        dos[b_off + 8..b_off + 12].copy_from_slice(&0u32.to_le_bytes());
+        dos[b_off + 12..b_off + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        resign_csr(&mut dos);
+        assert!(matches!(
+            MmapCsr::from_vec(dos),
+            Err(CsrError::CorruptImage)
+        ));
+
+        // 2. u32 addition overflow: start = u32::MAX, count = 2
+        let mut overflow = base.clone();
+        overflow[b_off + 8..b_off + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        overflow[b_off + 12..b_off + 16].copy_from_slice(&2u32.to_le_bytes());
+        resign_csr(&mut overflow);
+        assert!(matches!(
+            MmapCsr::from_vec(overflow),
+            Err(CsrError::CorruptImage)
+        ));
+    }
+
+    #[test]
+    fn rejects_inverted_sym_line_spans_and_non_monotone_csr_offsets() {
+        let base = minimal_csr_bytes();
+        let hdr = GraphHeader::from_bytes(&base).expect("valid header");
+
+        // 1. Inverted symbol span: start_line = 50, end_line = 10
+        let mut bad_span = base.clone();
+        let sym_off = hdr.sec_syms_off as usize;
+        bad_span[sym_off + 24..sym_off + 28].copy_from_slice(&50u32.to_le_bytes());
+        bad_span[sym_off + 28..sym_off + 32].copy_from_slice(&10u32.to_le_bytes());
+        resign_csr(&mut bad_span);
+        assert!(matches!(
+            MmapCsr::from_vec(bad_span),
+            Err(CsrError::CorruptImage)
+        ));
+
+        // 2. CSR offset exceeding edge_count
+        let mut bad_off = base;
+        let fwd_off = hdr.sec_fwd_offsets_off as usize;
+        bad_off[fwd_off + 4..fwd_off + 8].copy_from_slice(&99u32.to_le_bytes());
+        resign_csr(&mut bad_off);
+        assert!(matches!(
+            MmapCsr::from_vec(bad_off),
+            Err(CsrError::CorruptImage)
+        ));
+    }
 }

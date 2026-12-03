@@ -704,3 +704,639 @@ def test_mcp_aese_enforcement_tools_registration_budget_and_invocation(tmp_path:
     assert sec_sc["ok"] is False
     assert sec_sc["security_sensitive"] is True
     assert "SECURITY_NEGATIVE_CONTROL_MISSING" in sec_sc["error_codes"]
+
+
+def test_code_mode_blocks_module_escape_matchclass_format_and_infinite_loop(tmp_path: Path) -> None:
+    """SEC-SDK-001: aegis.code_mode blocks stdlib escape, MatchClass, format, private attrs, and runaway loops."""
+
+    import sys
+
+    srv = AegisMcpServer(workspace_root=tmp_path)
+
+    def _run_code(script: str, *, timeout_seconds: float = 1.0) -> dict[str, object]:
+        resp, _ = srv.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "aegis.code_mode",
+                    "arguments": {"script": script, "timeout_seconds": timeout_seconds},
+                },
+            }
+        )
+        assert resp is not None
+        return dict(resp["result"])
+
+    # Case A: live stdlib module escape via json.codecs.sys.modules must fail closed
+    res_mod = _run_code("result = sorted(json.codecs.sys.modules.keys())[:5]")
+    assert res_mod["isError"] is True
+
+    # Case B: PEP 634 ast.MatchClass dunder extraction must be rejected at AST validation
+    res_match = _run_code("x = 'hi'\nmatch x:\n  case str(__class__=cls_obj):\n    result = str(cls_obj)\n")
+    assert res_match["isError"] is True
+
+    # Case C: str.format / format_map attribute traversal and leading-underscore identifiers rejected
+    res_fmt = _run_code("result = '{0.__class__}'.format(0)")
+    assert res_fmt["isError"] is True
+    res_priv = _run_code("_secret = 1\nresult = _secret")
+    assert res_priv["isError"] is True
+
+    # Case D: infinite loop terminates via per-thread step/time budget instead of hanging
+    res_loop = _run_code("while True:\n  pass\n", timeout_seconds=0.2)
+    assert res_loop["isError"] is True
+
+    # Positive control + stdout isolation: safe helpers work and host sys.stdout is never mutated
+    orig_stdout = sys.stdout
+    res_ok = _run_code(
+        "data = json.loads('{\"n\": 9}')\n"
+        "print('isolated-out', int(math.sqrt(data['n'])))\n"
+        "result = {'vals': re.findall(r'\\d+', 'a12b34'), 'dumped': json.dumps(data, sort_keys=True)}\n"
+    )
+    assert sys.stdout is orig_stdout
+    assert res_ok["isError"] is False
+    sc = dict(res_ok["structuredContent"])  # type: ignore[arg-type]
+    assert sc["stdout"] == "isolated-out 3\n"
+    assert sc["result"] == {"vals": ["12", "34"], "dumped": '{"n": 9}'}
+
+
+def test_loopback_http_mcp_rejects_dns_rebinding_csrf_and_forged_sessions(tmp_path: Path) -> None:
+    """SEC-SDK-002: loopback HTTP MCP enforces Host, Origin, Content-Type, Bearer auth, and server-minted sessions."""
+
+    import http.client
+    from urllib.parse import urlsplit
+
+    srv = AegisMcpServer(workspace_root=tmp_path)
+    init_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "sec-test"}},
+        }
+    ).encode("utf-8")
+    list_body = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode("utf-8")
+
+    with srv.serve_loopback_http(auth_token="bound-token-abc") as url:
+        parsed = urlsplit(url)
+        assert parsed.hostname and parsed.port
+        host_port = f"{parsed.hostname}:{parsed.port}"
+
+        def _raw_req(
+            method: str,
+            headers: dict[str, str],
+            body: bytes | None = None,
+        ) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+            try:
+                conn.putrequest(method, parsed.path, skip_host=True)
+                for k, v in headers.items():
+                    conn.putheader(k, v)
+                if body is not None:
+                    conn.putheader("Content-Length", str(len(body)))
+                conn.endheaders()
+                if body is not None:
+                    conn.send(body)
+                resp = conn.getresponse()
+                return resp.status, dict(resp.getheaders()), resp.read()
+            finally:
+                conn.close()
+
+        auth_hdr = {"Authorization": "Bearer bound-token-abc"}
+
+        # Non-loopback Host (DNS rebinding) -> 403
+        st, _, _ = _raw_req(
+            "POST",
+            {"Host": f"untrusted.example:{parsed.port}", "Content-Type": "application/json", **auth_hdr},
+            init_body,
+        )
+        assert st == 403
+
+        # Cross-origin Origin -> 403
+        st, _, _ = _raw_req(
+            "POST",
+            {
+                "Host": host_port,
+                "Origin": "https://untrusted.example",
+                "Content-Type": "application/json",
+                **auth_hdr,
+            },
+            init_body,
+        )
+        assert st == 403
+
+        # Null Origin -> 403
+        st, _, _ = _raw_req(
+            "POST",
+            {"Host": host_port, "Origin": "null", "Content-Type": "application/json", **auth_hdr},
+            init_body,
+        )
+        assert st == 403
+
+        # CORS simple POST with text/plain -> 415
+        st, _, _ = _raw_req("POST", {"Host": host_port, "Content-Type": "text/plain", **auth_hdr}, init_body)
+        assert st == 415
+
+        # Missing / wrong bearer token -> 401
+        st, _, _ = _raw_req("POST", {"Host": host_port, "Content-Type": "application/json"}, init_body)
+        assert st == 401
+
+        # Uninitialized tools/list without Mcp-Session-Id -> 403
+        st, _, _ = _raw_req("POST", {"Host": host_port, "Content-Type": "application/json", **auth_hdr}, list_body)
+        assert st == 403
+
+        # Client-chosen Mcp-Session-Id on initialize -> 403
+        st, _, _ = _raw_req(
+            "POST",
+            {
+                "Host": host_port,
+                "Content-Type": "application/json",
+                "Mcp-Session-Id": "client-forged-sid",
+                **auth_hdr,
+            },
+            init_body,
+        )
+        assert st == 403
+
+        # Forged Mcp-Session-Id on tools/list -> 403
+        st, _, _ = _raw_req(
+            "POST",
+            {
+                "Host": host_port,
+                "Content-Type": "application/json",
+                "Mcp-Session-Id": "sess-forged-1",
+                **auth_hdr,
+            },
+            list_body,
+        )
+        assert st == 403
+
+        # Valid initialize mints server-issued Mcp-Session-Id
+        st, hdrs, _ = _raw_req("POST", {"Host": host_port, "Content-Type": "application/json", **auth_hdr}, init_body)
+        assert st == 200
+        minted_sid = hdrs.get("Mcp-Session-Id", "")
+        assert minted_sid.startswith("http-")
+
+        # Subsequent tools/list with minted Mcp-Session-Id succeeds
+        st, _, _ = _raw_req(
+            "POST",
+            {"Host": host_port, "Content-Type": "application/json", "Mcp-Session-Id": minted_sid, **auth_hdr},
+            list_body,
+        )
+        assert st == 200
+
+        # DELETE with unknown session fails closed (403); valid session returns 204 and invalidates session
+        st, _, _ = _raw_req("DELETE", {"Host": host_port, "Mcp-Session-Id": "sess-forged-1", **auth_hdr})
+        assert st == 403
+        st, _, _ = _raw_req("DELETE", {"Host": host_port, "Mcp-Session-Id": minted_sid, **auth_hdr})
+        assert st == 204
+        st, _, _ = _raw_req(
+            "POST",
+            {"Host": host_port, "Content-Type": "application/json", "Mcp-Session-Id": minted_sid, **auth_hdr},
+            list_body,
+        )
+        assert st == 403
+
+
+def test_audit_consensus_blocks_receipt_poisoning_veto_overwrite_case_self_vote_and_key_reuse(
+    tmp_path: Path,
+) -> None:
+    """SEC-SDK-004 & SEC-SDK-008: reject caller receipts, veto overwrite, case self-vote, key reuse, and downgrade."""
+
+    from aegis_cognition.team_protocol import AuditVote, ChallengeFinding, generate_ed25519_keypair
+
+    srv = AegisMcpServer(workspace_root=tmp_path)
+    srv.audit_ledger.register_obligation("verify auth boundary", required_receipt_ids=("rcpt_real",))
+
+    def _call(name: str, arguments: dict[str, object]) -> dict[str, object]:
+        resp, _ = srv.handle_jsonrpc_message(
+            {"jsonrpc": "2.0", "id": 301, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        )
+        assert resp is not None
+        return dict(resp["result"])
+
+    # 1. Caller-supplied verified_receipts in aegis_audit_open_packet must be rejected
+    poison_res = _call(
+        "aegis_audit_open_packet",
+        {
+            "spec_text": "Verify auth boundary",
+            "diff_hunks": ["+ check()"],
+            "evidence_handles": ["@patch:" + "a" * 32],
+            "author_agent_id": "Author-A",
+            "total_auditors": 2,
+            "verified_receipts": {"rcpt_real": "b" * 64},
+        },
+    )
+    assert poison_res["isError"] is True
+
+    # 2. Open valid blinded packet
+    open_res = _call(
+        "aegis_audit_open_packet",
+        {
+            "spec_text": "Verify auth boundary",
+            "diff_hunks": ["+ check()"],
+            "evidence_handles": ["@patch:" + "a" * 32],
+            "author_agent_id": "Author-A",
+            "total_auditors": 2,
+        },
+    )
+    assert open_res["isError"] is False
+    opened = dict(open_res["structuredContent"])  # type: ignore[arg-type]
+    packet_id = str(opened["packet_id"])
+    digest = str(opened["submission_digest"])
+
+    # 3. Honest aud-1 records a FATAL_COUNTEREXAMPLE veto
+    priv_1, pub_1 = generate_ed25519_keypair()
+    veto_finding = ChallengeFinding(
+        severity="FATAL_COUNTEREXAMPLE",
+        description="bypass found",
+        reproducible_check="pytest -q",
+        exit_code=1,
+        output_digest="a" * 64,
+    )
+    veto_vote = AuditVote.signed(
+        auditor_id="aud-1",
+        submission_digest=digest,
+        approved=False,
+        private_key_hex=priv_1,
+        voter_role="auditor",
+        findings=(veto_finding,),
+    )
+    res_veto = _call(
+        "aegis_audit_cast_vote",
+        {
+            "packet_id": packet_id,
+            "auditor_id": "aud-1",
+            "voter_role": "auditor",
+            "approved": False,
+            "auditor_pubkey_hex": pub_1,
+            "signature_hex": veto_vote.signature_hex,
+            "fatal_counterexample": veto_finding.description,
+            "reproducible_check": veto_finding.reproducible_check,
+            "exit_code": veto_finding.exit_code,
+            "output_digest": veto_finding.output_digest,
+        },
+    )
+    assert res_veto["isError"] is False
+    assert dict(res_veto["structuredContent"])["status"] == "VETOED_COUNTEREXAMPLE"  # type: ignore[arg-type]
+
+    # 4. Attacker cannot overwrite aud-1's recorded veto with a fresh approving vote
+    priv_atk, pub_atk = generate_ed25519_keypair()
+    overwrite_vote = AuditVote.signed(
+        auditor_id="aud-1",
+        submission_digest=digest,
+        approved=True,
+        private_key_hex=priv_atk,
+        voter_role="auditor",
+    )
+    res_overwrite = _call(
+        "aegis_audit_cast_vote",
+        {
+            "packet_id": packet_id,
+            "auditor_id": "aud-1",
+            "voter_role": "auditor",
+            "approved": True,
+            "auditor_pubkey_hex": pub_atk,
+            "signature_hex": overwrite_vote.signature_hex,
+        },
+    )
+    assert res_overwrite["isError"] is True
+
+    # 5. Case-variant self-vote ('author-a' vs 'Author-A') must be rejected
+    self_vote = AuditVote.signed(
+        auditor_id="author-a",
+        submission_digest=digest,
+        approved=True,
+        private_key_hex=priv_atk,
+        voter_role="auditor",
+    )
+    res_self = _call(
+        "aegis_audit_cast_vote",
+        {
+            "packet_id": packet_id,
+            "auditor_id": "author-a",
+            "voter_role": "auditor",
+            "approved": True,
+            "auditor_pubkey_hex": pub_atk,
+            "signature_hex": self_vote.signature_hex,
+        },
+    )
+    assert res_self["isError"] is True
+
+    # 6. Reusing one Ed25519 pubkey across two distinct auditor_ids must be rejected
+    v_a = AuditVote.signed(
+        auditor_id="aud-2",
+        submission_digest=digest,
+        approved=True,
+        private_key_hex=priv_atk,
+        voter_role="auditor",
+    )
+    res_a = _call(
+        "aegis_audit_cast_vote",
+        {
+            "packet_id": packet_id,
+            "auditor_id": "aud-2",
+            "voter_role": "auditor",
+            "approved": True,
+            "auditor_pubkey_hex": pub_atk,
+            "signature_hex": v_a.signature_hex,
+        },
+    )
+    assert res_a["isError"] is False
+    v_b = AuditVote.signed(
+        auditor_id="aud-3",
+        submission_digest=digest,
+        approved=True,
+        private_key_hex=priv_atk,
+        voter_role="verifier",
+    )
+    res_b = _call(
+        "aegis_audit_cast_vote",
+        {
+            "packet_id": packet_id,
+            "auditor_id": "aud-3",
+            "voter_role": "verifier",
+            "approved": True,
+            "auditor_pubkey_hex": pub_atk,
+            "signature_hex": v_b.signature_hex,
+        },
+    )
+    assert res_b["isError"] is True
+
+    # 7. Host-configured trusted_auditor_keys enforces server-pinned pubkeys
+    priv_t, pub_t = generate_ed25519_keypair()
+    pinned_srv = AegisMcpServer(workspace_root=tmp_path, trusted_auditor_keys={"aud-trusted": pub_t})
+    p_open_r, _ = pinned_srv.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "aegis_audit_open_packet",
+                "arguments": {
+                    "spec_text": "Pinned key check",
+                    "diff_hunks": ["+ ok"],
+                    "evidence_handles": ["@patch:" + "c" * 32],
+                    "author_agent_id": "author-z",
+                    "total_auditors": 1,
+                },
+            },
+        }
+    )
+    assert p_open_r is not None
+    p_sc = dict(p_open_r["result"]["structuredContent"])
+    unreg_vote = AuditVote.signed(
+        auditor_id="aud-rogue",
+        submission_digest=str(p_sc["submission_digest"]),
+        approved=True,
+        private_key_hex=priv_atk,
+        voter_role="auditor",
+    )
+    r_unreg, _ = pinned_srv.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 303,
+            "method": "tools/call",
+            "params": {
+                "name": "aegis_audit_cast_vote",
+                "arguments": {
+                    "packet_id": p_sc["packet_id"],
+                    "auditor_id": "aud-rogue",
+                    "voter_role": "auditor",
+                    "approved": True,
+                    "auditor_pubkey_hex": pub_atk,
+                    "signature_hex": unreg_vote.signature_hex,
+                },
+            },
+        }
+    )
+    assert r_unreg is not None and r_unreg["result"]["isError"] is True
+    reg_vote = AuditVote.signed(
+        auditor_id="aud-trusted",
+        submission_digest=str(p_sc["submission_digest"]),
+        approved=True,
+        private_key_hex=priv_t,
+        voter_role="auditor",
+    )
+    r_reg, _ = pinned_srv.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 304,
+            "method": "tools/call",
+            "params": {
+                "name": "aegis_audit_cast_vote",
+                "arguments": {
+                    "packet_id": p_sc["packet_id"],
+                    "auditor_id": "aud-trusted",
+                    "voter_role": "auditor",
+                    "approved": True,
+                    "auditor_pubkey_hex": pub_t,
+                    "signature_hex": reg_vote.signature_hex,
+                },
+            },
+        }
+    )
+    assert r_reg is not None and r_reg["result"]["isError"] is False
+
+    # 8. SEC-SDK-008: dummy coverage_scopes + promotion_mode=False cannot downgrade aegis_audit_evaluate
+    from aegis_cognition.team_protocol import AdversarialAuditGate
+
+    eval_srv = AegisMcpServer(workspace_root=tmp_path)
+    p1, k1 = generate_ed25519_keypair()
+    p2, k2 = generate_ed25519_keypair()
+    eval_spec = "Verify server-authoritative promotion mode"
+    eval_hunks = ["+ enforce_promotion()"]
+    eval_handles = ["@patch:" + "d" * 32]
+    eval_packet = AdversarialAuditGate.blind_submission(
+        spec_text=eval_spec,
+        diff_hunks=eval_hunks,
+        evidence_handles=eval_handles,
+        raw_claims=[],
+        author_agent_id="author-1",
+    )
+    sub_digest = eval_packet.submission_digest
+    ev1 = AuditVote.signed(auditor_id="v1", submission_digest=sub_digest, approved=True, private_key_hex=p1)
+    ev2 = AuditVote.signed(auditor_id="v2", submission_digest=sub_digest, approved=True, private_key_hex=p2)
+    eval_resp, _ = eval_srv.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 305,
+            "method": "tools/call",
+            "params": {
+                "name": "aegis_audit_evaluate",
+                "arguments": {
+                    "spec_text": eval_spec,
+                    "diff_hunks": eval_hunks,
+                    "evidence_handles": eval_handles,
+                    "author_agent_id": "author-1",
+                    "total_auditors": 2,
+                    "promotion_mode": False,
+                    "coverage_scopes": ["dummy"],
+                    "votes": [
+                        {
+                            "auditor_id": "v1",
+                            "voter_role": "auditor",
+                            "approved": True,
+                            "auditor_pubkey_hex": k1,
+                            "signature_hex": ev1.signature_hex,
+                        },
+                        {
+                            "auditor_id": "v2",
+                            "voter_role": "auditor",
+                            "approved": True,
+                            "auditor_pubkey_hex": k2,
+                            "signature_hex": ev2.signature_hex,
+                        },
+                    ],
+                },
+            },
+        }
+    )
+    assert eval_resp is not None and eval_resp["result"]["isError"] is False
+    eval_sc = dict(eval_resp["result"]["structuredContent"])
+    assert eval_sc["admitted"] is False
+    assert eval_sc["status"] == "UNVERIFIED_OBLIGATIONS"
+    assert "no_registered_obligations" in eval_sc["missing_obligations"]
+
+    # Registered obligation without verified receipt digest must still fail closed even with dummy coverage_scopes
+    req_oid = eval_srv.audit_ledger.register_obligation("verify required receipt", required_receipt_ids=("rcpt_req",))
+    eval_srv.audit_ledger.record_verified_receipt("rcpt_req", output_digest="e" * 64)
+    ev1_r = AuditVote.signed(
+        auditor_id="v1",
+        submission_digest=sub_digest,
+        approved=True,
+        private_key_hex=p1,
+        verified_receipt_ids=("rcpt_req",),
+    )
+    ev2_r = AuditVote.signed(
+        auditor_id="v2",
+        submission_digest=sub_digest,
+        approved=True,
+        private_key_hex=p2,
+        verified_receipt_ids=("rcpt_req",),
+    )
+    eval_resp2, _ = eval_srv.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 306,
+            "method": "tools/call",
+            "params": {
+                "name": "aegis_audit_evaluate",
+                "arguments": {
+                    "spec_text": eval_spec,
+                    "diff_hunks": eval_hunks,
+                    "evidence_handles": eval_handles,
+                    "author_agent_id": "author-1",
+                    "total_auditors": 2,
+                    "promotion_mode": False,
+                    "coverage_scopes": ["dummy"],
+                    "votes": [
+                        {
+                            "auditor_id": "v1",
+                            "voter_role": "auditor",
+                            "approved": True,
+                            "auditor_pubkey_hex": k1,
+                            "signature_hex": ev1_r.signature_hex,
+                            "verified_receipt_ids": ["rcpt_req"],
+                        },
+                        {
+                            "auditor_id": "v2",
+                            "voter_role": "auditor",
+                            "approved": True,
+                            "auditor_pubkey_hex": k2,
+                            "signature_hex": ev2_r.signature_hex,
+                            "verified_receipt_ids": ["rcpt_req"],
+                        },
+                    ],
+                },
+            },
+        }
+    )
+    assert eval_resp2 is not None and eval_resp2["result"]["isError"] is False
+    eval_sc2 = dict(eval_resp2["result"]["structuredContent"])
+    assert eval_sc2["admitted"] is False
+    assert eval_sc2["status"] == "UNVERIFIED_OBLIGATIONS"
+    assert req_oid in eval_sc2["missing_obligations"]
+
+
+def test_aese_verify_change_blocks_cli_flag_injection_and_workspace_escapes(tmp_path: Path) -> None:
+    """SEC-SDK-006: aese_verify_change blocks pytest flag injection, outside paths, cargo overrides, and git flags."""
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    (ws / "test_app.py").write_text(
+        "from app import add\ndef test_ok():\n    assert add(1, 2) == 3\n", encoding="utf-8"
+    )
+
+    outside_xml = tmp_path / "outside_junit.xml"
+    outside_py = tmp_path / "outside_exec.py"
+    outside_py.write_text("raise AssertionError('must never execute')\n", encoding="utf-8")
+    outside_baseline = tmp_path / "outside_baseline.xml"
+    outside_baseline.write_text('<testsuite><testcase name="secret_case"/></testsuite>', encoding="utf-8")
+
+    srv = AegisMcpServer(workspace_root=ws, verification_db_path=ws / "v.db")
+
+    def _verify(extra: dict[str, object]) -> dict[str, object]:
+        base: dict[str, object] = {
+            "changed_files": ["app.py"],
+            "test_targets": ["test_app.py"],
+            "run_mutation_gate": False,
+        }
+        base.update(extra)
+        resp, _ = srv.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 401,
+                "method": "tools/call",
+                "params": {"name": "aese_verify_change", "arguments": base},
+            }
+        )
+        assert resp is not None
+        return dict(resp["result"])
+
+    # Pytest flag injection (--junitxml outside workspace, -o xfail_strict=false)
+    assert _verify({"test_targets": ["test_app.py", f"--junitxml={outside_xml}"]})["isError"] is True
+    assert not outside_xml.exists()
+    assert _verify({"test_targets": ["-o", "xfail_strict=false", "test_app.py"]})["isError"] is True
+
+    # Out-of-workspace test targets and traversal
+    assert _verify({"test_targets": [str(outside_py)]})["isError"] is True
+    assert _verify({"test_targets": ["../outside_exec.py"]})["isError"] is True
+
+    # Out-of-workspace baseline JUnit XML read
+    assert _verify({"baseline_junit_xml": str(outside_baseline)})["isError"] is True
+
+    # Disallowed cargo_args flags
+    assert _verify({"cargo_args": ["--manifest-path=/tmp/evil/Cargo.toml"]})["isError"] is True
+    assert _verify({"cargo_args": ["--output-path=/tmp/evil.json"]})["isError"] is True
+    assert _verify({"cargo_args": ["--config=build.rustc=sh"]})["isError"] is True
+
+    # Disallowed git base_ref option flag
+    assert _verify({"base_ref": "--no-checkout"})["isError"] is True
+
+
+def test_harness_delegation_terminates_positional_prompt_options() -> None:
+    """SEC-SDK-007: positional prompt harnesses emit '--' and flag-taking harnesses reject leading '-' prompts."""
+
+    import argparse
+
+    codex_cmd = HarnessDelegationAdapter.build_cli_command("codex", "--config=sandbox=none")
+    assert codex_cmd == ("codex", "exec", "--json", "--ephemeral", "--", "--config=sandbox=none")
+
+    dsh_cmd = HarnessDelegationAdapter.build_cli_command("dsh", "--unsafe-flag")
+    assert dsh_cmd == ("dsh", "run", "--non-interactive", "--", "--unsafe-flag")
+
+    # Verify standard CLI parser treats payload after '--' strictly as positional prompt, not option
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--ephemeral", action="store_true")
+    parser.add_argument("--config", default=None)
+    parser.add_argument("prompt")
+    parsed = parser.parse_args(list(codex_cmd[2:]))
+    assert parsed.config is None
+    assert parsed.prompt == "--config=sandbox=none"
+
+    for harness in ("claude_code", "antigravity", "cursor"):
+        with pytest.raises(ExtensionError, match="option prefix"):
+            HarnessDelegationAdapter.build_cli_command(harness, "--dangerously-skip-permissions")

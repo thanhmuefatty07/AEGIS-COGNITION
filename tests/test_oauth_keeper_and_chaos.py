@@ -482,7 +482,13 @@ def test_manual_ssh_callback_cli_stdin_sync_ssh_projection_keychain_and_bridge(t
         return KeeperHttpResponse(
             200,
             {},
-            json.dumps({"access_token": f"short_at_{short_calls}", "refresh_token": f"short_rt_{short_calls}", "expires_in": 300}).encode(),
+            json.dumps(
+                {
+                    "access_token": f"short_at_{short_calls}",
+                    "refresh_token": f"short_rt_{short_calls}",
+                    "expires_in": 300,
+                }
+            ).encode(),
         )
 
     short_store = _InMemorySecretStore()
@@ -830,3 +836,117 @@ def test_auth_keeper_adversarial_edge_cases_and_posix_shell_script(tmp_path: Pat
         r_stale = subprocess.run(["/bin/sh", "-c", stale_script], input=stale_bytes, env=env, capture_output=True)
         assert r_stale.returncode == 43
         assert target.read_bytes() == payload_bytes
+
+
+def test_oauth_keeper_secret_ref_collision_free_and_device_uri_hardening(tmp_path: Path) -> None:
+    """SEC-SDK-013: length-prefixed secret_ref prevents collisions; device URIs & SSH hint reject unsafe inputs."""
+
+    from core.python.aegis.oauth_keeper import build_ssh_port_forward_hint
+
+    store = _InMemorySecretStore()
+    keeper = OAuthTokenKeeper(state_dir=tmp_path / "sec_ref", secret_store=store, requester=_urllib_requester)
+
+    ref_a = keeper.secret_ref("a:b", "c")
+    ref_b = keeper.secret_ref("a", "b:c")
+    assert ref_a != ref_b
+
+    now = time.time()
+    keeper.seed_token(
+        provider_kind="a:b",
+        account_id="c",
+        access_token="tok-1",
+        refresh_token="rt-1",
+        expires_at=now + 3600,
+    )
+    keeper.seed_token(
+        provider_kind="a",
+        account_id="b:c",
+        access_token="tok-2",
+        refresh_token="rt-2",
+        expires_at=now + 3600,
+    )
+    tok_a = keeper.read_token(provider_kind="a:b", account_id="c")
+    tok_b = keeper.read_token(provider_kind="a", account_id="b:c")
+    assert tok_a is not None and tok_a.access_token == "tok-1"
+    assert tok_b is not None and tok_b.access_token == "tok-2"
+
+    # Device authorization flow must reject non-HTTPS / credentialed / ANSI-injected URIs and user_code
+    bad_payloads: list[dict[str, object]] = [
+        {
+            "device_code": "dc-1",
+            "user_code": "ABCD-1234",
+            "verification_uri": "javascript:void(0)",
+            "expires_in": 600,
+            "interval": 5,
+        },
+        {
+            "device_code": "dc-2",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://auth.example/device",
+            "verification_uri_complete": "file:///tmp/sample",
+            "expires_in": 600,
+            "interval": 5,
+        },
+        {
+            "device_code": "dc-3",
+            "user_code": "ABCD-1234",
+            "verification_uri": "http://auth.example/device",
+            "expires_in": 600,
+            "interval": 5,
+        },
+        {
+            "device_code": "dc-4",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://user:pass@auth.example/device",
+            "expires_in": 600,
+            "interval": 5,
+        },
+        {
+            "device_code": "dc-5",
+            "user_code": "ABCD\x1b[31m-1234",
+            "verification_uri": "https://auth.example/device",
+            "expires_in": 600,
+            "interval": 5,
+        },
+    ]
+    for bad in bad_payloads:
+        payload_bytes = json.dumps(bad).encode("utf-8")
+
+        def _req(
+            _m: str, _u: str, _h: Any, _b: bytes | None, _t: float, body: bytes = payload_bytes
+        ) -> KeeperHttpResponse:
+            return KeeperHttpResponse(200, {"Content-Type": "application/json"}, body)
+
+        k_dev = OAuthTokenKeeper(state_dir=tmp_path / "dev_bad", secret_store=_InMemorySecretStore(), requester=_req)
+        with pytest.raises(OAuthKeeperError):
+            k_dev.start_device_flow(
+                device_authorization_endpoint="https://auth.example/device/code",
+                client_id="cid",
+            )
+
+    # Positive control: clean HTTPS verification URI succeeds
+    good_body = json.dumps(
+        {
+            "device_code": "dc-ok",
+            "user_code": "WXYZ-9876",
+            "verification_uri": "https://auth.example/device",
+            "verification_uri_complete": "https://auth.example/device?user_code=WXYZ-9876",
+            "expires_in": 600,
+            "interval": 5,
+        }
+    ).encode("utf-8")
+    k_ok = OAuthTokenKeeper(
+        state_dir=tmp_path / "dev_ok",
+        secret_store=_InMemorySecretStore(),
+        requester=lambda *_a: KeeperHttpResponse(200, {"Content-Type": "application/json"}, good_body),
+    )
+    prompt = k_ok.start_device_flow(device_authorization_endpoint="https://auth.example/device/code", client_id="cid")
+    assert prompt.verification_uri == "https://auth.example/device"
+    assert prompt.verification_uri_complete == "https://auth.example/device?user_code=WXYZ-9876"
+
+    # SSH port-forward hint allows safe placeholder/host and rejects shell metacharacters/ANSI escapes
+    assert build_ssh_port_forward_hint(8765) == "ssh -N -L 8765:127.0.0.1:8765 <remote-host>"
+    assert "alice@box.example" in build_ssh_port_forward_hint(8765, remote_host="alice@box.example")
+    for bad_host in ("host;id", "host$(id)", "-oProxyCommand=sh", "host\x1b[31m", "host>out"):
+        with pytest.raises(ValueError, match="remote_host"):
+            build_ssh_port_forward_hint(8765, remote_host=bad_host)

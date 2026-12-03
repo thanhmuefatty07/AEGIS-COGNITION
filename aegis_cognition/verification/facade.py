@@ -1561,6 +1561,31 @@ class VerificationFacade:
         )
         if gate5.receipts_digest != receipts_digest:
             raise VerificationSessionError("Gate 5 audit receipts_digest does not match Gate 1-4 receipts")
+        if (
+            not gate5.source_revision
+            or gate5.source_revision != record.session.current_revision
+            or not gate5.plan_hash
+            or gate5.plan_hash != record.plan.plan_hash
+        ):
+            raise VerificationSessionError(
+                "Gate 5 audit receipt source_revision or plan_hash does not match active session"
+            )
+        expected_gate5_hash = canonical_hash(
+            {
+                "verdict": gate5.verdict,
+                "finding_id": gate5.finding_id,
+                "source_revision": gate5.source_revision,
+                "plan_hash": gate5.plan_hash,
+                "author_commitment": gate5.author_commitment,
+                "receipts_digest": gate5.receipts_digest,
+                "auditor_ids": sorted(set(gate5.auditor_ids)),
+                "vetoed_by_counterexample": gate5.vetoed_by_counterexample,
+                "third_verifier_verified": gate5.third_verifier_verified,
+                "reasons": sorted(set(gate5.reasons)),
+            }
+        )
+        if gate5.receipt_hash != expected_gate5_hash:
+            raise VerificationSessionError("Gate 5 audit receipt_hash failed canonical integrity check")
         bundle = OracleGateBundle(
             session_id=session_id,
             source_revision=record.session.current_revision,

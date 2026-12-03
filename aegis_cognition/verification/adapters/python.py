@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from ._common import ManifestDrivenAdapter, finalize_parsed_result, parse_junit_xml
+from ._common import ManifestDrivenAdapter, finalize_parsed_result, parse_junit_xml, validate_positional_targets
 from .generic import ParsedTestResult
 
 _PYTEST_PART_RE = re.compile(
@@ -36,9 +36,11 @@ class PythonAdapter(ManifestDrivenAdapter):
         changed_paths: tuple[str, ...],
     ) -> tuple[tuple[str, ...], ...]:
         discovered = self.discover_from_root(root, changed_paths=changed_paths)
-        targets = discovered[:64] if changed_paths else ()
+        targets = validate_positional_targets(discovered[:64]) if changed_paths else ()
         if any(Path(item).name in {"pytest.ini", "pyproject.toml", "conftest.py"} for item in files) or discovered:
-            return (("-m", "pytest", "-q", *targets),)
+            if targets:
+                return (("-m", "pytest", "-q", "--", *targets),)
+            return (("-m", "pytest", "-q"),)
         return (("-m", "unittest", "discover"),)
 
     def parse_command_output(

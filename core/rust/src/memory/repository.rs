@@ -1804,22 +1804,31 @@ impl MemoryRepository {
             })
             .transpose()?;
         let transaction = self.connection.transaction()?;
-        let current: Option<i64> = transaction
+        let current: Option<(i64, i64)> = transaction
             .query_row(
-                "SELECT revision FROM memory_access_grants
+                "SELECT revision, updated_at_ms FROM memory_access_grants
                  WHERE subject_id = ?1 AND owner_id = ?2 AND scope_kind = ?3",
                 params![subject_id, owner_id, scope_kind],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let (Some(expected), Some(current)) = (expected_revision, current) {
+        if let Some((_, prev_updated_raw)) = current {
+            let prev_updated = parse_u64(prev_updated_raw)?;
+            if updated_at_ms < prev_updated {
+                return Err(MemoryRepositoryError::InvalidInput(
+                    "grant timestamp cannot move backward",
+                ));
+            }
+        }
+        let current_rev = current.map(|(rev, _)| rev);
+        if let (Some(expected), Some(current)) = (expected_revision, current_rev) {
             if u64::try_from(current).ok() != Some(expected) {
                 return Err(MemoryRepositoryError::Conflict("grant revision conflict"));
             }
-        } else if expected_revision.is_some() && current.is_none() {
+        } else if expected_revision.is_some() && current_rev.is_none() {
             return Err(MemoryRepositoryError::Conflict("grant does not exist"));
         }
-        let next_revision = current
+        let next_revision = current_rev
             .map(parse_u64)
             .transpose()?
             .unwrap_or(0)
@@ -1871,6 +1880,36 @@ impl MemoryRepository {
         updated_at_ms: u64,
     ) -> Result<u64, MemoryRepositoryError> {
         self.require_access(actor_id, owner_id, scope_kind, true, updated_at_ms)?;
+        if actor_id != owner_id {
+            // Non-owner delegates may never self-renew/escalate their own grant or backdate timestamps.
+            if actor_id == subject_id {
+                return Err(MemoryRepositoryError::PermissionDenied);
+            }
+            let actor_grant: Option<(Option<i64>, i64)> = self
+                .connection
+                .query_row(
+                    "SELECT expires_at_ms, updated_at_ms FROM memory_access_grants
+                     WHERE subject_id = ?1 AND owner_id = ?2 AND scope_kind = ?3",
+                    params![actor_id, owner_id, scope_kind],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((actor_expires_raw, actor_updated_raw)) = actor_grant else {
+                return Err(MemoryRepositoryError::PermissionDenied);
+            };
+            let actor_updated = parse_u64(actor_updated_raw)?;
+            if updated_at_ms < actor_updated {
+                return Err(MemoryRepositoryError::PermissionDenied);
+            }
+            if let Some(actor_exp_i64) = actor_expires_raw {
+                let actor_exp = u64::try_from(actor_exp_i64)
+                    .map_err(|_| MemoryRepositoryError::PermissionDenied)?;
+                match expires_at_ms {
+                    Some(sub_exp) if sub_exp <= actor_exp => {}
+                    _ => return Err(MemoryRepositoryError::PermissionDenied),
+                }
+            }
+        }
         self.grant_access(
             subject_id,
             owner_id,
@@ -1978,23 +2017,37 @@ impl MemoryRepository {
         if subject_id == owner_id {
             return Ok(());
         }
-        let permission: Option<(i64, i64, Option<i64>, Option<i64>)> = connection
+        type AccessGrantRow = (i64, i64, Option<i64>, Option<i64>, i64);
+        let permission: Option<AccessGrantRow> = connection
             .query_row(
-                "SELECT can_read, can_write, expires_at_ms, revoked_at_ms
+                "SELECT can_read, can_write, expires_at_ms, revoked_at_ms, updated_at_ms
                  FROM memory_access_grants
                  WHERE subject_id = ?1 AND owner_id = ?2 AND scope_kind = ?3",
                 params![subject_id, owner_id, scope_kind],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((can_read, can_write, expires_at_ms, revoked_at_ms)) = permission else {
+        let Some((can_read, can_write, expires_at_ms, revoked_at_ms, grant_updated_raw)) =
+            permission
+        else {
             return Err(MemoryRepositoryError::PermissionDenied);
         };
+        let grant_updated_ms = u64::try_from(grant_updated_raw).unwrap_or(u64::MAX);
+        // Never allow caller-backdated timestamps to bypass authoritative wall-clock expiry.
+        let authoritative_now_ms = now_ms.max(current_time_ms()).max(grant_updated_ms);
         let active = revoked_at_ms.is_none()
             && expires_at_ms.is_none_or(|expires| {
                 u64::try_from(expires)
                     .ok()
-                    .is_some_and(|value| value > now_ms)
+                    .is_some_and(|value| value > authoritative_now_ms)
             });
         let allowed = if write { can_write == 1 } else { can_read == 1 };
         if active && allowed {
@@ -6000,5 +6053,111 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stored_sf.as_deref(), Some("src/b.rs"));
+    }
+
+    #[test]
+    fn expired_delegate_cannot_self_renew_or_write_via_backdated_timestamps() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mut repository = MemoryRepository::open(&path).unwrap();
+        repository
+            .capture(
+                901,
+                "alice",
+                "USER_PRIVATE",
+                "alice private secret token",
+                1_700_000_000_000,
+                9010,
+            )
+            .unwrap();
+        // Grant bob temporary write access already expired relative to authoritative wall clock.
+        let rev = repository
+            .grant_access(
+                "bob",
+                "alice",
+                "USER_PRIVATE",
+                true,
+                true,
+                Some(1_700_000_001_000),
+                None,
+                1_700_000_000_100,
+            )
+            .unwrap();
+        assert_eq!(rev, 1);
+
+        // Control: read/search denied because grant is expired.
+        assert!(matches!(
+            repository.inspect_as(901, "bob", "alice", "USER_PRIVATE"),
+            Err(MemoryRepositoryError::PermissionDenied)
+        ));
+
+        // SEC-L0-004 exploit attempt: backdated updated_at_ms=1 trying to mint permanent self-grant.
+        assert!(matches!(
+            repository.grant_access_as(
+                "bob",
+                "bob",
+                "alice",
+                "USER_PRIVATE",
+                true,
+                true,
+                None,
+                None,
+                1,
+            ),
+            Err(MemoryRepositoryError::PermissionDenied)
+        ));
+
+        // Backdated writes across capture_as / record_reflection_as must also fail closed.
+        assert!(matches!(
+            repository.capture_as(902, "bob", "alice", "USER_PRIVATE", "forged write", 1, 9020,),
+            Err(MemoryRepositoryError::PermissionDenied)
+        ));
+        assert!(matches!(
+            repository.record_reflection_as(901, "bob", "alice", "USER_PRIVATE", true, 1, None),
+            Err(MemoryRepositoryError::PermissionDenied)
+        ));
+
+        // Active bounded delegate still cannot self-renew or delegate beyond its own expiry.
+        let far_future = current_time_ms().saturating_add(3_600_000);
+        repository
+            .grant_access(
+                "bob",
+                "alice",
+                "USER_PRIVATE",
+                true,
+                true,
+                Some(far_future),
+                Some(1),
+                current_time_ms(),
+            )
+            .unwrap();
+        assert!(matches!(
+            repository.grant_access_as(
+                "bob",
+                "bob",
+                "alice",
+                "USER_PRIVATE",
+                true,
+                true,
+                None,
+                None,
+                current_time_ms(),
+            ),
+            Err(MemoryRepositoryError::PermissionDenied)
+        ));
+        assert!(matches!(
+            repository.grant_access_as(
+                "bob",
+                "charlie",
+                "alice",
+                "USER_PRIVATE",
+                true,
+                false,
+                Some(far_future.saturating_add(60_000)),
+                None,
+                current_time_ms(),
+            ),
+            Err(MemoryRepositoryError::PermissionDenied)
+        ));
     }
 }

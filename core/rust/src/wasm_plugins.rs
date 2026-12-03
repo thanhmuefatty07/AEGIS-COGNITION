@@ -17,6 +17,9 @@ pub(crate) const MAX_INPUT_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_FUNCTION_NAME_BYTES: usize = 128;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HOST_KERNEL_ARENA_BYTES: usize = MAX_INPUT_BYTES + MAX_OUTPUT_BYTES + (64 * 1024);
+const MAX_HOST_KERNEL_ARENA_BLOCKS: usize = 4_096;
+const HOST_KERNEL_BLOCK_OVERHEAD_BYTES: usize = 128;
+const HOST_KERNEL_ALLOC_FUEL_COST: u64 = 1_000;
 const MAX_FUEL: u64 = 100_000_000;
 const MIN_POOL_MEMORY_PAGES: u32 = 16;
 const MAX_MEMORY_PAGES: u32 = 256;
@@ -195,7 +198,11 @@ struct HostKernelArena {
 impl HostKernelArena {
     fn new(input: Vec<u8>) -> Self {
         let mut blocks = BTreeMap::new();
-        let allocated_bytes = input.len();
+        let allocated_bytes = if input.is_empty() {
+            0
+        } else {
+            input.len().saturating_add(HOST_KERNEL_BLOCK_OVERHEAD_BYTES)
+        };
         let (input_handle, next_offset) = if input.is_empty() {
             (0, 8_u64)
         } else {
@@ -229,10 +236,18 @@ impl HostKernelArena {
         if length == 0 {
             return Ok(0);
         }
+        if self.blocks.len() >= MAX_HOST_KERNEL_ARENA_BLOCKS {
+            return Err(wasmtime::Error::msg(
+                "host kernel arena block count limit exceeded",
+            ));
+        }
         let len = usize::try_from(length).map_err(|_| wasmtime::Error::msg("invalid alloc"))?;
+        let charged = len
+            .checked_add(HOST_KERNEL_BLOCK_OVERHEAD_BYTES)
+            .ok_or_else(|| wasmtime::Error::msg("arena overflow"))?;
         let new_total = self
             .allocated_bytes
-            .checked_add(len)
+            .checked_add(charged)
             .ok_or_else(|| wasmtime::Error::msg("arena overflow"))?;
         if new_total > MAX_HOST_KERNEL_ARENA_BYTES {
             return Err(wasmtime::Error::msg("host kernel arena limit exceeded"));
@@ -253,7 +268,10 @@ impl HostKernelArena {
             return;
         }
         if let Some(removed) = self.blocks.remove(&offset) {
-            self.allocated_bytes = self.allocated_bytes.saturating_sub(removed.len());
+            let charged = removed
+                .len()
+                .saturating_add(HOST_KERNEL_BLOCK_OVERHEAD_BYTES);
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(charged);
         }
     }
 
@@ -533,6 +551,15 @@ fn build_extism_host_linker(
                 if len < 0 {
                     return Err(wasmtime::Error::msg("negative alloc"));
                 }
+                let rem_fuel = caller
+                    .get_fuel()
+                    .map_err(|_| wasmtime::Error::msg("fuel accounting unavailable"))?;
+                let next_fuel = rem_fuel
+                    .checked_sub(HOST_KERNEL_ALLOC_FUEL_COST)
+                    .ok_or_else(|| wasmtime::Error::msg("out of fuel during host alloc"))?;
+                caller
+                    .set_fuel(next_fuel)
+                    .map_err(|_| wasmtime::Error::msg("failed to charge host alloc fuel"))?;
                 let handle = caller.data_mut().arena.alloc(len as u64)?;
                 Ok(handle as i64)
             },
@@ -1297,5 +1324,29 @@ mod tests {
                 handle.join().expect("worker thread should succeed");
             }
         });
+    }
+
+    #[test]
+    fn host_kernel_arena_caps_tiny_allocation_amplification_by_block_count_and_overhead() {
+        let mut arena = super::HostKernelArena::new(Vec::new());
+        let mut handles = Vec::new();
+        for _ in 0..super::MAX_HOST_KERNEL_ARENA_BLOCKS {
+            let h = arena.alloc(1).expect("within block cap");
+            handles.push(h);
+        }
+        assert!(
+            arena.alloc(1).is_err(),
+            "SEC-L0-006: allocating beyond MAX_HOST_KERNEL_ARENA_BLOCKS must fail closed"
+        );
+        assert!(
+            arena.allocated_bytes
+                >= super::MAX_HOST_KERNEL_ARENA_BLOCKS
+                    * (1 + super::HOST_KERNEL_BLOCK_OVERHEAD_BYTES),
+            "per-block metadata overhead must be charged"
+        );
+        for h in handles {
+            arena.free(h);
+        }
+        assert_eq!(arena.allocated_bytes, 0);
     }
 }

@@ -4775,6 +4775,48 @@ def _parse_mcp_endpoint(endpoint: str) -> SplitResult:
     return parsed
 
 
+_MCP_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_MCP_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_MCP_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def _parse_mcp_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            return ipaddress.ip_address(socket.inet_ntoa(socket.inet_aton(host)))
+        except OSError, ValueError:
+            return None
+
+
+def _is_non_public_mcp_ip(parsed: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(parsed, ipaddress.IPv6Address):
+        if parsed.ipv4_mapped is not None:
+            return _is_non_public_mcp_ip(parsed.ipv4_mapped)
+        if parsed.sixtofour is not None and _is_non_public_mcp_ip(parsed.sixtofour):
+            return True
+        if parsed.teredo is not None and (
+            _is_non_public_mcp_ip(parsed.teredo[0]) or _is_non_public_mcp_ip(parsed.teredo[1])
+        ):
+            return True
+        if parsed in _MCP_NAT64_WELL_KNOWN or parsed in _MCP_NAT64_LOCAL_USE:
+            return True
+    if isinstance(parsed, ipaddress.IPv4Address) and parsed in _MCP_CGNAT_NETWORK:
+        return True
+    return any(
+        (
+            not parsed.is_global,
+            parsed.is_private,
+            parsed.is_loopback,
+            parsed.is_link_local,
+            parsed.is_reserved,
+            parsed.is_unspecified,
+            parsed.is_multicast,
+        )
+    )
+
+
 def _resolve_mcp_host(
     host: str,
     port: int,
@@ -4786,10 +4828,10 @@ def _resolve_mcp_host(
         raise ExtensionError("MCP HTTP address policy is invalid")
     if require_loopback and not allow_local:
         raise ExtensionError("plain HTTP MCP endpoints require allow_local=True")
-    try:
-        literal = ipaddress.ip_address(host)
+    literal = _parse_mcp_ip_literal(host)
+    if literal is not None:
         addresses = (str(literal),)
-    except ValueError:
+    else:
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError as error:
@@ -4802,12 +4844,13 @@ def _resolve_mcp_host(
             parsed = ipaddress.ip_address(address)
         except ValueError as error:
             raise ExtensionError("MCP HTTP host resolved to an invalid address") from error
-        if require_loopback and not parsed.is_loopback:
+        effective = parsed.ipv4_mapped if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped else parsed
+        if require_loopback and not effective.is_loopback:
             raise ExtensionError("MCP HTTP plain-HTTP endpoints must resolve only to loopback addresses")
-        if parsed.is_loopback:
+        if effective.is_loopback:
             if not allow_local:
                 raise ExtensionError("MCP HTTP loopback access requires allow_local=True")
-        elif not parsed.is_global:
+        elif _is_non_public_mcp_ip(parsed):
             raise ExtensionError("MCP HTTP host resolved to a non-global address")
     return addresses
 
@@ -4891,18 +4934,10 @@ def _mcp_registry_endpoint(value: object) -> str | None:
         or parsed.fragment
     ):
         return None
-    try:
-        literal = ipaddress.ip_address(host)
-    except ValueError:
+    literal = _parse_mcp_ip_literal(host)
+    if literal is None:
         return endpoint
-    if (
-        literal.is_private
-        or literal.is_loopback
-        or literal.is_link_local
-        or literal.is_reserved
-        or literal.is_unspecified
-        or literal.is_multicast
-    ):
+    if _is_non_public_mcp_ip(literal):
         return None
     return endpoint
 

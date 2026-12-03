@@ -126,6 +126,43 @@ KeeperHttpRequester = Callable[
 ]
 
 
+def _has_control_or_ansi_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in value)
+
+
+def _validate_device_prompt_token(raw: str, *, field_name: str) -> str:
+    value = raw.strip()
+    if not value or len(value) > 512 or _has_control_or_ansi_chars(value):
+        raise OAuthKeeperError(
+            f"Device authorization {field_name} contains invalid or control characters",
+            code="invalid_response",
+        )
+    return value
+
+
+def _validate_device_verification_uri(raw: str, *, field_name: str) -> str:
+    value = raw.strip()
+    if not value or len(value) > 2_048 or any(ch.isspace() for ch in value) or _has_control_or_ansi_chars(value):
+        raise OAuthKeeperError(
+            f"Device authorization {field_name} must be a valid HTTPS URL without whitespace or control characters",
+            code="invalid_response",
+        )
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError as exc:
+        raise OAuthKeeperError(
+            f"Device authorization {field_name} is not a valid URL",
+            code="invalid_response",
+        ) from exc
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        raise OAuthKeeperError(
+            f"Device authorization {field_name} must use a credential-free https:// URL",
+            code="invalid_response",
+        )
+    return value
+
+
 def parse_retry_after(header_value: str | None, *, now: float | None = None) -> float | None:
     """Parse RFC 9110 `Retry-After` (delta-seconds or HTTP-date) without artificial sub-second caps."""
 
@@ -159,7 +196,7 @@ def parse_retry_after(header_value: str | None, *, now: float | None = None) -> 
             return None
     try:
         target_dt = parsedate_to_datetime(raw)
-    except (TypeError, ValueError, IndexError):
+    except TypeError, ValueError, IndexError:
         return None
     if target_dt is None:
         return None
@@ -569,18 +606,17 @@ def build_ssh_port_forward_hint(port: int, *, remote_host: str = "<remote-host>"
 
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("port must be in [1, 65535]")
+    host_clean = remote_host.strip()
+    if not host_clean or host_clean.startswith("-") or len(host_clean) > 255:
+        raise ValueError("remote_host contains invalid characters")
+    if host_clean != "<remote-host>" and any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or not (ch.isalnum() or ch in "._:@[]-") for ch in host_clean
+    ):
+        raise ValueError("remote_host contains invalid characters")
     nerve = _load_native_nerve()
     native_fn = getattr(nerve, "aegis_auth_build_ssh_port_forward_hint", None) if nerve is not None else None
     if callable(native_fn):
-        return str(native_fn(port, remote_host))
-
-    host_clean = remote_host.strip()
-    if (
-        not host_clean
-        or host_clean.startswith("-")
-        or any(ch.isspace() or ch in "\x00;|&$`'\"\\" for ch in host_clean)
-    ):
-        raise ValueError("remote_host contains invalid characters")
+        return str(native_fn(port, host_clean))
     return f"ssh -N -L {port}:127.0.0.1:{port} {host_clean}"
 
 
@@ -636,13 +672,29 @@ class OAuthTokenKeeper:
         self._cycle_counts: dict[str, int] = {}
 
     @staticmethod
+    def _compute_secret_ref_v2(provider_kind: str, account_id: str) -> str:
+        pk_bytes = provider_kind.encode("utf-8")
+        aid_bytes = account_id.encode("utf-8")
+        framed = (
+            b"aegis-oauth-secret-ref-v2:"
+            + f"{len(pk_bytes)}:".encode("ascii")
+            + pk_bytes
+            + f"{len(aid_bytes)}:".encode("ascii")
+            + aid_bytes
+        )
+        digest = hashlib.sha256(framed).hexdigest()[:24]
+        return f"os-keyring:oauth-keeper:{digest}"
+
+    @staticmethod
     def secret_ref(provider_kind: str, account_id: str) -> str:
         nerve = _load_native_nerve()
         native_fn = getattr(nerve, "aegis_auth_secret_ref", None) if nerve is not None else None
         if callable(native_fn):
-            return str(native_fn(provider_kind, account_id))
-        digest = hashlib.sha256(f"{provider_kind}:{account_id}".encode()).hexdigest()[:24]
-        return f"os-keyring:oauth-keeper:{digest}"
+            # Guard against a stale prebuilt native wheel that predates v2 length-prefixed framing.
+            expected_probe = OAuthTokenKeeper._compute_secret_ref_v2("a:b", "c")
+            if str(native_fn("a:b", "c")) == expected_probe:
+                return str(native_fn(provider_kind, account_id))
+        return OAuthTokenKeeper._compute_secret_ref_v2(provider_kind, account_id)
 
     def _meta_path(self, provider_kind: str, account_id: str) -> Path:
         digest = self.secret_ref(provider_kind, account_id).rsplit(":", 1)[-1]
@@ -928,16 +980,12 @@ class OAuthTokenKeeper:
             try:
                 parsed = json.loads(resp.body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as exc:
-                self._persist_backoff(
-                    provider_kind, account_id, latest, "generic", current_now + self._generic_backoff
-                )
+                self._persist_backoff(provider_kind, account_id, latest, "generic", current_now + self._generic_backoff)
                 raise OAuthKeeperError("Token endpoint returned invalid JSON", code="invalid_response") from exc
 
             new_access = parsed.get("access_token") if isinstance(parsed, dict) else None
             if not isinstance(new_access, str) or not new_access.strip():
-                self._persist_backoff(
-                    provider_kind, account_id, latest, "generic", current_now + self._generic_backoff
-                )
+                self._persist_backoff(provider_kind, account_id, latest, "generic", current_now + self._generic_backoff)
                 raise OAuthKeeperError("Token endpoint omitted access_token", code="invalid_response")
 
             new_refresh = parsed.get("refresh_token")
@@ -1016,13 +1064,22 @@ class OAuthTokenKeeper:
                     code=str(parsed_res.get("code") or "invalid_response"),
                 )
             p = cast(dict[str, Any], parsed_res["prompt"])
+            verification_uri = _validate_device_verification_uri(
+                str(p["verification_uri"]), field_name="verification_uri"
+            )
+            raw_complete = p.get("verification_uri_complete")
+            verification_uri_complete = (
+                _validate_device_verification_uri(str(raw_complete), field_name="verification_uri_complete")
+                if raw_complete is not None
+                else None
+            )
+            device_code = _validate_device_prompt_token(str(p["device_code"]), field_name="device_code")
+            user_code = _validate_device_prompt_token(str(p["user_code"]), field_name="user_code")
             return DeviceAuthorizationPrompt(
-                device_code=str(p["device_code"]),
-                user_code=str(p["user_code"]),
-                verification_uri=str(p["verification_uri"]),
-                verification_uri_complete=(
-                    str(p["verification_uri_complete"]) if p.get("verification_uri_complete") is not None else None
-                ),
+                device_code=device_code,
+                user_code=user_code,
+                verification_uri=verification_uri,
+                verification_uri_complete=verification_uri_complete,
                 expires_in=int(p["expires_in"]),
                 interval=int(p["interval"]),
             )
@@ -1041,15 +1098,24 @@ class OAuthTokenKeeper:
         for req_key in ("device_code", "user_code", "verification_uri"):
             if not isinstance(data.get(req_key), str) or not data[req_key].strip():
                 raise OAuthKeeperError(f"Device authorization response missing {req_key}", code="invalid_response")
+        verification_uri = _validate_device_verification_uri(data["verification_uri"], field_name="verification_uri")
+        raw_complete_fb = data.get("verification_uri_complete")
+        if raw_complete_fb is not None and not isinstance(raw_complete_fb, str):
+            raise OAuthKeeperError(
+                "Device authorization verification_uri_complete must be a string", code="invalid_response"
+            )
+        verification_uri_complete = (
+            _validate_device_verification_uri(raw_complete_fb, field_name="verification_uri_complete")
+            if isinstance(raw_complete_fb, str) and raw_complete_fb.strip()
+            else None
+        )
+        device_code = _validate_device_prompt_token(data["device_code"], field_name="device_code")
+        user_code = _validate_device_prompt_token(data["user_code"], field_name="user_code")
         return DeviceAuthorizationPrompt(
-            device_code=data["device_code"],
-            user_code=data["user_code"],
-            verification_uri=data["verification_uri"],
-            verification_uri_complete=(
-                data["verification_uri_complete"]
-                if isinstance(data.get("verification_uri_complete"), str)
-                else None
-            ),
+            device_code=device_code,
+            user_code=user_code,
+            verification_uri=verification_uri,
+            verification_uri_complete=verification_uri_complete,
             expires_in=max(30, int(data.get("expires_in", 600))),
             interval=max(1, int(data.get("interval", 5))),
         )
@@ -1118,8 +1184,9 @@ class OAuthTokenKeeper:
                     )
                     expires_in = float(decision["expires_in"])
                     key = f"{provider_kind}:{account_id}"
-                    with self._in_flight.acquire(key), cross_process_file_lock(
-                        self._lock_path(provider_kind, account_id)
+                    with (
+                        self._in_flight.acquire(key),
+                        cross_process_file_lock(self._lock_path(provider_kind, account_id)),
                     ):
                         prev = self.read_token(provider_kind, account_id)
                         next_gen = (prev.token_generation + 1) if prev is not None else 1
@@ -1190,7 +1257,7 @@ class OAuthTokenKeeper:
 def _extract_oauth_error_code(body: bytes) -> str | None:
     try:
         parsed = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except UnicodeDecodeError, ValueError:
         return None
     if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
         return parsed["error"].strip()
@@ -1333,9 +1400,7 @@ def build_hardened_ssh_projection_command(
     if strict_host_key_checking not in {"yes", "accept-new"}:
         raise OAuthKeeperError("StrictHostKeyChecking=no is strictly forbidden", code="insecure_ssh")
     if identity_file is not None and (
-        not identity_file.strip()
-        or identity_file.startswith("-")
-        or any(ch in identity_file for ch in "\x00\n\r")
+        not identity_file.strip() or identity_file.startswith("-") or any(ch in identity_file for ch in "\x00\n\r")
     ):
         raise OAuthKeeperError("Invalid SSH identity_file path", code="invalid_identity_file")
 
@@ -1367,36 +1432,36 @@ def build_hardened_ssh_projection_command(
         "else shasum -a 256 \"$1\" | awk '{print $1}'; fi; }; "
         f"DEST_DIR={q_dir}; "
         'case "$DEST_DIR" in "~") DEST_DIR="$HOME" ;; "~/"*) DEST_DIR="$HOME/${DEST_DIR#??}" ;; esac; '
-        f"DEST_FILE=\"$DEST_DIR/\"{q_name}; GEN_FILE=\"$DEST_FILE.gen\"; "
-        "LOCK_DIR=\"$DEST_DIR/.aegis_proj.lock\"; "
-        "mkdir -p \"$DEST_DIR\"; chmod 700 \"$DEST_DIR\"; "
-        "TMP_DIR=$(mktemp -d \"$DEST_DIR/.aegis_proj.XXXXXX\"); "
+        f'DEST_FILE="$DEST_DIR/"{q_name}; GEN_FILE="$DEST_FILE.gen"; '
+        'LOCK_DIR="$DEST_DIR/.aegis_proj.lock"; '
+        'mkdir -p "$DEST_DIR"; chmod 700 "$DEST_DIR"; '
+        'TMP_DIR=$(mktemp -d "$DEST_DIR/.aegis_proj.XXXXXX"); '
         "GOT_LOCK=0; "
-        "trap 'rm -rf \"$TMP_DIR\"; if [ \"$GOT_LOCK\" -eq 1 ]; then rmdir \"$LOCK_DIR\" 2>/dev/null || true; fi' EXIT INT TERM; "
-        "cat > \"$TMP_DIR/payload\"; chmod 600 \"$TMP_DIR/payload\"; "
-        "PRE_SHA=$(aegis_sha256 \"$TMP_DIR/payload\"); "
-        f"if [ \"$PRE_SHA\" != {q_sha} ]; then exit 42; fi; "
-        "ATTEMPTS=0; while ! mkdir \"$LOCK_DIR\" 2>/dev/null; do "
-        "  ATTEMPTS=$((ATTEMPTS + 1)); if [ \"$ATTEMPTS\" -ge 200 ]; then exit 45; fi; sleep 0.05; "
+        'trap \'rm -rf "$TMP_DIR"; if [ "$GOT_LOCK" -eq 1 ]; then rmdir "$LOCK_DIR" 2>/dev/null || true; fi\' EXIT INT TERM; '
+        'cat > "$TMP_DIR/payload"; chmod 600 "$TMP_DIR/payload"; '
+        'PRE_SHA=$(aegis_sha256 "$TMP_DIR/payload"); '
+        f'if [ "$PRE_SHA" != {q_sha} ]; then exit 42; fi; '
+        'ATTEMPTS=0; while ! mkdir "$LOCK_DIR" 2>/dev/null; do '
+        '  ATTEMPTS=$((ATTEMPTS + 1)); if [ "$ATTEMPTS" -ge 200 ]; then exit 45; fi; sleep 0.05; '
         "done; GOT_LOCK=1; "
-        "CUR_GEN=0; if [ -f \"$GEN_FILE\" ]; then "
+        'CUR_GEN=0; if [ -f "$GEN_FILE" ]; then '
         "  RAW_GEN=$(tr -dc '0-9' < \"$GEN_FILE\"); CUR_GEN=${RAW_GEN:-0}; "
         "fi; "
         f"MY_GEN={token_generation}; "
-        "if [ \"$MY_GEN\" -le \"$CUR_GEN\" ]; then "
-        "  if [ -f \"$DEST_FILE\" ]; then "
-        "    EXIST_SHA=$(aegis_sha256 \"$DEST_FILE\"); "
-        f"    if [ \"$EXIST_SHA\" = {q_sha} ]; then exit 0; fi; "
+        'if [ "$MY_GEN" -le "$CUR_GEN" ]; then '
+        '  if [ -f "$DEST_FILE" ]; then '
+        '    EXIST_SHA=$(aegis_sha256 "$DEST_FILE"); '
+        f'    if [ "$EXIST_SHA" = {q_sha} ]; then exit 0; fi; '
         "  fi; "
         "  exit 43; "
         "fi; "
         "python3 -c 'import os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); os.fsync(fd); os.close(fd)' \"$TMP_DIR/payload\" 2>/dev/null || true; "
-        "mv -f \"$TMP_DIR/payload\" \"$DEST_FILE\"; "
-        "POST_SHA=$(aegis_sha256 \"$DEST_FILE\"); "
-        f"if [ \"$POST_SHA\" != {q_sha} ]; then exit 44; fi; "
-        "printf '%s\\n' \"$MY_GEN\" > \"$TMP_DIR/gen\"; "
+        'mv -f "$TMP_DIR/payload" "$DEST_FILE"; '
+        'POST_SHA=$(aegis_sha256 "$DEST_FILE"); '
+        f'if [ "$POST_SHA" != {q_sha} ]; then exit 44; fi; '
+        'printf \'%s\\n\' "$MY_GEN" > "$TMP_DIR/gen"; '
         "python3 -c 'import os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); os.fsync(fd); os.close(fd)' \"$TMP_DIR/gen\" 2>/dev/null || true; "
-        "mv -f \"$TMP_DIR/gen\" \"$GEN_FILE\"; "
+        'mv -f "$TMP_DIR/gen" "$GEN_FILE"; '
         "python3 -c 'import os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); os.fsync(fd); os.close(fd)' \"$DEST_DIR\" 2>/dev/null || true"
     )
     ssh_argv.append(remote_script)

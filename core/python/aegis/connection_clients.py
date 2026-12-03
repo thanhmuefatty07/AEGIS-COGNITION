@@ -12,12 +12,13 @@ import hashlib
 import ipaddress
 import json
 import re
+import socket
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .connections import ConnectionRecord
 from .provider_models import provider_reasoning_profile
@@ -1165,52 +1166,129 @@ def _validate_response(response: ConnectionResponse, max_response_bytes: int) ->
         raise ConnectionClientError("provider response exceeds the configured size limit")
 
 
-def _chat_url(endpoint: str) -> str:
+_PROVIDER_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_PROVIDER_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_PROVIDER_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+_PROVIDER_AWS_IMDS_V6 = ipaddress.IPv6Address("fd00:ec2::254")
+
+
+def _parse_provider_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            return ipaddress.ip_address(socket.inet_ntoa(socket.inet_aton(host)))
+        except OSError, ValueError:
+            return None
+
+
+def _is_forbidden_provider_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return _is_forbidden_provider_ip(address.ipv4_mapped)
+        if address.sixtofour is not None and _is_forbidden_provider_ip(address.sixtofour):
+            return True
+        if address.teredo is not None and (
+            _is_forbidden_provider_ip(address.teredo[0]) or _is_forbidden_provider_ip(address.teredo[1])
+        ):
+            return True
+        if address in _PROVIDER_NAT64_WELL_KNOWN or address in _PROVIDER_NAT64_LOCAL_USE:
+            return True
+        if address == _PROVIDER_AWS_IMDS_V6:
+            return True
+    if address.is_loopback:
+        return False
+    if isinstance(address, ipaddress.IPv4Address) and address in _PROVIDER_CGNAT_NETWORK:
+        return True
+    return any(
+        (
+            address.is_link_local,
+            address.is_multicast,
+            address.is_reserved,
+            address.is_unspecified,
+        )
+    )
+
+
+def _validate_provider_endpoint(endpoint: str) -> tuple[str, str, str]:
     parsed = urlsplit(endpoint)
     if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
         raise ConnectionClientError("provider endpoint is not a supported URL")
     if parsed.query or parsed.fragment or not parsed.netloc:
         raise ConnectionClientError("provider endpoint must not contain query or fragment data")
-    if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname or ""):
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ConnectionClientError("provider endpoint host is empty")
+    if parsed.scheme == "http" and not _is_loopback_host(hostname):
         raise ConnectionClientError("plain HTTP requests are allowed only for loopback endpoints")
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/chat/completions", "", ""))
+    literal = _parse_provider_ip_literal(hostname)
+    if literal is not None and _is_forbidden_provider_ip(literal):
+        raise ConnectionClientError("provider endpoint rejects link-local, metadata, or reserved IP destinations")
+    return parsed.scheme, parsed.netloc, parsed.path
+
+
+def _chat_url(endpoint: str) -> str:
+    scheme, netloc, path = _validate_provider_endpoint(endpoint)
+    return urlunsplit((scheme, netloc, path.rstrip("/") + "/chat/completions", "", ""))
 
 
 def _messages_url(endpoint: str) -> str:
-    parsed = urlsplit(endpoint)
-    if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
-        raise ConnectionClientError("provider endpoint is not a supported URL")
-    if parsed.query or parsed.fragment or not parsed.netloc:
-        raise ConnectionClientError("provider endpoint must not contain query or fragment data")
-    if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname or ""):
-        raise ConnectionClientError("plain HTTP requests are allowed only for loopback endpoints")
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/messages", "", ""))
+    scheme, netloc, path = _validate_provider_endpoint(endpoint)
+    return urlunsplit((scheme, netloc, path.rstrip("/") + "/messages", "", ""))
 
 
 def _responses_url(endpoint: str) -> str:
-    parsed = urlsplit(endpoint)
-    if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
-        raise ConnectionClientError("provider endpoint is not a supported URL")
-    if parsed.query or parsed.fragment or not parsed.netloc:
-        raise ConnectionClientError("provider endpoint must not contain query or fragment data")
-    if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname or ""):
-        raise ConnectionClientError("plain HTTP requests are allowed only for loopback endpoints")
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/responses", "", ""))
+    scheme, netloc, path = _validate_provider_endpoint(endpoint)
+    return urlunsplit((scheme, netloc, path.rstrip("/") + "/responses", "", ""))
 
 
 def _is_loopback_host(host: str) -> bool:
-    normalized = host.lower()
+    normalized = host.strip().lower()
     if normalized == "localhost":
         return True
-    try:
-        return ipaddress.ip_address(normalized).is_loopback
-    except ValueError:
+    literal = _parse_provider_ip_literal(normalized)
+    if literal is None:
         return False
+    if isinstance(literal, ipaddress.IPv6Address) and literal.ipv4_mapped is not None:
+        return literal.ipv4_mapped.is_loopback
+    return literal.is_loopback
+
+
+def _assert_request_destination_safe(url: str) -> None:
+    parsed = urlsplit(url)
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ConnectionClientError("provider endpoint host is empty")
+    if parsed.scheme == "http" and not _is_loopback_host(hostname):
+        raise ConnectionClientError("plain HTTP requests are allowed only for loopback endpoints")
+    literal = _parse_provider_ip_literal(hostname)
+    if literal is not None:
+        if _is_forbidden_provider_ip(literal):
+            raise ConnectionClientError("provider endpoint rejects link-local, metadata, or reserved IP destinations")
+        return
+    if _is_loopback_host(hostname):
+        return
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ConnectionClientError("provider endpoint host resolution failed") from exc
+    for info in infos:
+        if len(info) < 5 or not info[4]:
+            continue
+        resolved = _parse_provider_ip_literal(str(info[4][0]))
+        if resolved is not None and _is_forbidden_provider_ip(resolved):
+            raise ConnectionClientError(
+                "provider endpoint resolved to link-local, metadata, or reserved IP destination"
+            )
 
 
 def _request_json(url: str, headers: Mapping[str, str], body: bytes, timeout_seconds: float) -> ConnectionResponse:
+    _assert_request_destination_safe(url)
     request = Request(url, headers=dict(headers), data=body, method="POST")
-    opener = build_opener(_NoRedirectHandler)
+    # Explicitly disable ambient HTTP(S)_PROXY inheritance so bearer/API-key credentials
+    # and loopback plain-HTTP traffic are never hijacked by untrusted proxy environment vars.
+    opener = build_opener(ProxyHandler({}), _NoRedirectHandler)
     try:
         with opener.open(request, timeout=timeout_seconds) as response:
             return ConnectionResponse(int(response.status), response.read(MAX_RESPONSE_BYTES + 1))

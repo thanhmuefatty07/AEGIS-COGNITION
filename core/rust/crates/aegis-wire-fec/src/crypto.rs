@@ -737,9 +737,10 @@ impl AegisNoiseSession {
 
     #[inline]
     const fn compute_aead_nonce(flags: u8, counter: u32) -> u64 {
-        // Bind top 2 bits of nonce to `FLAG_FEC | FLAG_FRAG` so any wire bit-flip in `flags`
-        // triggers Poly1305 authentication failure with zero extra header bytes.
-        (((flags & (FLAG_FEC | FLAG_FRAG)) as u64) << 62) | (counter as u64)
+        // Bind all 4 outer wire flag bits (`FLAG_FEC | FLAG_FRAG | FLAG_NOISE_HS | FLAG_EXTENDED_LEN`)
+        // into bits 60..63 of the 64-bit AEAD nonce so any wire bit-flip or short<->extended
+        // framing malleation triggers Poly1305 authentication failure with zero extra header bytes.
+        (((flags & 0x0F) as u64) << 60) | (counter as u64)
     }
 
     /// Encrypts and authenticates `plaintext` into `out`, returning total wire frame length (`P + 26` for `P <= 255`).
@@ -802,6 +803,10 @@ impl AegisNoiseSession {
     ) -> Result<(u8, usize), WireError> {
         let (hdr, hdr_len) = WireFrameHeader::decode(frame)?;
         if (hdr.flags & FLAG_NOISE_HS) != 0 || hdr.session_short_id != self.session_short_id {
+            return Err(WireError::AuthenticationFailed);
+        }
+        // Reject non-canonical header framing (short <= 255B must not set FLAG_EXTENDED_LEN).
+        if ((hdr.flags & FLAG_EXTENDED_LEN) != 0) != (hdr.payload_len > 255) {
             return Err(WireError::AuthenticationFailed);
         }
         let expected_len = hdr_len + usize::from(hdr.payload_len) + AEAD_TAG_LEN;

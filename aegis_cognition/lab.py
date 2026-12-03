@@ -32,7 +32,7 @@ from multiprocessing.connection import wait as wait_connections
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar, cast
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from urllib.parse import urlparse
 
 from blake3 import blake3
@@ -607,11 +607,16 @@ def _validate_native_provider_budget_record(
         raise ValueError(f"native Lab {label} provider budget admission is inconsistent")
 
 
+_LAB_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_LAB_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_LAB_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
 def _is_disallowed_ip_literal(host: str) -> bool:
-    """Reject address literals that cannot be safe browser egress targets."""
+    """Reject address literals that cannot be safe browser or research egress targets."""
 
     try:
-        address = ipaddress.ip_address(host)
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(host)
     except ValueError:
         # ``inet_aton`` accepts legacy decimal/octal/hex IPv4 spellings that
         # ``ipaddress`` intentionally rejects.  Normalize those spellings so
@@ -622,8 +627,27 @@ def _is_disallowed_ip_literal(host: str) -> bool:
             address = ipaddress.ip_address(socket.inet_ntoa(socket.inet_aton(host)))
         except OSError, ValueError:
             return False
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        elif (
+            (address.sixtofour is not None and _is_disallowed_ip_literal(str(address.sixtofour)))
+            or (
+                address.teredo is not None
+                and (
+                    _is_disallowed_ip_literal(str(address.teredo[0]))
+                    or _is_disallowed_ip_literal(str(address.teredo[1]))
+                )
+            )
+            or address in _LAB_NAT64_WELL_KNOWN
+            or address in _LAB_NAT64_LOCAL_USE
+        ):
+            return True
+    if isinstance(address, ipaddress.IPv4Address) and address in _LAB_CGNAT_NETWORK:
+        return True
     return any(
         (
+            not address.is_global,
             address.is_private,
             address.is_loopback,
             address.is_link_local,
@@ -1219,7 +1243,7 @@ class SearchProgramExecutor:
     async def _fetch(self, url: str, allowed_hosts: tuple[str, ...]) -> tuple[str, dict[str, str]]:
         _validate_research_fetch_url(url, allowed_hosts, redirect=False)
         request = Request(url, headers={"User-Agent": self.user_agent}, method="GET")
-        opener = build_opener(_ResearchRedirectHandler(allowed_hosts))
+        opener = build_opener(ProxyHandler({}), _ResearchRedirectHandler(allowed_hosts))
 
         def read_response() -> tuple[str, dict[str, str]]:
             with opener.open(request, timeout=self.timeout_seconds) as response:
@@ -3218,8 +3242,11 @@ class BrowserCell:
         if type(url) is not str or not url.strip() or url != url.strip():
             raise RuntimeError("browser egress URL must be a canonical string")
         parsed = urlparse(url)
-        if self.policy.require_https and parsed.scheme != "https":
-            raise RuntimeError("browser egress policy requires HTTPS")
+        if self.policy.require_https:
+            if parsed.scheme != "https":
+                raise RuntimeError("browser egress policy requires HTTPS")
+        elif parsed.scheme not in {"http", "https"}:
+            raise RuntimeError("browser egress URL must use http or https scheme")
         if not parsed.hostname:
             raise RuntimeError("browser egress URL must include a host")
         if parsed.username or parsed.password:
@@ -9781,6 +9808,14 @@ class Lab:
         if "browser_policy" in merged and not _browser_policy_matches(merged["browser_policy"], browser_policy):
             raise ValueError("LabPolicy owns browser_policy; conflicting compatibility options are rejected")
         merged["browser_policy"] = browser_policy
+        if "lab_allowed_hosts" in merged:
+            existing_hosts = tuple(
+                host.strip().lower()
+                for host in _strict_string_sequence(merged["lab_allowed_hosts"], label="lab allowed_hosts")
+            )
+            if existing_hosts != self.policy.allowed_hosts:
+                raise ValueError("LabPolicy owns lab_allowed_hosts; conflicting compatibility options are rejected")
+        merged["lab_allowed_hosts"] = self.policy.allowed_hosts
         if self.policy.replay_directory is not None:
             merged.setdefault("lab_replay_directory", self.policy.replay_directory)
         if "non_goals" in merged:
@@ -10115,19 +10150,41 @@ class LabApplication:
             run.record_blocker(f"execution_cell_registry_invalid:{type(exc).__name__}")
 
     @staticmethod
+    def _extract_policy_allowed_hosts(options: Mapping[str, Any] | None) -> tuple[str, ...]:
+        if not isinstance(options, Mapping):
+            return ()
+        raw_hosts = options.get("lab_allowed_hosts")
+        if raw_hosts is None:
+            bp = options.get("browser_policy")
+            if isinstance(bp, BrowserCellPolicy):
+                raw_hosts = bp.allowed_hosts
+            elif isinstance(bp, Mapping):
+                raw_hosts = cast(Mapping[str, Any], bp).get("allowed_hosts")
+        if not raw_hosts:
+            return ()
+        if isinstance(raw_hosts, (list, tuple)):
+            return tuple(
+                host.strip().lower()
+                for host in cast(list[object] | tuple[object, ...], raw_hosts)
+                if isinstance(host, str) and host.strip()
+            )
+        return ()
+
+    @staticmethod
     def _bind_search_program_to_goal_target(
         run: LabRun,
         program: SearchProgram,
+        *,
+        policy_allowed_hosts: tuple[str, ...] = (),
     ) -> SearchProgram:
-        """Narrow research egress to the explicit Goal target.
+        """Narrow research egress to LabPolicy.allowed_hosts and any explicit Goal target.
 
-        A search program's own allowlist is an adapter request. An explicit
-        Goal target is the upper bound. Binding an empty program allowlist to
-        the target avoids interpreting omission as unrestricted network access.
+        A search program's own allowlist is an adapter request. Both LabPolicy
+        and an explicit Goal target act as upper bounds; binding an empty program
+        allowlist to the policy/target avoids interpreting omission as
+        unrestricted network access.
         """
 
-        if not run.goal_contract.has_explicit_acceptance:
-            return program
         network_operations = {
             "query",
             "cross_check",
@@ -10137,13 +10194,33 @@ class LabApplication:
         }
         if not any(operation.kind in network_operations for operation in program.operations):
             return program
+        current_program = program
+        normalized_policy = tuple(dict.fromkeys(h.strip().lower() for h in policy_allowed_hosts if h.strip()))
+        if normalized_policy:
+            requested_hosts = tuple(h.strip().lower() for h in current_program.allowed_hosts if h.strip())
+            if any(host not in normalized_policy for host in requested_hosts):
+                raise ValueError("search program host is outside LabPolicy.allowed_hosts")
+            effective_hosts = requested_hosts or normalized_policy
+            for operation in current_program.operations:
+                if operation.kind in {"fetch", "render"}:
+                    op_url = dict(operation.arguments).get("url", "")
+                    if not op_url and operation.kind == "render":
+                        continue
+                    parsed_op_url = urlparse(op_url)
+                    op_host = (parsed_op_url.hostname or "").strip().lower()
+                    if not op_host or op_host not in effective_hosts:
+                        raise ValueError("search program fetch URL host is outside LabPolicy.allowed_hosts")
+            current_program = replace(current_program, allowed_hosts=effective_hosts)
+            current_program.validate()
+        if not run.goal_contract.has_explicit_acceptance:
+            return current_program
         target_hosts = run.goal_contract.target.network_hosts()
         if not target_hosts:
             raise GoalContractError("explicit goal target does not authorize a usable network host")
-        requested_hosts = tuple(program.allowed_hosts)
+        requested_hosts = tuple(current_program.allowed_hosts)
         if any(not run.goal_contract.target.allows_network_host(host) for host in requested_hosts):
             raise GoalContractError("search program host is outside the goal target")
-        bound_program = replace(program, allowed_hosts=requested_hosts or target_hosts)
+        bound_program = replace(current_program, allowed_hosts=requested_hosts or target_hosts)
         bound_program.validate()
         return bound_program
 
@@ -11724,7 +11801,11 @@ class LabApplication:
                     )
                 else:
                     raise TypeError("controller search program must be a mapping")
-                program = self._bind_search_program_to_goal_target(run, program)
+                program = self._bind_search_program_to_goal_target(
+                    run,
+                    program,
+                    policy_allowed_hosts=self._extract_policy_allowed_hosts(options),
+                )
                 executor = self._resolve_execution_cell(
                     run,
                     action_kind="search_program",
@@ -13144,7 +13225,11 @@ class LabApplication:
                     )
                 else:
                     raise TypeError("search_program must be SearchProgram or mapping")
-                program = self._bind_search_program_to_goal_target(run, program)
+                program = self._bind_search_program_to_goal_target(
+                    run,
+                    program,
+                    policy_allowed_hosts=self._extract_policy_allowed_hosts(options),
+                )
                 if search_executor is None and self._execution_cells_strict:
                     run.record_blocker("execution_cell_not_registered:search_program")
                     raise RuntimeError("search program execution cell is not registered")

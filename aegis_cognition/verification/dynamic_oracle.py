@@ -42,6 +42,7 @@ from typing import Any, Literal, cast
 from xml.etree import ElementTree
 
 from ..agent_efficiency import DisposableWorktree, managed_scratch_dir
+from .closure_ledger import ClosurePathSafetyError, validate_safe_relative_path
 from .execution import (
     LocalVerificationCommand,
     _WindowsVerificationJob,
@@ -269,6 +270,182 @@ def _normalize_fs_path(path: str | Path) -> str:
     return os.path.normcase(str(Path(path).resolve(strict=False))).replace("\\", "/")
 
 
+def _is_redirected_fs_node(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if bool(is_junction()):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _validate_confined_relative_path(root: Path, rel_path: str) -> Path:
+    """Validate `rel_path` as a safe repo-relative path with zero ancestor symlinks or junctions."""
+
+    resolved_root = root.expanduser().resolve()
+    try:
+        clean = validate_safe_relative_path(rel_path)
+    except ClosurePathSafetyError as exc:
+        raise ValueError(f"invalid workspace path {rel_path!r}: {exc}") from exc
+    cursor = resolved_root
+    for part in Path(clean).parts:
+        cursor = cursor / part
+        if _is_redirected_fs_node(cursor):
+            raise ValueError(f"redirected symlink/junction path rejected: {rel_path!r}")
+    try:
+        resolved = cursor.resolve(strict=False)
+        resolved.relative_to(resolved_root)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"path escapes workspace root: {rel_path!r}") from exc
+    return resolved
+
+
+def _validate_and_normalize_test_targets(root: Path, test_targets: Sequence[str]) -> tuple[str, ...]:
+    """Validate pytest `test_targets` against option injection, traversal, and workspace escape."""
+
+    resolved_root = root.expanduser().resolve()
+    norm_root_parts = tuple(os.path.normcase(p) for p in resolved_root.parts)
+    normalized: list[str] = []
+    for raw in test_targets:
+        if type(raw) is not str:
+            raise ValueError(f"test target must be a string: {raw!r}")
+        stripped = raw.strip()
+        if not stripped or "\x00" in stripped or any(ord(ch) < 0x20 or ch == "\x7f" for ch in stripped):
+            raise ValueError(f"malformed test target rejected: {raw!r}")
+        if stripped.startswith("-"):
+            raise ValueError(f"option-like test target rejected: {raw!r}")
+        file_part, sep, nodeid_suffix = stripped.partition("::")
+        if not file_part or file_part.startswith("-"):
+            raise ValueError(f"invalid test target file prefix: {raw!r}")
+        cand_raw = Path(file_part)
+        if cand_raw.drive and not cand_raw.root:
+            raise ValueError(f"drive-relative test target rejected: {raw!r}")
+        if ".." in cand_raw.parts or ".." in Path(file_part.replace("\\", "/")).parts:
+            raise ValueError(f"path traversal in test target rejected: {raw!r}")
+        if cand_raw.is_absolute():
+            norm_cand_parts = tuple(os.path.normcase(p) for p in cand_raw.parts)
+            if (
+                len(norm_cand_parts) < len(norm_root_parts)
+                or norm_cand_parts[: len(norm_root_parts)] != norm_root_parts
+            ):
+                raise ValueError(f"out-of-workspace test target rejected: {raw!r}")
+            rel_parts = cand_raw.parts[len(resolved_root.parts) :]
+            if not rel_parts:
+                raise ValueError(f"test target cannot be workspace root itself: {raw!r}")
+            rel_str = "/".join(rel_parts)
+        else:
+            rel_str = file_part.replace("\\", "/")
+        resolved_target = _validate_confined_relative_path(resolved_root, rel_str)
+        rel_posix = resolved_target.relative_to(resolved_root).as_posix()
+        if not rel_posix or rel_posix.startswith("-"):
+            raise ValueError(f"normalized test target cannot start with '-': {raw!r}")
+        if sep:
+            if not nodeid_suffix or "\x00" in nodeid_suffix or nodeid_suffix.startswith("-"):
+                raise ValueError(f"invalid pytest nodeid suffix: {raw!r}")
+            normalized.append(f"{rel_posix}::{nodeid_suffix}")
+        else:
+            normalized.append(rel_posix)
+    return tuple(normalized)
+
+
+def _collect_python_class_scopes(
+    root: Path,
+    rel_paths: Sequence[str],
+) -> dict[str, tuple[set[int], dict[str, set[int]]]]:
+    """Identify import-time Python class-body lines and class-scope frames outside callable bodies."""
+
+    result: dict[str, tuple[set[int], dict[str, set[int]]]] = {}
+    for rel in rel_paths:
+        clean = rel.replace("\\", "/").strip()
+        if not clean.casefold().endswith(".py"):
+            continue
+        try:
+            full = _validate_confined_relative_path(root, clean)
+        except ValueError:
+            continue
+        if not full.is_file():
+            continue
+        try:
+            tree = ast.parse(full.read_text(encoding="utf-8", errors="replace"), filename=clean)
+        except OSError, SyntaxError:
+            continue
+        class_lines: set[int] = set()
+        callable_body_lines: set[int] = set()
+        class_scope_lines: dict[str, set[int]] = {}
+        func_body_lines_by_name: dict[str, set[int]] = {}
+        for node in ast.walk(tree):
+            start = getattr(node, "lineno", None)
+            end = getattr(node, "end_lineno", None) or start
+            if not isinstance(start, int) or not isinstance(end, int):
+                continue
+            if isinstance(node, ast.ClassDef):
+                span = set(range(start, end + 1))
+                class_lines.update(span)
+                class_scope_lines.setdefault(node.name, set()).update(span)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Only lines inside `node.body` execute when the callable is invoked;
+                # decorators and the `def ...:` header execute in the enclosing module/class body.
+                fn_body_span: set[int] = set()
+                for body_stmt in node.body:
+                    b_start = getattr(body_stmt, "lineno", None)
+                    b_end = getattr(body_stmt, "end_lineno", None) or b_start
+                    if isinstance(b_start, int) and isinstance(b_end, int):
+                        fn_body_span.update(range(b_start, b_end + 1))
+                callable_body_lines.update(fn_body_span)
+                func_body_lines_by_name.setdefault(node.name, set()).update(fn_body_span)
+            elif isinstance(node, ast.Lambda):
+                b_start = getattr(node.body, "lineno", None)
+                b_end = getattr(node.body, "end_lineno", None) or b_start
+                if isinstance(b_start, int) and isinstance(b_end, int):
+                    callable_body_lines.update(range(b_start, b_end + 1))
+        for cls_name, span in list(class_scope_lines.items()):
+            same_named_fn_lines = func_body_lines_by_name.get(cls_name)
+            if same_named_fn_lines:
+                span.difference_update(same_named_fn_lines)
+        body_only = class_lines - callable_body_lines
+        if body_only or class_scope_lines:
+            result[clean] = (body_only, class_scope_lines)
+    return result
+
+
+def _validate_git_base_ref(root: Path, base_ref: str) -> str:
+    """Validate and resolve a git base ref to a verified commit SHA (rejecting flag injection)."""
+
+    if type(base_ref) is not str:
+        raise ValueError("base_ref must be a string")
+    cleaned = base_ref.strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or cleaned.startswith("-")
+        or any(ord(ch) < 0x20 or ch == "\x7f" or ch.isspace() for ch in cleaned)
+    ):
+        raise ValueError(f"invalid git base_ref rejected: {base_ref!r}")
+    try:
+        proc = subprocess.run(
+            ("git", "rev-parse", "--verify", "--end-of-options", f"{cleaned}^{{commit}}"),
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"failed to resolve git base_ref {cleaned!r}: {exc}") from exc
+    resolved = proc.stdout.strip()
+    if (
+        proc.returncode != 0
+        or len(resolved) not in {40, 64}
+        or any(ch not in "0123456789abcdefABCDEF" for ch in resolved)
+    ):
+        raise ValueError(f"base_ref does not resolve to a valid commit: {cleaned!r}")
+    return resolved
+
+
 def _has_reviewed_equivalent_marker(line: str) -> bool:
     match = _EQUIVALENT_MARKER_RE.search(line)
     if match is None:
@@ -292,7 +469,7 @@ def _unified_diff(path: str, original: str, mutated: str) -> str:
 # ── Pipe-Bound Python 3.14 sys.monitoring Bootstrap ─────────────────────────
 
 _PY_MONITOR_BOOTSTRAP = r"""
-import json, os, sys, unittest.mock
+import builtins, json, os, sys, unittest.mock
 
 def _aese_bootstrap_main() -> int:
     nonce = os.environ.pop("AEGIS_SUT_NONCE", "")
@@ -305,6 +482,7 @@ def _aese_bootstrap_main() -> int:
     target_files = set(cfg.get("target_files", ()))
     sut_prefixes = tuple(cfg.get("sut_prefixes", ()))
     repo_root = str(cfg.get("repo_root", ""))
+    test_files_set = set(cfg.get("test_files", ()))
     pytest_args = list(cfg.get("pytest_args", ()))
 
     if repo_root and repo_root not in sys.path:
@@ -328,6 +506,8 @@ def _aese_bootstrap_main() -> int:
     def _norm(p: str) -> str:
         return os.path.normcase(os.path.abspath(p)).replace("\\", "/")
 
+    repo_root_norm = _norm(repo_root).rstrip("/") + "/" if repo_root else ""
+
     mon = sys.monitoring
     ev = mon.events
     tool_id = None
@@ -348,7 +528,7 @@ def _aese_bootstrap_main() -> int:
     hits: set[tuple[str, int, str, int]] = set()
     mock_overrides: list[str] = []
     sentinel_state = {"line_fired": False, "start_fired": False}
-    phase_state = {"in_test": False, "tampered": False, "teardown": False}
+    phase_state = {"in_test": False, "tampered": False, "teardown": False, "auditing": False}
     norm_cache: dict[str, str] = {}
 
     def _aese_teardown_sentinel() -> int:
@@ -362,6 +542,149 @@ def _aese_bootstrap_main() -> int:
         if not cleaned:
             return False
         return any(cleaned == pref or cleaned.startswith(pref + ".") for pref in sut_prefixes)
+
+    sut_attr_baselines: dict[str, dict[str, object]] = {}
+    sut_class_baselines: dict[str, tuple[type, str, dict[str, object]]] = {}
+
+    def _unwrap_callable_code(obj: object):
+        if isinstance(obj, (staticmethod, classmethod)):
+            obj = obj.__func__
+        elif isinstance(obj, property):
+            obj = obj.fget
+        return getattr(obj, "__code__", None)
+
+    def _is_sut_target_object(obj: object) -> str | None:
+        if isinstance(obj, type):
+            mod_name = getattr(obj, "__module__", "")
+            if isinstance(mod_name, str) and _matches_sut(mod_name):
+                mod_obj = sys.modules.get(mod_name)
+                mod_file = getattr(mod_obj, "__file__", None) if mod_obj is not None else None
+                if isinstance(mod_file, str) and _norm(mod_file) in target_files:
+                    return f"{mod_name}.{obj.__qualname__}"
+        else:
+            mod_name = getattr(obj, "__name__", "")
+            mod_file = getattr(obj, "__file__", None)
+            if isinstance(mod_name, str) and isinstance(mod_file, str) and _norm(mod_file) in target_files:
+                return mod_name
+        return None
+
+    def _audit_sut_modules() -> None:
+        if not target_files or not sut_prefixes or phase_state["auditing"]:
+            return
+        phase_state["auditing"] = True
+        try:
+            for mod_name, mod_obj in list(sys.modules.items()):
+                if not isinstance(mod_name, str) or not _matches_sut(mod_name):
+                    continue
+                mod_file_raw = getattr(mod_obj, "__file__", None)
+                if not isinstance(mod_file_raw, str) or not mod_file_raw:
+                    if isinstance(mod_obj, unittest.mock.NonCallableMock) or (
+                        not hasattr(mod_obj, "__path__") and mod_name in sut_prefixes
+                    ):
+                        mock_overrides.append(f"sys.modules_override:{mod_name}")
+                    continue
+                mod_norm = _norm(mod_file_raw)
+                if mod_norm not in target_files:
+                    if mod_name in sut_prefixes and not mod_norm.endswith("/__init__.py"):
+                        mock_overrides.append(f"sys.modules_override:{mod_name}")
+                    continue
+                cur_dict = getattr(mod_obj, "__dict__", None)
+                if not isinstance(cur_dict, dict):
+                    continue
+                baseline = sut_attr_baselines.get(mod_name)
+                if baseline is None:
+                    baseline = {}
+                    for k, v in cur_dict.items():
+                        if k.startswith("__"):
+                            continue
+                        if isinstance(v, unittest.mock.NonCallableMock):
+                            mock_overrides.append(f"runtime_sut_attr_override:{mod_name}.{k}")
+                        else:
+                            code_obj = _unwrap_callable_code(v)
+                            if code_obj is not None and not code_obj.co_filename.startswith("<"):
+                                if _norm(code_obj.co_filename) in test_files_set:
+                                    mock_overrides.append(f"runtime_sut_attr_override:{mod_name}.{k}")
+                        baseline[k] = v
+                        if isinstance(v, type) and getattr(v, "__module__", None) == mod_name:
+                            cls_key = f"{mod_name}.{v.__qualname__}"
+                            cls_base: dict[str, object] = {}
+                            for mk, mv in v.__dict__.items():
+                                if (
+                                    mk.startswith("__")
+                                    and mk.endswith("__")
+                                    and mk not in {"__call__", "__init__", "__new__", "__enter__", "__exit__"}
+                                ):
+                                    continue
+                                if isinstance(mv, unittest.mock.NonCallableMock):
+                                    mock_overrides.append(f"runtime_sut_class_attr_override:{cls_key}.{mk}")
+                                else:
+                                    m_code = _unwrap_callable_code(mv)
+                                    if m_code is not None and not m_code.co_filename.startswith("<"):
+                                        if _norm(m_code.co_filename) in test_files_set:
+                                            mock_overrides.append(f"runtime_sut_class_attr_override:{cls_key}.{mk}")
+                                cls_base[mk] = mv
+                            sut_class_baselines[cls_key] = (v, mod_norm, cls_base)
+                    sut_attr_baselines[mod_name] = baseline
+                    continue
+                for attr_name, orig_val in baseline.items():
+                    cur_val = cur_dict.get(attr_name)
+                    if cur_val is not orig_val:
+                        if isinstance(cur_val, unittest.mock.NonCallableMock):
+                            mock_overrides.append(f"runtime_sut_attr_override:{mod_name}.{attr_name}")
+                        elif (
+                            callable(orig_val)
+                            or callable(cur_val)
+                            or isinstance(orig_val, (staticmethod, classmethod, property))
+                        ):
+                            code_obj = _unwrap_callable_code(cur_val)
+                            fn_file = (
+                                _norm(code_obj.co_filename)
+                                if code_obj and not code_obj.co_filename.startswith("<")
+                                else ""
+                            )
+                            if fn_file != mod_norm:
+                                mock_overrides.append(f"runtime_sut_attr_override:{mod_name}.{attr_name}")
+            for cls_key, (cls_obj, mod_norm, cls_base) in list(sut_class_baselines.items()):
+                cur_cls_dict = cls_obj.__dict__
+                for meth_name, orig_m in cls_base.items():
+                    cur_m = cur_cls_dict.get(meth_name)
+                    if cur_m is not orig_m:
+                        if isinstance(cur_m, unittest.mock.NonCallableMock):
+                            mock_overrides.append(f"runtime_sut_class_attr_override:{cls_key}.{meth_name}")
+                        elif (
+                            callable(orig_m)
+                            or callable(cur_m)
+                            or isinstance(orig_m, (staticmethod, classmethod, property))
+                            or isinstance(cur_m, (staticmethod, classmethod, property))
+                        ):
+                            m_code = _unwrap_callable_code(cur_m)
+                            m_file = (
+                                _norm(m_code.co_filename)
+                                if m_code and not m_code.co_filename.startswith("<")
+                                else ""
+                            )
+                            if m_file != mod_norm:
+                                mock_overrides.append(f"runtime_sut_class_attr_override:{cls_key}.{meth_name}")
+        finally:
+            phase_state["auditing"] = False
+
+    orig_builtin_setattr = builtins.setattr
+    orig_builtin_delattr = builtins.delattr
+
+    def _guarded_builtin_setattr(obj, name, value):
+        sut_label = _is_sut_target_object(obj)
+        if sut_label is not None and phase_state["in_test"]:
+            mock_overrides.append(f"builtins.setattr:{sut_label}.{name}")
+        return orig_builtin_setattr(obj, name, value)
+
+    def _guarded_builtin_delattr(obj, name):
+        sut_label = _is_sut_target_object(obj)
+        if sut_label is not None and phase_state["in_test"]:
+            mock_overrides.append(f"builtins.delattr:{sut_label}.{name}")
+        return orig_builtin_delattr(obj, name)
+
+    builtins.setattr = _guarded_builtin_setattr
+    builtins.delattr = _guarded_builtin_delattr
 
     def _on_line(code, line_number):
         if code is sentinel_code:
@@ -377,11 +700,24 @@ def _aese_bootstrap_main() -> int:
             norm_cache[fn] = normed
         if normed in target_files:
             hits.add((normed, int(line_number), code.co_name, 1 if phase_state["in_test"] else 0))
+        if phase_state["in_test"] and normed and (
+            normed in test_files_set or (repo_root_norm and normed.startswith(repo_root_norm))
+        ):
+            _audit_sut_modules()
         return None
 
     def _on_start(code, offset):
         if code is sentinel_code:
             sentinel_state["start_fired"] = True
+            return None
+        if phase_state["in_test"]:
+            fn = code.co_filename
+            normed = norm_cache.get(fn)
+            if normed is None:
+                normed = "" if fn.startswith("<") else _norm(fn)
+                norm_cache[fn] = normed
+            if normed and (normed in test_files_set or (repo_root_norm and normed.startswith(repo_root_norm))):
+                _audit_sut_modules()
         return None
 
     mask = ev.LINE | ev.PY_START
@@ -499,47 +835,6 @@ def _aese_bootstrap_main() -> int:
     MonkeyPatch.delattr = _guarded_mp_delattr
     MonkeyPatch.setitem = _guarded_mp_setitem
 
-    sut_attr_baselines: dict[str, dict[str, object]] = {}
-
-    def _audit_sut_modules() -> None:
-        if not target_files or not sut_prefixes:
-            return
-        for mod_name, mod_obj in list(sys.modules.items()):
-            if not isinstance(mod_name, str) or not _matches_sut(mod_name):
-                continue
-            mod_file_raw = getattr(mod_obj, "__file__", None)
-            if not isinstance(mod_file_raw, str) or not mod_file_raw:
-                # Only flag non-package fakes whose exact name matches a target module file
-                if isinstance(mod_obj, unittest.mock.NonCallableMock) or (
-                    not hasattr(mod_obj, "__path__") and mod_name in sut_prefixes
-                ):
-                    mock_overrides.append(f"sys.modules_override:{mod_name}")
-                continue
-            mod_norm = _norm(mod_file_raw)
-            if mod_norm not in target_files:
-                if mod_name in sut_prefixes and not mod_norm.endswith("/__init__.py"):
-                    mock_overrides.append(f"sys.modules_override:{mod_name}")
-                continue
-            baseline = sut_attr_baselines.get(mod_name)
-            cur_dict = getattr(mod_obj, "__dict__", None)
-            if not isinstance(cur_dict, dict):
-                continue
-            if baseline is None:
-                sut_attr_baselines[mod_name] = {
-                    k: v for k, v in cur_dict.items() if not k.startswith("__")
-                }
-                continue
-            for attr_name, orig_val in baseline.items():
-                cur_val = cur_dict.get(attr_name)
-                if cur_val is not orig_val:
-                    if isinstance(cur_val, unittest.mock.NonCallableMock):
-                        mock_overrides.append(f"runtime_sut_attr_override:{mod_name}.{attr_name}")
-                    elif callable(orig_val) or callable(cur_val):
-                        code_obj = getattr(cur_val, "__code__", None)
-                        fn_file = _norm(code_obj.co_filename) if code_obj and not code_obj.co_filename.startswith("<") else ""
-                        if fn_file != mod_norm:
-                            mock_overrides.append(f"runtime_sut_attr_override:{mod_name}.{attr_name}")
-
     def _check_monitor_live() -> None:
         try:
             active_name = mon.get_tool(tool_id)
@@ -559,6 +854,19 @@ def _aese_bootstrap_main() -> int:
 
     class _AeseRuntimePlugin:
         @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_setup(self, item):
+            _audit_sut_modules()
+            _check_monitor_live()
+            prev_in_test = phase_state["in_test"]
+            phase_state["in_test"] = True
+            try:
+                yield
+            finally:
+                phase_state["in_test"] = prev_in_test
+                _audit_sut_modules()
+                _check_monitor_live()
+
+        @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_call(self, item):
             _audit_sut_modules()
             _check_monitor_live()
@@ -575,6 +883,8 @@ def _aese_bootstrap_main() -> int:
         rc = int(pytest.main(pytest_args, plugins=[_AeseRuntimePlugin()]))
     finally:
         phase_state["teardown"] = True
+        builtins.setattr = orig_builtin_setattr
+        builtins.delattr = orig_builtin_delattr
         try:
             mon.set_events = orig_set_events
             mon.free_tool_id = orig_free_tool_id
@@ -941,6 +1251,27 @@ def run_python_sut_coverage(
             detail="no test targets were supplied",
         )
 
+    try:
+        safe_targets = _validate_and_normalize_test_targets(root, test_targets)
+    except ValueError as exc:
+        return SutCoverageResult(
+            passed=False,
+            observer_boundary="SAME_PROCESS_PIPE_MONITOR",
+            exit_code=None,
+            executed_sut_lines=(),
+            changed_sut_lines_hit=0,
+            changed_sut_lines_total=sum(len(v) for v in changed_sut_lines.values()),
+            monitor_intact=False,
+            sentinel_fired=False,
+            mock_overrides=(),
+            tests_discovered=0,
+            tests_passed=0,
+            tests_failed=0,
+            tests_skipped=0,
+            error_codes=("INVALID_TEST_TARGET",),
+            detail=str(exc),
+        )
+
     norm_to_rel: dict[str, str] = {}
     target_line_sets: dict[str, set[int]] = {}
     for rel_path, lines in changed_sut_lines.items():
@@ -949,6 +1280,7 @@ def run_python_sut_coverage(
         norm_to_rel[abs_norm] = clean_rel
         target_line_sets[clean_rel] = {int(ln) for ln in lines if int(ln) > 0}
 
+    class_scopes = _collect_python_class_scopes(root, tuple(target_line_sets.keys()))
     sut_prefixes = sorted(_sut_module_prefixes(changed_sut_lines.keys()))
     nonce = secrets.token_hex(32)
 
@@ -957,7 +1289,7 @@ def run_python_sut_coverage(
         adapter="python-pytest",
         framework="pytest",
         executable=python_executable,
-        argv=("-m", "pytest", *test_targets),
+        argv=("-m", "pytest", "--", *safe_targets),
         working_directory=str(root),
         timeout_seconds=timeout_seconds,
         source_revision="LIVE",
@@ -967,20 +1299,19 @@ def run_python_sut_coverage(
 
     # Static AST defense-in-depth self-mock check on executed Python test files.
     static_mock_hits: list[str] = []
-    if changed_sut_lines:
-        for target in test_targets:
-            target_file_str = target.split("::", 1)[0]
-            candidate = (root / target_file_str).resolve(strict=False)
-            if candidate.is_file() and candidate.suffix.casefold() == ".py":
-                try:
-                    src = candidate.read_text(encoding="utf-8", errors="replace")
-                    hazards = _analyze_python_ast_hazards_detailed(
-                        src, observed_sut_paths=tuple(changed_sut_lines.keys())
-                    )
-                    if hazards.has_sut_self_mock:
-                        static_mock_hits.append(f"ast_self_mock:{target_file_str}")
-                except OSError:
-                    pass
+    test_file_norms: set[str] = set()
+    for target in safe_targets:
+        target_file_str = target.split("::", 1)[0]
+        candidate = (root / target_file_str).resolve(strict=False)
+        test_file_norms.add(_normalize_fs_path(candidate))
+        if changed_sut_lines and candidate.is_file() and candidate.suffix.casefold() == ".py":
+            try:
+                src = candidate.read_text(encoding="utf-8", errors="replace")
+                hazards = _analyze_python_ast_hazards_detailed(src, observed_sut_paths=tuple(changed_sut_lines.keys()))
+                if hazards.has_sut_self_mock:
+                    static_mock_hits.append(f"ast_self_mock:{target_file_str}")
+            except OSError:
+                pass
 
     with managed_scratch_dir("evaluator", prefix="aese-sut-cov-", retain_on_failure=False) as report_dir:
         junit_path = report_dir / "junit.xml"
@@ -996,13 +1327,15 @@ def run_python_sut_coverage(
             "-o",
             "junit_family=xunit2",
             f"--junitxml={junit_path}",
-            *test_targets,
+            "--",
+            *safe_targets,
         ]
         cfg_json = json.dumps(
             {
                 "target_files": sorted(norm_to_rel.keys()),
                 "sut_prefixes": sut_prefixes,
                 "repo_root": str(root),
+                "test_files": sorted(test_file_norms),
                 "pytest_args": pytest_args,
             },
             separators=(",", ":"),
@@ -1155,7 +1488,15 @@ def run_python_sut_coverage(
                 func_name = parts[4]
                 hit_obj = SutLineHit(file=rel, line=ln, func_name=func_name)
                 hits.append(hit_obj)
-                if func_name != "<module>" or in_test:
+                # Exclude collection/import-time execution (`in_test == False`), module-level `<module>`
+                # lines, and class-definition body/header execution even when triggered inside a test.
+                cls_body_only, cls_scope_frames = class_scopes.get(rel, (set(), {}))
+                if (
+                    in_test
+                    and func_name != "<module>"
+                    and ln not in cls_body_only
+                    and ln not in cls_scope_frames.get(func_name, ())
+                ):
                     executable_hits.append(hit_obj)
         elif tag == "MOCK" and len(parts) == 3:
             runtime_mocks.append(parts[2])
@@ -1168,22 +1509,29 @@ def run_python_sut_coverage(
 
     all_mock_overrides = tuple(sorted(set((*runtime_mocks, *static_mock_hits))))
 
-    # Compute executed changed-SUT lines intersection using active test/callable hits only.
+    # Compute executed changed-SUT lines intersection using real callable execution only,
+    # requiring EVERY changed SUT file to have executed lines.
     executed_by_file: dict[str, set[int]] = {}
     for hit in executable_hits:
         executed_by_file.setdefault(hit.file, set()).add(hit.line)
 
     changed_total = 0
     changed_hit = 0
+    uncovered_sut_files: list[str] = []
     for rel_file, expected_lines in target_line_sets.items():
         hit_lines = executed_by_file.get(rel_file, set())
         if expected_lines:
             changed_total += len(expected_lines)
-            changed_hit += len(expected_lines & hit_lines)
+            file_hits = len(expected_lines & hit_lines)
+            changed_hit += file_hits
+            if file_hits == 0:
+                uncovered_sut_files.append(rel_file)
         else:
             changed_total += 1
             if hit_lines:
                 changed_hit += 1
+            else:
+                uncovered_sut_files.append(rel_file)
 
     error_codes: list[str] = []
     details: list[str] = []
@@ -1210,9 +1558,12 @@ def run_python_sut_coverage(
     if tests_failed > 0 or (exit_code is not None and exit_code != 0):
         error_codes.append("TEST_FAILURE")
         details.append(f"pytest failed (exit_code={exit_code}, failed={tests_failed})")
-    if changed_sut_lines and changed_hit == 0:
+    if changed_sut_lines and (changed_hit == 0 or uncovered_sut_files):
         error_codes.append("SUT_NOT_EXECUTED")
-        details.append("0 changed SUT lines were executed by the test run")
+        if uncovered_sut_files:
+            details.append(f"0 changed SUT lines were executed in: {', '.join(uncovered_sut_files)}")
+        else:
+            details.append("0 changed SUT lines were executed by the test run")
 
     passed = not error_codes
     return SutCoverageResult(
@@ -1494,13 +1845,14 @@ def collect_rust_sut_coverage(
 
     hits, changed_hit = parse_llvm_cov_json_hits(payload, root, changed_sut_lines)
 
-    # Parse actual Cargo libtest summary from stderr when present instead of fabricating counts.
+    # Parse actual Cargo libtest summary from stderr; fail closed if stderr summary is malformed or absent.
     tests_discovered = 0
     tests_passed = 0
     tests_failed = 0
     tests_skipped = 0
     tests_filtered = 0
     cargo_summary_parsed = False
+    cargo_summary_error: str | None = None
     if proc.stderr.strip():
         try:
             inv = parse_cargo_summary_inventory(proc.stderr)
@@ -1510,8 +1862,9 @@ def collect_rust_sut_coverage(
             tests_skipped = inv.skipped
             tests_filtered = inv.filtered
             cargo_summary_parsed = True
-        except ValueError:
+        except ValueError as exc:
             cargo_summary_parsed = False
+            cargo_summary_error = str(exc)
 
     err_list: list[str] = []
     if cargo_summary_parsed:
@@ -1521,8 +1874,10 @@ def collect_rust_sut_coverage(
             err_list.append("SKIP_DISALLOWED")
         if tests_failed > 0:
             err_list.append("TEST_FAILURE")
-    elif not hits and changed_sut_lines:
-        err_list.append("ZERO_TESTS")
+    elif cargo_summary_error is not None:
+        err_list.append("MALFORMED_RESULT")
+    else:
+        err_list.append("MALFORMED_RESULT" if hits else "ZERO_TESTS")
     if changed_sut_lines and changed_hit == 0:
         err_list.append("SUT_NOT_EXECUTED")
 
@@ -1555,6 +1910,8 @@ def generate_python_delta_mutants(
     changed_lines: Sequence[int] | None = None,
     *,
     max_mutants: int = 12,
+    allow_inline_equivalent_markers: bool = True,
+    reviewed_equivalent_lines: Sequence[int] | None = None,
 ) -> tuple[tuple[DeltaMutant, ...], tuple[str, ...]]:
     """Generate bounded AST mutations (up to 15) strictly inside changed Python lines."""
 
@@ -1567,10 +1924,13 @@ def generate_python_delta_mutants(
         else set(range(1, len(raw_lines) + 1))
     )
 
+    reviewed_set = {int(ln) for ln in (reviewed_equivalent_lines or ()) if int(ln) > 0}
     equivalent_markers: list[str] = []
     skipped_eq_lines: set[int] = set()
     for ln in sorted(target_lines):
-        if _has_reviewed_equivalent_marker(raw_lines[ln - 1]):
+        if ln in reviewed_set or (
+            allow_inline_equivalent_markers and _has_reviewed_equivalent_marker(raw_lines[ln - 1])
+        ):
             skipped_eq_lines.add(ln)
             equivalent_markers.append(f"{rel_path}:{ln}")
 
@@ -1680,6 +2040,9 @@ def _rust_mutants_python_fallback(
     source: str,
     changed_lines: Sequence[int] | None,
     max_mutants: int,
+    *,
+    allow_inline_equivalent_markers: bool = True,
+    reviewed_equivalent_lines: Sequence[int] | None = None,
 ) -> tuple[tuple[DeltaMutant, ...], tuple[str, ...]]:
     limit = max(1, min(15, int(max_mutants)))
     raw_lines = source.splitlines()
@@ -1688,6 +2051,7 @@ def _rust_mutants_python_fallback(
         if changed_lines
         else list(range(1, len(raw_lines) + 1))
     )
+    reviewed_set = {int(ln) for ln in (reviewed_equivalent_lines or ()) if int(ln) > 0}
     operators: tuple[tuple[str, str, str], ...] = (
         ("EQ_TO_NE", "==", "!="),
         ("NE_TO_EQ", "!=", "=="),
@@ -1710,7 +2074,7 @@ def _rust_mutants_python_fallback(
         if len(mutants) >= limit:
             break
         orig = raw_lines[lineno - 1]
-        if _has_reviewed_equivalent_marker(orig):
+        if lineno in reviewed_set or (allow_inline_equivalent_markers and _has_reviewed_equivalent_marker(orig)):
             eq_markers.append(f"{rel_path}:{lineno}")
             continue
         code_part = orig.split("//", 1)[0]
@@ -1756,18 +2120,31 @@ def generate_rust_delta_mutants(
     changed_lines: Sequence[int] | None = None,
     *,
     max_mutants: int = 12,
+    allow_inline_equivalent_markers: bool = True,
+    reviewed_equivalent_lines: Sequence[int] | None = None,
 ) -> tuple[tuple[DeltaMutant, ...], tuple[str, ...], str]:
     """Generate bounded Rust delta mutants preferring native ``syn 2.0`` PyO3 FFI with deterministic fallback."""
 
     limit = max(1, min(15, int(max_mutants)))
-    lines_arg = [int(ln) for ln in (changed_lines or ()) if int(ln) > 0]
+    reviewed_set = {int(ln) for ln in (reviewed_equivalent_lines or ()) if int(ln) > 0}
+    lines_arg = [int(ln) for ln in (changed_lines or ()) if int(ln) > 0 and int(ln) not in reviewed_set]
+    native_source = source
+    if not allow_inline_equivalent_markers:
+        # Neutralize self-authored inline equivalent_mutant comments on unreviewed lines before calling syn.
+        sanitized_lines: list[str] = []
+        for idx_ln, raw_ln in enumerate(source.splitlines(), start=1):
+            if idx_ln not in reviewed_set and _has_reviewed_equivalent_marker(raw_ln):
+                sanitized_lines.append(_EQUIVALENT_MARKER_RE.sub("// [unreviewed-marker-ignored]", raw_ln))
+            else:
+                sanitized_lines.append(raw_ln)
+        native_source = "\n".join(sanitized_lines) + ("\n" if source.endswith("\n") else "")
     try:
         from core.python.aegis.native import native_module
 
         native = native_module()
         fn = getattr(native, "aegis_generate_rust_mutants_json", None)
         if callable(fn):
-            raw_json = str(fn(source, lines_arg, limit))
+            raw_json = str(fn(native_source, lines_arg, limit))
             parsed = cast(dict[str, Any], json.loads(raw_json))
             if not parsed.get("valid_ast", False):
                 raise ValueError(str(parsed.get("error", "invalid Rust AST")))
@@ -1784,13 +2161,29 @@ def generate_rust_delta_mutants(
                 for item in cast(list[dict[str, Any]], parsed.get("mutants", []))
             )
             eq_lines = tuple(
-                f"{rel_path}:{int(ln)}" for ln in cast(list[int], parsed.get("equivalent_mutant_lines", []))
+                dict.fromkeys(
+                    [
+                        *(f"{rel_path}:{ln}" for ln in sorted(reviewed_set)),
+                        *(
+                            f"{rel_path}:{int(ln)}"
+                            for ln in cast(list[int], parsed.get("equivalent_mutant_lines", []))
+                            if allow_inline_equivalent_markers or int(ln) in reviewed_set
+                        ),
+                    ]
+                )
             )
             return mutants, eq_lines, "rust_syn2_native"
     except Exception:
         pass
 
-    mutants, eq_lines = _rust_mutants_python_fallback(rel_path, source, changed_lines, limit)
+    mutants, eq_lines = _rust_mutants_python_fallback(
+        rel_path,
+        source,
+        changed_lines,
+        limit,
+        allow_inline_equivalent_markers=allow_inline_equivalent_markers,
+        reviewed_equivalent_lines=reviewed_equivalent_lines,
+    )
     return mutants, eq_lines, "python_token_fallback"
 
 
@@ -1845,9 +2238,7 @@ def _run_classified_verification_worker(payload: dict[str, object]) -> dict[str,
             cmd = LocalVerificationCommand.from_mapping(cmd_payload)
             env = _verification_environment(cmd, is_pytest=True)
             plugin_args = _pytest_plugin_allowlist_args(cmd)
-            full_argv = [
-                cmd.executable,
-                *cmd.argv,
+            extra_args = [
                 *plugin_args,
                 "-o",
                 "addopts=",
@@ -1859,6 +2250,11 @@ def _run_classified_verification_worker(payload: dict[str, object]) -> dict[str,
                 "junit_family=xunit2",
                 f"--junitxml={junit_path}",
             ]
+            if "--" in cmd.argv:
+                sep_idx = cmd.argv.index("--")
+                full_argv = [cmd.executable, *cmd.argv[:sep_idx], *extra_args, *cmd.argv[sep_idx:]]
+            else:
+                full_argv = [cmd.executable, *cmd.argv, *extra_args]
             try:
                 proc = subprocess.run(
                     full_argv,
@@ -1906,16 +2302,24 @@ def _run_classified_verification_worker(payload: dict[str, object]) -> dict[str,
 
 
 def _copy_overlay_files(source_root: Path, dest_root: Path, rel_paths: Sequence[str]) -> None:
+    resolved_src_root = source_root.expanduser().resolve()
+    resolved_dst_root = dest_root.expanduser().resolve()
     for rel in rel_paths:
-        clean = rel.replace("\\", "/").strip()
-        if not clean or clean.startswith("/") or ".." in Path(clean).parts:
-            raise ValueError(f"refusing invalid overlay path: {rel!r}")
-        src = source_root / clean
-        dst = dest_root / clean
-        if src.is_symlink() or getattr(src, "is_junction", lambda: False)():
-            raise ValueError(f"refusing symlink overlay path: {rel!r}")
+        src = _validate_confined_relative_path(resolved_src_root, rel)
+        dst = _validate_confined_relative_path(resolved_dst_root, rel)
         if src.is_file():
-            dst.parent.mkdir(parents=True, exist_ok=True)
+            # Create intermediate directories under `resolved_dst_root` checking every component for redirection.
+            rel_parts = dst.relative_to(resolved_dst_root).parts
+            cursor = resolved_dst_root
+            for part in rel_parts[:-1]:
+                cursor = cursor / part
+                if _is_redirected_fs_node(cursor):
+                    raise ValueError(f"refusing symlink/junction ancestor in overlay destination: {rel!r}")
+                cursor.mkdir(exist_ok=True)
+                if _is_redirected_fs_node(cursor):
+                    raise ValueError(f"refusing symlink/junction ancestor in overlay destination: {rel!r}")
+            if _is_redirected_fs_node(dst):
+                raise ValueError(f"refusing symlink/junction overlay destination file: {rel!r}")
             shutil.copy2(src, dst)
 
 
@@ -1962,45 +2366,104 @@ def run_delta_mutation_gate(
     timeout_seconds: float = 60.0,
     python_executable: str = sys.executable,
     cargo_args: Sequence[str] = (),
+    allow_inline_equivalent_markers: bool = False,
+    reviewed_equivalent_sites: Mapping[str, Sequence[int]] | None = None,
+    min_kill_rate: float = 0.80,
 ) -> MutationSensitivityReport:
     """Execute bounded Python and/or Rust delta-scoped AST mutations inside an isolated ``DisposableWorktree``."""
 
     root = Path(repo_root).expanduser().resolve()
+    try:
+        safe_targets = _validate_and_normalize_test_targets(root, test_targets)
+    except ValueError as exc:
+        return MutationSensitivityReport(
+            passed=False,
+            observer_boundary="ISOLATED_WORKTREE_PROCESS_CELL",
+            engine_authority="none",
+            total_mutants=0,
+            killed=0,
+            survived=0,
+            invalid_mutants=0,
+            timed_out=0,
+            equivalent_mutant_lines=(),
+            outcomes=(),
+            surviving_diffs=(),
+            error_codes=("INVALID_TEST_TARGET",),
+            detail=str(exc),
+        )
+
     mutants: list[DeltaMutant] = []
     eq_markers: list[str] = []
     authorities: set[str] = set()
     budget = max(1, min(15, int(max_mutants)))
+    reviewed_map = reviewed_equivalent_sites or {}
 
     missing_sut_files: list[str] = []
     syntax_errors: list[str] = []
+    per_file_candidates: list[tuple[str, list[DeltaMutant]]] = []
     for rel_path, lines in changed_sut_lines.items():
-        if len(mutants) >= budget:
-            break
         clean = rel_path.replace("\\", "/").strip()
-        full = (root / clean).resolve(strict=False)
+        try:
+            full = _validate_confined_relative_path(root, clean)
+        except ValueError:
+            missing_sut_files.append(clean)
+            continue
         if not full.is_file():
             missing_sut_files.append(clean)
             continue
         src = full.read_text(encoding="utf-8", errors="replace")
-        remaining = budget - len(mutants)
+        file_reviewed = reviewed_map.get(clean, reviewed_map.get(rel_path, ()))
         if clean.casefold().endswith(".py"):
             try:
-                py_muts, py_eq = generate_python_delta_mutants(clean, src, lines, max_mutants=remaining)
+                py_muts, py_eq = generate_python_delta_mutants(
+                    clean,
+                    src,
+                    lines,
+                    max_mutants=budget,
+                    allow_inline_equivalent_markers=allow_inline_equivalent_markers,
+                    reviewed_equivalent_lines=file_reviewed,
+                )
             except SyntaxError as exc:
                 syntax_errors.append(f"{clean}: {exc}")
                 continue
-            mutants.extend(py_muts)
+            per_file_candidates.append((clean, list(py_muts)))
             eq_markers.extend(py_eq)
             authorities.add("python_ast")
         elif clean.casefold().endswith(".rs"):
             try:
-                rs_muts, rs_eq, auth = generate_rust_delta_mutants(clean, src, lines, max_mutants=remaining)
+                rs_muts, rs_eq, auth = generate_rust_delta_mutants(
+                    clean,
+                    src,
+                    lines,
+                    max_mutants=budget,
+                    allow_inline_equivalent_markers=allow_inline_equivalent_markers,
+                    reviewed_equivalent_lines=file_reviewed,
+                )
             except ValueError as exc:
                 syntax_errors.append(f"{clean}: {exc}")
                 continue
-            mutants.extend(rs_muts)
+            per_file_candidates.append((clean, list(rs_muts)))
             eq_markers.extend(rs_eq)
             authorities.add(auth)
+
+    # Fair round-robin budget allocation across ALL changed SUT files so a decoy file
+    # listed first cannot starve subsequent changed files of mutation coverage.
+    files_with_candidates = [(f, cand) for f, cand in per_file_candidates if cand]
+    round_idx = 0
+    while len(mutants) < budget and files_with_candidates:
+        progressed = False
+        for _rel_file, cand_list in files_with_candidates:
+            if round_idx < len(cand_list):
+                mutants.append(cand_list[round_idx])
+                progressed = True
+                if len(mutants) >= budget:
+                    break
+        if not progressed:
+            break
+        round_idx += 1
+
+    mutated_files_selected = {m.file for m in mutants}
+    starved_mutable_files = [f for f, _cand in files_with_candidates if f not in mutated_files_selected]
 
     authority_str = "+".join(sorted(authorities)) if authorities else "none"
     if missing_sut_files or syntax_errors:
@@ -2031,6 +2494,22 @@ def run_delta_mutation_gate(
         )
     if not mutants:
         if eq_markers:
+            if not reviewed_map:
+                return MutationSensitivityReport(
+                    passed=False,
+                    observer_boundary="ISOLATED_WORKTREE_PROCESS_CELL",
+                    engine_authority=authority_str,
+                    total_mutants=0,
+                    killed=0,
+                    survived=0,
+                    invalid_mutants=0,
+                    timed_out=0,
+                    equivalent_mutant_lines=tuple(eq_markers),
+                    outcomes=(),
+                    surviving_diffs=(),
+                    error_codes=("EQUIVALENT_MARKER_UNREVIEWED",),
+                    detail="all candidate mutation sites were suppressed without out-of-band reviewer attestation",
+                )
             return MutationSensitivityReport(
                 passed=True,
                 observer_boundary="ISOLATED_WORKTREE_PROCESS_CELL",
@@ -2044,7 +2523,7 @@ def run_delta_mutation_gate(
                 outcomes=(),
                 surviving_diffs=(),
                 error_codes=(),
-                detail="all candidate mutation sites carried reviewed equivalent_mutant markers",
+                detail="all candidate mutation sites carried independently reviewed equivalent_mutant attestations",
             )
         return MutationSensitivityReport(
             passed=True,
@@ -2066,7 +2545,7 @@ def run_delta_mutation_gate(
     surviving_diffs: list[str] = []
     shared_cargo_target = (root / "target").resolve()
     all_overlays = tuple(
-        dict.fromkeys((*changed_sut_lines.keys(), *(t.split("::", 1)[0] for t in test_targets), *overlay_files))
+        dict.fromkeys((*changed_sut_lines.keys(), *(t.split("::", 1)[0] for t in safe_targets), *overlay_files))
     )
 
     with DisposableWorktree(root) as sandbox:
@@ -2084,7 +2563,7 @@ def run_delta_mutation_gate(
                         adapter="python-pytest",
                         framework="pytest",
                         executable=python_executable,
-                        argv=("-m", "pytest", *test_targets),
+                        argv=("-m", "pytest", "--", *safe_targets),
                         working_directory=str(sandbox),
                         timeout_seconds=timeout_seconds,
                         source_revision="MUTANT",
@@ -2142,19 +2621,39 @@ def run_delta_mutation_gate(
     survived = sum(1 for o in outcomes if o.classification == "SURVIVED")
     invalid = sum(1 for o in outcomes if o.classification == "INVALID_MUTANT")
     timed_out = sum(1 for o in outcomes if o.classification == "TIMEOUT")
+    evaluated = killed + survived
+    kill_rate = (killed / evaluated) if evaluated > 0 else 0.0
+
+    # Enforce per-file kill coverage across every mutated file so a decoy file cannot mask
+    # zero-kill survival on another changed file.
+    per_file_killed: dict[str, int] = {}
+    per_file_survived: dict[str, int] = {}
+    for outcome in outcomes:
+        if outcome.classification == "KILLED":
+            per_file_killed[outcome.file] = per_file_killed.get(outcome.file, 0) + 1
+        elif outcome.classification == "SURVIVED":
+            per_file_survived[outcome.file] = per_file_survived.get(outcome.file, 0) + 1
+    zero_kill_files = sorted(
+        f for f, surv_cnt in per_file_survived.items() if surv_cnt > 0 and per_file_killed.get(f, 0) == 0
+    )
 
     error_codes: list[str] = []
-    if killed == 0 and survived > 0:
+    if (killed == 0 and survived > 0) or (evaluated > 0 and kill_rate < float(min_kill_rate)) or zero_kill_files:
         error_codes.append("ORACLE_MUTANT_SURVIVED")
     elif killed == 0 and len(outcomes) > 0:
         if timed_out > 0:
             error_codes.append("TIMEOUT")
         error_codes.append("MUTATION_HARNESS_INVALID")
+    if starved_mutable_files:
+        error_codes.append("MUTATION_FILE_UNCOVERED")
 
     passed = not error_codes
     failure_label = (
-        f"ORACLE_MUTANT_SURVIVED: 0 mutants killed ({survived} survived, {invalid} invalid, {timed_out} timed_out)"
+        f"ORACLE_MUTANT_SURVIVED: kill_rate={kill_rate:.2%} < {min_kill_rate:.0%} "
+        f"(killed={killed}, survived={survived}, zero_kill_files={zero_kill_files})"
         if "ORACLE_MUTANT_SURVIVED" in error_codes
+        else f"MUTATION_FILE_UNCOVERED: budget exhausted before covering {starved_mutable_files}"
+        if "MUTATION_FILE_UNCOVERED" in error_codes
         else f"MUTATION_HARNESS_INVALID: 0 mutants killed ({invalid} invalid, {timed_out} timed_out)"
     )
     return MutationSensitivityReport(
@@ -2169,9 +2668,9 @@ def run_delta_mutation_gate(
         equivalent_mutant_lines=tuple(eq_markers),
         outcomes=tuple(outcomes),
         surviving_diffs=tuple(surviving_diffs),
-        error_codes=tuple(error_codes),
+        error_codes=tuple(dict.fromkeys(error_codes)),
         detail=(
-            f"killed={killed}, survived={survived}, invalid={invalid}, timed_out={timed_out}"
+            f"killed={killed}, survived={survived}, invalid={invalid}, timed_out={timed_out}, kill_rate={kill_rate:.2%}"
             if passed
             else failure_label
         ),
@@ -2190,20 +2689,46 @@ def run_red_green_check(
     """Verify a regression test fails behaviorally on unpatched ``base_ref`` (RED) and passes on candidate (GREEN)."""
 
     root = Path(repo_root).expanduser().resolve()
-    test_files = tuple(dict.fromkeys(t.split("::", 1)[0].replace("\\", "/") for t in test_targets))
+    try:
+        safe_targets = _validate_and_normalize_test_targets(root, test_targets)
+    except ValueError as exc:
+        return RedGreenReport(
+            passed=False,
+            observer_boundary="ISOLATED_WORKTREE_PROCESS_CELL",
+            base_ref=str(base_ref),
+            base_status="ERROR",
+            base_behavioral_failure=False,
+            candidate_status="NOT_RUN",
+            error_codes=("INVALID_TEST_TARGET",),
+            detail=str(exc),
+        )
+    try:
+        verified_commit = _validate_git_base_ref(root, base_ref)
+    except ValueError as exc:
+        return RedGreenReport(
+            passed=False,
+            observer_boundary="ISOLATED_WORKTREE_PROCESS_CELL",
+            base_ref=str(base_ref),
+            base_status="ERROR",
+            base_behavioral_failure=False,
+            candidate_status="NOT_RUN",
+            error_codes=("INVALID_BASE_REF",),
+            detail=str(exc),
+        )
+    test_files = tuple(dict.fromkeys(t.split("::", 1)[0].replace("\\", "/") for t in safe_targets))
 
     # 1. RED phase: unpatched base_ref worktree + candidate test files ONLY.
-    with DisposableWorktree(root, ref=base_ref) as base_sandbox:
+    with DisposableWorktree(root, ref=verified_commit) as base_sandbox:
         _copy_overlay_files(root, base_sandbox, test_files)
         base_cmd = LocalVerificationCommand(
             command_id="aese-red-base",
             adapter="python-pytest",
             framework="pytest",
             executable=python_executable,
-            argv=("-m", "pytest", *test_targets),
+            argv=("-m", "pytest", "--", *safe_targets),
             working_directory=str(base_sandbox),
             timeout_seconds=timeout_seconds,
-            source_revision=base_ref,
+            source_revision=verified_commit,
         )
         base_out = _run_in_process_cell({"command": base_cmd.as_dict()}, timeout_seconds=timeout_seconds)
 
@@ -2229,14 +2754,14 @@ def run_red_green_check(
         )
 
     # 2. GREEN phase: isolated worktree with candidate tests + candidate SUT files.
-    with DisposableWorktree(root, ref=base_ref) as cand_sandbox:
+    with DisposableWorktree(root, ref=verified_commit) as cand_sandbox:
         _copy_overlay_files(root, cand_sandbox, (*test_files, *candidate_sut_files))
         cand_cmd = LocalVerificationCommand(
             command_id="aese-green-cand",
             adapter="python-pytest",
             framework="pytest",
             executable=python_executable,
-            argv=("-m", "pytest", *test_targets),
+            argv=("-m", "pytest", "--", *safe_targets),
             working_directory=str(cand_sandbox),
             timeout_seconds=timeout_seconds,
             source_revision="CANDIDATE",

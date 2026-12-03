@@ -4739,3 +4739,42 @@ def test_cordis_and_harness_yaml_reject_alias_and_depth_bombs_and_unsafe_urls() 
     )
     entries = parse_mcp_harness_config("cursor", unsafe_url_cfg)
     assert [entry.server_id for entry in entries] == ["safe-url"]
+
+
+def test_mcp_ssrf_blocks_nat64_cgnat_6to4_and_obfuscated_ipv4_literals() -> None:
+    """SEC-SDK-010: _resolve_mcp_host and _mcp_registry_endpoint reject NAT64, CGNAT, 6to4, and octal/decimal IPv4."""
+
+    from aegis_cognition.extensions import _mcp_registry_endpoint, _resolve_mcp_host
+
+    cgnat_ip = ".".join(("100", "64", "0", "1"))
+    imds_cgnat_ip = ".".join(("100", "100", "100", "200"))
+
+    for blocked_host in (
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b:1::10.0.0.1",
+        "::ffff:127.0.0.1",
+        f"::ffff:{imds_cgnat_ip}",
+        cgnat_ip,
+        imds_cgnat_ip,
+        "0177.0.0.1",
+        "2130706433",
+        "2002:a9fe:a9fe::1",
+    ):
+        with pytest.raises(ExtensionError):
+            _resolve_mcp_host(blocked_host, 443, allow_local=False)
+
+    assert _resolve_mcp_host("93.184.216.34", 443, allow_local=False) == ("93.184.216.34",)
+
+    for blocked_url in (
+        f"https://{cgnat_ip}/mcp",
+        f"https://{imds_cgnat_ip}/mcp",
+        f"https://[::ffff:{imds_cgnat_ip}]/mcp",
+        "https://0177.0.0.1/mcp",
+        "https://2130706433/mcp",
+        "https://[64:ff9b::169.254.169.254]/mcp",
+        "https://[2002:a9fe:a9fe::1]/mcp",
+    ):
+        assert _mcp_registry_endpoint(blocked_url) is None, blocked_url
+
+    assert _mcp_registry_endpoint("https://mcp.example.com/v1") == "https://mcp.example.com/v1"

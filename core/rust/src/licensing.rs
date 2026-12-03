@@ -103,15 +103,32 @@ pub struct LicenseKey {
     pub signature: Vec<u8>, // Ed25519 signature over all fields above
 }
 
+const LICENSE_SIGNING_DOMAIN_V2: &[u8] = b"aegis-license-v2\0";
+
 impl LicenseKey {
-    /// Serialize payload for signing (deterministic)
+    /// Serialize payload for signing (deterministic, domain-separated, length-prefixed).
+    ///
+    /// Every variable-length field (`tenant_id`, `features`) carries an explicit `u64 LE`
+    /// length prefix after a fixed domain tag so no two distinct `LicenseKey` structs can
+    /// alias the same signed byte sequence (`SEC-L0-007`).
     pub fn signing_payload(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(256);
-        payload.extend_from_slice(self.tenant_id.as_bytes());
-        payload.extend_from_slice(&self.edition.as_u32().to_le_bytes());
-        // Sort features for deterministic encoding
+        let tenant_bytes = self.tenant_id.as_bytes();
         let mut feature_ids: Vec<u32> = self.features.iter().map(|f| *f as u32).collect();
-        feature_ids.sort();
+        feature_ids.sort_unstable();
+        let mut payload = Vec::with_capacity(
+            LICENSE_SIGNING_DOMAIN_V2.len()
+                + 8
+                + tenant_bytes.len()
+                + 4
+                + 8
+                + feature_ids.len() * 4
+                + 28,
+        );
+        payload.extend_from_slice(LICENSE_SIGNING_DOMAIN_V2);
+        payload.extend_from_slice(&(tenant_bytes.len() as u64).to_le_bytes());
+        payload.extend_from_slice(tenant_bytes);
+        payload.extend_from_slice(&self.edition.as_u32().to_le_bytes());
+        payload.extend_from_slice(&(feature_ids.len() as u64).to_le_bytes());
         for id in &feature_ids {
             payload.extend_from_slice(&id.to_le_bytes());
         }
@@ -578,5 +595,56 @@ mod tests {
         let fp = license_fingerprint(&key1);
         assert_eq!(fp.len(), 64); // BLAKE3 hex is 64 chars
         assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_sec_l0_007_signing_payload_prevents_edition_and_tenant_aliasing() {
+        let (signing_key, verifying_key) = test_keypair();
+        let validator = LicenseValidator::new(verifying_key.to_bytes()).unwrap();
+
+        // Vector 1: signed Community license with Feature::LocalEvidenceArena (discriminant 3)
+        // cannot be aliased into Enterprise (edition=3) by absorbing old edition bytes into tenant_id.
+        let mut community = LicenseKey {
+            tenant_id: "tenant".to_string(),
+            edition: Edition::Community,
+            features: vec![Feature::LocalEvidenceArena],
+            max_nodes: 5,
+            max_evidence_per_day: 1_000,
+            issued_at: 1_750_000_000,
+            expires_at: 2_500_000_000,
+            signature: vec![],
+        };
+        sign_license(&mut community, &signing_key);
+        let mut forged_ent = community.clone();
+        forged_ent.tenant_id = "tenant\x01\x00\x00\x00".to_string();
+        forged_ent.edition = Edition::Enterprise;
+        forged_ent.features = vec![];
+        assert_ne!(community.signing_payload(), forged_ent.signing_payload());
+        assert_eq!(
+            validator.validate(&forged_ent).unwrap_err(),
+            LicenseError::InvalidSignature
+        );
+
+        // Vector 2: tenant_id ending in `\x03\x00\x00\x00` cannot shift bytes into Edition::Enterprise.
+        let mut crafted = LicenseKey {
+            tenant_id: "victim\x03\x00\x00\x00".to_string(),
+            edition: Edition::Community,
+            features: vec![],
+            max_nodes: 5,
+            max_evidence_per_day: 1_000,
+            issued_at: 1_750_000_000,
+            expires_at: 2_500_000_000,
+            signature: vec![],
+        };
+        sign_license(&mut crafted, &signing_key);
+        let mut forged_clean = crafted.clone();
+        forged_clean.tenant_id = "victim".to_string();
+        forged_clean.edition = Edition::Enterprise;
+        forged_clean.features = vec![Feature::LocalReplayLedger];
+        assert_ne!(crafted.signing_payload(), forged_clean.signing_payload());
+        assert_eq!(
+            validator.validate(&forged_clean).unwrap_err(),
+            LicenseError::InvalidSignature
+        );
     }
 }

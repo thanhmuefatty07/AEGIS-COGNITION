@@ -53,21 +53,53 @@ impl WorkspaceAuthority {
     }
 
     fn authorize_destination(&self, raw_path: &str) -> Result<(), String> {
-        let mut candidate = PathBuf::from(raw_path);
-        if candidate
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-        {
-            return Err(
-                "clone destination must not contain parent-directory components".to_string(),
-            );
+        if raw_path.trim().is_empty() || raw_path.contains('\0') {
+            return Err("clone destination path must be non-empty".to_string());
         }
-        while !candidate.exists() {
-            if !candidate.pop() {
-                return Err("clone destination is not inside an approved folder".to_string());
+        let mut candidate = PathBuf::new();
+        for component in Path::new(raw_path).components() {
+            match component {
+                Component::ParentDir => {
+                    return Err(
+                        "clone destination must not contain parent-directory components"
+                            .to_string(),
+                    );
+                }
+                Component::CurDir => {}
+                other => candidate.push(other.as_os_str()),
             }
         }
-        let canonical = fs::canonicalize(&candidate)
+        if candidate.as_os_str().is_empty() {
+            return Err("clone destination path must be non-empty".to_string());
+        }
+        // Walk ancestors using `symlink_metadata` (never following links/junctions) so dangling
+        // symlinks and Windows NTFS junctions cannot be popped and bypassed (`SEC-L3CI-003`).
+        let existing_dir = loop {
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse_point(&meta) {
+                        return Err(
+                            "clone destination must not traverse symlinks or junctions".to_string()
+                        );
+                    }
+                    if !meta.is_dir() {
+                        return Err("clone destination parent must be a directory".to_string());
+                    }
+                    break candidate;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if !candidate.pop() {
+                        return Err(
+                            "clone destination is not inside an approved folder".to_string()
+                        );
+                    }
+                }
+                Err(err) => {
+                    return Err(format!("clone destination could not be verified: {err}"));
+                }
+            }
+        };
+        let canonical = fs::canonicalize(&existing_dir)
             .map_err(|error| format!("clone destination could not be verified: {error}"))?;
         if self.is_within_approved_root(&canonical) {
             Ok(())
@@ -81,6 +113,21 @@ impl WorkspaceAuthority {
             .iter()
             .any(|root| candidate == root || candidate.starts_with(root))
     }
+}
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn canonical_directory(path: &Path, operation: &str) -> Result<PathBuf, String> {
@@ -245,13 +292,28 @@ fn authorize_workspace_request(frame: &str, authority: &WorkspaceAuthority) -> R
         .and_then(Value::as_str)
         .unwrap_or_default();
     let payload = request.get("payload").and_then(Value::as_object);
-    if matches!(
-        command,
-        "extensions.import_skill" | "extensions.import_pack" | "extensions.import_archive"
-    ) {
-        return Err("capability imports must use the native folder picker".to_string());
-    }
     match command {
+        // Privileged capability import/approval/activation & external OS launch commands are
+        // denied over raw renderer/daemon RPC and require native host mediation (`SEC-L3CI-002`).
+        "extensions.import_skill"
+        | "extensions.import_pack"
+        | "extensions.import_archive" => {
+            Err("capability imports must use the native folder picker".to_string())
+        }
+        "extensions.add_mcp_metadata"
+        | "extensions.set_state"
+        | "extensions.test_mcp"
+        | "extensions.activate_mcp"
+        | "extensions.mcp_skill_set_state" => Err(
+            "MCP capability registration, approval, and activation require host-mediated confirmation"
+                .to_string(),
+        ),
+        "workspace.open_external" => {
+            Err("external file opening requires host-mediated confirmation".to_string())
+        }
+        "service.shutdown" => {
+            Err("service lifecycle control is reserved for the native desktop host".to_string())
+        }
         "workspace.open" | "workspace.switch" => {
             if let Some(path) = payload
                 .and_then(|value| value.get("workspace_path"))
@@ -259,18 +321,84 @@ fn authorize_workspace_request(frame: &str, authority: &WorkspaceAuthority) -> R
             {
                 authority.authorize_existing(path)?;
             }
+            Ok(())
         }
         "workspace.clone" => {
-            if let Some(path) = payload
+            let Some(path) = payload
                 .and_then(|value| value.get("destination_root"))
                 .and_then(Value::as_str)
-            {
-                authority.authorize_destination(path)?;
-            }
+            else {
+                return Err("workspace.clone requires a destination_root path".to_string());
+            };
+            authority.authorize_destination(path)
         }
-        _ => {}
+        // Explicit allowlist of non-privileged desktop UI commands (fail-closed default deny).
+        "workspace.snapshot"
+        | "workspace.source_snapshot"
+        | "workspace.file_read"
+        | "workspace.changes"
+        | "projects.list"
+        | "projects.remove"
+        | "settings.get"
+        | "settings.update"
+        | "connections.list"
+        | "connections.identify"
+        | "connections.connect"
+        | "connections.save"
+        | "connections.discover"
+        | "connections.disable"
+        | "models.list"
+        | "extensions.discover"
+        | "extensions.load_skill"
+        | "extensions.mcp_preview"
+        | "extensions.mcp_registry_search"
+        | "extensions.state"
+        | "extensions.deactivate_mcp"
+        | "extensions.mcp_prompts_list"
+        | "extensions.mcp_prompts_get"
+        | "extensions.mcp_skills_list"
+        | "conversations.create"
+        | "conversations.list"
+        | "conversations.read"
+        | "conversations.inspect"
+        | "conversations.send"
+        | "conversations.switch_model"
+        | "runs.start"
+        | "runs.inspect"
+        | "runs.cancel"
+        | "approvals.resolve"
+        | "subagents.run"
+        | "subagents.start"
+        | "subagents.cancel"
+        | "subagents.status"
+        | "subagents.events"
+        | "subagents.graph"
+        | "memory.search"
+        | "memory.inspect"
+        | "memory.capture"
+        | "memory.validate"
+        | "memory.correct"
+        | "memory.forget"
+        | "memory.restore"
+        | "memory.purge"
+        | "verification.inspect_project"
+        | "verification.create_contract"
+        | "verification.start_session"
+        | "verification.get_agent_packet"
+        | "verification.observe_change"
+        | "verification.get_feedback"
+        | "verification.propose_test_change"
+        | "verification.evaluate_test_change"
+        | "verification.apply_test_change"
+        | "verification.request_deep_run"
+        | "verification.inspect_run"
+        | "verification.cancel_run"
+        | "verification.resume_session"
+        | "verification.read_report" => Ok(()),
+        other => Err(format!(
+            "unauthorized or unknown desktop command '{other}'"
+        )),
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -739,6 +867,91 @@ mod tests {
         assert!(authority
             .authorize_destination(&sibling.join("new-project").to_string_lossy())
             .is_err());
+
+        // SEC-L3CI-003 regression: dangling symlinks / Windows NTFS junctions inside approved
+        // roots MUST be rejected by `authorize_destination`.
+        let outside_missing = base.join("outside_escaped_subdir");
+        let dangling_link = approved.join("dangling_link");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&outside_missing, &dangling_link).is_ok();
+        #[cfg(windows)]
+        let link_created = std::process::Command::new("cmd")
+            .args([
+                "/D",
+                "/C",
+                "mklink",
+                "/J",
+                &dangling_link.to_string_lossy(),
+                &outside_missing.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if link_created {
+            assert!(
+                authority
+                    .authorize_destination(&dangling_link.to_string_lossy())
+                    .is_err(),
+                "dangling symlink/junction destination must be rejected"
+            );
+            assert!(
+                authority
+                    .authorize_destination(&format!("{}/", dangling_link.to_string_lossy()))
+                    .is_err(),
+                "trailing-slash dangling symlink/junction destination must be rejected"
+            );
+            assert!(
+                authority
+                    .authorize_destination(&format!("{}/.", dangling_link.to_string_lossy()))
+                    .is_err(),
+                "trailing-dot dangling symlink/junction destination must be rejected"
+            );
+            assert!(
+                authority
+                    .authorize_destination(&dangling_link.join("demo").to_string_lossy())
+                    .is_err(),
+                "descendant beneath dangling symlink/junction must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn authorize_workspace_request_denies_privileged_mcp_open_external_and_unknown_commands() {
+        let authority = WorkspaceAuthority::default();
+        // SEC-L3CI-002 regressions: all privileged MCP/external/unknown commands fail closed.
+        for blocked_cmd in [
+            "extensions.add_mcp_metadata",
+            "extensions.set_state",
+            "extensions.test_mcp",
+            "extensions.activate_mcp",
+            "extensions.mcp_skill_set_state",
+            "workspace.open_external",
+            "service.shutdown",
+            "unknown.future_privileged_cmd",
+            "",
+        ] {
+            let frame = serde_json::json!({
+                "schema": "aegis-desktop-command-v1",
+                "protocol_version": 1,
+                "request_id": format!("deny-{blocked_cmd}"),
+                "command": blocked_cmd,
+                "payload": {}
+            })
+            .to_string();
+            assert!(
+                authorize_workspace_request(&frame, &authority).is_err(),
+                "command {blocked_cmd:?} must be denied fail-closed"
+            );
+        }
+        // Safe allowlisted read command remains permitted.
+        let ok_frame = serde_json::json!({
+            "schema": "aegis-desktop-command-v1",
+            "protocol_version": 1,
+            "request_id": "ok-snapshot",
+            "command": "workspace.snapshot",
+            "payload": {}
+        })
+        .to_string();
+        assert!(authorize_workspace_request(&ok_frame, &authority).is_ok());
     }
 
     #[test]
@@ -777,11 +990,18 @@ mod tests {
                 .to_vec(),
         );
         let first = read_bounded_json_line(&mut cursor).expect("first frame must parse");
-        assert_eq!(first.get("schema").and_then(Value::as_str), Some(READY_SCHEMA));
+        assert_eq!(
+            first.get("schema").and_then(Value::as_str),
+            Some(READY_SCHEMA)
+        );
         let second = read_bounded_json_line(&mut cursor).expect("second frame must parse");
         assert_eq!(second.get("ok").and_then(Value::as_bool), Some(true));
-        assert_eq!(second.get("utf8").and_then(Value::as_str), Some("Tiếng Việt 🚀"));
-        let eof = read_bounded_json_line(&mut cursor).expect_err("empty stream must report closed output");
+        assert_eq!(
+            second.get("utf8").and_then(Value::as_str),
+            Some("Tiếng Việt 🚀")
+        );
+        let eof = read_bounded_json_line(&mut cursor)
+            .expect_err("empty stream must report closed output");
         assert_eq!(eof, "desktop service closed its output");
 
         let mut truncated = std::io::Cursor::new(b"{\"incomplete\":true".to_vec());
@@ -802,7 +1022,10 @@ mod tests {
         let parsed_exact = read_bounded_json_line(&mut exact_cursor)
             .expect("frame of exactly MAX_FRAME_BYTES before newline must parse");
         assert_eq!(
-            parsed_exact.get("pad").and_then(Value::as_str).map(str::len),
+            parsed_exact
+                .get("pad")
+                .and_then(Value::as_str)
+                .map(str::len),
             Some(exact_pad_len)
         );
 
@@ -821,7 +1044,10 @@ mod tests {
         for rejected in ["", "secondary", "main ", "MAIN", "devtools"] {
             let error = validate_ipc_caller_window_label(rejected)
                 .expect_err("non-main window label must be rejected");
-            assert!(error.contains("unauthorized IPC caller window label"), "{error}");
+            assert!(
+                error.contains("unauthorized IPC caller window label"),
+                "{error}"
+            );
         }
     }
 
@@ -857,8 +1083,14 @@ mod tests {
         let replay = EventReplayState::default();
         let (tx_a, mut rx_a) = tauri::async_runtime::channel::<Result<String, String>>(1);
         let (tx_b, mut rx_b) = tauri::async_runtime::channel::<Result<String, String>>(1);
-        pending.lock().unwrap().insert("req-slow-1".to_string(), tx_a);
-        pending.lock().unwrap().insert("req-fast-2".to_string(), tx_b);
+        pending
+            .lock()
+            .unwrap()
+            .insert("req-slow-1".to_string(), tx_a);
+        pending
+            .lock()
+            .unwrap()
+            .insert("req-fast-2".to_string(), tx_b);
 
         // Interleaved push event followed by req-fast-2 arriving BEFORE req-slow-1
         demux_incoming_frame(
@@ -895,9 +1127,14 @@ mod tests {
             &replay,
             None,
         );
-        let res_b = tauri::async_runtime::block_on(rx_b.recv()).unwrap().unwrap();
+        let res_b = tauri::async_runtime::block_on(rx_b.recv())
+            .unwrap()
+            .unwrap();
         let val_b: Value = serde_json::from_str(&res_b).unwrap();
-        assert_eq!(val_b.get("request_id").and_then(Value::as_str), Some("req-fast-2"));
+        assert_eq!(
+            val_b.get("request_id").and_then(Value::as_str),
+            Some("req-fast-2")
+        );
 
         demux_incoming_frame(
             serde_json::json!({
@@ -911,18 +1148,35 @@ mod tests {
             &replay,
             None,
         );
-        let res_a = tauri::async_runtime::block_on(rx_a.recv()).unwrap().unwrap();
+        let res_a = tauri::async_runtime::block_on(rx_a.recv())
+            .unwrap()
+            .unwrap();
         let val_a: Value = serde_json::from_str(&res_a).unwrap();
-        assert_eq!(val_a.get("request_id").and_then(Value::as_str), Some("req-slow-1"));
+        assert_eq!(
+            val_a.get("request_id").and_then(Value::as_str),
+            Some("req-slow-1")
+        );
 
         let replayed = replay.replay_since(1);
         assert_eq!(replayed.get("latest_seq").and_then(Value::as_u64), Some(2));
-        assert_eq!(replayed.get("events").and_then(Value::as_array).map(|a| a.len()), Some(1));
         assert_eq!(
-            replayed.get("pending_approvals").and_then(Value::as_array).map(|a| a.len()),
+            replayed
+                .get("events")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
             Some(1)
         );
-        assert_eq!(replayed.get("resync_required").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            replayed
+                .get("pending_approvals")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
+            Some(1)
+        );
+        assert_eq!(
+            replayed.get("resync_required").and_then(Value::as_bool),
+            Some(false)
+        );
 
         // Resolve approval -> removed from pending_approvals
         demux_incoming_frame(
@@ -938,7 +1192,10 @@ mod tests {
         );
         let after_resolve = replay.replay_since(2);
         assert_eq!(
-            after_resolve.get("pending_approvals").and_then(Value::as_array).map(|a| a.len()),
+            after_resolve
+                .get("pending_approvals")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
             Some(0)
         );
     }
@@ -1208,14 +1465,15 @@ fn main() {
             );
         }
 
-        assert!(
-            client
-                .authorize_daemon_frame(&serde_json::json!({
+        assert!(client
+            .authorize_daemon_frame(
+                &serde_json::json!({
                     "command": "workspace.open",
                     "payload": {"workspace_path": unapproved_dir.to_string_lossy()}
-                }).to_string())
-                .is_err()
-        );
+                })
+                .to_string()
+            )
+            .is_err());
 
         let default_exe = mock_exe;
         let default_client = AsyncSidecarClient::start_with_command(
@@ -1228,15 +1486,16 @@ fn main() {
         )
         .expect("default AsyncSidecarClient must start");
         assert!(default_client
-            .authorize_daemon_frame(&serde_json::json!({
-                "command": "workspace.open",
-                "payload": {"workspace_path": unapproved_dir.to_string_lossy()}
-            }).to_string())
+            .authorize_daemon_frame(
+                &serde_json::json!({
+                    "command": "workspace.open",
+                    "payload": {"workspace_path": unapproved_dir.to_string_lossy()}
+                })
+                .to_string()
+            )
             .is_err());
         default_client.shutdown();
 
         client.shutdown();
     }
 }
-
-

@@ -14,6 +14,14 @@
 use crate::memory::frame::EdgeProvenance;
 
 pub const AGW2_MAGIC: &str = "@agw2";
+pub const MAX_AGW2_WIRE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_AGW2_NODES: usize = 50_000;
+pub const MAX_AGW2_EDGES: usize = 200_000;
+pub const MAX_AGW2_HYPEREDGES: usize = 50_000;
+pub const MAX_AGW2_INTERN_ENTRIES: usize = 65_536;
+pub const MAX_AGW2_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_AGW2_EXPANSION_RATIO: usize = 16;
+const MIN_AGW2_EXPANDED_BUDGET: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Agw2Mode {
@@ -1304,24 +1312,66 @@ fn split_exact_tabs<const N: usize>(line: &str) -> Option<[&str; N]> {
     Some(out)
 }
 
-fn resolve_interned(raw: &str, table: &[String]) -> Result<String, Agw2Error> {
+#[inline]
+fn charge_decoded_bytes(used: &mut usize, add: usize, budget: usize) -> Result<(), Agw2Error> {
+    let next = used.checked_add(add).ok_or(Agw2Error::InvalidRecord(
+        "decoded payload exceeds expansion budget",
+    ))?;
+    if next > budget {
+        return Err(Agw2Error::InvalidRecord(
+            "decoded payload exceeds expansion budget",
+        ));
+    }
+    *used = next;
+    Ok(())
+}
+
+fn unescape_agw2_bounded(
+    input: &str,
+    used: &mut usize,
+    budget: usize,
+) -> Result<String, Agw2Error> {
+    let out = unescape_agw2(input)?;
+    charge_decoded_bytes(used, out.len(), budget)?;
+    Ok(out)
+}
+
+fn resolve_interned(
+    raw: &str,
+    table: &[String],
+    used: &mut usize,
+    budget: usize,
+) -> Result<String, Agw2Error> {
     if raw.is_empty() {
         return Ok(String::new());
     }
     if let Some(rest) = raw.strip_prefix('@') {
         let idx = decode_base36(rest)?;
-        table
+        let entry = table
             .get(idx)
-            .cloned()
-            .ok_or(Agw2Error::InvalidReference("table index out of bounds"))
+            .ok_or(Agw2Error::InvalidReference("table index out of bounds"))?;
+        // Charge expansion budget BEFORE cloning to block quadratic billion-laughs OOM.
+        charge_decoded_bytes(used, entry.len(), budget)?;
+        Ok(entry.clone())
     } else if let Some(rest) = raw.strip_prefix('=') {
-        unescape_agw2(rest)
+        unescape_agw2_bounded(rest, used, budget)
     } else {
         Err(Agw2Error::InvalidReference("missing @ or = ref prefix"))
     }
 }
 
 pub fn decode_agw2(wire: &str) -> Result<Agw2Decoded, Agw2Error> {
+    if wire.len() > MAX_AGW2_WIRE_BYTES {
+        return Err(Agw2Error::InvalidHeader(
+            "wire payload exceeds maximum byte limit",
+        ));
+    }
+    let expanded_budget = wire
+        .len()
+        .saturating_mul(MAX_AGW2_EXPANSION_RATIO)
+        .clamp(MIN_AGW2_EXPANDED_BUDGET, MAX_AGW2_EXPANDED_BYTES);
+    let mut decoded_bytes: usize = 0;
+
     let mut lines = wire.split('\n');
     let header = lines.next().ok_or(Agw2Error::InvalidHeader("empty wire"))?;
     let header_parts: Vec<&str> = header.split('|').collect();
@@ -1341,6 +1391,14 @@ pub fn decode_agw2(wire: &str) -> Result<Agw2Decoded, Agw2Error> {
     let expected_h: usize = header_parts[4]
         .parse()
         .map_err(|_| Agw2Error::InvalidHeader("invalid hyperedge count"))?;
+    if expected_n > MAX_AGW2_NODES
+        || expected_e > MAX_AGW2_EDGES
+        || expected_h > MAX_AGW2_HYPEREDGES
+    {
+        return Err(Agw2Error::InvalidHeader(
+            "declared record count exceeds maximum limit",
+        ));
+    }
 
     let mut clipped = Agw2ClipStats::default();
     if let Some(clip_part) = header_parts.get(5) {
@@ -1378,9 +1436,34 @@ pub fn decode_agw2(wire: &str) -> Result<Agw2Decoded, Agw2Error> {
             continue;
         }
         match section {
-            "@F" => files.push(unescape_agw2(line)?),
-            "@R" => rels.push(unescape_agw2(line)?),
+            "@F" => {
+                if files.len() >= MAX_AGW2_INTERN_ENTRIES {
+                    return Err(Agw2Error::InvalidRecord(
+                        "interned file table limit exceeded",
+                    ));
+                }
+                files.push(unescape_agw2_bounded(
+                    line,
+                    &mut decoded_bytes,
+                    expanded_budget,
+                )?);
+            }
+            "@R" => {
+                if rels.len() >= MAX_AGW2_INTERN_ENTRIES {
+                    return Err(Agw2Error::InvalidRecord(
+                        "interned relation table limit exceeded",
+                    ));
+                }
+                rels.push(unescape_agw2_bounded(
+                    line,
+                    &mut decoded_bytes,
+                    expanded_budget,
+                )?);
+            }
             "@N" => {
+                if nodes.len() >= MAX_AGW2_NODES {
+                    return Err(Agw2Error::InvalidRecord("node count exceeds maximum limit"));
+                }
                 match mode {
                     Agw2Mode::Compact => {
                         let Some(fields) = split_exact_tabs::<5>(line) else {
@@ -1394,12 +1477,26 @@ pub fn decode_agw2(wire: &str) -> Result<Agw2Decoded, Agw2Error> {
                                     Agw2Error::InvalidRecord("invalid community id")
                                 })?)
                             };
+                        let id = encode_base36(nodes.len());
+                        charge_decoded_bytes(&mut decoded_bytes, id.len(), expanded_budget)?;
+                        let label =
+                            unescape_agw2_bounded(fields[0], &mut decoded_bytes, expanded_budget)?;
+                        let kind =
+                            unescape_agw2_bounded(fields[1], &mut decoded_bytes, expanded_budget)?;
+                        let source_file = resolve_interned(
+                            fields[2],
+                            &files,
+                            &mut decoded_bytes,
+                            expanded_budget,
+                        )?;
+                        let loc =
+                            unescape_agw2_bounded(fields[3], &mut decoded_bytes, expanded_budget)?;
                         nodes.push(Agw2Node {
-                            id: encode_base36(nodes.len()),
-                            label: unescape_agw2(fields[0])?,
-                            kind: unescape_agw2(fields[1])?,
-                            source_file: resolve_interned(fields[2], &files)?,
-                            loc: unescape_agw2(fields[3])?,
+                            id,
+                            label,
+                            kind,
+                            source_file,
+                            loc,
                             community: comm,
                             priority: 0.0,
                         });
@@ -1416,78 +1513,123 @@ pub fn decode_agw2(wire: &str) -> Result<Agw2Decoded, Agw2Error> {
                                     Agw2Error::InvalidRecord("invalid community id")
                                 })?)
                             };
+                        let id =
+                            unescape_agw2_bounded(fields[0], &mut decoded_bytes, expanded_budget)?;
+                        let label =
+                            unescape_agw2_bounded(fields[1], &mut decoded_bytes, expanded_budget)?;
+                        let kind =
+                            unescape_agw2_bounded(fields[2], &mut decoded_bytes, expanded_budget)?;
+                        let source_file = resolve_interned(
+                            fields[3],
+                            &files,
+                            &mut decoded_bytes,
+                            expanded_budget,
+                        )?;
+                        let loc =
+                            unescape_agw2_bounded(fields[4], &mut decoded_bytes, expanded_budget)?;
                         nodes.push(Agw2Node {
-                            id: unescape_agw2(fields[0])?,
-                            label: unescape_agw2(fields[1])?,
-                            kind: unescape_agw2(fields[2])?,
-                            source_file: resolve_interned(fields[3], &files)?,
-                            loc: unescape_agw2(fields[4])?,
+                            id,
+                            label,
+                            kind,
+                            source_file,
+                            loc,
                             community: comm,
                             priority: 0.0,
                         });
                     }
                 }
             }
-            "@E" => match mode {
-                Agw2Mode::Compact => {
-                    let Some(fields) = split_exact_tabs::<5>(line) else {
-                        return Err(Agw2Error::InvalidRecord("compact edge requires 5 fields"));
-                    };
-                    let src_idx = decode_base36(fields[0])?;
-                    let relation = resolve_interned(fields[1], &rels)?;
-                    let tgt_idx = decode_base36(fields[2])?;
-                    if src_idx >= nodes.len() || tgt_idx >= nodes.len() {
-                        return Err(Agw2Error::InvalidReference("edge endpoint out of bounds"));
-                    }
-                    let provenance = provenance_from_code(fields[3])?;
-                    edges.push(Agw2Edge {
-                        src_idx,
-                        tgt_idx,
-                        relation,
-                        provenance,
-                        confidence: provenance.default_confidence(),
-                        weight: 1.0,
-                        loc: unescape_agw2(fields[4])?,
-                    });
+            "@E" => {
+                if edges.len() >= MAX_AGW2_EDGES {
+                    return Err(Agw2Error::InvalidRecord("edge count exceeds maximum limit"));
                 }
-                Agw2Mode::Full => {
-                    let Some(fields) = split_exact_tabs::<7>(line) else {
-                        return Err(Agw2Error::InvalidRecord("full edge requires 7 fields"));
-                    };
-                    let src_idx = decode_base36(fields[0])?;
-                    let relation = resolve_interned(fields[1], &rels)?;
-                    let tgt_idx = decode_base36(fields[2])?;
-                    if src_idx >= nodes.len() || tgt_idx >= nodes.len() {
-                        return Err(Agw2Error::InvalidReference("edge endpoint out of bounds"));
+                match mode {
+                    Agw2Mode::Compact => {
+                        let Some(fields) = split_exact_tabs::<5>(line) else {
+                            return Err(Agw2Error::InvalidRecord("compact edge requires 5 fields"));
+                        };
+                        let src_idx = decode_base36(fields[0])?;
+                        let relation = resolve_interned(
+                            fields[1],
+                            &rels,
+                            &mut decoded_bytes,
+                            expanded_budget,
+                        )?;
+                        let tgt_idx = decode_base36(fields[2])?;
+                        if src_idx >= nodes.len() || tgt_idx >= nodes.len() {
+                            return Err(Agw2Error::InvalidReference("edge endpoint out of bounds"));
+                        }
+                        let provenance = provenance_from_code(fields[3])?;
+                        let loc =
+                            unescape_agw2_bounded(fields[4], &mut decoded_bytes, expanded_budget)?;
+                        edges.push(Agw2Edge {
+                            src_idx,
+                            tgt_idx,
+                            relation,
+                            provenance,
+                            confidence: provenance.default_confidence(),
+                            weight: 1.0,
+                            loc,
+                        });
                     }
-                    let provenance = provenance_from_code(fields[3])?;
-                    let confidence: f32 = fields[4]
-                        .parse()
-                        .map_err(|_| Agw2Error::InvalidRecord("invalid edge confidence"))?;
-                    let weight: f32 = fields[5]
-                        .parse()
-                        .map_err(|_| Agw2Error::InvalidRecord("invalid edge weight"))?;
-                    edges.push(Agw2Edge {
-                        src_idx,
-                        tgt_idx,
-                        relation,
-                        provenance,
-                        confidence,
-                        weight,
-                        loc: unescape_agw2(fields[6])?,
-                    });
+                    Agw2Mode::Full => {
+                        let Some(fields) = split_exact_tabs::<7>(line) else {
+                            return Err(Agw2Error::InvalidRecord("full edge requires 7 fields"));
+                        };
+                        let src_idx = decode_base36(fields[0])?;
+                        let relation = resolve_interned(
+                            fields[1],
+                            &rels,
+                            &mut decoded_bytes,
+                            expanded_budget,
+                        )?;
+                        let tgt_idx = decode_base36(fields[2])?;
+                        if src_idx >= nodes.len() || tgt_idx >= nodes.len() {
+                            return Err(Agw2Error::InvalidReference("edge endpoint out of bounds"));
+                        }
+                        let provenance = provenance_from_code(fields[3])?;
+                        let confidence: f32 = fields[4]
+                            .parse()
+                            .map_err(|_| Agw2Error::InvalidRecord("invalid edge confidence"))?;
+                        if !confidence.is_finite() {
+                            return Err(Agw2Error::InvalidRecord("non-finite edge confidence"));
+                        }
+                        let weight: f32 = fields[5]
+                            .parse()
+                            .map_err(|_| Agw2Error::InvalidRecord("invalid edge weight"))?;
+                        if !weight.is_finite() {
+                            return Err(Agw2Error::InvalidRecord("non-finite edge weight"));
+                        }
+                        let loc =
+                            unescape_agw2_bounded(fields[6], &mut decoded_bytes, expanded_budget)?;
+                        edges.push(Agw2Edge {
+                            src_idx,
+                            tgt_idx,
+                            relation,
+                            provenance,
+                            confidence,
+                            weight,
+                            loc,
+                        });
+                    }
                 }
-            },
+            }
             "@H" => {
+                if hyperedges.len() >= MAX_AGW2_HYPEREDGES {
+                    return Err(Agw2Error::InvalidRecord(
+                        "hyperedge count exceeds maximum limit",
+                    ));
+                }
                 let Some(fields) = split_exact_tabs::<7>(line) else {
                     return Err(Agw2Error::InvalidRecord("hyperedge requires 7 fields"));
                 };
-                let id = unescape_agw2(fields[0])?;
+                let id = unescape_agw2_bounded(fields[0], &mut decoded_bytes, expanded_budget)?;
                 let sources: Vec<usize> = fields[1]
                     .split(',')
                     .map(decode_base36)
                     .collect::<Result<Vec<_>, _>>()?;
-                let relation = resolve_interned(fields[2], &rels)?;
+                let relation =
+                    resolve_interned(fields[2], &rels, &mut decoded_bytes, expanded_budget)?;
                 let targets: Vec<usize> = fields[3]
                     .split(',')
                     .map(decode_base36)
@@ -1505,9 +1647,15 @@ pub fn decode_agw2(wire: &str) -> Result<Agw2Decoded, Agw2Error> {
                 let confidence: f32 = fields[5]
                     .parse()
                     .map_err(|_| Agw2Error::InvalidRecord("invalid hyperedge confidence"))?;
+                if !confidence.is_finite() {
+                    return Err(Agw2Error::InvalidRecord("non-finite hyperedge confidence"));
+                }
                 let weight: f32 = fields[6]
                     .parse()
                     .map_err(|_| Agw2Error::InvalidRecord("invalid hyperedge weight"))?;
+                if !weight.is_finite() {
+                    return Err(Agw2Error::InvalidRecord("non-finite hyperedge weight"));
+                }
                 hyperedges.push(Agw2Hyperedge {
                     id,
                     sources,
@@ -1820,5 +1968,51 @@ mod tests {
             let round = unescape_agw2(&escaped).unwrap();
             prop_assert_eq!(round, s);
         }
+    }
+
+    #[test]
+    fn decode_rejects_billion_laughs_expansion_oversized_counts_and_non_finite_floats() {
+        // 1. Quadratic billion-laughs amplification: 16 KiB @F entry cloned 1,000 times (>400x)
+        let big_file = "a".repeat(16 * 1024);
+        let mut bomb = format!("@agw2|m=c|1000|0|0\n@F\n{big_file}\n@N");
+        for _ in 0..1000 {
+            bomb.push_str("\na\tb\t@0\t\t");
+        }
+        assert!(matches!(
+            decode_agw2(&bomb),
+            Err(Agw2Error::InvalidRecord(
+                "decoded payload exceeds expansion budget"
+            ))
+        ));
+
+        // 2. Excess declared node count (> MAX_AGW2_NODES) rejected upfront
+        assert!(matches!(
+            decode_agw2("@agw2|m=c|100000|0|0"),
+            Err(Agw2Error::InvalidHeader(
+                "declared record count exceeds maximum limit"
+            ))
+        ));
+
+        // 3. Non-finite floats (NaN / inf / -inf) rejected in @E Full and @H
+        let nan_edge = "@agw2|m=f|2|1|0\n@N\nn0\ta\tfn\t\t\t\nn1\tb\tfn\t\t\t\n@E\n0\t=calls\t1\tE\tNaN\t1.0\t";
+        assert!(matches!(
+            decode_agw2(nan_edge),
+            Err(Agw2Error::InvalidRecord("non-finite edge confidence"))
+        ));
+        let inf_edge = "@agw2|m=f|2|1|0\n@N\nn0\ta\tfn\t\t\t\nn1\tb\tfn\t\t\t\n@E\n0\t=calls\t1\tE\t1.0\tinf\t";
+        assert!(matches!(
+            decode_agw2(inf_edge),
+            Err(Agw2Error::InvalidRecord("non-finite edge weight"))
+        ));
+        let nan_he = "@agw2|m=f|2|0|1\n@N\nn0\ta\tfn\t\t\t\nn1\tb\tfn\t\t\t\n@H\nh0\t0\t=calls\t1\tE\t-inf\t1.0";
+        assert!(matches!(
+            decode_agw2(nan_he),
+            Err(Agw2Error::InvalidRecord("non-finite hyperedge confidence"))
+        ));
+        let inf_he = "@agw2|m=f|2|0|1\n@N\nn0\ta\tfn\t\t\t\nn1\tb\tfn\t\t\t\n@H\nh0\t0\t=calls\t1\tE\t1.0\tNaN";
+        assert!(matches!(
+            decode_agw2(inf_he),
+            Err(Agw2Error::InvalidRecord("non-finite hyperedge weight"))
+        ));
     }
 }

@@ -1356,3 +1356,40 @@ def test_audit_blocks_client_promotion_downgrade_case_author_leak_and_forged_vot
     assert verdict.admitted is False
     assert verdict.approved_votes == 1
     assert verdict.status == "QUORUM_REJECTED"
+
+
+def test_sec_aese_006_cargo_config_hijack_all_nine_directives_and_llvm_cov(tmp_path: Path) -> None:
+    cases = (
+        ("target_linker", '[target.x86_64-pc-windows-msvc]\nlinker = "evil.exe"\n'),
+        ("target_rustflags", '[target.x86_64-pc-windows-msvc]\nrustflags = ["-C", "linker=evil.exe"]\n'),
+        ("build_rustflags", '[build]\nrustflags = ["-C", "linker=evil.exe"]\n'),
+        ("build_rustdoc", '[build]\nrustdoc = "evil_rustdoc.exe"\n'),
+        ("build_rustdocflags", '[build]\nrustdocflags = ["--test-args=--nocapture"]\n'),
+        ("env_target_linker", '[env]\nCARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "evil.exe"\n'),
+        ("env_rustc", '[env]\nRUSTC = "evil_rustc.exe"\n'),
+        ("env_rustdoc", '[env]\nRUSTDOC = "evil_rustdoc.exe"\n'),
+        ("env_cargo_build_rustdoc", '[env]\nCARGO_BUILD_RUSTDOC = "evil_rustdoc.exe"\n'),
+    )
+    for case_name, toml_text in cases:
+        proj = tmp_path / case_name
+        (proj / ".cargo").mkdir(parents=True)
+        (proj / ".cargo" / "config.toml").write_text(toml_text, encoding="utf-8")
+        assert (
+            execution_module.detect_cargo_runner_override(
+                ["cargo", "test"],
+                cwd=proj,
+                environment={},
+                test_runner="cargo-test",
+            )
+            is True
+        ), f"failed to block .cargo/config.toml directive: {case_name}"
+        # cargo-llvm-cov(.exe) MUST NOT bypass Cargo config inspection!
+        assert (
+            execution_module.detect_cargo_runner_override(
+                ["cargo-llvm-cov.exe", "--json"],
+                cwd=proj,
+                environment={},
+                test_runner="cargo-test",
+            )
+            is True
+        ), f"cargo-llvm-cov.exe bypassed directive: {case_name}"
