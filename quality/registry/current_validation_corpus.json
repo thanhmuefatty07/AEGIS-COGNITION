@@ -1,5 +1,5 @@
 {
-  "artifact_hash": "1c860353a69a246af582af9a76444b27adfe479d677c82bdebf32918ddbfb82e",
+  "artifact_hash": "7b8f81e071a3d39dd83abb57c5bd71077178d869e2d91da556eb8bb00195a095",
   "development_corpus": [
     {
       "case_id": "DEV-GT96-GOOD",
@@ -12,8 +12,8 @@
       "decision_state_counts": {
         "WIDENED_UNKNOWN": 0,
         "WOULD_REUSE": 0,
-        "WOULD_RUN": 22,
-        "WOULD_SKIP": 273
+        "WOULD_RUN": 25,
+        "WOULD_SKIP": 277
       },
       "label": "KNOWN_GOOD",
       "mutation": "NONE",
@@ -41,7 +41,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 295,
+        "WIDENED_UNKNOWN": 302,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -72,7 +72,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 295,
+        "WIDENED_UNKNOWN": 302,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -103,7 +103,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": false,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 295,
+        "WIDENED_UNKNOWN": 302,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -134,8 +134,8 @@
       "decision_state_counts": {
         "WIDENED_UNKNOWN": 0,
         "WOULD_REUSE": 0,
-        "WOULD_RUN": 22,
-        "WOULD_SKIP": 273
+        "WOULD_RUN": 25,
+        "WOULD_SKIP": 277
       },
       "label": "KNOWN_BAD",
       "mutation": "SERIALIZATION_SCHEMA_MUTATION",
@@ -163,7 +163,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 295,
+        "WIDENED_UNKNOWN": 302,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -196,7 +196,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 295,
+        "WIDENED_UNKNOWN": 302,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -227,7 +227,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": false,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 295,
+        "WIDENED_UNKNOWN": 302,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -256,7 +256,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 295,
+        "WIDENED_UNKNOWN": 302,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -289,7 +289,7 @@
       "closure_status": "WIDENED_ALL_RETAINED",
       "critical": true,
       "decision_state_counts": {
-        "WIDENED_UNKNOWN": 295,
+        "WIDENED_UNKNOWN": 302,
         "WOULD_REUSE": 0,
         "WOULD_RUN": 0,
         "WOULD_SKIP": 0
@@ -332,8 +332,8 @@
   },
   "mode": "SHADOW",
   "provenance": {
-    "artifact_source_sha": "b1e40bec2287c2b340d2bbe3e86bc87fa7a06c8f",
-    "current_head": "b1e40bec2287c2b340d2bbe3e86bc87fa7a06c8f",
+    "artifact_source_sha": "dcee9a6e08f97e057a8b955312f02c93da73c176",
+    "current_head": "dcee9a6e08f97e057a8b955312f02c93da73c176",
     "environment": {
       "requires_python": ">=3.14,<3.16"
     },
@@ -345,7 +345,7 @@
       "release": "11"
     },
     "protocol_hash": "NOT_APPLICABLE",
-    "relevant_subject_digest": "3a3e69e731184c852bfa5d042c7d8de35499ee50052d5fe1053598b63909d35f",
+    "relevant_subject_digest": "a6d84bc05348b62b2e73ec0d14d8f0772ef8e4e047663d98ade8a1b6e60a911e",
     "reuse_status": "NOT_REUSED",
     "validator_hash": "d272c4f6cc62c766b4778eb804ac71d32cde01ec4f629e48e03f17a0f478496f"
   },

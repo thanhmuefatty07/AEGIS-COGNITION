@@ -11494,13 +11494,13 @@
     "inventoried_items": 302,
     "missing_scopes": 0,
     "represented_paths": 272,
-    "tracked_files": 772,
+    "tracked_files": 773,
     "workflow_jobs": 30
   },
   "scope_policy": "tracked_files_only; native runners remain authoritative",
-  "source_head": "91ee2b585b8bbab85c9d9672c9929133477a0b99",
-  "source_tree_sha256": "613219e135656a570ea1b870ebca08eb502cdafc0b00621e79756d826729ba11",
+  "source_head": "dcee9a6e08f97e057a8b955312f02c93da73c176",
+  "source_tree_sha256": "071e9365c48d1f43736f7c4b5d5b1f458e9ad96926e3d34cdae103c4bf303524",
   "status": "INVENTORY_COMPLETE_DISPOSITIONS_RETAINED_MAPPING_PENDING",
-  "worktree_epoch": "41d29d59bd1fe6e63606591ba124fe0ebbb50c0eed18563fa4edce2b1f63a2fa",
+  "worktree_epoch": "b411db9d490aebce67166131e3482e839fe9991162ae419479c95602fb97c9d5",
   "worktree_status": "DIRTY"
 }
