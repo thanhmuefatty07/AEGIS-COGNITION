@@ -1393,3 +1393,40 @@ def test_sec_aese_006_cargo_config_hijack_all_nine_directives_and_llvm_cov(tmp_p
             )
             is True
         ), f"cargo-llvm-cov.exe bypassed directive: {case_name}"
+
+
+def test_phase5_suite_evidence_imports_stdlib_only_without_third_party_or_aegis_pkg(tmp_path: Path) -> None:
+    """`scripts/suite_evidence.py` must import and run under bare stdlib Python without `regex`/`aegis_cognition`."""
+
+    evil_proj = tmp_path / "evil_cargo"
+    (evil_proj / ".cargo").mkdir(parents=True)
+    (evil_proj / ".cargo" / "config.toml").write_text(
+        '[build]\nrustflags = ["-C", "linker=evil.exe"]\n', encoding="utf-8"
+    )
+    clean_cargo_home = tmp_path / "clean_cargo_home"
+    clean_cargo_home.mkdir()
+    probe = (
+        "import importlib.abc, os, pathlib, sys\n"
+        "class _BlockNonStdlib(importlib.abc.MetaPathFinder):\n"
+        "    BLOCKED = {'regex', 'yaml', 'uritemplate', 'aegis_cognition'}\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname.split('.', 1)[0] in self.BLOCKED:\n"
+        "            raise ModuleNotFoundError(f'blocked: {fullname}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockNonStdlib())\n"
+        "import scripts.suite_evidence as se\n"
+        "assert 'aegis_cognition' not in sys.modules\n"
+        f"evil_dir = pathlib.Path({str(evil_proj)!r})\n"
+        f"clean_home = pathlib.Path({str(clean_cargo_home)!r})\n"
+        "assert se._shared_detect_cargo_runner_override(['cargo', 'test'], cwd=evil_dir, environment={'CARGO_HOME': str(clean_home)}) is True\n"
+        "assert se._shared_detect_cargo_runner_override(['cargo', 'test'], cwd=clean_home, environment={'CARGO_HOME': str(clean_home)}) is False\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdlib import probe failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 import fnmatch
 import hashlib
@@ -12,6 +12,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,17 +21,362 @@ import tempfile
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from xml.etree import ElementTree
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 
-from aegis_cognition.verification.execution import (  # noqa: E402
-    detect_cargo_runner_override as _shared_detect_cargo_runner_override,
-    load_cargo_config_documents as _shared_load_cargo_config_documents,
+_CARGO_DENIED_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "ld_preload",
+        "ld_audit",
+        "dyld_insert_libraries",
+        "dyld_force_flat_namespace",
+        "pythonpath",
+        "pythonhome",
+        "pythonuserbase",
+        "pythonstartup",
+        "pythoninspect",
+        "pythonbreakpointhook",
+        "pythondevmode",
+        "rustc",
+        "rustdoc",
+        "rustc_wrapper",
+        "rustc_workspace_wrapper",
+        "cargo_build_rustc",
+        "cargo_build_rustc_wrapper",
+        "cargo_build_rustc_workspace_wrapper",
+        "rustflags",
+        "cargo_encoded_rustflags",
+        "cargo_build_rustflags",
+        "rustdocflags",
+        "cargo_build_rustdoc",
+        "cargo_build_rustdocflags",
+        "cargo_encoded_rustdocflags",
+        "node_options",
+        "perllib",
+        "perl5opt",
+        "rubyopt",
+        "bash_env",
+        "env",
+        "cdpath",
+        "cc",
+        "cxx",
+        "ar",
+        "ld",
+        "linker",
+    }
 )
+_CARGO_SECRET_ENV_PATTERNS: tuple[str, ...] = (
+    "api_key",
+    "secret",
+    "token",
+    "password",
+    "credential",
+    "private_key",
+    "access_key",
+    "auth_header",
+)
+
+
+def _is_denied_cargo_config_env_key(key: str) -> bool:
+    """Deny any `[env]` key in `.cargo/config.toml` that can hijack compiler, linker, rustdoc, or runner execution."""
+
+    lowered = key.casefold().strip()
+    if lowered in _CARGO_DENIED_ENV_KEYS or any(pattern in lowered for pattern in _CARGO_SECRET_ENV_PATTERNS):
+        return True
+    return lowered.startswith("cargo_target_") and (
+        lowered.endswith("_runner") or lowered.endswith("_rustflags") or lowered.endswith("_linker")
+    )
+
+
+def _shared_load_cargo_config_documents(config_paths: Sequence[Path]) -> list[dict[str, object]] | None:
+    """Recursively load Cargo config TOML documents (including `include` directives), failing closed."""
+
+    documents: list[dict[str, object]] = []
+    visited: set[str] = set()
+    active: set[str] = set()
+
+    def load(path: Path, *, optional: bool = False, depth: int = 0) -> list[dict[str, object]] | None:
+        if depth > 32 or len(visited) >= MAX_CARGO_CONFIG_FILES:
+            return None
+        try:
+            identity = os.path.normcase(str(path.resolve(strict=False)))
+        except OSError:
+            return None
+        if identity in active:
+            return None
+        if identity in visited:
+            return []
+        try:
+            with path.open("rb") as config_file:
+                payload = config_file.read(MAX_CARGO_CONFIG_BYTES + 1)
+        except FileNotFoundError:
+            return [] if optional else None
+        except OSError:
+            return None
+        if len(payload) > MAX_CARGO_CONFIG_BYTES:
+            return None
+        try:
+            config = cast(dict[str, object], tomllib.loads(payload.decode("utf-8")))
+        except UnicodeDecodeError, tomllib.TOMLDecodeError:
+            return None
+        includes = config.pop("include", [])
+        if not isinstance(includes, list):
+            return None
+        typed_includes = cast(list[object], includes)
+        active.add(identity)
+        result: list[dict[str, object]] = [config]
+        for include in reversed(typed_includes):
+            include_optional = False
+            include_path: object = None
+            if isinstance(include, str):
+                include_path = include
+            elif isinstance(include, dict):
+                include_map = cast(dict[str, object], include)
+                include_path = include_map.get("path")
+                raw_optional = include_map.get("optional", False)
+                if not isinstance(raw_optional, bool):
+                    active.remove(identity)
+                    return None
+                include_optional = raw_optional
+            else:
+                active.remove(identity)
+                return None
+            if not isinstance(include_path, str) or Path(include_path).suffix.casefold() != ".toml":
+                active.remove(identity)
+                return None
+            included = load(path.parent / include_path, optional=include_optional, depth=depth + 1)
+            if included is None:
+                active.remove(identity)
+                return None
+            result.extend(included)
+        active.remove(identity)
+        visited.add(identity)
+        return result
+
+    for config_path in config_paths:
+        loaded = load(config_path, optional=True)
+        if loaded is None:
+            return None
+        documents.extend(loaded)
+    return documents
+
+
+def _shared_detect_cargo_runner_override(
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    environment: Mapping[str, str],
+    test_runner: str | None = "cargo-test",
+    subprocess_run: Callable[..., Any] = subprocess.run,
+) -> bool:
+    """Return True (fail-closed) when Cargo may execute tests via an overridden target runner or build tool."""
+
+    index = 0
+    if not command:
+        return False
+
+    def executable_at(position: int) -> str:
+        return command[position].replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+    if executable_at(0) in {"uv", "uv.exe"}:
+        if list(command[1:2]) != ["run"]:
+            return False
+        index = 2
+        while index < len(command):
+            if command[index] in {"--locked", "--no-sync", "--no-project", "--offline", "--frozen"}:
+                index += 1
+            elif command[index] in {"--extra", "--python"} and index + 1 < len(command):
+                index += 2
+            elif command[index] == "--":
+                index += 1
+                break
+            else:
+                break
+    if index >= len(command) or executable_at(index) not in {
+        "cargo",
+        "cargo.exe",
+        "cargo-llvm-cov",
+        "cargo-llvm-cov.exe",
+        "cargo-nextest",
+        "cargo-nextest.exe",
+    }:
+        return False
+
+    cargo_index = index
+    cargo_basename = executable_at(cargo_index)
+    argument_index = index + 1
+    if argument_index < len(command) and command[argument_index].startswith("+"):
+        argument_index += 1
+    cargo_arguments = list(command[argument_index:])
+    cargo_options = cargo_arguments[: cargo_arguments.index("--")] if "--" in cargo_arguments else cargo_arguments
+    if any(option == "--config" or option.startswith("--config=") for option in cargo_options):
+        return True
+
+    def cargo_host_target() -> str | None:
+        if cargo_basename in {"cargo-llvm-cov", "cargo-llvm-cov.exe", "cargo-nextest", "cargo-nextest.exe"}:
+            cargo_bin = shutil.which("cargo") or "cargo"
+            probe = [cargo_bin, "-Vv"]
+        else:
+            probe = [*command[: cargo_index + 1], "-Vv"]
+            if argument_index == cargo_index + 2:
+                probe.insert(cargo_index + 1, command[cargo_index + 1])
+        try:
+            result = subprocess_run(probe, capture_output=True, text=True, check=False, timeout=5)
+        except OSError, subprocess.TimeoutExpired:
+            return None
+        if getattr(result, "returncode", 1) != 0:
+            return None
+        combined_out = f"{getattr(result, 'stdout', '')}{getattr(result, 'stderr', '')}"
+        match = re.search(r"(?m)^host:\s*([^\r\n]+)$", combined_out)
+        return match.group(1).strip() if match is not None else None
+
+    target_override_variables = {
+        name.upper()
+        for name in environment
+        if name.upper().startswith("CARGO_TARGET_")
+        and (
+            name.upper().endswith("_RUNNER") or name.upper().endswith("_LINKER") or name.upper().endswith("_RUSTFLAGS")
+        )
+    }
+    workspace_config_paths: list[Path] = []
+    current = cwd.expanduser().resolve()
+    for directory in (current, *current.parents):
+        legacy_config = directory / ".cargo" / "config"
+        workspace_config_paths.append(legacy_config if legacy_config.exists() else directory / ".cargo" / "config.toml")
+    cargo_home = environment.get("CARGO_HOME")
+    cargo_home_path = Path(cargo_home) if cargo_home else Path.home() / ".cargo"
+    legacy_home_config = cargo_home_path / "config"
+    home_config_paths: list[Path] = [
+        legacy_home_config if legacy_home_config.exists() else cargo_home_path / "config.toml"
+    ]
+    workspace_configs = _shared_load_cargo_config_documents(workspace_config_paths)
+    home_configs = _shared_load_cargo_config_documents(home_config_paths)
+    if workspace_configs is None or home_configs is None:
+        return True
+    configs = [*workspace_configs, *home_configs]
+
+    configured_targets: set[str] = set()
+    has_cfg_runner = False
+    for is_workspace_cfg, cfg_group in ((True, workspace_configs), (False, home_configs)):
+        for config in cfg_group:
+            build_table = config.get("build")
+            if isinstance(build_table, dict):
+                typed_build = cast(dict[str, object], build_table)
+                for forbidden_build_key in (
+                    "rustc",
+                    "rustc-wrapper",
+                    "rustc-workspace-wrapper",
+                    "rustflags",
+                    "rustdoc",
+                    "rustdocflags",
+                ):
+                    if forbidden_build_key in typed_build:
+                        return True
+            env_table = config.get("env")
+            if isinstance(env_table, dict):
+                for env_key in cast(dict[str, object], env_table):
+                    if _is_denied_cargo_config_env_key(str(env_key)):
+                        return True
+            target_table = config.get("target")
+            if isinstance(target_table, dict):
+                for target_name, target_settings in cast(dict[str, object], target_table).items():
+                    if not isinstance(target_settings, dict):
+                        continue
+                    typed_target = cast(dict[str, object], target_settings)
+                    has_hijack_key = any(k in typed_target for k in ("runner", "linker", "rustflags"))
+                    if not has_hijack_key:
+                        continue
+                    if is_workspace_cfg and ("linker" in typed_target or "rustflags" in typed_target):
+                        return True
+                    target_key = str(target_name).strip().casefold()
+                    if re.match(r"cfg\s*\(", target_key):
+                        has_cfg_runner = True
+                    else:
+                        configured_targets.add(target_key)
+
+    build_targets: list[str] = []
+    build_target_kind: Literal["str", "list"] | None = None
+    for config in configs:
+        build_table = config.get("build")
+        if not isinstance(build_table, dict) or "target" not in cast(dict[str, object], build_table):
+            continue
+        value = cast(dict[str, object], build_table)["target"]
+        if isinstance(value, str):
+            if build_target_kind == "list":
+                return True
+            if build_target_kind is None:
+                build_target_kind = "str"
+                build_targets.append(value)
+        elif isinstance(value, list) and all(isinstance(target, str) for target in cast(list[object], value)):
+            if build_target_kind == "str":
+                return True
+            build_target_kind = "list"
+            build_targets.extend(cast(list[str], value))
+        else:
+            return True
+
+    if not target_override_variables and not configured_targets and not has_cfg_runner:
+        return False
+    if has_cfg_runner:
+        return True
+
+    selected_targets: list[str] = []
+    host_target: str | None = None
+    explicit_targets: list[str] = []
+    for position, option in enumerate(cargo_options):
+        if option == "--target" and position + 1 < len(cargo_options):
+            explicit_targets.append(cargo_options[position + 1])
+        elif option.startswith("--target="):
+            explicit_targets.append(option.split("=", 1)[1])
+    if explicit_targets:
+        selected_targets = explicit_targets
+    elif environment.get("CARGO_BUILD_TARGET"):
+        selected_targets = [environment["CARGO_BUILD_TARGET"]]
+    elif build_targets:
+        selected_targets = build_targets
+    else:
+        host_target = cargo_host_target()
+        if host_target is None:
+            return True
+        selected_targets = [host_target]
+    if test_runner == "cargo-nextest":
+        host_target = host_target or cargo_host_target()
+        if host_target is None:
+            return True
+        selected_targets.append(host_target)
+
+    target_names: set[str] = set()
+    host_tuple_requested = False
+    for target in selected_targets:
+        if target.casefold() == "host-tuple":
+            host_tuple_requested = True
+            continue
+        normalized = target.replace("\\", "/")
+        basename = normalized.rsplit("/", 1)[-1]
+        target_names.add(normalized.casefold())
+        target_names.add(basename.casefold())
+        if basename.lower().endswith(".json"):
+            target_names.add(basename[:-5].casefold())
+        environment_target = re.sub(r"[-.]", "_", basename).upper()
+        for suffix in ("_RUNNER", "_LINKER", "_RUSTFLAGS"):
+            if f"CARGO_TARGET_{environment_target}{suffix}" in target_override_variables:
+                return True
+        if basename.lower().endswith(".json"):
+            environment_target = re.sub(r"[-.]", "_", basename[:-5]).upper()
+            for suffix in ("_RUNNER", "_LINKER", "_RUSTFLAGS"):
+                if f"CARGO_TARGET_{environment_target}{suffix}" in target_override_variables:
+                    return True
+    if host_tuple_requested:
+        host_target = host_target or cargo_host_target()
+        if host_target is None:
+            return True
+        target_names.add(host_target.casefold())
+        environment_target = re.sub(r"[-.]", "_", host_target).upper()
+        for suffix in ("_RUNNER", "_LINKER", "_RUSTFLAGS"):
+            if f"CARGO_TARGET_{environment_target}{suffix}" in target_override_variables:
+                return True
+    return bool(target_names & configured_targets)
 
 
 COUNT_PATTERNS = {

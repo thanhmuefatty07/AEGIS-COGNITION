@@ -111,6 +111,7 @@ export function SearchOverlayModal({
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.preventDefault();
+            event.stopPropagation();
             onClose();
             return;
           }
@@ -164,6 +165,7 @@ export function SearchOverlayModal({
             onKeyDown={(event) => {
               if (event.key === "Escape") {
                 event.preventDefault();
+                event.stopPropagation();
                 onClose();
               } else if (event.key === "Enter") {
                 event.preventDefault();

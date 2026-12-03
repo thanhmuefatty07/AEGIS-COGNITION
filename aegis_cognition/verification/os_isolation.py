@@ -204,6 +204,8 @@ def _promote_scratch_artifact_windows_python(
     max_bytes: int,
     reject_hardlinks: bool,
 ) -> ArtifactSealResult:
+    if sys.platform != "win32":
+        raise ArtifactSealerError("ARTIFACT_SEAL_IO_ERROR", "Windows artifact sealer fallback requires Windows")
     import ctypes
     from ctypes import wintypes
 

@@ -800,19 +800,16 @@ fn resolve_scoped_overlay_subset(
 const MAX_GRAPH_LATEST_BYTES: usize = 256;
 static CSR_TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[cfg(windows)]
 fn is_reparse_or_symlink_meta(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+#[cfg(not(windows))]
+fn is_reparse_or_symlink_meta(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn is_single_normal_filename(name: &str) -> bool {

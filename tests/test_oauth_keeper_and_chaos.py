@@ -944,9 +944,25 @@ def test_oauth_keeper_secret_ref_collision_free_and_device_uri_hardening(tmp_pat
     assert prompt.verification_uri == "https://auth.example/device"
     assert prompt.verification_uri_complete == "https://auth.example/device?user_code=WXYZ-9876"
 
-    # SSH port-forward hint allows safe placeholder/host and rejects shell metacharacters/ANSI escapes
-    assert build_ssh_port_forward_hint(8765) == "ssh -N -L 8765:127.0.0.1:8765 <remote-host>"
-    assert "alice@box.example" in build_ssh_port_forward_hint(8765, remote_host="alice@box.example")
-    for bad_host in ("host;id", "host$(id)", "-oProxyCommand=sh", "host\x1b[31m", "host>out"):
+    # SSH port-forward hint uses an RFC 2606 safe default matching Rust FFI and rejects shell metacharacters/angles
+    assert build_ssh_port_forward_hint(8765) == "ssh -N -L 8765:127.0.0.1:8765 remote-host.example"
+    assert build_ssh_port_forward_hint(8765, remote_host="alice@box.example") == (
+        "ssh -N -L 8765:127.0.0.1:8765 alice@box.example"
+    )
+    assert build_ssh_port_forward_hint(8765, remote_host="alice@[2001:db8::1]") == (
+        "ssh -N -L 8765:127.0.0.1:8765 alice@[2001:db8::1]"
+    )
+    for bad_host in (
+        "<remote-host>",
+        "host;id",
+        "host$(id)",
+        "-oProxyCommand=sh",
+        "host\x1b[31m",
+        "host>out",
+        "a@b@c",
+        "-user@host.example",
+        "user@-host.example",
+        "[not-ipv6]",
+    ):
         with pytest.raises(ValueError, match="remote_host"):
             build_ssh_port_forward_hint(8765, remote_host=bad_host)

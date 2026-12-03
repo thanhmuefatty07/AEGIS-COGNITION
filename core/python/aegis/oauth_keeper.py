@@ -601,17 +601,34 @@ def parse_manual_callback_url(
     return code
 
 
-def build_ssh_port_forward_hint(port: int, *, remote_host: str = "<remote-host>") -> str:
+def _is_valid_ssh_remote_target(target: str) -> bool:
+    """Validate `[user@]host` or `[user@][ipv6]` identically to Rust `auth_keeper::is_valid_ssh_remote_target`."""
+
+    if not target or len(target) > 253 or target.startswith("-") or not target.isascii():
+        return False
+    if "@" in target:
+        user, host = target.split("@", 1)
+        if "@" in host:
+            return False
+        if not user or user.startswith("-") or not all(ch.isalnum() or ch in "._-" for ch in user):
+            return False
+    else:
+        host = target
+    if not host or host.startswith("-"):
+        return False
+    if host.startswith("[") and host.endswith("]"):
+        inner = host[1:-1]
+        return bool(inner) and ":" in inner and all(ch in "0123456789abcdefABCDEF:." for ch in inner)
+    return all(ch.isalnum() or ch in "._-" for ch in host)
+
+
+def build_ssh_port_forward_hint(port: int, *, remote_host: str = "remote-host.example") -> str:
     """Return a clean SSH local port-forwarding command for headless OAuth loopback sign-in."""
 
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("port must be in [1, 65535]")
     host_clean = remote_host.strip()
-    if not host_clean or host_clean.startswith("-") or len(host_clean) > 255:
-        raise ValueError("remote_host contains invalid characters")
-    if host_clean != "<remote-host>" and any(
-        ord(ch) < 0x20 or ord(ch) == 0x7F or not (ch.isalnum() or ch in "._:@[]-") for ch in host_clean
-    ):
+    if not _is_valid_ssh_remote_target(host_clean):
         raise ValueError("remote_host contains invalid characters")
     nerve = _load_native_nerve()
     native_fn = getattr(nerve, "aegis_auth_build_ssh_port_forward_hint", None) if nerve is not None else None

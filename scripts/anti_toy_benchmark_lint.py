@@ -1788,6 +1788,11 @@ def run_lint(root: Path = ROOT, *, target_paths: Sequence[Path | str] | None = N
         cand = Path(raw_t)
         if cand.drive and not cand.root:
             return None
+        # Reject Windows drive-letter relative paths (e.g. `C:escape.py`) on POSIX hosts as well.
+        if re.match(r"^[A-Za-z]:(?![\\/])", raw_s):
+            return None
+        if re.match(r"^[A-Za-z]:[\\/]", raw_s) and not cand.is_absolute():
+            return None
         if ".." in cand.parts or ".." in Path(raw_s.replace("\\", "/")).parts:
             return None
         if cand.is_absolute():

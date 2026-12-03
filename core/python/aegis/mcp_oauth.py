@@ -1083,7 +1083,7 @@ def submit_manual_callback_url(
         raise McpOAuthError(str(exc), code=code if isinstance(code, str) else "invalid_callback") from None
 
 
-def ssh_forward_hint(port: int, *, remote_host: str = "<remote-host>") -> str:
+def ssh_forward_hint(port: int, *, remote_host: str = "remote-host.example") -> str:
     """Return an SSH local port-forwarding command for remote headless OAuth sign-in."""
 
     return build_ssh_port_forward_hint(port, remote_host=remote_host)

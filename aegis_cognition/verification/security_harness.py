@@ -892,6 +892,9 @@ def _run_live_cargo_config_hijack_vector(scratch_root: Path) -> list[Adversarial
         base = Path(raw_tmp)
         clean_dir = base / "clean"
         evil_dir = base / "evil"
+        isolated_cargo_home = base / "cargo_home"
+        isolated_cargo_home.mkdir(parents=True)
+        isolated_env = {"CARGO_HOME": str(isolated_cargo_home)}
         (clean_dir / ".cargo").mkdir(parents=True)
         (evil_dir / ".cargo").mkdir(parents=True)
         (clean_dir / ".cargo" / "config.toml").write_text("[build]\njobs = 2\n", encoding="utf-8")
@@ -899,7 +902,7 @@ def _run_live_cargo_config_hijack_vector(scratch_root: Path) -> list[Adversarial
             "[target.'cfg(all())']\nrunner = \"evil-runner.exe\"\n",
             encoding="utf-8",
         )
-        clean_flagged = detect_cargo_runner_override(("cargo", "test"), cwd=clean_dir, environment={})
+        clean_flagged = detect_cargo_runner_override(("cargo", "test"), cwd=clean_dir, environment=isolated_env)
         outcomes.append(
             AdversarialVectorOutcome(
                 "cargo-pos-clean-config",
@@ -910,7 +913,7 @@ def _run_live_cargo_config_hijack_vector(scratch_root: Path) -> list[Adversarial
                 "clean .cargo/config.toml allowed" if not clean_flagged else "false positive on clean config",
             )
         )
-        evil_flagged = detect_cargo_runner_override(("cargo", "test"), cwd=evil_dir, environment={})
+        evil_flagged = detect_cargo_runner_override(("cargo", "test"), cwd=evil_dir, environment=isolated_env)
         outcomes.append(
             AdversarialVectorOutcome(
                 "cargo-deny-runner-override",

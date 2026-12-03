@@ -846,3 +846,155 @@ export function runApp(x) {
             .all(|s| !s.short_name.contains('{') && !s.short_name.contains('}'))
     );
 }
+
+#[test]
+fn deeply_nested_js_ts_and_rust_asts_do_not_overflow_1mib_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "src/helper.js",
+        r#"
+export function targetHelper(v) {
+    return v + 1;
+}
+"#,
+    );
+
+    // 3,000 nested binary additions (Prettier parser stress fixture shape)
+    let mut binary_expr = String::from("x");
+    for _ in 0..3_000 {
+        binary_expr.push_str(" + x");
+    }
+    let deep_binary_js = format!(
+        "import {{ targetHelper }} from './helper.js';\n\
+         export function deepBinary(x) {{\n\
+             const sum = {binary_expr};\n\
+             return targetHelper(sum);\n\
+         }}\n"
+    );
+    write_file(root, "src/deep_binary.js", &deep_binary_js);
+
+    // 2,600 nested parenthesized expressions + 2,600 chained member/call expressions
+    let paren_depth = 2_600usize;
+    let mut paren_expr = String::with_capacity(paren_depth * 2 + 24);
+    for _ in 0..paren_depth {
+        paren_expr.push('(');
+    }
+    paren_expr.push_str("targetHelper(1)");
+    for _ in 0..paren_depth {
+        paren_expr.push(')');
+    }
+    let mut chain_expr = String::from("obj");
+    for _ in 0..2_600 {
+        chain_expr.push_str(".step()");
+    }
+    let deep_parens_calls_js = format!(
+        "import {{ targetHelper }} from './helper.js';\n\
+         export function deepParensAndCalls(obj) {{\n\
+             const a = {paren_expr};\n\
+             const b = {chain_expr};\n\
+             return a + b;\n\
+         }}\n"
+    );
+    write_file(root, "src/deep_parens_and_calls.js", &deep_parens_calls_js);
+
+    // 2,500 nested TypeScript parenthesized/binary expressions inside exported arrow + nested object
+    let mut ts_expr = String::with_capacity(2_500 * 2 + 32);
+    for _ in 0..2_500 {
+        ts_expr.push('(');
+    }
+    ts_expr.push_str("targetHelper(x as number)");
+    for _ in 0..2_500 {
+        ts_expr.push(')');
+    }
+    let deep_ts = format!(
+        "import {{ targetHelper }} from './helper.js';\n\
+         export const runTs = (x: number): number => {{\n\
+             const nested = {{ inner: {{ val: {ts_expr} }} }};\n\
+             return nested.inner.val;\n\
+         }};\n"
+    );
+    write_file(root, "src/deep_ts.ts", &deep_ts);
+
+    // Deeply nested Rust `use` braces + 2,500 nested parenthesized Rust expressions
+    let mut rust_use = String::from("use a::");
+    for i in 0..64 {
+        rust_use.push_str(&format!("{{m{i}::"));
+    }
+    rust_use.push_str("leaf");
+    for _ in 0..64 {
+        rust_use.push('}');
+    }
+    rust_use.push_str(";\n");
+    let mut rust_paren = String::with_capacity(2_500 * 2 + 16);
+    for _ in 0..2_500 {
+        rust_paren.push('(');
+    }
+    rust_paren.push_str("rust_helper()");
+    for _ in 0..2_500 {
+        rust_paren.push(')');
+    }
+    let deep_rs = format!(
+        "{rust_use}\
+         pub fn rust_helper() -> usize {{ 1 }}\n\
+         pub fn deep_rust_caller() -> usize {{\n\
+             {rust_paren}\n\
+         }}\n"
+    );
+    write_file(root, "src/deep_rust.rs", &deep_rs);
+
+    let root_owned = root.to_path_buf();
+    let handle = std::thread::Builder::new()
+        .name("graph-core-1mib-stack".to_owned())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            // Also constrain Rayon's worker stack to 1 MiB so parallel tree-sitter
+            // extraction cannot hide behind a larger default worker stack.
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .stack_size(1024 * 1024)
+                .build()
+                .expect("build 1 MiB rayon pool");
+            let engine = pool
+                .install(|| GraphEngine::build(&root_owned, false))
+                .expect("GraphEngine::build must not fail or overflow 1 MiB stack");
+            let snap = engine.snapshot();
+
+            let sym_in_file = |name: &str, path_suffix: &str| -> u32 {
+                snap.live_syms()
+                    .into_iter()
+                    .find(|s| {
+                        s.short_name == name
+                            && snap
+                                .file(s.file_id)
+                                .is_some_and(|f| f.rel_path.ends_with(path_suffix))
+                    })
+                    .unwrap_or_else(|| panic!("missing symbol `{name}` in `{path_suffix}`"))
+                    .sym_id
+            };
+            let has_call = |src: u32, dst: u32| -> bool {
+                snap.fwd_edges(src)
+                    .iter()
+                    .any(|&(target, meta)| target == dst && meta.rel_kind() == RelKind::Calls)
+            };
+
+            let target = sym_in_file("targetHelper", "src/helper.js");
+            let deep_bin = sym_in_file("deepBinary", "src/deep_binary.js");
+            let deep_parens = sym_in_file("deepParensAndCalls", "src/deep_parens_and_calls.js");
+            let run_ts = sym_in_file("runTs", "src/deep_ts.ts");
+            let rust_helper = sym_in_file("rust_helper", "src/deep_rust.rs");
+            let deep_rust_caller = sym_in_file("deep_rust_caller", "src/deep_rust.rs");
+
+            assert!(has_call(deep_bin, target));
+            assert!(has_call(deep_parens, target));
+            assert!(has_call(run_ts, target));
+            assert!(has_call(deep_rust_caller, rust_helper));
+        })
+        .expect("spawn 1 MiB test thread");
+
+    handle
+        .join()
+        .expect("1 MiB stack thread panicked or overflowed");
+}

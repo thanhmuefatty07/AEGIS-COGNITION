@@ -313,6 +313,8 @@ fn daemon_denied_reply(frame: &str, message: &str) -> String {
     .to_string()
 }
 
+const DEFAULT_UDS_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Async multiplexed sidecar supervisor supporting non-blocking requests, `aegis://event` push,
 /// reconnect replay, authenticated loopback WebSocket/UDS daemon endpoints, and crash/restart recovery.
 pub struct AsyncSidecarClient {
@@ -328,6 +330,8 @@ pub struct AsyncSidecarClient {
     pub daemon_uds_path: Mutex<Option<std::path::PathBuf>>,
     #[cfg(unix)]
     daemon_uds_dir: Mutex<Option<std::path::PathBuf>>,
+    #[cfg(unix)]
+    uds_auth_timeout: Duration,
     pub restart_count: AtomicU64,
 }
 
@@ -351,6 +355,43 @@ impl AsyncSidecarClient {
     where
         F: Fn() -> Result<Command, String> + Send + Sync + 'static,
     {
+        Self::start_inner(
+            command_builder,
+            app_handle,
+            daemon_authorizer,
+            DEFAULT_UDS_AUTH_TIMEOUT,
+        )
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn start_with_command_authorizer_and_uds_timeout<F>(
+        command_builder: F,
+        app_handle: Option<AppHandle>,
+        daemon_authorizer: Option<DaemonRequestAuthorizer>,
+        uds_auth_timeout: Duration,
+    ) -> Result<Arc<Self>, String>
+    where
+        F: Fn() -> Result<Command, String> + Send + Sync + 'static,
+    {
+        Self::start_inner(
+            command_builder,
+            app_handle,
+            daemon_authorizer,
+            uds_auth_timeout,
+        )
+    }
+
+    fn start_inner<F>(
+        command_builder: F,
+        app_handle: Option<AppHandle>,
+        daemon_authorizer: Option<DaemonRequestAuthorizer>,
+        uds_auth_timeout: Duration,
+    ) -> Result<Arc<Self>, String>
+    where
+        F: Fn() -> Result<Command, String> + Send + Sync + 'static,
+    {
+        #[cfg(not(unix))]
+        let _ = uds_auth_timeout;
         let daemon_auth_token = generate_daemon_auth_token()?;
         let pending: Arc<Mutex<HashMap<String, PendingResponder>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -379,6 +420,8 @@ impl AsyncSidecarClient {
             daemon_uds_path: Mutex::new(None),
             #[cfg(unix)]
             daemon_uds_dir: Mutex::new(None),
+            #[cfg(unix)]
+            uds_auth_timeout,
             restart_count: AtomicU64::new(0),
         });
 
@@ -631,23 +674,43 @@ impl AsyncSidecarClient {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            let temp_root = std::env::temp_dir();
-            if std::fs::symlink_metadata(&temp_root)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(true)
+            // Canonicalize the system temp directory so macOS `/tmp -> /private/tmp`
+            // (and `/var -> /private/var`) symlinks resolve to the real system directory
+            // before creating our exclusive `0o700` opaque subdir (`SEC-L3CI-019`).
+            let Ok(mut temp_root) = std::fs::canonicalize(std::env::temp_dir()) else {
+                return;
+            };
+            if !std::fs::symlink_metadata(&temp_root)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
             {
                 return;
             }
             // Use an independent CSPRNG directory suffix (never a slice of `daemon_auth_token`)
-            // so world-listable `/tmp` never discloses any token entropy (`SEC-L3CI-019`).
+            // so world-listable temp dirs never disclose any token entropy (`SEC-L3CI-019`).
             let Ok(dir_suffix) = generate_opaque_uds_dir_suffix() else {
                 return;
             };
-            let priv_dir = temp_root.join(format!(
-                "aegis-desktop-uds-{}-{}",
-                std::process::id(),
-                dir_suffix
-            ));
+            let dir_name = format!("aegis-uds-{}-{}", std::process::id(), dir_suffix);
+            // Respect macOS's 104-byte `sockaddr_un.sun_path` ceiling: if `$TMPDIR` is too
+            // deeply nested, fall back to canonicalized `/tmp` (`/private/tmp`).
+            if temp_root
+                .join(&dir_name)
+                .join("daemon.sock")
+                .as_os_str()
+                .len()
+                >= 100
+            {
+                let Ok(short_tmp) = std::fs::canonicalize("/tmp") else {
+                    return;
+                };
+                if !std::fs::symlink_metadata(&short_tmp)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
+                    return;
+                }
+                temp_root = short_tmp;
+            }
+            let priv_dir = temp_root.join(&dir_name);
             if std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&priv_dir)
@@ -655,12 +718,15 @@ impl AsyncSidecarClient {
             {
                 return;
             }
+            if !std::fs::symlink_metadata(&priv_dir)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
+                return;
+            }
             let _ = std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700));
             let sock_path = priv_dir.join("daemon.sock");
-            if std::fs::symlink_metadata(&sock_path)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
+            if std::fs::symlink_metadata(&sock_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                let _ = std::fs::remove_dir_all(&priv_dir);
                 return;
             }
             let _ = std::fs::remove_file(&sock_path);
@@ -685,6 +751,8 @@ impl AsyncSidecarClient {
                             }
                         }
                     });
+            } else {
+                let _ = std::fs::remove_dir_all(&priv_dir);
             }
         }
     }
@@ -708,9 +776,9 @@ fn generate_opaque_uds_dir_suffix() -> Result<String, String> {
 
 #[cfg(unix)]
 fn handle_uds_connection(client: Arc<AsyncSidecarClient>, stream: std::os::unix::net::UnixStream) {
-    // Enforce bounded 10s auth handshake timeout matching `handle_ws_connection` (`SEC-L3CI-019`).
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    // Enforce bounded auth handshake timeout (10s default, configurable in tests) (`SEC-L3CI-019`).
+    let _ = stream.set_read_timeout(Some(client.uds_auth_timeout));
+    let _ = stream.set_write_timeout(Some(client.uds_auth_timeout));
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
@@ -718,6 +786,7 @@ fn handle_uds_connection(client: Arc<AsyncSidecarClient>, stream: std::os::unix:
     let mut writer = stream;
 
     let Ok(auth_frame) = read_bounded_json_line(&mut reader) else {
+        let _ = writer.shutdown(std::net::Shutdown::Both);
         return;
     };
     let is_auth = auth_frame.get("type").and_then(Value::as_str) == Some("auth");
@@ -735,6 +804,7 @@ fn handle_uds_connection(client: Arc<AsyncSidecarClient>, stream: std::os::unix:
         let _ = writer.write_all(deny.as_bytes());
         let _ = writer.write_all(b"\n");
         let _ = writer.flush();
+        let _ = writer.shutdown(std::net::Shutdown::Both);
         return;
     }
     let ok_reply =

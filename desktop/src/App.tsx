@@ -847,8 +847,14 @@ export default function App() {
   const searchRef = useRef<HTMLInputElement>(null);
   const globalSearchRef = useRef<HTMLInputElement>(null);
   const searchOpenerRef = useRef<HTMLElement | null>(null);
+  const searchOpenRef = useRef(false);
+  searchOpenRef.current = searchOpen;
+  const wasSearchOpenRef = useRef(false);
   const commandPaletteInputRef = useRef<HTMLInputElement>(null);
   const commandPaletteOpenerRef = useRef<HTMLElement | null>(null);
+  const commandPaletteOpenRef = useRef(false);
+  commandPaletteOpenRef.current = commandPaletteOpen;
+  const wasCommandPaletteOpenRef = useRef(false);
   const projectSwitcherInputRef = useRef<HTMLInputElement>(null);
   const projectSwitcherTriggerRef = useRef<HTMLButtonElement>(null);
   const projectSwitcherOpenerRef = useRef<HTMLElement | null>(null);
@@ -1099,7 +1105,9 @@ export default function App() {
       if (event.key === "Escape") {
         if (sidebarResizeRef.current) finishSidebarResize(true);
         if (workPanelResizeRef.current) finishWorkPanelResize(true);
+        commandPaletteOpenRef.current = false;
         setCommandPaletteOpen(false);
+        searchOpenRef.current = false;
         setSearchOpen(false);
         setHomeActionsOpen(false);
         setSessionSortOpen(false);
@@ -1112,7 +1120,6 @@ export default function App() {
         setComposerAutocompleteMode(null);
         setComposerAutocompleteQuery("");
         searchRef.current?.blur();
-        globalSearchRef.current?.blur();
         return;
       }
       const command = workbenchV2Enabled
@@ -1269,40 +1276,70 @@ export default function App() {
     };
   }, [workPanelVisible]);
 
+  const restoreOverlayFocus = (opener: HTMLElement | null) => {
+    const canFocus = (element: HTMLElement | null): element is HTMLElement =>
+      Boolean(
+        element
+        && element !== document.body
+        && element !== document.documentElement
+        && element.isConnected
+        && element.getClientRects().length > 0
+        && !element.closest("[inert]")
+        && !element.hasAttribute("disabled")
+        && element.getAttribute("aria-disabled") !== "true"
+        && element.getAttribute("contenteditable") !== "false"
+      );
+    const fallback = () =>
+      document.querySelector<HTMLElement>('.composer-input:not([contenteditable="false"])')
+      ?? document.querySelector<HTMLElement>(".composer-input")
+      ?? document.querySelector<HTMLElement>(".settings-nav button:not([disabled]), .app-frame button:not([disabled]), .app-frame input:not([disabled])");
+    const target = canFocus(opener) ? opener : fallback();
+    target?.focus();
+    return target;
+  };
+
   useEffect(() => {
     if (commandPaletteOpen) {
+      wasCommandPaletteOpenRef.current = true;
       const frame = window.requestAnimationFrame(() => commandPaletteInputRef.current?.focus());
       return () => window.cancelAnimationFrame(frame);
     }
+    if (!wasCommandPaletteOpenRef.current) return;
+    wasCommandPaletteOpenRef.current = false;
     const opener = commandPaletteOpenerRef.current;
     commandPaletteOpenerRef.current = null;
-    if (opener) {
-      if (opener !== document.body && opener !== document.documentElement && opener.isConnected && opener.getClientRects().length > 0 && !opener.closest("[inert]")) {
-        opener.focus();
-      } else {
-        const fallback = document.querySelector<HTMLElement>(".composer-input")
-          ?? document.querySelector<HTMLElement>(".settings-nav button:not([disabled]), .app-frame button:not([disabled]), .app-frame input:not([disabled])");
-        fallback?.focus();
+    if (searchOpenRef.current) return;
+    restoreOverlayFocus(opener);
+    const frame = window.requestAnimationFrame(() => {
+      if (commandPaletteOpenRef.current || searchOpenRef.current) return;
+      const active = document.activeElement;
+      if (!active || active === document.body || active === document.documentElement || !active.isConnected) {
+        restoreOverlayFocus(opener);
       }
-    }
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [commandPaletteOpen]);
 
   useEffect(() => {
     if (searchOpen) {
+      wasSearchOpenRef.current = true;
       const frame = window.requestAnimationFrame(() => globalSearchRef.current?.focus());
       return () => window.cancelAnimationFrame(frame);
     }
+    if (!wasSearchOpenRef.current) return;
+    wasSearchOpenRef.current = false;
     const opener = searchOpenerRef.current;
     searchOpenerRef.current = null;
-    if (opener) {
-      if (opener !== document.body && opener !== document.documentElement && opener.isConnected && opener.getClientRects().length > 0 && !opener.closest("[inert]")) {
-        opener.focus();
-      } else {
-        const fallback = document.querySelector<HTMLElement>(".composer-input")
-          ?? document.querySelector<HTMLElement>(".settings-nav button:not([disabled]), .app-frame button:not([disabled]), .app-frame input:not([disabled])");
-        fallback?.focus();
+    if (commandPaletteOpenRef.current) return;
+    restoreOverlayFocus(opener);
+    const frame = window.requestAnimationFrame(() => {
+      if (searchOpenRef.current || commandPaletteOpenRef.current) return;
+      const active = document.activeElement;
+      if (!active || active === document.body || active === document.documentElement || !active.isConnected) {
+        restoreOverlayFocus(opener);
       }
-    }
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [searchOpen]);
 
   useEffect(() => {
@@ -2890,23 +2927,30 @@ export default function App() {
   }
 
   function openCommandPalette() {
-    commandPaletteOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!commandPaletteOpenRef.current) {
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      commandPaletteOpenerRef.current = activeEl && activeEl !== document.body && activeEl !== document.documentElement ? activeEl : null;
+    }
+    commandPaletteOpenRef.current = true;
     setCommandSearchQuery("");
     setCommandHighlight(0);
     setCommandPaletteOpen(true);
-    window.requestAnimationFrame(() => commandPaletteInputRef.current?.focus());
   }
 
-  function openQuickOpen() {
-    if (!searchOpen) {
-      searchOpenerRef.current = commandPaletteOpenerRef.current
-        ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  function openQuickOpen(explicitOpener?: HTMLElement | null) {
+    if (!searchOpenRef.current) {
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const paletteOpener = commandPaletteOpenRef.current ? commandPaletteOpenerRef.current : null;
+      searchOpenerRef.current = explicitOpener
+        ?? paletteOpener
+        ?? (activeEl && activeEl !== document.body && activeEl !== document.documentElement ? activeEl : null);
     }
+    searchOpenRef.current = true;
+    commandPaletteOpenRef.current = false;
     setCommandPaletteOpen(false);
     setSearchQuery("");
     setSearchHighlight(0);
     setSearchOpen(true);
-    window.requestAnimationFrame(() => globalSearchRef.current?.focus());
   }
 
   function executeWorkbenchCommand(commandId: string) {
@@ -2932,14 +2976,14 @@ export default function App() {
       focusFallbackOrOpener();
       window.requestAnimationFrame(focusFallbackOrOpener);
     };
+    commandPaletteOpenRef.current = false;
     setCommandPaletteOpen(false);
     switch (commandId) {
       case "command-palette":
         openCommandPalette();
         break;
       case "quick-open":
-        searchOpenerRef.current = opener;
-        openQuickOpen();
+        openQuickOpen(opener);
         break;
       case "new-task":
         startNewTask();
@@ -3061,7 +3105,10 @@ export default function App() {
         onQueryChange={setCommandSearchQuery}
         onHighlightChange={setCommandHighlight}
         onExecute={executeWorkbenchCommand}
-        onClose={() => setCommandPaletteOpen(false)}
+        onClose={() => {
+          commandPaletteOpenRef.current = false;
+          setCommandPaletteOpen(false);
+        }}
       />
     );
   }
@@ -3706,6 +3753,7 @@ export default function App() {
   }
 
   function chooseSearchResult(kind: "conversation" | "file" | "destination" | "setting", value: string) {
+    searchOpenRef.current = false;
     setSearchOpen(false);
     setSearchQuery("");
     if (kind === "conversation") {
@@ -3857,10 +3905,14 @@ export default function App() {
         shortPath={shortPath}
         onQueryChange={setSearchQuery}
         onHighlightChange={setSearchHighlight}
-        onClose={() => setSearchOpen(false)}
+        onClose={() => {
+          searchOpenRef.current = false;
+          setSearchOpen(false);
+        }}
         onStartNewTask={startNewTask}
         onChooseResult={chooseSearchResult}
         onJumpToTurn={(turnId) => {
+          searchOpenRef.current = false;
           setSearchOpen(false);
           openDestination("chat");
           window.requestAnimationFrame(() => {

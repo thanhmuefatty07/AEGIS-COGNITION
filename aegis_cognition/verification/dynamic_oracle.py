@@ -961,6 +961,9 @@ def _spawn_windows_with_extra_pipe(
 ) -> tuple[Any, Any]:
     """Spawn a Windows child in a Job Object with an inherited write-only telemetry pipe."""
 
+    if sys.platform != "win32":
+        raise OSError("_spawn_windows_with_extra_pipe is only supported on Windows")
+
     import ctypes
     import msvcrt
     from ctypes import wintypes

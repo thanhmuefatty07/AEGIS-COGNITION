@@ -985,7 +985,9 @@ def test_five_mcp_enforcement_tools_and_two_cli_gates_end_to_end(
     assert out_bo["ok"] is True
 
 
-def test_adversarial_p1_bypasses_fail_closed_across_store_oracle_parity_and_gates(tmp_path: Path) -> None:
+def test_adversarial_p1_bypasses_fail_closed_across_store_oracle_parity_and_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from aegis_cognition.verification.contracts import rebind
     from aegis_cognition.verification.dynamic_oracle import parse_llvm_cov_json_hits
     from aegis_cognition.verification.gate import check_security_boundaries, run_benchmark_gate, verify_change_gate
@@ -1170,6 +1172,16 @@ def test_adversarial_p1_bypasses_fail_closed_across_store_oracle_parity_and_gate
     assert mut_missing.passed is False and "SUT_FILE_MISSING" in mut_missing.error_codes
 
     # Rust-only change cannot sneak past verify_change_gate via an unrelated Python test!
+    # Isolate cargo-llvm-cov discovery so CAPABILITY_MISSING is deterministic even when cargo-llvm-cov is installed.
+    import shutil
+    from aegis_cognition.verification import dynamic_oracle as _dyn_mod
+
+    orig_which = shutil.which
+    monkeypatch.setattr(
+        _dyn_mod.shutil,
+        "which",
+        lambda name, *args, **kwargs: None if name == "cargo-llvm-cov" else orig_which(name, *args, **kwargs),
+    )
     (proj / "src").mkdir()
     (proj / "src" / "lib.rs").write_text("pub fn f(x: i64) -> i64 { x + 1 }\n", encoding="utf-8")
     rs_gate = verify_change_gate(

@@ -1079,7 +1079,8 @@ def main() -> int:
         help="build the AST-backed affected closure (IMPORT/CALL/TEST with fail-closed widening on DYNAMIC/FFI/CONFIG/UNKNOWN)",
     )
     args = parser.parse_args()
-    plan = build_ast_backed_closure(args.path) if args.ast_backed else build_closure(args.path)
+    changed_paths = args.path or ["core/rust/src/gt96.rs"]
+    plan = build_ast_backed_closure(changed_paths) if args.ast_backed else build_closure(changed_paths)
     output = args.output if args.output.is_absolute() else ROOT / args.output
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")

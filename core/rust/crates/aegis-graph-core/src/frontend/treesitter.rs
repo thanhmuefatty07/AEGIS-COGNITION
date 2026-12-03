@@ -362,120 +362,179 @@ fn first_string_arg(ctx: &ParseCtx<'_>, args_node: Node<'_>) -> Option<String> {
     None
 }
 
+const MAX_AST_WALK_STEPS: usize = 2_000_000;
+const MAX_USE_EXPANSION_DEPTH: usize = 32;
+const MAX_USE_EXPANSION_ITEMS: usize = 1024;
+const MAX_PATTERN_ALIAS_DEPTH: usize = 32;
+const MAX_C_DECL_STEPS: usize = 4_096;
+
+enum WalkAction<'tree, S = ()> {
+    Visit(Node<'tree>, S),
+    PopScope,
+    PopClass,
+    PopScopeAndClass,
+}
+
+#[inline]
+fn push_named_children<'tree, S: Copy>(
+    stack: &mut Vec<WalkAction<'tree, S>>,
+    node: Node<'tree>,
+    state: S,
+) {
+    let base = stack.len();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        stack.push(WalkAction::Visit(child, state));
+    }
+    stack[base..].reverse();
+}
+
 // ---------------------------------------------------------------------------
-// Python Extractor
+// Python Extractor (iterative work-stack, O(1) Rust call stack)
 // ---------------------------------------------------------------------------
 
-fn walk_python(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
-    let kind = node.kind();
-    match kind {
-        "decorated_definition" => {
-            let mut decorators = Vec::new();
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "decorator" {
-                    decorators.push(ctx.text(child).to_owned());
-                } else if child.kind() == "function_definition"
-                    || child.kind() == "class_definition"
-                {
-                    walk_python_def(ctx, child, &decorators);
-                }
+fn walk_python(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
+    let mut stack: Vec<WalkAction<'_, ()>> = Vec::with_capacity(64);
+    stack.push(WalkAction::Visit(root, ()));
+    let mut steps = 0usize;
+
+    while let Some(action) = stack.pop() {
+        match action {
+            WalkAction::PopScope => {
+                ctx.scope_stack.pop();
             }
-            return;
-        }
-        "function_definition" | "class_definition" => {
-            walk_python_def(ctx, node, &[]);
-            return;
-        }
-        "import_statement" => {
-            let line = node.start_position().row as u32 + 1;
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                let target = if child.kind() == "aliased_name" {
-                    ctx.field_text(child, "name").unwrap_or("")
-                } else {
-                    ctx.text(child)
-                };
-                if !target.is_empty() {
-                    ctx.file.imports.push(ExtractedImport {
-                        raw_module: target.to_owned(),
-                        imported_names: Vec::new(),
-                        bindings: Vec::new(),
-                        line,
-                    });
-                }
+            WalkAction::PopClass => {
+                ctx.class_stack.pop();
             }
-            return;
-        }
-        "import_from_statement" => {
-            let line = node.start_position().row as u32 + 1;
-            let module = ctx
-                .field_text(node, "module_name")
-                .map(str::to_owned)
-                .unwrap_or_default();
-            let mut names = Vec::new();
-            let mut bindings = Vec::new();
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "dotted_name" || child.kind() == "aliased_name" {
-                    let (orig_txt, local_txt) = if child.kind() == "aliased_name" {
-                        let orig = ctx.field_text(child, "name").unwrap_or("");
-                        let alias = ctx.field_text(child, "alias").unwrap_or(orig);
-                        (orig, alias)
-                    } else {
-                        let t = ctx.text(child);
-                        (t, t)
-                    };
-                    if orig_txt != module && !orig_txt.is_empty() {
-                        names.push(orig_txt.to_owned());
-                        bindings.push(ExtractedImportBinding {
-                            local_name: local_txt.to_owned(),
-                            imported_name: Some(orig_txt.to_owned()),
-                            kind: ImportBindingKind::Named,
-                        });
+            WalkAction::PopScopeAndClass => {
+                ctx.class_stack.pop();
+                ctx.scope_stack.pop();
+            }
+            WalkAction::Visit(node, ()) => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
+                }
+                let kind = node.kind();
+                match kind {
+                    "decorated_definition" => {
+                        let mut decorators = Vec::new();
+                        let mut def_nodes = Vec::new();
+                        let mut cursor = node.walk();
+                        for child in node.named_children(&mut cursor) {
+                            if child.kind() == "decorator" {
+                                decorators.push(ctx.text(child).to_owned());
+                            } else if child.kind() == "function_definition"
+                                || child.kind() == "class_definition"
+                            {
+                                def_nodes.push(child);
+                            }
+                        }
+                        for def_node in def_nodes.into_iter().rev() {
+                            push_python_def(ctx, def_node, &decorators, &mut stack);
+                        }
+                        continue;
                     }
-                }
-            }
-            if !module.is_empty() || !names.is_empty() {
-                ctx.file.imports.push(ExtractedImport {
-                    raw_module: module,
-                    imported_names: names,
-                    bindings,
-                    line,
-                });
-            }
-            return;
-        }
-        "call" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(func) = node.child_by_field_name("function") {
-                match func.kind() {
-                    "identifier" => {
-                        let name = ctx.text(func).to_owned();
-                        check_python_call_seams(ctx, &name, None, node, line);
-                        ctx.push_call(name, None, line, false);
+                    "function_definition" | "class_definition" => {
+                        push_python_def(ctx, node, &[], &mut stack);
+                        continue;
                     }
-                    "attribute" => {
-                        let obj = ctx.field_text(func, "object").unwrap_or("").to_owned();
-                        let attr = ctx.field_text(func, "attribute").unwrap_or("").to_owned();
-                        let is_self = obj == "self" || obj == "cls";
-                        check_python_call_seams(ctx, &attr, Some(&obj), node, line);
-                        ctx.push_call(attr, Some(obj), line, is_self);
+                    "import_statement" => {
+                        let line = node.start_position().row as u32 + 1;
+                        let mut cursor = node.walk();
+                        for child in node.named_children(&mut cursor) {
+                            let target = if child.kind() == "aliased_name" {
+                                ctx.field_text(child, "name").unwrap_or("")
+                            } else {
+                                ctx.text(child)
+                            };
+                            if !target.is_empty() {
+                                ctx.file.imports.push(ExtractedImport {
+                                    raw_module: target.to_owned(),
+                                    imported_names: Vec::new(),
+                                    bindings: Vec::new(),
+                                    line,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    "import_from_statement" => {
+                        let line = node.start_position().row as u32 + 1;
+                        let module = ctx
+                            .field_text(node, "module_name")
+                            .map(str::to_owned)
+                            .unwrap_or_default();
+                        let mut names = Vec::new();
+                        let mut bindings = Vec::new();
+                        let mut cursor = node.walk();
+                        for child in node.named_children(&mut cursor) {
+                            if child.kind() == "dotted_name" || child.kind() == "aliased_name" {
+                                let (orig_txt, local_txt) = if child.kind() == "aliased_name" {
+                                    let orig = ctx.field_text(child, "name").unwrap_or("");
+                                    let alias = ctx.field_text(child, "alias").unwrap_or(orig);
+                                    (orig, alias)
+                                } else {
+                                    let t = ctx.text(child);
+                                    (t, t)
+                                };
+                                if orig_txt != module && !orig_txt.is_empty() {
+                                    names.push(orig_txt.to_owned());
+                                    bindings.push(ExtractedImportBinding {
+                                        local_name: local_txt.to_owned(),
+                                        imported_name: Some(orig_txt.to_owned()),
+                                        kind: ImportBindingKind::Named,
+                                    });
+                                }
+                            }
+                        }
+                        if !module.is_empty() || !names.is_empty() {
+                            ctx.file.imports.push(ExtractedImport {
+                                raw_module: module,
+                                imported_names: names,
+                                bindings,
+                                line,
+                            });
+                        }
+                        continue;
+                    }
+                    "call" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(func) = node.child_by_field_name("function") {
+                            match func.kind() {
+                                "identifier" => {
+                                    let name = ctx.text(func).to_owned();
+                                    check_python_call_seams(ctx, &name, None, node, line);
+                                    ctx.push_call(name, None, line, false);
+                                }
+                                "attribute" => {
+                                    let obj =
+                                        ctx.field_text(func, "object").unwrap_or("").to_owned();
+                                    let attr =
+                                        ctx.field_text(func, "attribute").unwrap_or("").to_owned();
+                                    let is_self = obj == "self" || obj == "cls";
+                                    check_python_call_seams(ctx, &attr, Some(&obj), node, line);
+                                    ctx.push_call(attr, Some(obj), line, is_self);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     _ => {}
                 }
+
+                push_named_children(&mut stack, node, ());
             }
         }
-        _ => {}
-    }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_python(ctx, child);
     }
 }
 
-fn walk_python_def(ctx: &mut ParseCtx<'_>, node: Node<'_>, decorators: &[String]) {
+fn push_python_def<'tree>(
+    ctx: &mut ParseCtx<'_>,
+    node: Node<'tree>,
+    decorators: &[String],
+    stack: &mut Vec<WalkAction<'tree, ()>>,
+) {
     let line = node.start_position().row as u32 + 1;
     let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
     if name.is_empty() {
@@ -504,13 +563,12 @@ fn walk_python_def(ctx: &mut ParseCtx<'_>, node: Node<'_>, decorators: &[String]
             flags,
             bases,
         );
-        ctx.scope_stack.push(sym_idx);
-        ctx.class_stack.push(sym_idx);
         if let Some(body) = node.child_by_field_name("body") {
-            walk_python(ctx, body);
+            ctx.scope_stack.push(sym_idx);
+            ctx.class_stack.push(sym_idx);
+            stack.push(WalkAction::PopScopeAndClass);
+            stack.push(WalkAction::Visit(body, ()));
         }
-        ctx.class_stack.pop();
-        ctx.scope_stack.pop();
         return;
     }
 
@@ -607,11 +665,11 @@ fn walk_python_def(ctx: &mut ParseCtx<'_>, node: Node<'_>, decorators: &[String]
         );
     }
 
-    ctx.scope_stack.push(sym_idx);
     if let Some(body) = node.child_by_field_name("body") {
-        walk_python(ctx, body);
+        ctx.scope_stack.push(sym_idx);
+        stack.push(WalkAction::PopScope);
+        stack.push(WalkAction::Visit(body, ()));
     }
-    ctx.scope_stack.pop();
 }
 
 fn check_python_call_seams(
@@ -675,281 +733,311 @@ fn check_python_call_seams(
 }
 
 // ---------------------------------------------------------------------------
-// Rust Extractor (handles `'a` lifetimes and raw strings via real tree-sitter!)
+// Rust Extractor (iterative work-stack; handles `'a` lifetimes and raw strings)
 // ---------------------------------------------------------------------------
 
-fn walk_rust(ctx: &mut ParseCtx<'_>, node: Node<'_>, in_pymethods: bool) {
-    let kind = node.kind();
-    match kind {
-        "function_item" => {
-            let line = node.start_position().row as u32 + 1;
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            if name.is_empty() {
-                return;
-            }
-            let attrs = collect_preceding_rust_attrs(ctx, node);
-            let params = ctx.field_text(node, "parameters").unwrap_or("()");
-            let ret = ctx
-                .field_text(node, "return_type")
-                .map(|r| format!(" {r}"))
-                .unwrap_or_default();
-            let header_text = ctx.text(node);
-            let is_async = header_text.contains("async fn ");
-            let is_pub = header_text.trim_start().starts_with("pub");
-            let is_unsafe = header_text.contains("unsafe fn ");
-            let is_extern = header_text.contains("extern \"C\"");
-            let is_test = attrs.iter().any(|a| a.contains("test"));
-            let is_pyfunction = attrs.iter().any(|a| a.contains("pyfunction")) || in_pymethods;
-            let is_tauri = attrs.iter().any(|a| a.contains("tauri::command"));
+fn walk_rust(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_pymethods: bool) {
+    let mut stack: Vec<WalkAction<'_, bool>> = Vec::with_capacity(64);
+    stack.push(WalkAction::Visit(root, initial_pymethods));
+    let mut steps = 0usize;
 
-            let mut flags = 0u16;
-            if is_pub {
-                flags |= sym_flags::PUBLIC;
+    while let Some(action) = stack.pop() {
+        match action {
+            WalkAction::PopScope => {
+                ctx.scope_stack.pop();
             }
-            if is_async {
-                flags |= sym_flags::ASYNC;
-            }
-            if is_test {
-                flags |= sym_flags::IS_TEST;
-            }
-            if is_pyfunction {
-                flags |= sym_flags::PYO3_EXPORT;
-            }
-            if is_tauri {
-                flags |= sym_flags::TAURI_CMD;
-            }
-            if is_unsafe {
-                flags |= sym_flags::UNSAFE_BLOCK;
-            }
-            if is_extern {
-                flags |= sym_flags::FFI_EXTERN;
-            }
-
-            let parent_class = ctx.current_class();
-            let sym_kind = if is_test {
-                SymKind::Test
-            } else if parent_class.is_some() {
-                SymKind::Method
-            } else {
-                SymKind::Fn
-            };
-            let prefix = if is_async { "async fn" } else { "fn" };
-            let sym_idx = ctx.push_symbol(
-                node,
-                name.clone(),
-                sym_kind,
-                format!("{prefix} {name}{params}{ret}"),
-                parent_class,
-                flags,
-                Vec::new(),
-            );
-
-            if is_pyfunction {
-                let export_name = attrs
-                    .iter()
-                    .find_map(|a| {
-                        if a.contains("pyo3(name") {
-                            extract_quoted_arg(a)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| name.clone());
-                ctx.push_seam(
-                    SeamMarkerKind::Pyo3,
-                    export_name,
-                    sym_idx,
-                    SeamRole::Provider,
-                    line,
-                );
-            }
-            if is_tauri {
-                ctx.push_seam(
-                    SeamMarkerKind::TauriCmd,
-                    name.clone(),
-                    sym_idx,
-                    SeamRole::Provider,
-                    line,
-                );
-            }
-            if is_extern {
-                ctx.push_seam(
-                    SeamMarkerKind::ExternC,
-                    name,
-                    sym_idx,
-                    SeamRole::Provider,
-                    line,
-                );
-            }
-
-            ctx.scope_stack.push(sym_idx);
-            if let Some(body) = node.child_by_field_name("body") {
-                walk_rust(ctx, body, false);
-            }
-            ctx.scope_stack.pop();
-            return;
-        }
-        "struct_item" | "enum_item" | "trait_item" | "mod_item" | "type_item" => {
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            if !name.is_empty() {
-                let sym_kind = match kind {
-                    "struct_item" => SymKind::Struct,
-                    "enum_item" => SymKind::Enum,
-                    "trait_item" => SymKind::Trait,
-                    "mod_item" => SymKind::Module,
-                    _ => SymKind::Const,
-                };
-                let is_pub = ctx.text(node).trim_start().starts_with("pub");
-                let flags = if is_pub { sym_flags::PUBLIC } else { 0 };
-                let sym_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    sym_kind,
-                    format!("{} {name}", sym_kind.label()),
-                    None,
-                    flags,
-                    Vec::new(),
-                );
-                if kind == "mod_item" {
-                    ctx.scope_stack.push(sym_idx);
-                    if let Some(body) = node.child_by_field_name("body") {
-                        walk_rust(ctx, body, false);
-                    }
-                    ctx.scope_stack.pop();
-                    return;
-                }
-            }
-            return;
-        }
-        "impl_item" => {
-            let attrs = collect_preceding_rust_attrs(ctx, node);
-            let impl_pymethods = attrs.iter().any(|a| a.contains("pymethods"));
-            let ty_name = ctx
-                .field_text(node, "type")
-                .map(|t| t.split('<').next().unwrap_or(t).trim().to_owned())
-                .unwrap_or_default();
-            let trait_name = ctx
-                .field_text(node, "trait")
-                .map(|t| t.split('<').next().unwrap_or(t).trim().to_owned());
-            if !ty_name.is_empty() {
-                // Bind methods inside impl to existing struct/enum symbol if already declared, else create impl hub
-                let target_idx = ctx
-                    .file
-                    .symbols
-                    .iter()
-                    .find(|s| {
-                        matches!(s.kind, SymKind::Struct | SymKind::Enum | SymKind::Trait)
-                            && s.name == ty_name
-                    })
-                    .map(|s| s.local_idx)
-                    .unwrap_or_else(|| {
-                        ctx.push_symbol(
-                            node,
-                            ty_name.clone(),
-                            SymKind::Struct,
-                            format!("impl {ty_name}"),
-                            None,
-                            if impl_pymethods {
-                                sym_flags::PYO3_EXPORT
-                            } else {
-                                0
-                            },
-                            trait_name.into_iter().collect(),
-                        )
-                    });
-                if let Some(tr) = ctx.field_text(node, "trait") {
-                    let clean_tr = tr.split('<').next().unwrap_or(tr).trim().to_owned();
-                    if !clean_tr.is_empty()
-                        && !ctx.file.symbols[target_idx].base_names.contains(&clean_tr)
-                    {
-                        ctx.file.symbols[target_idx].base_names.push(clean_tr);
-                    }
-                }
-                ctx.class_stack.push(target_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_rust(ctx, body, impl_pymethods);
-                }
+            WalkAction::PopClass => {
                 ctx.class_stack.pop();
-                return;
             }
-        }
-        "use_declaration" => {
-            let line = node.start_position().row as u32 + 1;
-            let raw = ctx.text(node);
-            for path in expand_rust_use_paths(raw) {
-                ctx.file.imports.push(ExtractedImport {
-                    raw_module: path,
-                    imported_names: Vec::new(),
-                    bindings: Vec::new(),
-                    line,
-                });
+            WalkAction::PopScopeAndClass => {
+                ctx.class_stack.pop();
+                ctx.scope_stack.pop();
             }
-            return;
-        }
-        "call_expression" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(func) = node.child_by_field_name("function") {
-                match func.kind() {
-                    "identifier" => {
-                        ctx.push_call(ctx.text(func).to_owned(), None, line, false);
-                    }
-                    "scoped_identifier" => {
-                        let full = ctx.text(func);
-                        let name = ctx.field_text(func, "name").unwrap_or("").to_owned();
-                        let path = ctx.field_text(func, "path").unwrap_or("");
-                        let is_self = path == "Self";
-                        let recv = if path.is_empty() {
-                            full.rsplit_once("::").map(|(p, _)| p.to_owned())
+            WalkAction::Visit(node, in_pymethods) => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
+                }
+                let kind = node.kind();
+                match kind {
+                    "function_item" => {
+                        let line = node.start_position().row as u32 + 1;
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let attrs = collect_preceding_rust_attrs(ctx, node);
+                        let params = ctx.field_text(node, "parameters").unwrap_or("()");
+                        let ret = ctx
+                            .field_text(node, "return_type")
+                            .map(|r| format!(" {r}"))
+                            .unwrap_or_default();
+                        let header_text = ctx.text(node);
+                        let is_async = header_text.contains("async fn ");
+                        let is_pub = header_text.trim_start().starts_with("pub");
+                        let is_unsafe = header_text.contains("unsafe fn ");
+                        let is_extern = header_text.contains("extern \"C\"");
+                        let is_test = attrs.iter().any(|a| a.contains("test"));
+                        let is_pyfunction =
+                            attrs.iter().any(|a| a.contains("pyfunction")) || in_pymethods;
+                        let is_tauri = attrs.iter().any(|a| a.contains("tauri::command"));
+
+                        let mut flags = 0u16;
+                        if is_pub {
+                            flags |= sym_flags::PUBLIC;
+                        }
+                        if is_async {
+                            flags |= sym_flags::ASYNC;
+                        }
+                        if is_test {
+                            flags |= sym_flags::IS_TEST;
+                        }
+                        if is_pyfunction {
+                            flags |= sym_flags::PYO3_EXPORT;
+                        }
+                        if is_tauri {
+                            flags |= sym_flags::TAURI_CMD;
+                        }
+                        if is_unsafe {
+                            flags |= sym_flags::UNSAFE_BLOCK;
+                        }
+                        if is_extern {
+                            flags |= sym_flags::FFI_EXTERN;
+                        }
+
+                        let parent_class = ctx.current_class();
+                        let sym_kind = if is_test {
+                            SymKind::Test
+                        } else if parent_class.is_some() {
+                            SymKind::Method
                         } else {
-                            Some(path.to_owned())
+                            SymKind::Fn
                         };
+                        let prefix = if is_async { "async fn" } else { "fn" };
+                        let sym_idx = ctx.push_symbol(
+                            node,
+                            name.clone(),
+                            sym_kind,
+                            format!("{prefix} {name}{params}{ret}"),
+                            parent_class,
+                            flags,
+                            Vec::new(),
+                        );
+
+                        if is_pyfunction {
+                            let export_name = attrs
+                                .iter()
+                                .find_map(|a| {
+                                    if a.contains("pyo3(name") {
+                                        extract_quoted_arg(a)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or_else(|| name.clone());
+                            ctx.push_seam(
+                                SeamMarkerKind::Pyo3,
+                                export_name,
+                                sym_idx,
+                                SeamRole::Provider,
+                                line,
+                            );
+                        }
+                        if is_tauri {
+                            ctx.push_seam(
+                                SeamMarkerKind::TauriCmd,
+                                name.clone(),
+                                sym_idx,
+                                SeamRole::Provider,
+                                line,
+                            );
+                        }
+                        if is_extern {
+                            ctx.push_seam(
+                                SeamMarkerKind::ExternC,
+                                name,
+                                sym_idx,
+                                SeamRole::Provider,
+                                line,
+                            );
+                        }
+
+                        if let Some(body) = node.child_by_field_name("body") {
+                            ctx.scope_stack.push(sym_idx);
+                            stack.push(WalkAction::PopScope);
+                            stack.push(WalkAction::Visit(body, false));
+                        }
+                        continue;
+                    }
+                    "struct_item" | "enum_item" | "trait_item" | "mod_item" | "type_item" => {
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        if !name.is_empty() {
+                            let sym_kind = match kind {
+                                "struct_item" => SymKind::Struct,
+                                "enum_item" => SymKind::Enum,
+                                "trait_item" => SymKind::Trait,
+                                "mod_item" => SymKind::Module,
+                                _ => SymKind::Const,
+                            };
+                            let is_pub = ctx.text(node).trim_start().starts_with("pub");
+                            let flags = if is_pub { sym_flags::PUBLIC } else { 0 };
+                            let sym_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                sym_kind,
+                                format!("{} {name}", sym_kind.label()),
+                                None,
+                                flags,
+                                Vec::new(),
+                            );
+                            if kind == "mod_item"
+                                && let Some(body) = node.child_by_field_name("body")
+                            {
+                                ctx.scope_stack.push(sym_idx);
+                                stack.push(WalkAction::PopScope);
+                                stack.push(WalkAction::Visit(body, false));
+                            }
+                        }
+                        continue;
+                    }
+                    "impl_item" => {
+                        let attrs = collect_preceding_rust_attrs(ctx, node);
+                        let impl_pymethods = attrs.iter().any(|a| a.contains("pymethods"));
+                        let ty_name = ctx
+                            .field_text(node, "type")
+                            .map(|t| t.split('<').next().unwrap_or(t).trim().to_owned())
+                            .unwrap_or_default();
+                        let trait_name = ctx
+                            .field_text(node, "trait")
+                            .map(|t| t.split('<').next().unwrap_or(t).trim().to_owned());
+                        if !ty_name.is_empty() {
+                            let target_idx = ctx
+                                .file
+                                .symbols
+                                .iter()
+                                .find(|s| {
+                                    matches!(
+                                        s.kind,
+                                        SymKind::Struct | SymKind::Enum | SymKind::Trait
+                                    ) && s.name == ty_name
+                                })
+                                .map(|s| s.local_idx)
+                                .unwrap_or_else(|| {
+                                    ctx.push_symbol(
+                                        node,
+                                        ty_name.clone(),
+                                        SymKind::Struct,
+                                        format!("impl {ty_name}"),
+                                        None,
+                                        if impl_pymethods {
+                                            sym_flags::PYO3_EXPORT
+                                        } else {
+                                            0
+                                        },
+                                        trait_name.into_iter().collect(),
+                                    )
+                                });
+                            if let Some(tr) = ctx.field_text(node, "trait") {
+                                let clean_tr = tr.split('<').next().unwrap_or(tr).trim().to_owned();
+                                if !clean_tr.is_empty()
+                                    && !ctx.file.symbols[target_idx].base_names.contains(&clean_tr)
+                                {
+                                    ctx.file.symbols[target_idx].base_names.push(clean_tr);
+                                }
+                            }
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.class_stack.push(target_idx);
+                                stack.push(WalkAction::PopClass);
+                                stack.push(WalkAction::Visit(body, impl_pymethods));
+                            }
+                            continue;
+                        }
+                    }
+                    "use_declaration" => {
+                        let line = node.start_position().row as u32 + 1;
+                        let raw = ctx.text(node);
+                        for path in expand_rust_use_paths(raw) {
+                            ctx.file.imports.push(ExtractedImport {
+                                raw_module: path,
+                                imported_names: Vec::new(),
+                                bindings: Vec::new(),
+                                line,
+                            });
+                        }
+                        continue;
+                    }
+                    "call_expression" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(func) = node.child_by_field_name("function") {
+                            match func.kind() {
+                                "identifier" => {
+                                    ctx.push_call(ctx.text(func).to_owned(), None, line, false);
+                                }
+                                "scoped_identifier" => {
+                                    let full = ctx.text(func);
+                                    let name =
+                                        ctx.field_text(func, "name").unwrap_or("").to_owned();
+                                    let path = ctx.field_text(func, "path").unwrap_or("");
+                                    let is_self = path == "Self";
+                                    let recv = if path.is_empty() {
+                                        full.rsplit_once("::").map(|(p, _)| p.to_owned())
+                                    } else {
+                                        Some(path.to_owned())
+                                    };
+                                    ctx.push_call(name, recv, line, is_self);
+                                }
+                                "field_expression" => {
+                                    let val =
+                                        ctx.field_text(func, "value").unwrap_or("").to_owned();
+                                    let field =
+                                        ctx.field_text(func, "field").unwrap_or("").to_owned();
+                                    ctx.push_call(field, Some(val.clone()), line, val == "self");
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "method_call_expression" => {
+                        let line = node.start_position().row as u32 + 1;
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        let recv = ctx.field_text(node, "value").map(str::to_owned);
+                        let is_self = recv.as_deref() == Some("self");
                         ctx.push_call(name, recv, line, is_self);
                     }
-                    "field_expression" => {
-                        let val = ctx.field_text(func, "value").unwrap_or("").to_owned();
-                        let field = ctx.field_text(func, "field").unwrap_or("").to_owned();
-                        ctx.push_call(field, Some(val.clone()), line, val == "self");
+                    "macro_invocation" => {
+                        let line = node.start_position().row as u32 + 1;
+                        let mac = ctx.field_text(node, "macro").unwrap_or("");
+                        if mac == "wrap_pyfunction" {
+                            let raw = ctx.text(node);
+                            if let Some(inner) = raw.split('(').nth(1) {
+                                let sym = inner
+                                    .split(',')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .trim_end_matches(')');
+                                let short = sym.rsplit("::").next().unwrap_or(sym).to_owned();
+                                let owner = ctx.current_scope();
+                                ctx.push_seam(
+                                    SeamMarkerKind::Pyo3,
+                                    short,
+                                    owner,
+                                    SeamRole::Provider,
+                                    line,
+                                );
+                            }
+                        }
+                    }
+                    "unsafe_block" => {
+                        let scope = ctx.current_scope();
+                        ctx.add_surface_flag(scope, sym_flags::UNSAFE_BLOCK);
                     }
                     _ => {}
                 }
-            }
-        }
-        "method_call_expression" => {
-            // tree-sitter-rust sometimes represents method calls as call_expression(field_expression) or method_call_expression
-            let line = node.start_position().row as u32 + 1;
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            let recv = ctx.field_text(node, "value").map(str::to_owned);
-            let is_self = recv.as_deref() == Some("self");
-            ctx.push_call(name, recv, line, is_self);
-        }
-        "macro_invocation" => {
-            let line = node.start_position().row as u32 + 1;
-            let mac = ctx.field_text(node, "macro").unwrap_or("");
-            if mac == "wrap_pyfunction" {
-                let raw = ctx.text(node);
-                if let Some(inner) = raw.split('(').nth(1) {
-                    let sym = inner
-                        .split(',')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .trim_end_matches(')');
-                    let short = sym.rsplit("::").next().unwrap_or(sym).to_owned();
-                    let owner = ctx.current_scope();
-                    ctx.push_seam(SeamMarkerKind::Pyo3, short, owner, SeamRole::Provider, line);
-                }
-            }
-        }
-        "unsafe_block" => {
-            let scope = ctx.current_scope();
-            ctx.add_surface_flag(scope, sym_flags::UNSAFE_BLOCK);
-        }
-        _ => {}
-    }
 
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_rust(ctx, child, in_pymethods);
+                push_named_children(&mut stack, node, in_pymethods);
+            }
+        }
     }
 }
 
@@ -981,323 +1069,427 @@ fn expand_rust_use_paths(raw: &str) -> Vec<String> {
     out
 }
 
-fn expand_braced_use(expr: &str, out: &mut Vec<String>) {
-    if let Some(open) = expr.find('{')
-        && let Some(close) = expr.rfind('}')
-    {
-        let prefix = expr[..open].trim().trim_end_matches("::");
-        let inner = &expr[open + 1..close];
-        let mut depth = 0usize;
-        let mut start = 0usize;
-        for (i, ch) in inner.char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    let part = inner[start..i].trim();
-                    if !part.is_empty() && part != "self" {
-                        let combined = if prefix.is_empty() {
-                            part.to_owned()
-                        } else {
-                            format!("{prefix}::{part}")
-                        };
-                        expand_braced_use(&combined, out);
-                    } else if part == "self" && !prefix.is_empty() {
+fn expand_braced_use(root_expr: &str, out: &mut Vec<String>) {
+    let mut stack: Vec<(String, usize)> = vec![(root_expr.to_owned(), 0)];
+    while let Some((expr, cur_depth)) = stack.pop() {
+        if out.len() >= MAX_USE_EXPANSION_ITEMS {
+            break;
+        }
+        if let Some(open) = expr.find('{')
+            && let Some(close) = expr.rfind('}')
+            && close > open
+        {
+            if cur_depth >= MAX_USE_EXPANSION_DEPTH {
+                continue;
+            }
+            let prefix = expr[..open].trim().trim_end_matches("::");
+            let inner = &expr[open + 1..close];
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            let mut parts: Vec<&str> = Vec::new();
+            for (i, ch) in inner.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        parts.push(inner[start..i].trim());
+                        start = i + 1;
+                        if parts.len() >= MAX_USE_EXPANSION_ITEMS {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if parts.len() < MAX_USE_EXPANSION_ITEMS {
+                parts.push(inner[start..].trim());
+            }
+            let base = stack.len();
+            for part in parts {
+                if part.is_empty() {
+                    continue;
+                }
+                if part == "self" {
+                    if !prefix.is_empty() && out.len() < MAX_USE_EXPANSION_ITEMS {
                         out.push(prefix.to_owned());
                     }
-                    start = i + 1;
+                } else {
+                    let combined = if prefix.is_empty() {
+                        part.to_owned()
+                    } else {
+                        format!("{prefix}::{part}")
+                    };
+                    if stack.len() < MAX_USE_EXPANSION_ITEMS {
+                        stack.push((combined, cur_depth + 1));
+                    }
                 }
-                _ => {}
             }
+            stack[base..].reverse();
+            continue;
         }
-        let tail = inner[start..].trim();
-        if !tail.is_empty() && tail != "self" {
-            let combined = if prefix.is_empty() {
-                tail.to_owned()
-            } else {
-                format!("{prefix}::{tail}")
-            };
-            expand_braced_use(&combined, out);
-        } else if tail == "self" && !prefix.is_empty() {
-            out.push(prefix.to_owned());
+        let clean = expr.split(" as ").next().unwrap_or(&expr).trim();
+        if !clean.is_empty() {
+            out.push(clean.to_owned());
         }
-        return;
-    }
-    let clean = expr.split(" as ").next().unwrap_or(expr).trim();
-    if !clean.is_empty() {
-        out.push(clean.to_owned());
     }
 }
 
 // ---------------------------------------------------------------------------
-// TypeScript / TSX / JavaScript Extractor (scope-aware: ZERO local var floods!)
+// TypeScript / TSX / JavaScript Extractor (iterative work-stack, O(1) call stack)
 // ---------------------------------------------------------------------------
 
-fn walk_js_ts(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
-    let kind = node.kind();
-    match kind {
-        "export_statement" => {
-            walk_js_export_statement(ctx, node);
-            return;
-        }
-        "import_statement" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(src) = node.child_by_field_name("source") {
-                let raw_module = unquote_str(ctx.text(src));
-                let mut names = Vec::new();
-                let mut bindings = Vec::new();
-                collect_js_import_bindings(ctx, node, &mut names, &mut bindings);
-                ctx.file.imports.push(ExtractedImport {
-                    raw_module,
-                    imported_names: names,
-                    bindings,
-                    line,
-                });
-            }
-            return;
-        }
-        "class_declaration" | "abstract_class_declaration" | "class" => {
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            if !name.is_empty() {
-                let cls_idx = extract_js_class(ctx, node, name.clone(), exported);
-                if exported {
-                    ctx.file.exports.push(ExtractedExport {
-                        exported_name: name.clone(),
-                        local_name: name,
-                        target_local_idx: Some(cls_idx),
-                        reexport_module: None,
-                        is_namespace: false,
-                    });
-                }
-                return;
-            }
-        }
-        "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            if !name.is_empty() {
-                let sym_kind = match kind {
-                    "interface_declaration" => SymKind::Interface,
-                    "enum_declaration" => SymKind::Enum,
-                    _ => SymKind::Const,
-                };
-                let flags = if exported { sym_flags::PUBLIC } else { 0 };
-                let sym_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    sym_kind,
-                    format!("{} {name}", sym_kind.label()),
-                    None,
-                    flags,
-                    Vec::new(),
-                );
-                if exported {
-                    ctx.file.exports.push(ExtractedExport {
-                        exported_name: name.clone(),
-                        local_name: name,
-                        target_local_idx: Some(sym_idx),
-                        reexport_module: None,
-                        is_namespace: false,
-                    });
-                }
-            }
-            return;
-        }
-        "function_declaration" | "generator_function_declaration" => {
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            if !name.is_empty() {
-                let sym_idx = extract_js_fn(ctx, node, name.clone(), exported);
-                if exported {
-                    ctx.file.exports.push(ExtractedExport {
-                        exported_name: name.clone(),
-                        local_name: name,
-                        target_local_idx: Some(sym_idx),
-                        reexport_module: None,
-                        is_namespace: false,
-                    });
-                }
-                return;
-            }
-        }
-        "method_definition" => {
-            let name = ctx
-                .field_text(node, "name")
-                .map(unquote_str)
-                .unwrap_or_default();
-            if !name.is_empty() {
-                let params = ctx.field_text(node, "parameters").unwrap_or("()");
-                let is_async = ctx.text(node).trim_start().starts_with("async ");
-                let mut flags = if is_async { sym_flags::ASYNC } else { 0 };
-                if exported {
-                    flags |= sym_flags::PUBLIC;
-                }
-                let sym_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    SymKind::Method,
-                    format!("{name}{params}"),
-                    ctx.current_class(),
-                    flags,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(sym_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_js_ts(ctx, body, false);
-                }
-                ctx.scope_stack.pop();
-                return;
-            }
-        }
-        "field_definition" | "public_field_definition" => {
-            let name = ctx
-                .field_text(node, "property")
-                .or_else(|| ctx.field_text(node, "name"))
-                .map(unquote_str)
-                .unwrap_or_default();
-            if !name.is_empty()
-                && let Some(val_raw) = node.child_by_field_name("value")
-            {
-                let val = unwrap_js_expr(val_raw);
-                if is_js_fn_expr(val) {
-                    let params = ctx.field_text(val, "parameters").unwrap_or("()");
-                    let is_async = ctx.text(val).trim_start().starts_with("async ");
-                    let flags = if is_async { sym_flags::ASYNC } else { 0 };
-                    let sym_idx = ctx.push_symbol(
-                        node,
-                        name.clone(),
-                        SymKind::Method,
-                        format!("{name}{params}"),
-                        ctx.current_class(),
-                        flags,
-                        Vec::new(),
-                    );
-                    ctx.scope_stack.push(sym_idx);
-                    if let Some(body) = val.child_by_field_name("body") {
-                        walk_js_ts(ctx, body, false);
-                    }
-                    ctx.scope_stack.pop();
-                    return;
-                }
-            }
-        }
-        // Only emit module-scope `const`/`let`/`var` (NEVER local variables inside function bodies!)
-        "lexical_declaration" | "variable_declaration" => {
-            walk_js_variable_declaration(ctx, node, exported);
-            return;
-        }
-        "assignment_expression" => {
-            if try_extract_cjs_assignment_export(ctx, node) {
-                return;
-            }
-        }
-        "new_expression" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(ctor) = node.child_by_field_name("constructor") {
-                match ctor.kind() {
-                    "identifier" => {
-                        let name = ctx.text(ctor).to_owned();
-                        ctx.push_call(name, None, line, false);
-                    }
-                    "member_expression" => {
-                        let obj =
-                            normalize_js_receiver(ctx.field_text(ctor, "object").unwrap_or(""));
-                        let prop = ctx.field_text(ctor, "property").unwrap_or("").to_owned();
-                        let is_self = obj == "this";
-                        ctx.push_call(prop, Some(obj), line, is_self);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        "call_expression" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(func) = node.child_by_field_name("function") {
-                match func.kind() {
-                    "import" => {
-                        if let Some(args) = node.child_by_field_name("arguments")
-                            && let Some(mod_path) = first_string_arg(ctx, args)
-                        {
-                            ctx.file.imports.push(ExtractedImport {
-                                raw_module: mod_path,
-                                imported_names: Vec::new(),
-                                bindings: Vec::new(),
-                                line,
-                            });
-                        }
-                    }
-                    "identifier" => {
-                        let name = ctx.text(func).to_owned();
-                        if name == "require" {
-                            if let Some(args) = node.child_by_field_name("arguments")
-                                && let Some(mod_path) = first_string_arg(ctx, args)
-                            {
-                                ctx.file.imports.push(ExtractedImport {
-                                    raw_module: mod_path,
-                                    imported_names: Vec::new(),
-                                    bindings: Vec::new(),
-                                    line,
-                                });
-                            }
-                            return;
-                        }
-                        if check_js_call_seams(ctx, &name, None, node, line) {
-                            return;
-                        }
-                        ctx.push_call(name, None, line, false);
-                    }
-                    "member_expression" => {
-                        if let Some(obj_node) = func.child_by_field_name("object")
-                            && let Some(req_mod) = extract_require_or_import_module(ctx, obj_node)
-                        {
-                            let prop = ctx.field_text(func, "property").unwrap_or("").to_owned();
-                            let synth = format!("__inline_req_{line}");
-                            ctx.file.imports.push(ExtractedImport {
-                                raw_module: req_mod,
-                                imported_names: if prop.is_empty() {
-                                    Vec::new()
-                                } else {
-                                    vec![prop.clone()]
-                                },
-                                bindings: vec![
-                                    ExtractedImportBinding {
-                                        local_name: synth.clone(),
-                                        imported_name: None,
-                                        kind: ImportBindingKind::Namespace,
-                                    },
-                                    ExtractedImportBinding {
-                                        local_name: synth.clone(),
-                                        imported_name: None,
-                                        kind: ImportBindingKind::Default,
-                                    },
-                                ],
-                                line,
-                            });
-                            if !prop.is_empty() {
-                                ctx.push_call(prop, Some(synth), line, false);
-                            }
-                            if let Some(args) = node.child_by_field_name("arguments") {
-                                walk_js_ts(ctx, args, false);
-                            }
-                            return;
-                        }
-                        let obj =
-                            normalize_js_receiver(ctx.field_text(func, "object").unwrap_or(""));
-                        let prop = ctx.field_text(func, "property").unwrap_or("").to_owned();
-                        let is_self = obj == "this";
-                        if check_js_call_seams(ctx, &prop, Some(&obj), node, line) {
-                            return;
-                        }
-                        ctx.push_call(prop, Some(obj), line, is_self);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
+enum JsWalkAction<'tree> {
+    Visit(Node<'tree>, bool),
+    ObjectMember {
+        node: Node<'tree>,
+        export_props: bool,
+    },
+    VarDeclarator {
+        node: Node<'tree>,
+        exported: bool,
+        line: u32,
+    },
+    PopScope,
+    PopClass,
+    PopScopeAndClass,
+}
 
+#[inline]
+fn push_js_named_children<'tree>(
+    stack: &mut Vec<JsWalkAction<'tree>>,
+    node: Node<'tree>,
+    exported: bool,
+) {
+    let base = stack.len();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        walk_js_ts(ctx, child, false);
+        stack.push(JsWalkAction::Visit(child, exported));
+    }
+    stack[base..].reverse();
+}
+
+fn walk_js_ts(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_exported: bool) {
+    let mut stack: Vec<JsWalkAction<'_>> = Vec::with_capacity(128);
+    stack.push(JsWalkAction::Visit(root, initial_exported));
+    let mut steps = 0usize;
+
+    while let Some(action) = stack.pop() {
+        match action {
+            JsWalkAction::PopScope => {
+                ctx.scope_stack.pop();
+            }
+            JsWalkAction::PopClass => {
+                ctx.class_stack.pop();
+            }
+            JsWalkAction::PopScopeAndClass => {
+                ctx.class_stack.pop();
+                ctx.scope_stack.pop();
+            }
+            JsWalkAction::ObjectMember { node, export_props } => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
+                }
+                handle_js_object_member(ctx, node, export_props, &mut stack);
+            }
+            JsWalkAction::VarDeclarator {
+                node,
+                exported,
+                line,
+            } => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
+                }
+                handle_js_variable_declarator(ctx, node, exported, line, &mut stack);
+            }
+            JsWalkAction::Visit(node, exported) => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
+                }
+                let kind = node.kind();
+                match kind {
+                    "export_statement" => {
+                        push_js_export_statement(ctx, node, &mut stack);
+                        continue;
+                    }
+                    "import_statement" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(src) = node.child_by_field_name("source") {
+                            let raw_module = unquote_str(ctx.text(src));
+                            let mut names = Vec::new();
+                            let mut bindings = Vec::new();
+                            collect_js_import_bindings(ctx, node, &mut names, &mut bindings);
+                            ctx.file.imports.push(ExtractedImport {
+                                raw_module,
+                                imported_names: names,
+                                bindings,
+                                line,
+                            });
+                        }
+                        continue;
+                    }
+                    "class_declaration" | "abstract_class_declaration" | "class" => {
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        if !name.is_empty() {
+                            let cls_idx =
+                                extract_js_class(ctx, node, name.clone(), exported, &mut stack);
+                            if exported {
+                                ctx.file.exports.push(ExtractedExport {
+                                    exported_name: name.clone(),
+                                    local_name: name,
+                                    target_local_idx: Some(cls_idx),
+                                    reexport_module: None,
+                                    is_namespace: false,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        if !name.is_empty() {
+                            let sym_kind = match kind {
+                                "interface_declaration" => SymKind::Interface,
+                                "enum_declaration" => SymKind::Enum,
+                                _ => SymKind::Const,
+                            };
+                            let flags = if exported { sym_flags::PUBLIC } else { 0 };
+                            let sym_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                sym_kind,
+                                format!("{} {name}", sym_kind.label()),
+                                None,
+                                flags,
+                                Vec::new(),
+                            );
+                            if exported {
+                                ctx.file.exports.push(ExtractedExport {
+                                    exported_name: name.clone(),
+                                    local_name: name,
+                                    target_local_idx: Some(sym_idx),
+                                    reexport_module: None,
+                                    is_namespace: false,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    "function_declaration" | "generator_function_declaration" => {
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        if !name.is_empty() {
+                            let sym_idx =
+                                extract_js_fn(ctx, node, name.clone(), exported, &mut stack);
+                            if exported {
+                                ctx.file.exports.push(ExtractedExport {
+                                    exported_name: name.clone(),
+                                    local_name: name,
+                                    target_local_idx: Some(sym_idx),
+                                    reexport_module: None,
+                                    is_namespace: false,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    "method_definition" => {
+                        let name = ctx
+                            .field_text(node, "name")
+                            .map(unquote_str)
+                            .unwrap_or_default();
+                        if !name.is_empty() {
+                            let params = ctx.field_text(node, "parameters").unwrap_or("()");
+                            let is_async = ctx.text(node).trim_start().starts_with("async ");
+                            let mut flags = if is_async { sym_flags::ASYNC } else { 0 };
+                            if exported {
+                                flags |= sym_flags::PUBLIC;
+                            }
+                            let sym_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                SymKind::Method,
+                                format!("{name}{params}"),
+                                ctx.current_class(),
+                                flags,
+                                Vec::new(),
+                            );
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(sym_idx);
+                                stack.push(JsWalkAction::PopScope);
+                                stack.push(JsWalkAction::Visit(body, false));
+                            }
+                            continue;
+                        }
+                    }
+                    "field_definition" | "public_field_definition" => {
+                        let name = ctx
+                            .field_text(node, "property")
+                            .or_else(|| ctx.field_text(node, "name"))
+                            .map(unquote_str)
+                            .unwrap_or_default();
+                        if !name.is_empty()
+                            && let Some(val_raw) = node.child_by_field_name("value")
+                        {
+                            let val = unwrap_js_expr(val_raw);
+                            if is_js_fn_expr(val) {
+                                let params = ctx.field_text(val, "parameters").unwrap_or("()");
+                                let is_async = ctx.text(val).trim_start().starts_with("async ");
+                                let flags = if is_async { sym_flags::ASYNC } else { 0 };
+                                let sym_idx = ctx.push_symbol(
+                                    node,
+                                    name.clone(),
+                                    SymKind::Method,
+                                    format!("{name}{params}"),
+                                    ctx.current_class(),
+                                    flags,
+                                    Vec::new(),
+                                );
+                                if let Some(body) = val.child_by_field_name("body") {
+                                    ctx.scope_stack.push(sym_idx);
+                                    stack.push(JsWalkAction::PopScope);
+                                    stack.push(JsWalkAction::Visit(body, false));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    // Only emit module-scope `const`/`let`/`var` (NEVER local variables inside function bodies!)
+                    "lexical_declaration" | "variable_declaration" => {
+                        push_js_variable_declaration(node, exported, &mut stack);
+                        continue;
+                    }
+                    "assignment_expression" => {
+                        if try_extract_cjs_assignment_export(ctx, node, &mut stack) {
+                            continue;
+                        }
+                    }
+                    "new_expression" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(ctor) = node.child_by_field_name("constructor") {
+                            match ctor.kind() {
+                                "identifier" => {
+                                    let name = ctx.text(ctor).to_owned();
+                                    ctx.push_call(name, None, line, false);
+                                }
+                                "member_expression" => {
+                                    let obj = normalize_js_receiver(
+                                        ctx.field_text(ctor, "object").unwrap_or(""),
+                                    );
+                                    let prop =
+                                        ctx.field_text(ctor, "property").unwrap_or("").to_owned();
+                                    let is_self = obj == "this";
+                                    ctx.push_call(prop, Some(obj), line, is_self);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "call_expression" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(func) = node.child_by_field_name("function") {
+                            match func.kind() {
+                                "import" => {
+                                    if let Some(args) = node.child_by_field_name("arguments")
+                                        && let Some(mod_path) = first_string_arg(ctx, args)
+                                    {
+                                        ctx.file.imports.push(ExtractedImport {
+                                            raw_module: mod_path,
+                                            imported_names: Vec::new(),
+                                            bindings: Vec::new(),
+                                            line,
+                                        });
+                                    }
+                                }
+                                "identifier" => {
+                                    let name = ctx.text(func).to_owned();
+                                    if name == "require" {
+                                        if let Some(args) = node.child_by_field_name("arguments")
+                                            && let Some(mod_path) = first_string_arg(ctx, args)
+                                        {
+                                            ctx.file.imports.push(ExtractedImport {
+                                                raw_module: mod_path,
+                                                imported_names: Vec::new(),
+                                                bindings: Vec::new(),
+                                                line,
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    if check_js_call_seams(ctx, &name, None, node, line, &mut stack)
+                                    {
+                                        continue;
+                                    }
+                                    ctx.push_call(name, None, line, false);
+                                }
+                                "member_expression" => {
+                                    if let Some(obj_node) = func.child_by_field_name("object")
+                                        && let Some(req_mod) =
+                                            extract_require_or_import_module(ctx, obj_node)
+                                    {
+                                        let prop = ctx
+                                            .field_text(func, "property")
+                                            .unwrap_or("")
+                                            .to_owned();
+                                        let synth = format!("__inline_req_{line}");
+                                        ctx.file.imports.push(ExtractedImport {
+                                            raw_module: req_mod,
+                                            imported_names: if prop.is_empty() {
+                                                Vec::new()
+                                            } else {
+                                                vec![prop.clone()]
+                                            },
+                                            bindings: vec![
+                                                ExtractedImportBinding {
+                                                    local_name: synth.clone(),
+                                                    imported_name: None,
+                                                    kind: ImportBindingKind::Namespace,
+                                                },
+                                                ExtractedImportBinding {
+                                                    local_name: synth.clone(),
+                                                    imported_name: None,
+                                                    kind: ImportBindingKind::Default,
+                                                },
+                                            ],
+                                            line,
+                                        });
+                                        if !prop.is_empty() {
+                                            ctx.push_call(prop, Some(synth), line, false);
+                                        }
+                                        if let Some(args) = node.child_by_field_name("arguments") {
+                                            stack.push(JsWalkAction::Visit(args, false));
+                                        }
+                                        continue;
+                                    }
+                                    let obj = normalize_js_receiver(
+                                        ctx.field_text(func, "object").unwrap_or(""),
+                                    );
+                                    let prop =
+                                        ctx.field_text(func, "property").unwrap_or("").to_owned();
+                                    let is_self = obj == "this";
+                                    if check_js_call_seams(
+                                        ctx,
+                                        &prop,
+                                        Some(&obj),
+                                        node,
+                                        line,
+                                        &mut stack,
+                                    ) {
+                                        continue;
+                                    }
+                                    ctx.push_call(prop, Some(obj), line, is_self);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                push_js_named_children(&mut stack, node, false);
+            }
+        }
     }
 }
 
@@ -1340,7 +1532,13 @@ fn normalize_js_receiver(raw: &str) -> String {
         .collect()
 }
 
-fn extract_js_class(ctx: &mut ParseCtx<'_>, node: Node<'_>, name: String, exported: bool) -> usize {
+fn extract_js_class<'tree>(
+    ctx: &mut ParseCtx<'_>,
+    node: Node<'tree>,
+    name: String,
+    exported: bool,
+    stack: &mut Vec<JsWalkAction<'tree>>,
+) -> usize {
     let mut bases = Vec::new();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
@@ -1363,17 +1561,22 @@ fn extract_js_class(ctx: &mut ParseCtx<'_>, node: Node<'_>, name: String, export
         flags,
         bases,
     );
-    ctx.scope_stack.push(cls_idx);
-    ctx.class_stack.push(cls_idx);
     if let Some(body) = node.child_by_field_name("body") {
-        walk_js_ts(ctx, body, false);
+        ctx.scope_stack.push(cls_idx);
+        ctx.class_stack.push(cls_idx);
+        stack.push(JsWalkAction::PopScopeAndClass);
+        stack.push(JsWalkAction::Visit(body, false));
     }
-    ctx.class_stack.pop();
-    ctx.scope_stack.pop();
     cls_idx
 }
 
-fn extract_js_fn(ctx: &mut ParseCtx<'_>, node: Node<'_>, name: String, exported: bool) -> usize {
+fn extract_js_fn<'tree>(
+    ctx: &mut ParseCtx<'_>,
+    node: Node<'tree>,
+    name: String,
+    exported: bool,
+    stack: &mut Vec<JsWalkAction<'tree>>,
+) -> usize {
     let params = ctx.field_text(node, "parameters").unwrap_or("()");
     let ret = ctx
         .field_text(node, "return_type")
@@ -1394,145 +1597,162 @@ fn extract_js_fn(ctx: &mut ParseCtx<'_>, node: Node<'_>, name: String, exported:
         flags,
         Vec::new(),
     );
-    ctx.scope_stack.push(sym_idx);
     if let Some(body) = node.child_by_field_name("body") {
-        walk_js_ts(ctx, body, false);
+        ctx.scope_stack.push(sym_idx);
+        stack.push(JsWalkAction::PopScope);
+        stack.push(JsWalkAction::Visit(body, false));
     }
-    ctx.scope_stack.pop();
     sym_idx
 }
 
-fn extract_js_object_members(
+fn push_js_object_members<'tree>(
     ctx: &mut ParseCtx<'_>,
-    obj_node: Node<'_>,
+    obj_node: Node<'tree>,
     export_props: bool,
     parent_sym_idx: Option<usize>,
+    stack: &mut Vec<JsWalkAction<'tree>>,
 ) {
     if let Some(pidx) = parent_sym_idx {
         ctx.class_stack.push(pidx);
+        stack.push(JsWalkAction::PopClass);
     }
+    let base = stack.len();
     let mut cursor = obj_node.walk();
     for child in obj_node.named_children(&mut cursor) {
-        match child.kind() {
-            "shorthand_property_identifier" => {
-                let ident = ctx.text(child).trim().to_owned();
-                if export_props && !ident.is_empty() {
+        stack.push(JsWalkAction::ObjectMember {
+            node: child,
+            export_props,
+        });
+    }
+    stack[base..].reverse();
+}
+
+fn handle_js_object_member<'tree>(
+    ctx: &mut ParseCtx<'_>,
+    child: Node<'tree>,
+    export_props: bool,
+    stack: &mut Vec<JsWalkAction<'tree>>,
+) {
+    match child.kind() {
+        "shorthand_property_identifier" => {
+            let ident = ctx.text(child).trim().to_owned();
+            if export_props && !ident.is_empty() {
+                ctx.file.exports.push(ExtractedExport {
+                    exported_name: ident.clone(),
+                    local_name: ident,
+                    target_local_idx: None,
+                    reexport_module: None,
+                    is_namespace: false,
+                });
+            }
+        }
+        "method_definition" => {
+            let name = ctx
+                .field_text(child, "name")
+                .map(unquote_str)
+                .unwrap_or_default();
+            if !name.is_empty() {
+                let params = ctx.field_text(child, "parameters").unwrap_or("()");
+                let is_async = ctx.text(child).trim_start().starts_with("async ");
+                let mut flags = if is_async { sym_flags::ASYNC } else { 0 };
+                if export_props {
+                    flags |= sym_flags::PUBLIC;
+                }
+                let sym_idx = ctx.push_symbol(
+                    child,
+                    name.clone(),
+                    SymKind::Method,
+                    format!("{name}{params}"),
+                    ctx.current_class(),
+                    flags,
+                    Vec::new(),
+                );
+                if export_props {
                     ctx.file.exports.push(ExtractedExport {
-                        exported_name: ident.clone(),
-                        local_name: ident,
+                        exported_name: name.clone(),
+                        local_name: name,
+                        target_local_idx: Some(sym_idx),
+                        reexport_module: None,
+                        is_namespace: false,
+                    });
+                }
+                if let Some(body) = child.child_by_field_name("body") {
+                    ctx.scope_stack.push(sym_idx);
+                    stack.push(JsWalkAction::PopScope);
+                    stack.push(JsWalkAction::Visit(body, false));
+                }
+            }
+        }
+        "pair" => {
+            let key = ctx
+                .field_text(child, "key")
+                .map(unquote_str)
+                .unwrap_or_default();
+            let Some(val_raw) = child.child_by_field_name("value") else {
+                return;
+            };
+            let val = unwrap_js_expr(val_raw);
+            if !key.is_empty() && is_js_fn_expr(val) {
+                let params = ctx.field_text(val, "parameters").unwrap_or("()");
+                let is_async = ctx.text(val).trim_start().starts_with("async ");
+                let mut flags = if is_async { sym_flags::ASYNC } else { 0 };
+                if export_props {
+                    flags |= sym_flags::PUBLIC;
+                }
+                let kind = if ctx.current_class().is_some() {
+                    SymKind::Method
+                } else {
+                    SymKind::Fn
+                };
+                let sym_idx = ctx.push_symbol(
+                    child,
+                    key.clone(),
+                    kind,
+                    format!("fn {key}{params}"),
+                    ctx.current_class(),
+                    flags,
+                    Vec::new(),
+                );
+                if export_props {
+                    ctx.file.exports.push(ExtractedExport {
+                        exported_name: key.clone(),
+                        local_name: key,
+                        target_local_idx: Some(sym_idx),
+                        reexport_module: None,
+                        is_namespace: false,
+                    });
+                }
+                if let Some(body) = val.child_by_field_name("body") {
+                    ctx.scope_stack.push(sym_idx);
+                    stack.push(JsWalkAction::PopScope);
+                    stack.push(JsWalkAction::Visit(body, false));
+                }
+            } else if !key.is_empty() && val.kind() == "identifier" {
+                let local = ctx.text(val).trim().to_owned();
+                if export_props && !local.is_empty() {
+                    ctx.file.exports.push(ExtractedExport {
+                        exported_name: key,
+                        local_name: local,
                         target_local_idx: None,
                         reexport_module: None,
                         is_namespace: false,
                     });
                 }
-            }
-            "method_definition" => {
-                let name = ctx
-                    .field_text(child, "name")
-                    .map(unquote_str)
-                    .unwrap_or_default();
-                if !name.is_empty() {
-                    let params = ctx.field_text(child, "parameters").unwrap_or("()");
-                    let is_async = ctx.text(child).trim_start().starts_with("async ");
-                    let mut flags = if is_async { sym_flags::ASYNC } else { 0 };
-                    if export_props {
-                        flags |= sym_flags::PUBLIC;
-                    }
-                    let sym_idx = ctx.push_symbol(
-                        child,
-                        name.clone(),
-                        SymKind::Method,
-                        format!("{name}{params}"),
-                        ctx.current_class(),
-                        flags,
-                        Vec::new(),
-                    );
-                    if export_props {
-                        ctx.file.exports.push(ExtractedExport {
-                            exported_name: name.clone(),
-                            local_name: name,
-                            target_local_idx: Some(sym_idx),
-                            reexport_module: None,
-                            is_namespace: false,
-                        });
-                    }
-                    ctx.scope_stack.push(sym_idx);
-                    if let Some(body) = child.child_by_field_name("body") {
-                        walk_js_ts(ctx, body, false);
-                    }
-                    ctx.scope_stack.pop();
-                }
-            }
-            "pair" => {
-                let key = ctx
-                    .field_text(child, "key")
-                    .map(unquote_str)
-                    .unwrap_or_default();
-                let Some(val_raw) = child.child_by_field_name("value") else {
-                    continue;
-                };
-                let val = unwrap_js_expr(val_raw);
-                if !key.is_empty() && is_js_fn_expr(val) {
-                    let params = ctx.field_text(val, "parameters").unwrap_or("()");
-                    let is_async = ctx.text(val).trim_start().starts_with("async ");
-                    let mut flags = if is_async { sym_flags::ASYNC } else { 0 };
-                    if export_props {
-                        flags |= sym_flags::PUBLIC;
-                    }
-                    let kind = if ctx.current_class().is_some() {
-                        SymKind::Method
-                    } else {
-                        SymKind::Fn
-                    };
-                    let sym_idx = ctx.push_symbol(
-                        child,
-                        key.clone(),
-                        kind,
-                        format!("fn {key}{params}"),
-                        ctx.current_class(),
-                        flags,
-                        Vec::new(),
-                    );
-                    if export_props {
-                        ctx.file.exports.push(ExtractedExport {
-                            exported_name: key.clone(),
-                            local_name: key,
-                            target_local_idx: Some(sym_idx),
-                            reexport_module: None,
-                            is_namespace: false,
-                        });
-                    }
-                    ctx.scope_stack.push(sym_idx);
-                    if let Some(body) = val.child_by_field_name("body") {
-                        walk_js_ts(ctx, body, false);
-                    }
-                    ctx.scope_stack.pop();
-                } else if !key.is_empty() && val.kind() == "identifier" {
-                    let local = ctx.text(val).trim().to_owned();
-                    if export_props && !local.is_empty() {
-                        ctx.file.exports.push(ExtractedExport {
-                            exported_name: key,
-                            local_name: local,
-                            target_local_idx: None,
-                            reexport_module: None,
-                            is_namespace: false,
-                        });
-                    }
-                } else {
-                    walk_js_ts(ctx, val, false);
-                }
-            }
-            _ => {
-                walk_js_ts(ctx, child, false);
+            } else {
+                stack.push(JsWalkAction::Visit(val, false));
             }
         }
-    }
-    if parent_sym_idx.is_some() {
-        ctx.class_stack.pop();
+        _ => {
+            stack.push(JsWalkAction::Visit(child, false));
+        }
     }
 }
 
-fn walk_js_export_statement(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
+fn push_js_export_statement<'tree>(
+    ctx: &mut ParseCtx<'_>,
+    node: Node<'tree>,
+    stack: &mut Vec<JsWalkAction<'tree>>,
+) {
     let line = node.start_position().row as u32 + 1;
     let mut is_default = false;
     let mut has_wildcard = false;
@@ -1646,7 +1866,7 @@ fn walk_js_export_statement(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                         .filter(|n| !n.is_empty())
                         .unwrap_or("default")
                         .to_owned();
-                    let sym_idx = extract_js_fn(ctx, val, sym_name.clone(), true);
+                    let sym_idx = extract_js_fn(ctx, val, sym_name.clone(), true, stack);
                     ctx.file.exports.push(ExtractedExport {
                         exported_name: "default".to_owned(),
                         local_name: sym_name,
@@ -1661,7 +1881,7 @@ fn walk_js_export_statement(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                         .filter(|n| !n.is_empty())
                         .unwrap_or("default")
                         .to_owned();
-                    let cls_idx = extract_js_class(ctx, val, sym_name.clone(), true);
+                    let cls_idx = extract_js_class(ctx, val, sym_name.clone(), true, stack);
                     ctx.file.exports.push(ExtractedExport {
                         exported_name: "default".to_owned(),
                         local_name: sym_name,
@@ -1683,10 +1903,10 @@ fn walk_js_export_statement(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                     }
                 }
                 "object" => {
-                    extract_js_object_members(ctx, val, true, None);
+                    push_js_object_members(ctx, val, true, None, stack);
                 }
                 _ => {
-                    walk_js_ts(ctx, val, true);
+                    stack.push(JsWalkAction::Visit(val, true));
                 }
             }
         }
@@ -1694,6 +1914,7 @@ fn walk_js_export_statement(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
     }
 
     // 3. Local named exports (`export { a, b as c }`) or exported declarations
+    let base = stack.len();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() == "export_clause" {
@@ -1718,179 +1939,202 @@ fn walk_js_export_statement(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
                 }
             }
         } else {
-            walk_js_ts(ctx, child, true);
+            stack.push(JsWalkAction::Visit(child, true));
         }
     }
+    stack[base..].reverse();
 }
 
-fn walk_js_variable_declaration(ctx: &mut ParseCtx<'_>, node: Node<'_>, exported: bool) {
-    let is_module_scope = ctx.scope_stack.len() == 1;
+fn push_js_variable_declaration<'tree>(
+    node: Node<'tree>,
+    exported: bool,
+    stack: &mut Vec<JsWalkAction<'tree>>,
+) {
     let line = node.start_position().row as u32 + 1;
+    let base = stack.len();
     let mut cursor = node.walk();
     for decl in node.named_children(&mut cursor) {
-        if decl.kind() != "variable_declarator" {
-            continue;
+        if decl.kind() == "variable_declarator" {
+            stack.push(JsWalkAction::VarDeclarator {
+                node: decl,
+                exported,
+                line,
+            });
         }
-        let Some(name_node) = decl.child_by_field_name("name") else {
-            continue;
-        };
-        let value_raw = decl.child_by_field_name("value");
-        let value = value_raw.map(unwrap_js_expr);
+    }
+    stack[base..].reverse();
+}
 
-        // 1. Check CommonJS `require("...")` / `await import("...")` / `require("...").prop`
-        if let Some(val_node) = value {
-            let unwrapped_await = if val_node.kind() == "await_expression" {
-                val_node
-                    .named_child(0)
-                    .map(unwrap_js_expr)
-                    .unwrap_or(val_node)
-            } else {
-                val_node
-            };
-            if let Some((raw_module, member_prop)) =
-                extract_require_or_import_target(ctx, unwrapped_await)
-            {
-                let mut imported_names = Vec::new();
-                let mut bindings = Vec::new();
-                match name_node.kind() {
-                    "identifier" => {
-                        let local = ctx.text(name_node).trim().to_owned();
-                        if !local.is_empty() {
-                            if let Some(prop) = member_prop {
-                                imported_names.push(prop.clone());
-                                bindings.push(ExtractedImportBinding {
-                                    local_name: local,
-                                    imported_name: Some(prop),
-                                    kind: ImportBindingKind::Named,
-                                });
-                            } else {
-                                bindings.push(ExtractedImportBinding {
-                                    local_name: local.clone(),
-                                    imported_name: None,
-                                    kind: ImportBindingKind::Default,
-                                });
-                                bindings.push(ExtractedImportBinding {
-                                    local_name: local,
-                                    imported_name: None,
-                                    kind: ImportBindingKind::Namespace,
-                                });
-                            }
-                        }
-                    }
-                    "object_pattern" => {
+fn handle_js_variable_declarator<'tree>(
+    ctx: &mut ParseCtx<'_>,
+    decl: Node<'tree>,
+    exported: bool,
+    line: u32,
+    stack: &mut Vec<JsWalkAction<'tree>>,
+) {
+    let is_module_scope = ctx.scope_stack.len() == 1;
+    let Some(name_node) = decl.child_by_field_name("name") else {
+        return;
+    };
+    let value_raw = decl.child_by_field_name("value");
+    let value = value_raw.map(unwrap_js_expr);
+
+    // 1. Check CommonJS `require("...")` / `await import("...")` / `require("...").prop`
+    if let Some(val_node) = value {
+        let unwrapped_await = if val_node.kind() == "await_expression" {
+            val_node
+                .named_child(0)
+                .map(unwrap_js_expr)
+                .unwrap_or(val_node)
+        } else {
+            val_node
+        };
+        if let Some((raw_module, member_prop)) =
+            extract_require_or_import_target(ctx, unwrapped_await)
+        {
+            let mut imported_names = Vec::new();
+            let mut bindings = Vec::new();
+            match name_node.kind() {
+                "identifier" => {
+                    let local = ctx.text(name_node).trim().to_owned();
+                    if !local.is_empty() {
                         if let Some(prop) = member_prop {
-                            let synth = format!("__cjs_prop_{line}_{prop}");
                             imported_names.push(prop.clone());
                             bindings.push(ExtractedImportBinding {
-                                local_name: synth.clone(),
+                                local_name: local,
                                 imported_name: Some(prop),
                                 kind: ImportBindingKind::Named,
                             });
-                            collect_object_pattern_aliases(ctx, name_node, &synth);
                         } else {
-                            collect_require_object_pattern(
-                                ctx,
-                                name_node,
-                                line,
-                                &mut imported_names,
-                                &mut bindings,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-                ctx.file.imports.push(ExtractedImport {
-                    raw_module,
-                    imported_names,
-                    bindings,
-                    line,
-                });
-                continue;
-            }
-        }
-
-        // 2. Destructuring of an identifier or member chain (`const { group, indent: ind } = builders;` or `doc.builders`)
-        if name_node.kind() == "object_pattern" {
-            if let Some(val_node) = value {
-                if matches!(val_node.kind(), "identifier" | "member_expression") {
-                    let chain = normalize_js_receiver(ctx.text(val_node));
-                    if !chain.is_empty() {
-                        collect_object_pattern_aliases(ctx, name_node, &chain);
-                    }
-                }
-                walk_js_ts(ctx, val_node, false);
-            }
-            continue;
-        }
-
-        // 3. Normal identifier binding
-        let name = if name_node.kind() == "identifier" {
-            ctx.text(name_node).trim().to_owned()
-        } else {
-            String::new()
-        };
-
-        let is_arrow_or_fn = value.is_some_and(is_js_fn_expr);
-        if is_module_scope && !name.is_empty() {
-            let sym_kind = if is_arrow_or_fn {
-                SymKind::Fn
-            } else {
-                SymKind::Const
-            };
-            let is_async = is_arrow_or_fn
-                && value.is_some_and(|v| ctx.text(v).trim_start().starts_with("async "));
-            let sig = if is_arrow_or_fn {
-                let params = value
-                    .and_then(|v| ctx.field_text(v, "parameters"))
-                    .unwrap_or("()");
-                let prefix = if is_async { "async fn" } else { "fn" };
-                format!("{prefix} {name}{params}")
-            } else {
-                format!("const {name}")
-            };
-            let mut flags = if exported { sym_flags::PUBLIC } else { 0 };
-            if is_async {
-                flags |= sym_flags::ASYNC;
-            }
-            let sym_idx =
-                ctx.push_symbol(node, name.clone(), sym_kind, sig, None, flags, Vec::new());
-            if exported {
-                ctx.file.exports.push(ExtractedExport {
-                    exported_name: name.clone(),
-                    local_name: name.clone(),
-                    target_local_idx: Some(sym_idx),
-                    reexport_module: None,
-                    is_namespace: false,
-                });
-            }
-            if let Some(val_node) = value {
-                if val_node.kind() == "object" {
-                    ctx.scope_stack.push(sym_idx);
-                    extract_js_object_members(ctx, val_node, false, Some(sym_idx));
-                    ctx.scope_stack.pop();
-                } else {
-                    if matches!(val_node.kind(), "identifier" | "member_expression") {
-                        let chain = normalize_js_receiver(ctx.text(val_node));
-                        if !chain.is_empty() && chain != name {
-                            ctx.file.local_aliases.push(ExtractedLocalAlias {
-                                local_name: name,
-                                source_chain: chain,
-                                property: None,
+                            bindings.push(ExtractedImportBinding {
+                                local_name: local.clone(),
+                                imported_name: None,
+                                kind: ImportBindingKind::Default,
+                            });
+                            bindings.push(ExtractedImportBinding {
+                                local_name: local,
+                                imported_name: None,
+                                kind: ImportBindingKind::Namespace,
                             });
                         }
                     }
-                    ctx.scope_stack.push(sym_idx);
-                    walk_js_ts(ctx, val_node, false);
-                    ctx.scope_stack.pop();
+                }
+                "object_pattern" => {
+                    if let Some(prop) = member_prop {
+                        let synth = format!("__cjs_prop_{line}_{prop}");
+                        imported_names.push(prop.clone());
+                        bindings.push(ExtractedImportBinding {
+                            local_name: synth.clone(),
+                            imported_name: Some(prop),
+                            kind: ImportBindingKind::Named,
+                        });
+                        collect_object_pattern_aliases(ctx, name_node, &synth);
+                    } else {
+                        collect_require_object_pattern(
+                            ctx,
+                            name_node,
+                            line,
+                            &mut imported_names,
+                            &mut bindings,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            ctx.file.imports.push(ExtractedImport {
+                raw_module,
+                imported_names,
+                bindings,
+                line,
+            });
+            return;
+        }
+    }
+
+    // 2. Destructuring of an identifier or member chain (`const { group, indent: ind } = builders;` or `doc.builders`)
+    if name_node.kind() == "object_pattern" {
+        if let Some(val_node) = value {
+            if matches!(val_node.kind(), "identifier" | "member_expression") {
+                let chain = normalize_js_receiver(ctx.text(val_node));
+                if !chain.is_empty() {
+                    collect_object_pattern_aliases(ctx, name_node, &chain);
                 }
             }
-        } else if let Some(val_node) = value {
-            walk_js_ts(ctx, val_node, false);
+            stack.push(JsWalkAction::Visit(val_node, false));
         }
+        return;
+    }
+
+    // 3. Normal identifier binding
+    let name = if name_node.kind() == "identifier" {
+        ctx.text(name_node).trim().to_owned()
+    } else {
+        String::new()
+    };
+
+    let is_arrow_or_fn = value.is_some_and(is_js_fn_expr);
+    if is_module_scope && !name.is_empty() {
+        let sym_kind = if is_arrow_or_fn {
+            SymKind::Fn
+        } else {
+            SymKind::Const
+        };
+        let is_async =
+            is_arrow_or_fn && value.is_some_and(|v| ctx.text(v).trim_start().starts_with("async "));
+        let sig = if is_arrow_or_fn {
+            let params = value
+                .and_then(|v| ctx.field_text(v, "parameters"))
+                .unwrap_or("()");
+            let prefix = if is_async { "async fn" } else { "fn" };
+            format!("{prefix} {name}{params}")
+        } else {
+            format!("const {name}")
+        };
+        let mut flags = if exported { sym_flags::PUBLIC } else { 0 };
+        if is_async {
+            flags |= sym_flags::ASYNC;
+        }
+        let sym_idx = ctx.push_symbol(decl, name.clone(), sym_kind, sig, None, flags, Vec::new());
+        if exported {
+            ctx.file.exports.push(ExtractedExport {
+                exported_name: name.clone(),
+                local_name: name.clone(),
+                target_local_idx: Some(sym_idx),
+                reexport_module: None,
+                is_namespace: false,
+            });
+        }
+        if let Some(val_node) = value {
+            if val_node.kind() == "object" {
+                ctx.scope_stack.push(sym_idx);
+                stack.push(JsWalkAction::PopScope);
+                push_js_object_members(ctx, val_node, false, Some(sym_idx), stack);
+            } else {
+                if matches!(val_node.kind(), "identifier" | "member_expression") {
+                    let chain = normalize_js_receiver(ctx.text(val_node));
+                    if !chain.is_empty() && chain != name {
+                        ctx.file.local_aliases.push(ExtractedLocalAlias {
+                            local_name: name,
+                            source_chain: chain,
+                            property: None,
+                        });
+                    }
+                }
+                ctx.scope_stack.push(sym_idx);
+                stack.push(JsWalkAction::PopScope);
+                stack.push(JsWalkAction::Visit(val_node, false));
+            }
+        }
+    } else if let Some(val_node) = value {
+        stack.push(JsWalkAction::Visit(val_node, false));
     }
 }
 
-fn try_extract_cjs_assignment_export(ctx: &mut ParseCtx<'_>, node: Node<'_>) -> bool {
+fn try_extract_cjs_assignment_export<'tree>(
+    ctx: &mut ParseCtx<'_>,
+    node: Node<'tree>,
+    stack: &mut Vec<JsWalkAction<'tree>>,
+) -> bool {
     let Some(left) = node.child_by_field_name("left") else {
         return false;
     };
@@ -1923,7 +2167,7 @@ fn try_extract_cjs_assignment_export(ctx: &mut ParseCtx<'_>, node: Node<'_>) -> 
                     .filter(|n| !n.is_empty())
                     .unwrap_or("default")
                     .to_owned();
-                let sym_idx = extract_js_fn(ctx, right, sym_name.clone(), true);
+                let sym_idx = extract_js_fn(ctx, right, sym_name.clone(), true, stack);
                 ctx.file.exports.push(ExtractedExport {
                     exported_name: "default".to_owned(),
                     local_name: sym_name,
@@ -1938,7 +2182,7 @@ fn try_extract_cjs_assignment_export(ctx: &mut ParseCtx<'_>, node: Node<'_>) -> 
                     .filter(|n| !n.is_empty())
                     .unwrap_or("default")
                     .to_owned();
-                let cls_idx = extract_js_class(ctx, right, sym_name.clone(), true);
+                let cls_idx = extract_js_class(ctx, right, sym_name.clone(), true, stack);
                 ctx.file.exports.push(ExtractedExport {
                     exported_name: "default".to_owned(),
                     local_name: sym_name,
@@ -1948,10 +2192,10 @@ fn try_extract_cjs_assignment_export(ctx: &mut ParseCtx<'_>, node: Node<'_>) -> 
                 });
             }
             "object" => {
-                extract_js_object_members(ctx, right, true, None);
+                push_js_object_members(ctx, right, true, None, stack);
             }
             _ => {
-                walk_js_ts(ctx, right, false);
+                stack.push(JsWalkAction::Visit(right, false));
             }
         }
         return true;
@@ -1965,7 +2209,7 @@ fn try_extract_cjs_assignment_export(ctx: &mut ParseCtx<'_>, node: Node<'_>) -> 
         && !prop.contains('.')
     {
         if is_js_fn_expr(right) {
-            let sym_idx = extract_js_fn(ctx, right, prop.to_owned(), true);
+            let sym_idx = extract_js_fn(ctx, right, prop.to_owned(), true, stack);
             ctx.file.exports.push(ExtractedExport {
                 exported_name: prop.to_owned(),
                 local_name: prop.to_owned(),
@@ -2006,8 +2250,8 @@ fn try_extract_cjs_assignment_export(ctx: &mut ParseCtx<'_>, node: Node<'_>) -> 
                 is_namespace: false,
             });
             ctx.scope_stack.push(sym_idx);
-            extract_js_object_members(ctx, right, false, Some(sym_idx));
-            ctx.scope_stack.pop();
+            stack.push(JsWalkAction::PopScope);
+            push_js_object_members(ctx, right, false, Some(sym_idx), stack);
             return true;
         }
     }
@@ -2130,152 +2374,177 @@ fn collect_require_object_pattern(
     }
 }
 
-fn collect_object_pattern_aliases(ctx: &mut ParseCtx<'_>, pattern: Node<'_>, source_chain: &str) {
-    let mut cursor = pattern.walk();
-    for child in pattern.named_children(&mut cursor) {
-        match child.kind() {
-            "shorthand_property_identifier_pattern" => {
-                let name = ctx.text(child).trim().to_owned();
-                if !name.is_empty() {
-                    ctx.file.local_aliases.push(ExtractedLocalAlias {
-                        local_name: name.clone(),
-                        source_chain: source_chain.to_owned(),
-                        property: Some(name),
-                    });
-                }
-            }
-            "object_assignment_pattern" => {
-                if let Some(left) = child.child_by_field_name("left") {
-                    let name = ctx.text(left).trim().to_owned();
+fn collect_object_pattern_aliases(
+    ctx: &mut ParseCtx<'_>,
+    root_pattern: Node<'_>,
+    root_source_chain: &str,
+) {
+    let mut stack: Vec<(Node<'_>, String, usize)> =
+        vec![(root_pattern, root_source_chain.to_owned(), 0)];
+    while let Some((pattern, source_chain, depth)) = stack.pop() {
+        let mut nested: Vec<(Node<'_>, String, usize)> = Vec::new();
+        let mut cursor = pattern.walk();
+        for child in pattern.named_children(&mut cursor) {
+            match child.kind() {
+                "shorthand_property_identifier_pattern" => {
+                    let name = ctx.text(child).trim().to_owned();
                     if !name.is_empty() {
                         ctx.file.local_aliases.push(ExtractedLocalAlias {
                             local_name: name.clone(),
-                            source_chain: source_chain.to_owned(),
+                            source_chain: source_chain.clone(),
                             property: Some(name),
                         });
                     }
                 }
-            }
-            "pair_pattern" => {
-                let key = ctx
-                    .field_text(child, "key")
-                    .map(unquote_str)
-                    .unwrap_or_default();
-                let Some(val) = child.child_by_field_name("value") else {
-                    continue;
-                };
-                if key.is_empty() {
-                    continue;
-                }
-                let val_target = if val.kind() == "assignment_pattern" {
-                    val.child_by_field_name("left").unwrap_or(val)
-                } else {
-                    val
-                };
-                match val_target.kind() {
-                    "identifier" => {
-                        let local = ctx.text(val_target).trim().to_owned();
-                        if !local.is_empty() {
+                "object_assignment_pattern" => {
+                    if let Some(left) = child.child_by_field_name("left") {
+                        let name = ctx.text(left).trim().to_owned();
+                        if !name.is_empty() {
                             ctx.file.local_aliases.push(ExtractedLocalAlias {
-                                local_name: local,
-                                source_chain: source_chain.to_owned(),
-                                property: Some(key),
+                                local_name: name.clone(),
+                                source_chain: source_chain.clone(),
+                                property: Some(name),
                             });
                         }
                     }
-                    "object_pattern" => {
-                        let nested_chain = format!("{source_chain}.{key}");
-                        collect_object_pattern_aliases(ctx, val_target, &nested_chain);
-                    }
-                    _ => {}
                 }
+                "pair_pattern" => {
+                    let key = ctx
+                        .field_text(child, "key")
+                        .map(unquote_str)
+                        .unwrap_or_default();
+                    let Some(val) = child.child_by_field_name("value") else {
+                        continue;
+                    };
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let val_target = if val.kind() == "assignment_pattern" {
+                        val.child_by_field_name("left").unwrap_or(val)
+                    } else {
+                        val
+                    };
+                    match val_target.kind() {
+                        "identifier" => {
+                            let local = ctx.text(val_target).trim().to_owned();
+                            if !local.is_empty() {
+                                ctx.file.local_aliases.push(ExtractedLocalAlias {
+                                    local_name: local,
+                                    source_chain: source_chain.clone(),
+                                    property: Some(key),
+                                });
+                            }
+                        }
+                        "object_pattern" if depth < MAX_PATTERN_ALIAS_DEPTH => {
+                            let nested_chain = format!("{source_chain}.{key}");
+                            nested.push((val_target, nested_chain, depth + 1));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        for item in nested.into_iter().rev() {
+            stack.push(item);
         }
     }
 }
 
 fn collect_js_import_bindings(
     ctx: &ParseCtx<'_>,
-    node: Node<'_>,
+    root: Node<'_>,
     out_names: &mut Vec<String>,
     out_bindings: &mut Vec<ExtractedImportBinding>,
 ) {
-    match node.kind() {
-        "import_clause" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "identifier" {
-                    let local = ctx.text(child).trim().to_owned();
-                    if !local.is_empty() {
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(node) = stack.pop() {
+        steps += 1;
+        if steps > MAX_AST_WALK_STEPS {
+            break;
+        }
+        match node.kind() {
+            "import_clause" => {
+                let base = stack.len();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "identifier" {
+                        let local = ctx.text(child).trim().to_owned();
+                        if !local.is_empty() {
+                            out_bindings.push(ExtractedImportBinding {
+                                local_name: local,
+                                imported_name: None,
+                                kind: ImportBindingKind::Default,
+                            });
+                        }
+                    } else {
+                        stack.push(child);
+                    }
+                }
+                stack[base..].reverse();
+                continue;
+            }
+            "namespace_import" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "identifier" {
+                        let local = ctx.text(child).trim().to_owned();
+                        if !local.is_empty() {
+                            out_bindings.push(ExtractedImportBinding {
+                                local_name: local,
+                                imported_name: None,
+                                kind: ImportBindingKind::Namespace,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            "import_specifier" => {
+                if let Some(orig) = ctx.field_text(node, "name").map(unquote_str)
+                    && !orig.is_empty()
+                {
+                    let local = ctx
+                        .field_text(node, "alias")
+                        .map(unquote_str)
+                        .filter(|a| !a.is_empty())
+                        .unwrap_or_else(|| orig.clone());
+                    if orig == "default" {
                         out_bindings.push(ExtractedImportBinding {
                             local_name: local,
                             imported_name: None,
                             kind: ImportBindingKind::Default,
                         });
-                    }
-                } else {
-                    collect_js_import_bindings(ctx, child, out_names, out_bindings);
-                }
-            }
-            return;
-        }
-        "namespace_import" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "identifier" {
-                    let local = ctx.text(child).trim().to_owned();
-                    if !local.is_empty() {
+                    } else {
+                        out_names.push(orig.clone());
                         out_bindings.push(ExtractedImportBinding {
                             local_name: local,
-                            imported_name: None,
-                            kind: ImportBindingKind::Namespace,
+                            imported_name: Some(orig),
+                            kind: ImportBindingKind::Named,
                         });
                     }
                 }
+                continue;
             }
-            return;
+            _ => {}
         }
-        "import_specifier" => {
-            if let Some(orig) = ctx.field_text(node, "name").map(unquote_str)
-                && !orig.is_empty()
-            {
-                let local = ctx
-                    .field_text(node, "alias")
-                    .map(unquote_str)
-                    .filter(|a| !a.is_empty())
-                    .unwrap_or_else(|| orig.clone());
-                if orig == "default" {
-                    out_bindings.push(ExtractedImportBinding {
-                        local_name: local,
-                        imported_name: None,
-                        kind: ImportBindingKind::Default,
-                    });
-                } else {
-                    out_names.push(orig.clone());
-                    out_bindings.push(ExtractedImportBinding {
-                        local_name: local,
-                        imported_name: Some(orig),
-                        kind: ImportBindingKind::Named,
-                    });
-                }
-            }
-            return;
+        let base = stack.len();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push(child);
         }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_js_import_bindings(ctx, child, out_names, out_bindings);
+        stack[base..].reverse();
     }
 }
 
-fn check_js_call_seams(
+fn check_js_call_seams<'tree>(
     ctx: &mut ParseCtx<'_>,
     callee: &str,
     recv: Option<&str>,
-    call_node: Node<'_>,
+    call_node: Node<'tree>,
     line: u32,
+    stack: &mut Vec<JsWalkAction<'tree>>,
 ) -> bool {
     let owner = ctx.current_scope();
     let Some(args) = call_node.child_by_field_name("arguments") else {
@@ -2339,13 +2608,15 @@ fn check_js_call_seams(
                 Vec::new(),
             );
             ctx.scope_stack.push(sym_idx);
+            stack.push(JsWalkAction::PopScope);
+            let base = stack.len();
             let mut cursor = args.walk();
             for ch in args.named_children(&mut cursor) {
                 if is_js_fn_expr(ch) {
-                    walk_js_ts(ctx, ch, false);
+                    stack.push(JsWalkAction::Visit(ch, false));
                 }
             }
-            ctx.scope_stack.pop();
+            stack[base..].reverse();
             return true;
         }
     }
@@ -2353,573 +2624,706 @@ fn check_js_call_seams(
 }
 
 // ---------------------------------------------------------------------------
-// Go Extractor
+// Go Extractor (iterative work-stack)
 // ---------------------------------------------------------------------------
 
-fn walk_go(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
-    match node.kind() {
-        "import_spec" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(path) = ctx.field_text(node, "path") {
-                ctx.file.imports.push(ExtractedImport {
-                    raw_module: unquote_str(path),
-                    imported_names: Vec::new(),
-                    bindings: Vec::new(),
-                    line,
-                });
-            }
-            return;
-        }
-        "type_spec" => {
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            if !name.is_empty() {
-                let is_iface = node
-                    .child_by_field_name("type")
-                    .is_some_and(|t| t.kind() == "interface_type");
-                let kind = if is_iface {
-                    SymKind::Interface
-                } else {
-                    SymKind::Struct
-                };
-                let flags = if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                    sym_flags::PUBLIC
-                } else {
-                    0
-                };
-                ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    kind,
-                    format!("type {name}"),
-                    None,
-                    flags,
-                    Vec::new(),
-                );
-            }
-            return;
-        }
-        "function_declaration" => {
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            if !name.is_empty() {
-                let params = ctx.field_text(node, "parameters").unwrap_or("()");
-                let is_test = name.starts_with("Test") || name.starts_with("Benchmark");
-                let kind = if is_test { SymKind::Test } else { SymKind::Fn };
-                let mut flags = if is_test { sym_flags::IS_TEST } else { 0 };
-                if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                    flags |= sym_flags::PUBLIC;
-                }
-                let sym_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    kind,
-                    format!("func {name}{params}"),
-                    None,
-                    flags,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(sym_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_go(ctx, body);
-                }
+fn walk_go(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
+    let mut stack: Vec<WalkAction<'_, ()>> = Vec::with_capacity(64);
+    stack.push(WalkAction::Visit(root, ()));
+    let mut steps = 0usize;
+
+    while let Some(action) = stack.pop() {
+        match action {
+            WalkAction::PopScope => {
                 ctx.scope_stack.pop();
-                return;
             }
-        }
-        "method_declaration" => {
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            let recv_txt = ctx.field_text(node, "receiver").unwrap_or("");
-            let recv_ty = recv_txt
-                .split_whitespace()
-                .last()
-                .unwrap_or("")
-                .trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
-            let parent = ctx
-                .file
-                .symbols
-                .iter()
-                .find(|s| s.name == recv_ty)
-                .map(|s| s.local_idx);
-            let params = ctx.field_text(node, "parameters").unwrap_or("()");
-            let sym_idx = ctx.push_symbol(
-                node,
-                name.clone(),
-                SymKind::Method,
-                format!("func ({recv_ty}) {name}{params}"),
-                parent,
-                0,
-                Vec::new(),
-            );
-            ctx.scope_stack.push(sym_idx);
-            if let Some(body) = node.child_by_field_name("body") {
-                walk_go(ctx, body);
+            WalkAction::PopClass => {
+                ctx.class_stack.pop();
             }
-            ctx.scope_stack.pop();
-            return;
-        }
-        "call_expression" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(func) = node.child_by_field_name("function") {
-                match func.kind() {
-                    "identifier" => ctx.push_call(ctx.text(func).to_owned(), None, line, false),
-                    "selector_expression" => {
-                        let op = ctx.field_text(func, "operand").unwrap_or("").to_owned();
-                        let fld = ctx.field_text(func, "field").unwrap_or("").to_owned();
-                        ctx.push_call(fld, Some(op), line, false);
+            WalkAction::PopScopeAndClass => {
+                ctx.class_stack.pop();
+                ctx.scope_stack.pop();
+            }
+            WalkAction::Visit(node, ()) => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
+                }
+                match node.kind() {
+                    "import_spec" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(path) = ctx.field_text(node, "path") {
+                            ctx.file.imports.push(ExtractedImport {
+                                raw_module: unquote_str(path),
+                                imported_names: Vec::new(),
+                                bindings: Vec::new(),
+                                line,
+                            });
+                        }
+                        continue;
+                    }
+                    "type_spec" => {
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        if !name.is_empty() {
+                            let is_iface = node
+                                .child_by_field_name("type")
+                                .is_some_and(|t| t.kind() == "interface_type");
+                            let kind = if is_iface {
+                                SymKind::Interface
+                            } else {
+                                SymKind::Struct
+                            };
+                            let flags = if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                                sym_flags::PUBLIC
+                            } else {
+                                0
+                            };
+                            ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                kind,
+                                format!("type {name}"),
+                                None,
+                                flags,
+                                Vec::new(),
+                            );
+                        }
+                        continue;
+                    }
+                    "function_declaration" => {
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        if !name.is_empty() {
+                            let params = ctx.field_text(node, "parameters").unwrap_or("()");
+                            let is_test = name.starts_with("Test") || name.starts_with("Benchmark");
+                            let kind = if is_test { SymKind::Test } else { SymKind::Fn };
+                            let mut flags = if is_test { sym_flags::IS_TEST } else { 0 };
+                            if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                                flags |= sym_flags::PUBLIC;
+                            }
+                            let sym_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                kind,
+                                format!("func {name}{params}"),
+                                None,
+                                flags,
+                                Vec::new(),
+                            );
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(sym_idx);
+                                stack.push(WalkAction::PopScope);
+                                stack.push(WalkAction::Visit(body, ()));
+                            }
+                            continue;
+                        }
+                    }
+                    "method_declaration" => {
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        let recv_txt = ctx.field_text(node, "receiver").unwrap_or("");
+                        let recv_ty = recv_txt
+                            .split_whitespace()
+                            .last()
+                            .unwrap_or("")
+                            .trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+                        let parent = ctx
+                            .file
+                            .symbols
+                            .iter()
+                            .find(|s| s.name == recv_ty)
+                            .map(|s| s.local_idx);
+                        let params = ctx.field_text(node, "parameters").unwrap_or("()");
+                        let sym_idx = ctx.push_symbol(
+                            node,
+                            name.clone(),
+                            SymKind::Method,
+                            format!("func ({recv_ty}) {name}{params}"),
+                            parent,
+                            0,
+                            Vec::new(),
+                        );
+                        if let Some(body) = node.child_by_field_name("body") {
+                            ctx.scope_stack.push(sym_idx);
+                            stack.push(WalkAction::PopScope);
+                            stack.push(WalkAction::Visit(body, ()));
+                        }
+                        continue;
+                    }
+                    "call_expression" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(func) = node.child_by_field_name("function") {
+                            match func.kind() {
+                                "identifier" => {
+                                    ctx.push_call(ctx.text(func).to_owned(), None, line, false)
+                                }
+                                "selector_expression" => {
+                                    let op =
+                                        ctx.field_text(func, "operand").unwrap_or("").to_owned();
+                                    let fld =
+                                        ctx.field_text(func, "field").unwrap_or("").to_owned();
+                                    ctx.push_call(fld, Some(op), line, false);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     _ => {}
                 }
+                push_named_children(&mut stack, node, ());
             }
         }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_go(ctx, child);
     }
 }
 
 // ---------------------------------------------------------------------------
-// C / C++ Extractor
+// C / C++ Extractor (iterative work-stack)
 // ---------------------------------------------------------------------------
 
-fn walk_c_cpp(ctx: &mut ParseCtx<'_>, node: Node<'_>, in_extern_c: bool) {
-    match node.kind() {
-        "preproc_include" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(path) = ctx.field_text(node, "path") {
-                let clean = path
-                    .trim_matches(|c| c == '"' || c == '<' || c == '>')
-                    .to_owned();
-                ctx.file.imports.push(ExtractedImport {
-                    raw_module: clean,
-                    imported_names: Vec::new(),
-                    bindings: Vec::new(),
-                    line,
-                });
-            }
-            return;
-        }
-        "linkage_specification" => {
-            let is_c = ctx.text(node).contains("\"C\"");
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                walk_c_cpp(ctx, child, in_extern_c || is_c);
-            }
-            return;
-        }
-        "class_specifier" | "struct_specifier" | "enum_specifier" => {
-            if let Some(name) = ctx.field_text(node, "name") {
-                let kind = match node.kind() {
-                    "class_specifier" => SymKind::Class,
-                    "enum_specifier" => SymKind::Enum,
-                    _ => SymKind::Struct,
-                };
-                let cls_idx = ctx.push_symbol(
-                    node,
-                    name.to_owned(),
-                    kind,
-                    format!("{} {name}", kind.label()),
-                    ctx.current_class(),
-                    sym_flags::PUBLIC,
-                    Vec::new(),
-                );
-                if let Some(body) = node.child_by_field_name("body") {
-                    ctx.scope_stack.push(cls_idx);
-                    ctx.class_stack.push(cls_idx);
-                    walk_c_cpp(ctx, body, in_extern_c);
-                    ctx.class_stack.pop();
-                    ctx.scope_stack.pop();
-                }
-                return;
-            }
-        }
-        "function_definition" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(decl) = node.child_by_field_name("declarator")
-                && let Some(name) = extract_c_fn_name(ctx, decl)
-            {
-                let flags = if in_extern_c {
-                    sym_flags::PUBLIC | sym_flags::FFI_EXTERN
-                } else {
-                    sym_flags::PUBLIC
-                };
-                let sym_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    if ctx.current_class().is_some() {
-                        SymKind::Method
-                    } else {
-                        SymKind::Fn
-                    },
-                    format!("fn {name}()"),
-                    ctx.current_class(),
-                    flags,
-                    Vec::new(),
-                );
-                if in_extern_c {
-                    ctx.push_seam(
-                        SeamMarkerKind::ExternC,
-                        name,
-                        sym_idx,
-                        SeamRole::Provider,
-                        line,
-                    );
-                }
-                ctx.scope_stack.push(sym_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_c_cpp(ctx, body, false);
-                }
+fn walk_c_cpp(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_extern_c: bool) {
+    let mut stack: Vec<WalkAction<'_, bool>> = Vec::with_capacity(64);
+    stack.push(WalkAction::Visit(root, initial_extern_c));
+    let mut steps = 0usize;
+
+    while let Some(action) = stack.pop() {
+        match action {
+            WalkAction::PopScope => {
                 ctx.scope_stack.pop();
-                return;
+            }
+            WalkAction::PopClass => {
+                ctx.class_stack.pop();
+            }
+            WalkAction::PopScopeAndClass => {
+                ctx.class_stack.pop();
+                ctx.scope_stack.pop();
+            }
+            WalkAction::Visit(node, in_extern_c) => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
+                }
+                match node.kind() {
+                    "preproc_include" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(path) = ctx.field_text(node, "path") {
+                            let clean = path
+                                .trim_matches(|c| c == '"' || c == '<' || c == '>')
+                                .to_owned();
+                            ctx.file.imports.push(ExtractedImport {
+                                raw_module: clean,
+                                imported_names: Vec::new(),
+                                bindings: Vec::new(),
+                                line,
+                            });
+                        }
+                        continue;
+                    }
+                    "linkage_specification" => {
+                        let is_c = ctx.text(node).contains("\"C\"");
+                        push_named_children(&mut stack, node, in_extern_c || is_c);
+                        continue;
+                    }
+                    "class_specifier" | "struct_specifier" | "enum_specifier" => {
+                        if let Some(name) = ctx.field_text(node, "name") {
+                            let kind = match node.kind() {
+                                "class_specifier" => SymKind::Class,
+                                "enum_specifier" => SymKind::Enum,
+                                _ => SymKind::Struct,
+                            };
+                            let cls_idx = ctx.push_symbol(
+                                node,
+                                name.to_owned(),
+                                kind,
+                                format!("{} {name}", kind.label()),
+                                ctx.current_class(),
+                                sym_flags::PUBLIC,
+                                Vec::new(),
+                            );
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(cls_idx);
+                                ctx.class_stack.push(cls_idx);
+                                stack.push(WalkAction::PopScopeAndClass);
+                                stack.push(WalkAction::Visit(body, in_extern_c));
+                            }
+                            continue;
+                        }
+                    }
+                    "function_definition" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(decl) = node.child_by_field_name("declarator")
+                            && let Some(name) = extract_c_fn_name(ctx, decl)
+                        {
+                            let flags = if in_extern_c {
+                                sym_flags::PUBLIC | sym_flags::FFI_EXTERN
+                            } else {
+                                sym_flags::PUBLIC
+                            };
+                            let sym_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                if ctx.current_class().is_some() {
+                                    SymKind::Method
+                                } else {
+                                    SymKind::Fn
+                                },
+                                format!("fn {name}()"),
+                                ctx.current_class(),
+                                flags,
+                                Vec::new(),
+                            );
+                            if in_extern_c {
+                                ctx.push_seam(
+                                    SeamMarkerKind::ExternC,
+                                    name,
+                                    sym_idx,
+                                    SeamRole::Provider,
+                                    line,
+                                );
+                            }
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(sym_idx);
+                                stack.push(WalkAction::PopScope);
+                                stack.push(WalkAction::Visit(body, false));
+                            }
+                            continue;
+                        }
+                    }
+                    "call_expression" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(func) = node.child_by_field_name("function") {
+                            let raw = ctx.text(func);
+                            let name = raw.rsplit(['.', ':', '>']).next().unwrap_or(raw).to_owned();
+                            ctx.push_call(name, None, line, false);
+                        }
+                    }
+                    _ => {}
+                }
+                push_named_children(&mut stack, node, in_extern_c);
             }
         }
-        "call_expression" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(func) = node.child_by_field_name("function") {
-                let raw = ctx.text(func);
-                let name = raw.rsplit(['.', ':', '>']).next().unwrap_or(raw).to_owned();
-                ctx.push_call(name, None, line, false);
-            }
-        }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_c_cpp(ctx, child, in_extern_c);
     }
 }
 
-fn extract_c_fn_name(ctx: &ParseCtx<'_>, decl: Node<'_>) -> Option<String> {
-    if matches!(
-        decl.kind(),
-        "identifier" | "field_identifier" | "qualified_identifier"
-    ) {
-        let raw = ctx.text(decl);
-        return Some(raw.rsplit("::").next().unwrap_or(raw).to_owned());
-    }
-    if let Some(inner) = decl.child_by_field_name("declarator") {
-        return extract_c_fn_name(ctx, inner);
-    }
-    let mut cursor = decl.walk();
-    for ch in decl.named_children(&mut cursor) {
-        if let Some(found) = extract_c_fn_name(ctx, ch) {
-            return Some(found);
+fn extract_c_fn_name(ctx: &ParseCtx<'_>, root_decl: Node<'_>) -> Option<String> {
+    let mut stack = vec![root_decl];
+    let mut steps = 0usize;
+    while let Some(decl) = stack.pop() {
+        steps += 1;
+        if steps > MAX_C_DECL_STEPS {
+            break;
         }
+        if matches!(
+            decl.kind(),
+            "identifier" | "field_identifier" | "qualified_identifier"
+        ) {
+            let raw = ctx.text(decl);
+            return Some(raw.rsplit("::").next().unwrap_or(raw).to_owned());
+        }
+        if let Some(inner) = decl.child_by_field_name("declarator") {
+            stack.push(inner);
+            continue;
+        }
+        let base = stack.len();
+        let mut cursor = decl.walk();
+        for ch in decl.named_children(&mut cursor) {
+            stack.push(ch);
+        }
+        stack[base..].reverse();
     }
     None
 }
 
 // ---------------------------------------------------------------------------
-// Java / C# Extractor
+// Java / C# Extractor (iterative work-stack)
 // ---------------------------------------------------------------------------
 
-fn walk_java_cs(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
-    match node.kind() {
-        "import_declaration" | "using_directive" => {
-            let line = node.start_position().row as u32 + 1;
-            let clean = ctx
-                .text(node)
-                .trim_start_matches("import")
-                .trim_start_matches("using")
-                .trim_start_matches("static")
-                .trim()
-                .trim_end_matches(';')
-                .trim()
-                .to_owned();
-            if !clean.is_empty() {
-                ctx.file.imports.push(ExtractedImport {
-                    raw_module: clean,
-                    imported_names: Vec::new(),
-                    bindings: Vec::new(),
-                    line,
-                });
+fn walk_java_cs(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
+    let mut stack: Vec<WalkAction<'_, ()>> = Vec::with_capacity(64);
+    stack.push(WalkAction::Visit(root, ()));
+    let mut steps = 0usize;
+
+    while let Some(action) = stack.pop() {
+        match action {
+            WalkAction::PopScope => {
+                ctx.scope_stack.pop();
             }
-            return;
-        }
-        "class_declaration"
-        | "interface_declaration"
-        | "enum_declaration"
-        | "record_declaration" => {
-            if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
-                let kind = match node.kind() {
-                    "interface_declaration" => SymKind::Interface,
-                    "enum_declaration" => SymKind::Enum,
-                    _ => SymKind::Class,
-                };
-                let cls_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    kind,
-                    format!("{} {name}", kind.label()),
-                    ctx.current_class(),
-                    sym_flags::PUBLIC,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(cls_idx);
-                ctx.class_stack.push(cls_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_java_cs(ctx, body);
-                }
+            WalkAction::PopClass => {
+                ctx.class_stack.pop();
+            }
+            WalkAction::PopScopeAndClass => {
                 ctx.class_stack.pop();
                 ctx.scope_stack.pop();
-                return;
             }
-        }
-        "method_declaration" | "constructor_declaration" => {
-            if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
-                let txt = ctx.text(node);
-                let is_test =
-                    txt.contains("@Test") || txt.contains("[Fact]") || txt.contains("[Test]");
-                let kind = if is_test {
-                    SymKind::Test
-                } else {
-                    SymKind::Method
-                };
-                let flags = if is_test { sym_flags::IS_TEST } else { 0 };
-                let sym_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    kind,
-                    format!("method {name}()"),
-                    ctx.current_class(),
-                    flags,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(sym_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_java_cs(ctx, body);
+            WalkAction::Visit(node, ()) => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
                 }
-                ctx.scope_stack.pop();
-                return;
-            }
-        }
-        "method_invocation" | "invocation_expression" => {
-            let line = node.start_position().row as u32 + 1;
-            let name = ctx
-                .field_text(node, "name")
-                .or_else(|| {
-                    node.child_by_field_name("function")
-                        .map(|f| ctx.text(f).rsplit('.').next().unwrap_or(""))
-                })
-                .unwrap_or("")
-                .to_owned();
-            let obj = ctx.field_text(node, "object").map(str::to_owned);
-            let is_self = obj.as_deref() == Some("this");
-            ctx.push_call(name, obj, line, is_self);
-        }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_java_cs(ctx, child);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Ruby / PHP / Bash / JSON Extractors
-// ---------------------------------------------------------------------------
-
-fn walk_ruby(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
-    match node.kind() {
-        "class" | "module" => {
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            if !name.is_empty() {
-                let kind = if node.kind() == "module" {
-                    SymKind::Module
-                } else {
-                    SymKind::Class
-                };
-                let cls_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    kind,
-                    format!("{} {name}", kind.label()),
-                    ctx.current_class(),
-                    sym_flags::PUBLIC,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(cls_idx);
-                ctx.class_stack.push(cls_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_ruby(ctx, body);
-                }
-                ctx.class_stack.pop();
-                ctx.scope_stack.pop();
-                return;
-            }
-        }
-        "method" | "singleton_method" => {
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            if !name.is_empty() {
-                let sym_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    if ctx.current_class().is_some() {
-                        SymKind::Method
-                    } else {
-                        SymKind::Fn
-                    },
-                    format!("def {name}"),
-                    ctx.current_class(),
-                    sym_flags::PUBLIC,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(sym_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_ruby(ctx, body);
-                }
-                ctx.scope_stack.pop();
-                return;
-            }
-        }
-        "call" => {
-            let line = node.start_position().row as u32 + 1;
-            let method = ctx.field_text(node, "method").unwrap_or("").to_owned();
-            if method == "require" || method == "require_relative" {
-                if let Some(args) = node.child_by_field_name("arguments")
-                    && let Some(mod_path) = first_string_arg(ctx, args)
-                {
-                    ctx.file.imports.push(ExtractedImport {
-                        raw_module: mod_path,
-                        imported_names: Vec::new(),
-                        bindings: Vec::new(),
-                        line,
-                    });
-                }
-            } else {
-                let recv = ctx.field_text(node, "receiver").map(str::to_owned);
-                ctx.push_call(method, recv, line, false);
-            }
-        }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_ruby(ctx, child);
-    }
-}
-
-fn walk_php(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
-    match node.kind() {
-        "class_declaration" | "interface_declaration" | "trait_declaration" => {
-            if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
-                let kind = match node.kind() {
-                    "interface_declaration" => SymKind::Interface,
-                    "trait_declaration" => SymKind::Trait,
-                    _ => SymKind::Class,
-                };
-                let cls_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    kind,
-                    format!("{} {name}", kind.label()),
-                    None,
-                    sym_flags::PUBLIC,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(cls_idx);
-                ctx.class_stack.push(cls_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_php(ctx, body);
-                }
-                ctx.class_stack.pop();
-                ctx.scope_stack.pop();
-                return;
-            }
-        }
-        "function_definition" | "method_declaration" => {
-            if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
-                let sym_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    if node.kind() == "method_declaration" {
-                        SymKind::Method
-                    } else {
-                        SymKind::Fn
-                    },
-                    format!("function {name}()"),
-                    ctx.current_class(),
-                    sym_flags::PUBLIC,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(sym_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_php(ctx, body);
-                }
-                ctx.scope_stack.pop();
-                return;
-            }
-        }
-        "function_call_expression" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(func) = node.child_by_field_name("function") {
-                ctx.push_call(ctx.text(func).to_owned(), None, line, false);
-            }
-        }
-        "member_call_expression" => {
-            let line = node.start_position().row as u32 + 1;
-            let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
-            let obj = ctx.field_text(node, "object").map(str::to_owned);
-            let is_self = obj.as_deref() == Some("$this");
-            ctx.push_call(name, obj, line, is_self);
-        }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_php(ctx, child);
-    }
-}
-
-fn walk_bash(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
-    match node.kind() {
-        "function_definition" => {
-            if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
-                let sym_idx = ctx.push_symbol(
-                    node,
-                    name.clone(),
-                    SymKind::Fn,
-                    format!("fn {name}()"),
-                    None,
-                    sym_flags::PUBLIC,
-                    Vec::new(),
-                );
-                ctx.scope_stack.push(sym_idx);
-                if let Some(body) = node.child_by_field_name("body") {
-                    walk_bash(ctx, body);
-                }
-                ctx.scope_stack.pop();
-                return;
-            }
-        }
-        "command" => {
-            let line = node.start_position().row as u32 + 1;
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = ctx.text(name_node).to_owned();
-                if matches!(name.as_str(), "source" | ".") {
-                    let mut cursor = node.walk();
-                    if let Some(arg) = node.named_children(&mut cursor).nth(1) {
-                        ctx.file.imports.push(ExtractedImport {
-                            raw_module: unquote_str(ctx.text(arg)),
-                            imported_names: Vec::new(),
-                            bindings: Vec::new(),
-                            line,
-                        });
+                match node.kind() {
+                    "import_declaration" | "using_directive" => {
+                        let line = node.start_position().row as u32 + 1;
+                        let clean = ctx
+                            .text(node)
+                            .trim_start_matches("import")
+                            .trim_start_matches("using")
+                            .trim_start_matches("static")
+                            .trim()
+                            .trim_end_matches(';')
+                            .trim()
+                            .to_owned();
+                        if !clean.is_empty() {
+                            ctx.file.imports.push(ExtractedImport {
+                                raw_module: clean,
+                                imported_names: Vec::new(),
+                                bindings: Vec::new(),
+                                line,
+                            });
+                        }
+                        continue;
                     }
-                } else {
-                    ctx.push_call(name, None, line, false);
+                    "class_declaration"
+                    | "interface_declaration"
+                    | "enum_declaration"
+                    | "record_declaration" => {
+                        if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
+                            let kind = match node.kind() {
+                                "interface_declaration" => SymKind::Interface,
+                                "enum_declaration" => SymKind::Enum,
+                                _ => SymKind::Class,
+                            };
+                            let cls_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                kind,
+                                format!("{} {name}", kind.label()),
+                                ctx.current_class(),
+                                sym_flags::PUBLIC,
+                                Vec::new(),
+                            );
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(cls_idx);
+                                ctx.class_stack.push(cls_idx);
+                                stack.push(WalkAction::PopScopeAndClass);
+                                stack.push(WalkAction::Visit(body, ()));
+                            }
+                            continue;
+                        }
+                    }
+                    "method_declaration" | "constructor_declaration" => {
+                        if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
+                            let txt = ctx.text(node);
+                            let is_test = txt.contains("@Test")
+                                || txt.contains("[Fact]")
+                                || txt.contains("[Test]");
+                            let kind = if is_test {
+                                SymKind::Test
+                            } else {
+                                SymKind::Method
+                            };
+                            let flags = if is_test { sym_flags::IS_TEST } else { 0 };
+                            let sym_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                kind,
+                                format!("method {name}()"),
+                                ctx.current_class(),
+                                flags,
+                                Vec::new(),
+                            );
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(sym_idx);
+                                stack.push(WalkAction::PopScope);
+                                stack.push(WalkAction::Visit(body, ()));
+                            }
+                            continue;
+                        }
+                    }
+                    "method_invocation" | "invocation_expression" => {
+                        let line = node.start_position().row as u32 + 1;
+                        let name = ctx
+                            .field_text(node, "name")
+                            .or_else(|| {
+                                node.child_by_field_name("function")
+                                    .map(|f| ctx.text(f).rsplit('.').next().unwrap_or(""))
+                            })
+                            .unwrap_or("")
+                            .to_owned();
+                        let obj = ctx.field_text(node, "object").map(str::to_owned);
+                        let is_self = obj.as_deref() == Some("this");
+                        ctx.push_call(name, obj, line, is_self);
+                    }
+                    _ => {}
                 }
+                push_named_children(&mut stack, node, ());
             }
         }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_bash(ctx, child);
     }
 }
 
-fn walk_json(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
+// ---------------------------------------------------------------------------
+// Ruby / PHP / Bash / JSON Extractors (iterative work-stack)
+// ---------------------------------------------------------------------------
+
+fn walk_ruby(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
+    let mut stack: Vec<WalkAction<'_, ()>> = Vec::with_capacity(64);
+    stack.push(WalkAction::Visit(root, ()));
+    let mut steps = 0usize;
+
+    while let Some(action) = stack.pop() {
+        match action {
+            WalkAction::PopScope => {
+                ctx.scope_stack.pop();
+            }
+            WalkAction::PopClass => {
+                ctx.class_stack.pop();
+            }
+            WalkAction::PopScopeAndClass => {
+                ctx.class_stack.pop();
+                ctx.scope_stack.pop();
+            }
+            WalkAction::Visit(node, ()) => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
+                }
+                match node.kind() {
+                    "class" | "module" => {
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        if !name.is_empty() {
+                            let kind = if node.kind() == "module" {
+                                SymKind::Module
+                            } else {
+                                SymKind::Class
+                            };
+                            let cls_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                kind,
+                                format!("{} {name}", kind.label()),
+                                ctx.current_class(),
+                                sym_flags::PUBLIC,
+                                Vec::new(),
+                            );
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(cls_idx);
+                                ctx.class_stack.push(cls_idx);
+                                stack.push(WalkAction::PopScopeAndClass);
+                                stack.push(WalkAction::Visit(body, ()));
+                            }
+                            continue;
+                        }
+                    }
+                    "method" | "singleton_method" => {
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        if !name.is_empty() {
+                            let sym_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                if ctx.current_class().is_some() {
+                                    SymKind::Method
+                                } else {
+                                    SymKind::Fn
+                                },
+                                format!("def {name}"),
+                                ctx.current_class(),
+                                sym_flags::PUBLIC,
+                                Vec::new(),
+                            );
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(sym_idx);
+                                stack.push(WalkAction::PopScope);
+                                stack.push(WalkAction::Visit(body, ()));
+                            }
+                            continue;
+                        }
+                    }
+                    "call" => {
+                        let line = node.start_position().row as u32 + 1;
+                        let method = ctx.field_text(node, "method").unwrap_or("").to_owned();
+                        if method == "require" || method == "require_relative" {
+                            if let Some(args) = node.child_by_field_name("arguments")
+                                && let Some(mod_path) = first_string_arg(ctx, args)
+                            {
+                                ctx.file.imports.push(ExtractedImport {
+                                    raw_module: mod_path,
+                                    imported_names: Vec::new(),
+                                    bindings: Vec::new(),
+                                    line,
+                                });
+                            }
+                        } else {
+                            let recv = ctx.field_text(node, "receiver").map(str::to_owned);
+                            ctx.push_call(method, recv, line, false);
+                        }
+                    }
+                    _ => {}
+                }
+                push_named_children(&mut stack, node, ());
+            }
+        }
+    }
+}
+
+fn walk_php(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
+    let mut stack: Vec<WalkAction<'_, ()>> = Vec::with_capacity(64);
+    stack.push(WalkAction::Visit(root, ()));
+    let mut steps = 0usize;
+
+    while let Some(action) = stack.pop() {
+        match action {
+            WalkAction::PopScope => {
+                ctx.scope_stack.pop();
+            }
+            WalkAction::PopClass => {
+                ctx.class_stack.pop();
+            }
+            WalkAction::PopScopeAndClass => {
+                ctx.class_stack.pop();
+                ctx.scope_stack.pop();
+            }
+            WalkAction::Visit(node, ()) => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
+                }
+                match node.kind() {
+                    "class_declaration" | "interface_declaration" | "trait_declaration" => {
+                        if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
+                            let kind = match node.kind() {
+                                "interface_declaration" => SymKind::Interface,
+                                "trait_declaration" => SymKind::Trait,
+                                _ => SymKind::Class,
+                            };
+                            let cls_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                kind,
+                                format!("{} {name}", kind.label()),
+                                None,
+                                sym_flags::PUBLIC,
+                                Vec::new(),
+                            );
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(cls_idx);
+                                ctx.class_stack.push(cls_idx);
+                                stack.push(WalkAction::PopScopeAndClass);
+                                stack.push(WalkAction::Visit(body, ()));
+                            }
+                            continue;
+                        }
+                    }
+                    "function_definition" | "method_declaration" => {
+                        if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
+                            let sym_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                if node.kind() == "method_declaration" {
+                                    SymKind::Method
+                                } else {
+                                    SymKind::Fn
+                                },
+                                format!("function {name}()"),
+                                ctx.current_class(),
+                                sym_flags::PUBLIC,
+                                Vec::new(),
+                            );
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(sym_idx);
+                                stack.push(WalkAction::PopScope);
+                                stack.push(WalkAction::Visit(body, ()));
+                            }
+                            continue;
+                        }
+                    }
+                    "function_call_expression" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(func) = node.child_by_field_name("function") {
+                            ctx.push_call(ctx.text(func).to_owned(), None, line, false);
+                        }
+                    }
+                    "member_call_expression" => {
+                        let line = node.start_position().row as u32 + 1;
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        let obj = ctx.field_text(node, "object").map(str::to_owned);
+                        let is_self = obj.as_deref() == Some("$this");
+                        ctx.push_call(name, obj, line, is_self);
+                    }
+                    _ => {}
+                }
+                push_named_children(&mut stack, node, ());
+            }
+        }
+    }
+}
+
+fn walk_bash(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
+    let mut stack: Vec<WalkAction<'_, ()>> = Vec::with_capacity(64);
+    stack.push(WalkAction::Visit(root, ()));
+    let mut steps = 0usize;
+
+    while let Some(action) = stack.pop() {
+        match action {
+            WalkAction::PopScope => {
+                ctx.scope_stack.pop();
+            }
+            WalkAction::PopClass => {
+                ctx.class_stack.pop();
+            }
+            WalkAction::PopScopeAndClass => {
+                ctx.class_stack.pop();
+                ctx.scope_stack.pop();
+            }
+            WalkAction::Visit(node, ()) => {
+                steps += 1;
+                if steps > MAX_AST_WALK_STEPS {
+                    break;
+                }
+                match node.kind() {
+                    "function_definition" => {
+                        if let Some(name) = ctx.field_text(node, "name").map(str::to_owned) {
+                            let sym_idx = ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                SymKind::Fn,
+                                format!("fn {name}()"),
+                                None,
+                                sym_flags::PUBLIC,
+                                Vec::new(),
+                            );
+                            if let Some(body) = node.child_by_field_name("body") {
+                                ctx.scope_stack.push(sym_idx);
+                                stack.push(WalkAction::PopScope);
+                                stack.push(WalkAction::Visit(body, ()));
+                            }
+                            continue;
+                        }
+                    }
+                    "command" => {
+                        let line = node.start_position().row as u32 + 1;
+                        if let Some(name_node) = node.child_by_field_name("name") {
+                            let name = ctx.text(name_node).to_owned();
+                            if matches!(name.as_str(), "source" | ".") {
+                                let mut cursor = node.walk();
+                                if let Some(arg) = node.named_children(&mut cursor).nth(1) {
+                                    ctx.file.imports.push(ExtractedImport {
+                                        raw_module: unquote_str(ctx.text(arg)),
+                                        imported_names: Vec::new(),
+                                        bindings: Vec::new(),
+                                        line,
+                                    });
+                                }
+                            } else {
+                                ctx.push_call(name, None, line, false);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                push_named_children(&mut stack, node, ());
+            }
+        }
+    }
+}
+
+fn walk_json(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
     let fname = ctx.file.rel_path.rsplit('/').next().unwrap_or("");
     if !matches!(
         fname,
@@ -2928,36 +3332,47 @@ fn walk_json(ctx: &mut ParseCtx<'_>, node: Node<'_>) {
     {
         return;
     }
-    if node.kind() == "pair" {
-        let key = ctx
-            .field_text(node, "key")
-            .map(unquote_str)
-            .unwrap_or_default();
-        if matches!(key.as_str(), "scripts" | "mcpServers" | "dependencies") {
-            if let Some(val) = node.child_by_field_name("value") {
-                let mut cursor = val.walk();
-                for child in val.named_children(&mut cursor) {
-                    if child.kind() == "pair"
-                        && let Some(subk) = ctx.field_text(child, "key").map(unquote_str)
-                    {
-                        ctx.push_symbol(
-                            child,
-                            subk.clone(),
-                            SymKind::Const,
-                            format!("{key}.{subk}"),
-                            None,
-                            0,
-                            Vec::new(),
-                        );
+    let mut stack: Vec<Node<'_>> = Vec::with_capacity(64);
+    stack.push(root);
+    let mut steps = 0usize;
+    while let Some(node) = stack.pop() {
+        steps += 1;
+        if steps > MAX_AST_WALK_STEPS {
+            break;
+        }
+        if node.kind() == "pair" {
+            let key = ctx
+                .field_text(node, "key")
+                .map(unquote_str)
+                .unwrap_or_default();
+            if matches!(key.as_str(), "scripts" | "mcpServers" | "dependencies") {
+                if let Some(val) = node.child_by_field_name("value") {
+                    let mut cursor = val.walk();
+                    for child in val.named_children(&mut cursor) {
+                        if child.kind() == "pair"
+                            && let Some(subk) = ctx.field_text(child, "key").map(unquote_str)
+                        {
+                            ctx.push_symbol(
+                                child,
+                                subk.clone(),
+                                SymKind::Const,
+                                format!("{key}.{subk}"),
+                                None,
+                                0,
+                                Vec::new(),
+                            );
+                        }
                     }
                 }
+                continue;
             }
-            return;
         }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_json(ctx, child);
+        let base = stack.len();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push(child);
+        }
+        stack[base..].reverse();
     }
 }
 

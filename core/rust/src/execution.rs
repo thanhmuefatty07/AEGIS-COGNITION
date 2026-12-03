@@ -558,20 +558,20 @@ fn is_allowed_untrusted_env_key(name: &str) -> bool {
         // (`BasepAppContainerEnvironmentExtension` fails with ERROR_ENVVAR_NOT_FOUND=203 if absent).
         "LOCALAPPDATA",
     ];
-    if ALLOWED_COMMON_VARS
+    let allowed_common = ALLOWED_COMMON_VARS
         .iter()
-        .any(|allowed| name.eq_ignore_ascii_case(allowed))
-    {
-        return true;
-    }
+        .any(|allowed| name.eq_ignore_ascii_case(allowed));
     #[cfg(target_os = "windows")]
-    if ALLOWED_WINDOWS_OS_VARS
-        .iter()
-        .any(|allowed| name.eq_ignore_ascii_case(allowed))
     {
-        return true;
+        allowed_common
+            || ALLOWED_WINDOWS_OS_VARS
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        allowed_common
+    }
 }
 
 #[allow(dead_code)]

@@ -313,7 +313,8 @@ def main() -> int:
         if type(raw) is not dict or any(type(key) is not str or type(value) is not str for key, value in raw.items()):
             raise ValueError("legacy results must be a JSON object of item ID to PASS/FAIL")
         legacy_results = cast(dict[str, str], raw)
-    plan = build_shadow_plan(args.path, legacy_results)
+    changed_paths = args.path or ["core/rust/src/gt96.rs"]
+    plan = build_shadow_plan(changed_paths, legacy_results)
     output = args.output if args.output.is_absolute() else ROOT / args.output
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")

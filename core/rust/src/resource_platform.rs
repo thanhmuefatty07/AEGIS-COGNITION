@@ -1366,6 +1366,10 @@ mod linux {
                     "SANDBOX_CAPABILITY_MISSING: Linux Landlock/seccomp preparation failed: {err}"
                 ))
             })?;
+            tracing::debug!(
+                landlock_abi = prepared.abi_version(),
+                "prepared Linux Landlock + seccomp-bpf containment"
+            );
             let child_lease = lease.clone();
             // SAFETY: `prepared.apply_prepared_pre_exec()` and `attach_current_process`
             // perform only async-signal-safe syscalls with zero heap allocations.
@@ -1442,7 +1446,10 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::Controller as LinuxCgroupV2Controller;
+pub use linux::{
+    Controller as LinuxCgroupV2Controller, PreparedLinuxSandbox,
+    apply_landlock_and_seccomp_pre_exec,
+};
 
 #[cfg(target_os = "windows")]
 mod windows {

@@ -1498,4 +1498,230 @@ fn main() {
 
         client.shutdown();
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_uds_daemon_enforces_opaque_permissions_auth_and_handshake_timeout() {
+        use crate::sidecar::{DaemonRequestAuthorizer, PROTOCOL_VERSION as SIDECAR_PV};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("aegis-uds-sec-test-{unique}"));
+        let unapproved_dir = base.join("forbidden-uds");
+        let _cleanup = TempDirectory(base.clone());
+        fs::create_dir_all(&unapproved_dir).expect("test dir creatable");
+
+        let mock_src = base.join("mock_uds_sidecar.rs");
+        let mock_exe = base.join("mock_uds_sidecar");
+        let code = r#"
+use std::io::{self, BufRead, Write};
+fn main() {
+    let mut out = io::stdout();
+    let _ = writeln!(out, "{{\"schema\":\"aegis-desktop-ready-v1\",\"protocol_version\":1,\"capabilities\":{{}}}}");
+    let _ = out.flush();
+    let stdin = io::stdin();
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break; };
+        let req_id = line
+            .split("\"request_id\":\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("r");
+        let reply = format!(
+            "{{\"schema\":\"aegis-desktop-response-v1\",\"protocol_version\":1,\"request_id\":\"{req_id}\",\"status\":\"ok\",\"result\":{{\"source\":\"uds\"}}}}"
+        );
+        let _ = writeln!(out, "{reply}");
+        let _ = out.flush();
+        if line.contains("\"service.shutdown\"") {
+            break;
+        }
+    }
+}
+"#;
+        fs::write(&mock_src, code).expect("write mock sidecar src");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compiled = std::process::Command::new(rustc)
+            .arg(&mock_src)
+            .arg("-o")
+            .arg(&mock_exe)
+            .output()
+            .expect("rustc must compile mock sidecar");
+        assert!(
+            compiled.status.success(),
+            "mock sidecar compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+
+        let authority = Arc::new(Mutex::new(WorkspaceAuthority::default()));
+        let auth_clone = Arc::clone(&authority);
+        let authorizer: DaemonRequestAuthorizer = Arc::new(move |frame: &str| {
+            let guard = auth_clone.lock().map_err(|_| "poisoned".to_string())?;
+            authorize_workspace_request(frame, &guard)
+        });
+
+        let exe_for_client = mock_exe;
+        let client = AsyncSidecarClient::start_with_command_authorizer_and_uds_timeout(
+            move || Ok(std::process::Command::new(&exe_for_client)),
+            None,
+            Some(authorizer),
+            Duration::from_millis(250),
+        )
+        .expect("AsyncSidecarClient with UDS must start cleanly");
+
+        let sock_path = client
+            .daemon_uds_path
+            .lock()
+            .expect("daemon uds path mutex")
+            .clone()
+            .expect("daemon_uds_path must be bound on Unix (even when /tmp is a symlink)");
+        let priv_dir = sock_path
+            .parent()
+            .expect("UDS socket must reside inside private subdir")
+            .to_path_buf();
+
+        // 1. Verify opaque dir mode 0o700, socket mode 0o600, and non-symlink metadata.
+        let dir_meta = fs::symlink_metadata(&priv_dir).expect("stat UDS private dir");
+        assert!(!dir_meta.file_type().is_symlink() && dir_meta.is_dir());
+        assert_eq!(
+            dir_meta.permissions().mode() & 0o777,
+            0o700,
+            "UDS directory must be strictly 0o700"
+        );
+        let sock_meta = fs::symlink_metadata(&sock_path).expect("stat UDS socket");
+        assert!(!sock_meta.file_type().is_symlink());
+        assert_eq!(
+            sock_meta.permissions().mode() & 0o777,
+            0o600,
+            "UDS socket must be strictly 0o600"
+        );
+
+        // 2. Verify UDS path discloses NO 6+ char substring of daemon_auth_token (`SEC-L3CI-019`).
+        let path_str = sock_path.to_string_lossy();
+        let token = client.daemon_auth_token();
+        assert!(
+            token.len() >= 32,
+            "daemon auth token must be >= 32 hex chars"
+        );
+        for window in token.as_bytes().windows(6) {
+            let sub = std::str::from_utf8(window).expect("hex token slice is UTF-8");
+            assert!(
+                !path_str.contains(sub),
+                "UDS path `{path_str}` must not leak daemon_auth_token substring `{sub}`"
+            );
+        }
+
+        // 3. Unauthenticated / wrong-token UDS connection is rejected with UNAUTHORIZED.
+        {
+            let mut stream = UnixStream::connect(&sock_path).expect("connect UDS (wrong token)");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            let bad_auth = serde_json::json!({"type": "auth", "token": "wrong-token"}).to_string();
+            writeln!(stream, "{bad_auth}").expect("send bad auth");
+            stream.flush().expect("flush bad auth");
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream);
+            reader.read_line(&mut line).expect("read deny reply");
+            let reply: Value = serde_json::from_str(line.trim()).expect("parse deny JSON");
+            assert_eq!(
+                reply.pointer("/error/code").and_then(Value::as_str),
+                Some("UNAUTHORIZED")
+            );
+        }
+
+        // 4. Authenticated UDS connection enforces WorkspaceAuthority and forwards allowlisted RPC.
+        {
+            let mut stream = UnixStream::connect(&sock_path).expect("connect UDS (auth)");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            let auth_frame = serde_json::json!({"type": "auth", "token": token}).to_string();
+            writeln!(stream, "{auth_frame}").expect("send auth");
+            stream.flush().expect("flush auth");
+
+            let reader_stream = stream.try_clone().expect("clone UDS stream");
+            let mut reader = BufReader::new(reader_stream);
+            let mut auth_line = String::new();
+            reader.read_line(&mut auth_line).expect("read auth ok");
+            let auth_val: Value = serde_json::from_str(auth_line.trim()).expect("parse auth ok");
+            assert_eq!(auth_val.get("status").and_then(Value::as_str), Some("ok"));
+
+            // 4a. Unapproved workspace.open must be denied with WORKSPACE_AUTHORITY_DENIED.
+            let bad_open = serde_json::json!({
+                "schema": "aegis-desktop-command-v1",
+                "protocol_version": SIDECAR_PV,
+                "request_id": "uds-unauth-open",
+                "command": "workspace.open",
+                "payload": {"workspace_path": unapproved_dir.to_string_lossy()}
+            })
+            .to_string();
+            writeln!(stream, "{bad_open}").expect("send bad_open");
+            stream.flush().expect("flush bad_open");
+            let mut deny_line = String::new();
+            reader.read_line(&mut deny_line).expect("read deny");
+            let deny_val: Value = serde_json::from_str(deny_line.trim()).expect("parse deny");
+            assert_eq!(
+                deny_val.pointer("/error/code").and_then(Value::as_str),
+                Some("WORKSPACE_AUTHORITY_DENIED")
+            );
+
+            // 4b. Allowlisted workspace.snapshot succeeds end-to-end through the sidecar.
+            let ok_req = serde_json::json!({
+                "schema": "aegis-desktop-command-v1",
+                "protocol_version": SIDECAR_PV,
+                "request_id": "uds-ok-snapshot",
+                "command": "workspace.snapshot",
+                "payload": {}
+            })
+            .to_string();
+            writeln!(stream, "{ok_req}").expect("send ok_req");
+            stream.flush().expect("flush ok_req");
+            let mut ok_line = String::new();
+            reader.read_line(&mut ok_line).expect("read ok reply");
+            let ok_val: Value = serde_json::from_str(ok_line.trim()).expect("parse ok reply");
+            assert_eq!(ok_val.get("status").and_then(Value::as_str), Some("ok"));
+            assert_eq!(
+                ok_val.get("request_id").and_then(Value::as_str),
+                Some("uds-ok-snapshot")
+            );
+        }
+
+        // 5. Slowloris UDS client that sends nothing is disconnected by handshake read timeout.
+        {
+            let mut slow = UnixStream::connect(&sock_path).expect("connect UDS (slowloris)");
+            slow.set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("set slowloris read timeout");
+            let started = Instant::now();
+            let mut buf = [0u8; 64];
+            let res = slow.read(&mut buf);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "server must disconnect idle UDS handshake within timeout (elapsed={elapsed:?}, res={res:?})"
+            );
+            match res {
+                Ok(0) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) => {}
+                other => {
+                    panic!("expected server disconnect on slowloris UDS client, got {other:?}")
+                }
+            }
+        }
+
+        client.shutdown();
+        assert!(!sock_path.exists(), "shutdown must remove UDS socket");
+        assert!(!priv_dir.exists(), "shutdown must remove UDS private dir");
+    }
 }

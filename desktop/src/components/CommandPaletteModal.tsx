@@ -54,6 +54,7 @@ export function CommandPaletteModal({
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.preventDefault();
+            event.stopPropagation();
             onClose();
           } else if (event.key === "ArrowDown" && filtered.length > 0) {
             event.preventDefault();

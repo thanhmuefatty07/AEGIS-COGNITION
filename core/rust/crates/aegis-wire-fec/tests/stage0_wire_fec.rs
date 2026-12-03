@@ -1,21 +1,29 @@
 //! Stage 0 (`SIMULATED`) deterministic verification suite for `aegis-wire-fec`.
 
+#[cfg(any(feature = "alloc", feature = "raptorq-fec"))]
+use aegis_wire_fec::GilbertElliottChannel;
+#[cfg(feature = "std")]
+use aegis_wire_fec::{AEGIS_NOISE_IK_PATTERN, AEGIS_NOISE_XX_PATTERN};
 use aegis_wire_fec::{
-    AEGIS_NOISE_IK_PATTERN, AEGIS_NOISE_XX_PATTERN, AegisNoiseHandshake, AipKind,
-    AuditConsensusVerdictFrame, AuditVerdictStatus, AuditVoteFrame, CompactHandle,
-    CompactMetricDelta, CompactTaskFrame, DeterministicRng, FountainBlockCodec, FullEnvelopeRecord,
-    GilbertElliottChannel, HandleKind, HeartbeatFrame, ReplayWindow64, SMS_BINARY_MAX_BYTES,
-    SMS_GSM7_MAX_SEPTETS, SeededNoiseEntropy, StaticKeypair, TaskStatus, TeamBoardDeltaFrame,
-    TeamBoardDeltaTask, WireError, decode_raptorq, encode_raptorq, gsm7_base85_decode,
-    gsm7_base85_encode, gsm7_septet_count, is_gsm7_basic_septet, lora_time_on_air_us,
-    open_and_verify_audit_verdict, open_and_verify_audit_vote, resource_hash_u64,
-    rs_decode_in_place, rs_encode, rs_erasure_encode_shards, rs_erasure_reconstruct_shards,
-    short_id_u16, short_id_u32, sign_and_seal_audit_verdict, sign_and_seal_audit_vote,
+    AegisNoiseHandshake, AipKind, AuditConsensusVerdictFrame, AuditVerdictStatus, AuditVoteFrame,
+    CompactHandle, CompactMetricDelta, CompactTaskFrame, DeterministicRng, HandleKind,
+    HeartbeatFrame, ReplayWindow64, SMS_BINARY_MAX_BYTES, SMS_GSM7_MAX_SEPTETS, SeededNoiseEntropy,
+    StaticKeypair, TaskStatus, TeamBoardDeltaFrame, TeamBoardDeltaTask, WireError,
+    gsm7_base85_decode, gsm7_base85_encode, gsm7_septet_count, is_gsm7_basic_septet,
+    lora_time_on_air_us, open_and_verify_audit_verdict, open_and_verify_audit_vote,
+    resource_hash_u64, rs_decode_in_place, rs_encode, rs_erasure_encode_shards,
+    rs_erasure_reconstruct_shards, short_id_u16, short_id_u32, sign_and_seal_audit_verdict,
+    sign_and_seal_audit_vote,
 };
+#[cfg(feature = "alloc")]
+use aegis_wire_fec::{FountainBlockCodec, FullEnvelopeRecord};
+#[cfg(feature = "raptorq-fec")]
+use aegis_wire_fec::{decode_raptorq, encode_raptorq};
 use ed25519_dalek::SigningKey;
 use heapless::Vec as HVec;
 use proptest::prelude::*;
 
+#[cfg(feature = "std")]
 fn decode_hex(hex_str: &str) -> Vec<u8> {
     assert!(hex_str.len().is_multiple_of(2));
     (0..hex_str.len())
@@ -103,6 +111,7 @@ fn handles_cover_all_six_kinds_and_reject_malformed() {
             let parsed = CompactHandle::from_str_handle(&text).expect("valid handle must parse");
             assert_eq!(parsed.kind, kind);
             assert_eq!(parsed.raw_bytes(), raw.as_slice());
+            #[cfg(feature = "alloc")]
             assert_eq!(parsed.to_string_handle(), text);
 
             let mut buf = [0u8; 64];
@@ -306,6 +315,7 @@ fn wire_budget_ceilings_match_specification() {
     );
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn official_noise_ik_and_xx_kat_vectors_match_cacophony() {
     // Official cacophony.txt Noise_IK_25519_ChaChaPoly_BLAKE2s KAT (lines 5505-5523)
@@ -672,33 +682,43 @@ fn reed_solomon_and_raptorq_recover_under_gilbert_elliott_channel_erasures() {
     }
 
     // 3. Gilbert-Elliott channel simulation: 16 KiB @patch payload over Fountain fallback + RFC 6330 RaptorQ
-    let mut rng = DeterministicRng::new(0x2026_1125);
-    let patch_payload: Vec<u8> = (0..16_384).map(|_| (rng.next_u64() & 0xFF) as u8).collect();
+    #[cfg(any(feature = "alloc", feature = "raptorq-fec"))]
+    {
+        let mut rng = DeterministicRng::new(0x2026_1125);
+        let patch_payload: Vec<u8> = (0..16_384).map(|_| (rng.next_u64() & 0xFF) as u8).collect();
 
-    // Pure alloc fountain fallback (no_std+alloc path): 16 KiB split into 64 x 256B + 24 repairs
-    let fountain_pkts = FountainBlockCodec::encode_with_repairs(&patch_payload, 256, 24).unwrap();
-    let mut ge_fountain = GilbertElliottChannel::lora_urban(9911);
-    let kept_fountain: Vec<_> = fountain_pkts
-        .into_iter()
-        .filter(|_| !ge_fountain.next_erased())
-        .collect();
-    assert!(kept_fountain.len() >= 64);
-    assert_eq!(
-        FountainBlockCodec::decode(&kept_fountain).unwrap(),
-        patch_payload
-    );
+        // Pure alloc fountain fallback (no_std+alloc path): 16 KiB split into 64 x 256B + 24 repairs
+        #[cfg(feature = "alloc")]
+        {
+            let fountain_pkts =
+                FountainBlockCodec::encode_with_repairs(&patch_payload, 256, 24).unwrap();
+            let mut ge_fountain = GilbertElliottChannel::lora_urban(9911);
+            let kept_fountain: Vec<_> = fountain_pkts
+                .into_iter()
+                .filter(|_| !ge_fountain.next_erased())
+                .collect();
+            assert!(kept_fountain.len() >= 64);
+            assert_eq!(
+                FountainBlockCodec::decode(&kept_fountain).unwrap(),
+                patch_payload
+            );
+        }
 
-    // RFC 6330 RaptorQ (`raptorq` Apache-2.0) under deterministic 20% + ~15% Gilbert-Elliott loss
-    let (rq_cfg, rq_pkts) = encode_raptorq(&patch_payload, 222, 55).unwrap();
-    let mut ge_rq = GilbertElliottChannel::sat_or_sms_intermittent(7733);
-    let kept_rq: Vec<Vec<u8>> = rq_pkts
-        .into_iter()
-        .enumerate()
-        .filter(|(idx, _)| idx % 5 != 0 && !ge_rq.next_erased())
-        .map(|(_, p)| p)
-        .collect();
-    assert!(kept_rq.len() >= 74);
-    assert_eq!(decode_raptorq(rq_cfg, &kept_rq).unwrap(), patch_payload);
+        // RFC 6330 RaptorQ (`raptorq` Apache-2.0) under deterministic 20% + ~15% Gilbert-Elliott loss
+        #[cfg(feature = "raptorq-fec")]
+        {
+            let (rq_cfg, rq_pkts) = encode_raptorq(&patch_payload, 222, 55).unwrap();
+            let mut ge_rq = GilbertElliottChannel::sat_or_sms_intermittent(7733);
+            let kept_rq: Vec<Vec<u8>> = rq_pkts
+                .into_iter()
+                .enumerate()
+                .filter(|(idx, _)| idx % 5 != 0 && !ge_rq.next_erased())
+                .map(|(_, p)| p)
+                .collect();
+            assert!(kept_rq.len() >= 74);
+            assert_eq!(decode_raptorq(rq_cfg, &kept_rq).unwrap(), patch_payload);
+        }
+    }
 
     // 4. Semtech AN1200.13 Time-on-Air check across virtual LoRa SF7-SF12
     let toa_sf7_100 = lora_time_on_air_us(7, 125_000, 100).unwrap();
@@ -756,9 +776,12 @@ proptest! {
         ];
         let kind = kinds[kind_idx];
         let handle = CompactHandle::from_raw(kind, &seed_bytes[..raw_len]).unwrap();
-        let text = handle.to_string_handle();
-        let reparsed = CompactHandle::from_str_handle(&text).unwrap();
-        prop_assert_eq!(reparsed, handle);
+        #[cfg(feature = "alloc")]
+        {
+            let text = handle.to_string_handle();
+            let reparsed = CompactHandle::from_str_handle(&text).unwrap();
+            prop_assert_eq!(reparsed, handle);
+        }
 
         let mut handles = HVec::new();
         handles.push(handle).unwrap();
@@ -794,6 +817,11 @@ proptest! {
         let ulen = gsm7_base85_decode(&armored[..alen], &mut unarmored).unwrap();
         prop_assert_eq!(&unarmored[..ulen], &buf[..n]);
     }
+}
+
+#[cfg(feature = "alloc")]
+proptest! {
+    #![proptest_config(stage0_proptest_config())]
 
     #[test]
     fn proptest_full_envelope_record_roundtrip(
@@ -859,6 +887,7 @@ proptest! {
     }
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn full_envelope_record_validates_bounds_and_rejects_corruption() {
     let h_sym = CompactHandle::from_str_handle("@sym:deadbeef01020304").unwrap();
@@ -1076,21 +1105,24 @@ fn differential_oracle_simd_rs_erasure_and_fountain_bit_exact() {
     }
 
     // 4. Fountain codec: systematic-only fast path, duplicate ESIs, tail-padded payload, and all-repair recovery.
-    let f_payload: Vec<u8> = (0..1_013).map(|_| rng.next_u64() as u8).collect();
-    let f_pkts = FountainBlockCodec::encode_with_repairs(&f_payload, 65, 16).unwrap();
-    let k_f = usize::from(f_pkts[0].source_k);
-    // Out-of-order systematic + duplicates -> systematic fast path
-    let mut sys_dup = Vec::new();
-    sys_dup.push(f_pkts[0].clone());
-    for i in (0..k_f).rev() {
-        sys_dup.push(f_pkts[i].clone());
+    #[cfg(feature = "alloc")]
+    {
+        let f_payload: Vec<u8> = (0..1_013).map(|_| rng.next_u64() as u8).collect();
+        let f_pkts = FountainBlockCodec::encode_with_repairs(&f_payload, 65, 16).unwrap();
+        let k_f = usize::from(f_pkts[0].source_k);
+        // Out-of-order systematic + duplicates -> systematic fast path
+        let mut sys_dup = Vec::new();
+        sys_dup.push(f_pkts[0].clone());
+        for i in (0..k_f).rev() {
+            sys_dup.push(f_pkts[i].clone());
+        }
+        assert_eq!(FountainBlockCodec::decode(&sys_dup).unwrap(), f_payload);
+        // Pure repair symbols only (zero systematic symbols) -> full Gaussian elimination path
+        assert_eq!(
+            FountainBlockCodec::decode(&f_pkts[k_f..2 * k_f]).unwrap(),
+            f_payload
+        );
     }
-    assert_eq!(FountainBlockCodec::decode(&sys_dup).unwrap(), f_payload);
-    // Pure repair symbols only (zero systematic symbols) -> full Gaussian elimination path
-    assert_eq!(
-        FountainBlockCodec::decode(&f_pkts[k_f..2 * k_f]).unwrap(),
-        f_payload
-    );
 }
 
 #[test]
@@ -1165,22 +1197,25 @@ fn differential_oracle_gsm7_and_codec_edge_cases() {
     );
 
     // 3. FullEnvelopeRecord::validate whitespace parity (including \x0b vertical tab & Unicode NBSP).
-    let h = CompactHandle::from_str_handle("@sym:0123456789abcdef").unwrap();
-    let mut rec = FullEnvelopeRecord {
-        run_id: "run\x0b1".to_string(),
-        sender_agent: "coord".to_string(),
-        recipient_agent: "worker".to_string(),
-        kind: AipKind::Heartbeat,
-        task_id: 1,
-        delta_seq: 0,
-        status: TaskStatus::Pending,
-        handles: vec![h],
-        touched_resources: vec![],
-        metric_deltas: vec![],
-        goal_revision: 1,
-        goal_round: 1,
-    };
-    assert_eq!(rec.encode_vec(), Err(WireError::InvalidField));
-    rec.run_id = "run\u{00A0}1".to_string();
-    assert_eq!(rec.encode_vec(), Err(WireError::InvalidField));
+    #[cfg(feature = "alloc")]
+    {
+        let h = CompactHandle::from_str_handle("@sym:0123456789abcdef").unwrap();
+        let mut rec = FullEnvelopeRecord {
+            run_id: "run\x0b1".to_string(),
+            sender_agent: "coord".to_string(),
+            recipient_agent: "worker".to_string(),
+            kind: AipKind::Heartbeat,
+            task_id: 1,
+            delta_seq: 0,
+            status: TaskStatus::Pending,
+            handles: vec![h],
+            touched_resources: vec![],
+            metric_deltas: vec![],
+            goal_revision: 1,
+            goal_round: 1,
+        };
+        assert_eq!(rec.encode_vec(), Err(WireError::InvalidField));
+        rec.run_id = "run\u{00A0}1".to_string();
+        assert_eq!(rec.encode_vec(), Err(WireError::InvalidField));
+    }
 }

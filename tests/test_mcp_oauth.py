@@ -692,3 +692,11 @@ def test_mcp_oauth_propagates_invalid_grant_and_purges_revoked_refresh_token() -
     assert "refresh_token" not in saved_after_refresh
     assert "access_token" not in saved_after_refresh
     assert "expires_at" not in saved_after_refresh
+
+
+def test_mcp_oauth_ssh_forward_hint_uses_safe_default_matching_rust_ffi() -> None:
+    from core.python.aegis.mcp_oauth import ssh_forward_hint
+
+    assert ssh_forward_hint(8765) == "ssh -N -L 8765:127.0.0.1:8765 remote-host.example"
+    with pytest.raises(ValueError, match="remote_host"):
+        ssh_forward_hint(8765, remote_host="<remote-host>")

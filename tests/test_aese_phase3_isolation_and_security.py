@@ -227,11 +227,14 @@ def test_os_isolation_probes_honest_tiers_negative_controls_and_fail_closed(
         assert live_res.negative_controls.outside_write_denied is True
         assert live_res.negative_controls.outside_read_denied is True
         assert live_res.negative_controls.scratch_write_allowed is True
+    elif live_res.platform == "linux" and live_res.isolation_level == "PROCESS_TREE_CONFINED":
+        assert live_res.tier1_process_tree_confined is True
+        assert live_res.error_code in {None, "OS_SANDBOX_NEGATIVE_CONTROL_REQUIRED"}
     else:
         assert live_res.error_code is not None
 
     # 5. Passing user-profile Python executable with require_os_sandbox=True either runs genuinely sandboxed
-    #    OR fails closed with OS_SANDBOX_RUNTIME_ACL_MISSING (never mutates global ACLs, never silently downgrades)
+    #    OR fails closed with a classified sandbox error (never mutates global ACLs, never silently downgrades)
     try:
         py_probe = probe_os_isolation(
             tmp_path / "py_target",
@@ -244,6 +247,7 @@ def test_os_isolation_probes_honest_tiers_negative_controls_and_fail_closed(
             "OS_SANDBOX_RUNTIME_ACL_MISSING",
             "SANDBOX_CAPABILITY_MISSING",
             "OS_SANDBOX_NEGATIVE_CONTROL_FAILED",
+            "OS_SANDBOX_NEGATIVE_CONTROL_REQUIRED",
         }
 
     # 6. macOS MUST explicitly fail closed with SANDBOX_CAPABILITY_MISSING per ADR-020
@@ -505,6 +509,7 @@ def test_review_hardening_phase3_sealer_url_ast_negative_controls_and_session_re
         "OS_SANDBOX_NETWORK_NOT_DENIED_BY_POLICY",
         "SANDBOX_CAPABILITY_MISSING",
         "OS_SANDBOX_RUNTIME_ACL_MISSING",
+        "OS_SANDBOX_NEGATIVE_CONTROL_REQUIRED",
     }
 
     # 3. SECURITY_BOUNDARY_RULES regex MUST detect string-literal open("/etc/passwd"), Path("x"), and `unsafe {`
@@ -1301,3 +1306,30 @@ def test_sec_aese_006_015_017_subdir_cargo_audit_ledger_and_ast_evasion_regressi
     )
     assert rep_c["ok"] is False
     assert "SECURITY_NEGATIVE_CONTROL_MISSING" in rep_c["error_codes"]
+
+
+def test_phase5_cargo_clean_config_probe_ignores_host_home_cargo_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host `~/.cargo/config.toml` (e.g. sccache/target-cpu on macOS) must not break `cargo-pos-clean-config`."""
+
+    fake_home = tmp_path / "fake_home"
+    (fake_home / ".cargo").mkdir(parents=True)
+    (fake_home / ".cargo" / "config.toml").write_text(
+        '[build]\nrustc-wrapper = "/opt/homebrew/bin/sccache"\nrustflags = ["-C", "target-cpu=apple-m1"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.delenv("CARGO_HOME", raising=False)
+
+    report = run_adversarial_vector_corpus(
+        categories=("SUBPROCESS_ENV_INJECTION",),
+        scratch_root=tmp_path / "scratch",
+        run_live_fs_vectors=True,
+    )
+    by_id = {item.vector_id: item for item in report.outcomes}
+    assert by_id["cargo-pos-clean-config"].passed is True
+    assert by_id["cargo-pos-clean-config"].actual == "ALLOWED"
+    assert by_id["cargo-deny-runner-override"].passed is True
+    assert by_id["cargo-deny-runner-override"].actual == "DENIED"

@@ -2621,9 +2621,7 @@ class _WindowsConfinedProcess:
         self.returncode: int | None = None
 
     def poll(self) -> int | None:
-        if self.returncode is not None:
-            return self.returncode
-        if not self._process_handle:
+        if sys.platform != "win32" or self.returncode is not None or not self._process_handle:
             return self.returncode
         import ctypes
         from ctypes import wintypes
@@ -2645,6 +2643,8 @@ class _WindowsConfinedProcess:
             return self.returncode
         if not self._process_handle:
             return 0 if self.returncode is None else self.returncode
+        if sys.platform != "win32":
+            raise OSError("_WindowsConfinedProcess.wait is only supported on Windows")
         import ctypes
         from ctypes import wintypes
 
@@ -2670,7 +2670,7 @@ class _WindowsConfinedProcess:
         return self.returncode
 
     def kill(self) -> None:
-        if not self._process_handle or self.poll() is not None:
+        if sys.platform != "win32" or not self._process_handle or self.poll() is not None:
             return
         import ctypes
         from ctypes import wintypes
@@ -2685,6 +2685,8 @@ class _WindowsConfinedProcess:
         if not handle:
             return
         self._process_handle = 0
+        if sys.platform != "win32":
+            return
         import ctypes
         from ctypes import wintypes
 
@@ -2707,6 +2709,9 @@ def _spawn_windows_confined_process(
     win_job: _WindowsVerificationJob,
 ) -> _WindowsConfinedProcess:
     """Spawn a Windows child atomically in `win_job` with strict `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`."""
+
+    if sys.platform != "win32":
+        raise OSError("_spawn_windows_confined_process is only supported on Windows")
 
     import ctypes
     import msvcrt
