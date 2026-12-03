@@ -2,7 +2,7 @@
   "deletion": "PROHIBITED_UNTIL_SUPERSESSION_PROOF",
   "direct_cutover": "PROHIBITED",
   "disposition_counts": {
-    "RETAIN_UNCHANGED": 301
+    "RETAIN_UNCHANGED": 302
   },
   "items": [
     {
@@ -1445,9 +1445,47 @@
       "side_effects": [
         "UNKNOWN"
       ],
-      "stable_id": "AESE-HOSTED_WORKFLOW_JOB-16AA7B92C94F22CB",
+      "stable_id": "AESE-HOSTED_WORKFLOW_JOB-93B1EBA7891B11BE",
       "supersession_rationale": "No stronger replacement evidence is recorded; preserve the existing authoritative path.",
-      "target": "build-and-attest"
+      "target": "build"
+    },
+    {
+      "claims_supported": [],
+      "cost": "UNKNOWN",
+      "current_status": "NOT_VERIFIED",
+      "dependencies": [],
+      "determinism": "UNKNOWN",
+      "domain": "RELEASE",
+      "evidence_produced": [],
+      "failure_semantics": "UNKNOWN",
+      "hardware_requirement": "UNKNOWN",
+      "inputs": [],
+      "invariants_checked": [],
+      "kind": "HOSTED_WORKFLOW_JOB",
+      "known_defects": [],
+      "mapping_status": "NOT_MAPPED",
+      "migration_disposition": "RETAIN_UNCHANGED",
+      "outputs": [],
+      "owner": "UNKNOWN_OWNER",
+      "path": ".github/workflows/release.yml",
+      "platform": "UNKNOWN",
+      "platform_requirement": "UNKNOWN",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "replacement_id": null,
+      "resource_cost": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "rollback_path": "Re-run the existing native runner directly.",
+      "runner_backend": "GitHub Actions job",
+      "runtime_class": "UNKNOWN",
+      "scope": ".github/workflows",
+      "security_criticality": "UNKNOWN",
+      "side_effects": [
+        "UNKNOWN"
+      ],
+      "stable_id": "AESE-HOSTED_WORKFLOW_JOB-0DDEE9AA589D196F",
+      "supersession_rationale": "No stronger replacement evidence is recorded; preserve the existing authoritative path.",
+      "target": "attest"
     },
     {
       "claims_supported": [],
@@ -11453,16 +11491,16 @@
   "phase": "PHASE_0_REBIND_REALITY",
   "schema": "aese-current-evidence-system-inventory-v1",
   "scope_counts": {
-    "inventoried_items": 301,
+    "inventoried_items": 302,
     "missing_scopes": 0,
     "represented_paths": 272,
     "tracked_files": 772,
-    "workflow_jobs": 29
+    "workflow_jobs": 30
   },
   "scope_policy": "tracked_files_only; native runners remain authoritative",
-  "source_head": "c6cb3b14a59ac259f4cb7a457a7c38d0d98015ad",
-  "source_tree_sha256": "68c931e9c80c474ccc8e95f6bb29a6e2b1d5e5e7131169f85d4fd907eda09596",
+  "source_head": "91ee2b585b8bbab85c9d9672c9929133477a0b99",
+  "source_tree_sha256": "613219e135656a570ea1b870ebca08eb502cdafc0b00621e79756d826729ba11",
   "status": "INVENTORY_COMPLETE_DISPOSITIONS_RETAINED_MAPPING_PENDING",
-  "worktree_epoch": "9148f7cae359ada4a1331d65f06ec0eb3495c5be0e1ed023849513e4f41791cd",
+  "worktree_epoch": "41d29d59bd1fe6e63606591ba124fe0ebbb50c0eed18563fa4edce2b1f63a2fa",
   "worktree_status": "DIRTY"
 }
