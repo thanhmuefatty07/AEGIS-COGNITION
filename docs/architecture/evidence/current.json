@@ -128,6 +128,19 @@
       "release_run_id": 32779649368,
       "status": "HISTORICAL",
       "reason": "These runs predate the current main SHA and cannot close current release provenance."
+    },
+    {
+      "commit": "06bc18e77e5422ead52cf2aadc879c7947cba8e1",
+      "ci_run_id": 47260372128,
+      "aegis_plugins_run_id": 47260371974,
+      "license_policy_run_id": 47260372010,
+      "hardware_buffer_run_id": 47260372116,
+      "memory_context_run_id": 47260372067,
+      "cross_platform_count_vector_sha256": "31dfcd101babd379324c391a2c76873e32f4c09832210db00ebb824886393357",
+      "nv010_evidence_id": "EV-NV-010-B671662F9B531338",
+      "nv015_evidence_id": "EV-NV-015-B3DAE554CE644BAC",
+      "status": "LIVE_VERIFIED_MAIN_PUSH",
+      "reason": "5/5 origin/main push workflows (30/30 jobs) passed on attempt 1 with PROVEN 3-OS cross-platform attestation and live main branch protection; subsequent commits require fresh runner evidence bound to HEAD."
     }
   ],
   "requirements": [

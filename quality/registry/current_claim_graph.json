@@ -4024,7 +4024,7 @@
       "classification": "FUTURE_ANCHOR_OR_RELEASE_OBLIGATION",
       "id": "AESE-BLOCKER-NV-010",
       "source_id": "NV-010",
-      "status": "NOT VERIFIED",
+      "status": "LIVE VERIFIED (GITHUB API)",
       "title": "Branch protection and hosted CI observation"
     },
     {
@@ -4059,7 +4059,7 @@
       "classification": "FUTURE_ANCHOR_OR_RELEASE_OBLIGATION",
       "id": "AESE-BLOCKER-NV-015",
       "source_id": "NV-015",
-      "status": "NOT VERIFIED",
+      "status": "LIVE VERIFIED (GITHUB ACTIONS)",
       "title": "GitHub hosted-runner evidence for current head"
     },
     {
@@ -4396,8 +4396,8 @@
   "mode": "SHADOW",
   "phase": "PHASE_1_CLAIM_EVIDENCE_GRAPH",
   "schema": "aese-shadow-claim-evidence-graph-v1",
-  "source_head": "2c05ae2c1cbdf98a07a002dca0750b7db84a24f2",
-  "source_tree_sha256": "5928aa0d5e99df0d3bbe01617e65d78697a63385c1717e5a5efaa11d10c514e6",
+  "source_head": "06bc18e77e5422ead52cf2aadc879c7947cba8e1",
+  "source_tree_sha256": "cc1d3e0c9524f03deec459e8e02dd8f6c75fdcf7dbd41dd8890f4033ee5d12b0",
   "status": "SHADOW_GRAPH_PARTIAL_MAPPING_SELECTION_DISABLED",
   "surfaces": [
     {
@@ -9287,6 +9287,6 @@
       "source_id": "AESE-011"
     }
   ],
-  "worktree_epoch": "fa2675be56052bc213e16ba66832d76a3141f9fabd25cc08ebf839198ac5bb58",
+  "worktree_epoch": "da816ad35c540fd1e940d1aa4f0439db534ffe1cfe8c8f20af77aaf626bfa47a",
   "worktree_status": "DIRTY"
 }

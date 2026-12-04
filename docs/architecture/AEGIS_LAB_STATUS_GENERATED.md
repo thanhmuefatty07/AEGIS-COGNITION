@@ -16,12 +16,12 @@ machine-readable registry remains authoritative.
 | NV-007 | Fuzz campaign evidence | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
 | NV-008 | Tier-1 wheel parity | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
 | NV-009 | Restore from external release backup | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
-| NV-010 | Branch protection and hosted CI observation | NOT VERIFIED | NO | non_blocking_registry_ids |
+| NV-010 | Branch protection and hosted CI observation | LIVE VERIFIED (GITHUB API) | NO | non_blocking_registry_ids |
 | NV-011 | GT96 requirement closure | IN PROGRESS | NO | non_blocking_registry_ids |
 | NV-012 | Production migration rehearsal | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
 | NV-013 | Miri and AddressSanitizer evidence | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
 | NV-014 | Communication exporter | NOT VERIFIED | NO | non_blocking_registry_ids |
-| NV-015 | GitHub hosted-runner evidence for current head | NOT VERIFIED | NO | non_blocking_registry_ids |
+| NV-015 | GitHub hosted-runner evidence for current head | LIVE VERIFIED (GITHUB ACTIONS) | NO | non_blocking_registry_ids |
 | NV-016 | Real multi-machine TCP cluster soak | LIVE VERIFIED (GCP / REMOTE) | YES | real_multi_machine_cluster_soak_missing |
 | NV-017 | Full QuickJS interpreter cold-start | LIVE VERIFIED (GCP / REMOTE) | YES | full_quickjs_interpreter_cold_start_missing |
 | NV-018 | Live provider HTTP 429 soak | LIVE VERIFIED (GCP / REMOTE) | YES | live_provider_429_soak_missing |
