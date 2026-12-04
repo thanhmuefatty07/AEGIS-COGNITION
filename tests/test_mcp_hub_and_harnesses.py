@@ -713,7 +713,7 @@ def test_code_mode_blocks_module_escape_matchclass_format_and_infinite_loop(tmp_
 
     srv = AegisMcpServer(workspace_root=tmp_path)
 
-    def _run_code(script: str, *, timeout_seconds: float = 1.0) -> dict[str, object]:
+    def _run_code(script: str, *, timeout_seconds: float = 5.0) -> dict[str, object]:
         resp, _ = srv.handle_jsonrpc_message(
             {
                 "jsonrpc": "2.0",

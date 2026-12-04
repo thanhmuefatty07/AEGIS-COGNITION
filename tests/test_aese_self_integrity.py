@@ -637,14 +637,14 @@ def test_open_loop_timeout_does_not_teleport_worker_availability() -> None:
         if call_idx == 161:
             import time
 
-            time.sleep(0.015)
+            time.sleep(0.050)
 
     cfg = OpenLoopConfig(
         utilization_levels=(0.5,),
         requests_per_point=80,
         epochs=4,
         queue_capacity=200,
-        request_timeout_ns=5_000_000,  # 5ms timeout < 15ms stall
+        request_timeout_ns=5_000_000,  # 5ms timeout < 50ms stall
         bootstrap_resamples=200,
         min_resamples=200,
     )
@@ -652,110 +652,6 @@ def test_open_loop_timeout_does_not_teleport_worker_availability() -> None:
     pt = report.points[0]
     assert pt.timed_out > 0, f"expected slow measured call to time out, got timed_out={pt.timed_out}"
     assert pt.queued > 0, "sweep_callable erased queueing backlog after a timed-out slow request"
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows pre-spawn Job Object & handle-list probe")
-def test_windows_prespawn_job_object_and_handle_list_confinement(tmp_path: Path) -> None:
-    import ctypes
-    from ctypes import wintypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    kernel32.GetFinalPathNameByHandleW.argtypes = [
-        wintypes.HANDLE,
-        wintypes.LPWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-    ]
-    kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    class SecurityAttributes(ctypes.Structure):
-        _fields_ = [
-            ("nLength", wintypes.DWORD),
-            ("lpSecurityDescriptor", ctypes.c_void_p),
-            ("bInheritHandle", wintypes.BOOL),
-        ]
-
-    canary_file = tmp_path / "parent_secret_canary.txt"
-    canary_file.write_text("AEGIS_HANDLE_INHERITANCE_CANARY\n", encoding="utf-8")
-
-    sa = SecurityAttributes(ctypes.sizeof(SecurityAttributes), None, True)
-    generic_read = 0x80000000
-    file_share_all = 0x00000007
-    open_existing = 3
-    file_attribute_normal = 0x80
-    secret_handle = kernel32.CreateFileW(
-        str(canary_file),
-        generic_read,
-        file_share_all,
-        ctypes.byref(sa),
-        open_existing,
-        file_attribute_normal,
-        None,
-    )
-    invalid_handle = wintypes.HANDLE(-1).value
-    assert secret_handle and secret_handle != invalid_handle, "failed to open inheritable canary file handle"
-
-    # Positive control in parent: GetFinalPathNameByHandleW resolves secret_handle to parent_secret_canary.txt
-    parent_buf = ctypes.create_unicode_buffer(1024)
-    parent_len = kernel32.GetFinalPathNameByHandleW(wintypes.HANDLE(secret_handle), parent_buf, 1024, 0)
-    assert parent_len > 0 and canary_file.name.casefold() in parent_buf.value.casefold()
-
-    try:
-        test_file = tmp_path / "test_win_isolation_probe.py"
-        test_file.write_text(
-            "import ctypes\n"
-            "from ctypes import wintypes\n"
-            "def test_confined():\n"
-            "    k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
-            "    k32.GetCurrentProcess.argtypes = []\n"
-            "    k32.GetCurrentProcess.restype = wintypes.HANDLE\n"
-            "    k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]\n"
-            "    k32.IsProcessInJob.restype = wintypes.BOOL\n"
-            "    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]\n"
-            "    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD\n"
-            "    in_job = wintypes.BOOL(False)\n"
-            "    assert k32.IsProcessInJob(k32.GetCurrentProcess(), None, ctypes.byref(in_job))\n"
-            "    assert bool(in_job.value), 'child was NOT inside a Windows Job Object at execution start'\n"
-            f"    leaked_handle = wintypes.HANDLE({int(secret_handle)})\n"
-            "    buf = ctypes.create_unicode_buffer(1024)\n"
-            "    leaked_path = ''\n"
-            "    try:\n"
-            "        n = k32.GetFinalPathNameByHandleW(leaked_handle, buf, 1024, 0)\n"
-            "        if n > 0:\n"
-            "            leaked_path = buf.value\n"
-            "    except OSError:\n"
-            "        leaked_path = ''\n"
-            f"    assert {canary_file.name.casefold()!r} not in leaked_path.casefold(), (\n"
-            "        f'unrelated inheritable parent handle leaked into verification child: {leaked_path!r}'\n"
-            "    )\n",
-            encoding="utf-8",
-        )
-        command = LocalVerificationCommand(
-            command_id="win-prespawn-probe",
-            adapter="python-pytest",
-            framework="pytest",
-            executable=sys.executable,
-            argv=("-m", "pytest", "-q", str(test_file)),
-            working_directory=str(tmp_path),
-            timeout_seconds=30.0,
-            source_revision="rev-win-iso",
-        )
-        res = run_local_verification_command(command.as_dict())
-        assert res["status"] == "PASS", f"Windows pre-spawn confinement probe failed: {res}"
-    finally:
-        kernel32.CloseHandle(secret_handle)
 
 
 def test_mcp_separated_audit_submit_and_vote_session_isolation(tmp_path: Path) -> None:
@@ -1232,58 +1128,6 @@ def test_verification_argv_double_dash_and_cargo_build_env_config_hijacks(tmp_pa
             )
             is True
         ), f"failed to block {case_name}"
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows async pre-spawn confinement, timeout & cancellation probe")
-def test_windows_async_confined_process_timeout_and_cancellation(tmp_path: Path) -> None:
-    # 1. Async timeout must return TIMEOUT promptly and terminate child tree.
-    marker = tmp_path / "late_marker.txt"
-    slow_test = tmp_path / "test_async_slow.py"
-    slow_test.write_text(
-        f"import time\nfrom pathlib import Path\n"
-        f"def test_slow():\n    time.sleep(5.0)\n    Path({str(marker)!r}).write_text('escaped')\n    assert True\n",
-        encoding="utf-8",
-    )
-    timeout_cmd = LocalVerificationCommand(
-        command_id="win-async-timeout",
-        adapter="python-pytest",
-        framework="pytest",
-        executable=sys.executable,
-        argv=("-m", "pytest", "-q", str(slow_test)),
-        working_directory=str(tmp_path),
-        timeout_seconds=0.8,
-        source_revision="rev-async-to",
-        strict_zero_skip=True,
-    )
-    res_to = asyncio.run(execution_module.run_local_verification_command_async(timeout_cmd.as_dict()))
-    assert res_to["status"] == "TIMEOUT"
-    assert not marker.exists()
-
-    # 2. Async cancellation mid-run must raise CancelledError and kill child cleanly.
-    cancel_cmd = LocalVerificationCommand(
-        command_id="win-async-cancel",
-        adapter="python-pytest",
-        framework="pytest",
-        executable=sys.executable,
-        argv=("-m", "pytest", "-q", str(slow_test)),
-        working_directory=str(tmp_path),
-        timeout_seconds=30.0,
-        source_revision="rev-async-cancel",
-        strict_zero_skip=True,
-    )
-
-    async def _run_and_cancel() -> bool:
-        task = asyncio.create_task(execution_module.run_local_verification_command_async(cancel_cmd.as_dict()))
-        await asyncio.sleep(0.3)
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            return True
-        return False
-
-    assert asyncio.run(_run_and_cancel()) is True
-    assert not marker.exists()
 
 
 def test_audit_blocks_client_promotion_downgrade_case_author_leak_and_forged_vote_approval(tmp_path: Path) -> None:

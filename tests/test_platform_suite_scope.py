@@ -22,6 +22,8 @@ WINDOWS_CASES = {
     "test_windows_installer_stops_at_native_exit_seven[cargo]",
     "test_windows_installer_stops_at_native_exit_seven[git]",
     "test_cmd_environment_indirection_preserves_percent_and_metacharacters_in_paths",
+    "test_windows_prespawn_job_object_and_handle_list_confinement",
+    "test_windows_async_confined_process_timeout_and_cancellation",
 }
 
 

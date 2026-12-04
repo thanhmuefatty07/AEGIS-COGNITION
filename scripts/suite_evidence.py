@@ -1414,6 +1414,44 @@ def verify_receipt(path: Path) -> tuple[bool, str]:
     return True, f"receipt verified successfully ({passed}/{discovered} passed, digest={recorded_digest[:16]}...)"
 
 
+_SANITIZED_PYTEST_FAILURE_RE = re.compile(
+    r"^(?:FAILED|ERROR) (?:tests|core/python|scripts)/[A-Za-z0-9_./:-]+(?:\[[A-Za-z0-9_./:,= -]{1,120}\])?"
+)
+_FORBIDDEN_DIAGNOSTIC_SUBSTRINGS = (
+    "/Users/",
+    "/home/",
+    "/var/",
+    "/tmp/",
+    "/private/",
+    "C:\\",
+    "D:\\",
+    ":\\",
+    "://",
+    "..",
+)
+
+
+def _extract_sanitized_pytest_failures(output: str, *, limit: int = 20) -> list[str]:
+    """Return up to `limit` sanitized repo-relative pytest failure node IDs (no stdout/tracebacks/paths)."""
+
+    matches: list[str] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        match = _SANITIZED_PYTEST_FAILURE_RE.match(line)
+        if match is None:
+            continue
+        node = match.group(0)
+        if any(token in node for token in _FORBIDDEN_DIAGNOSTIC_SUBSTRINGS):
+            continue
+        if node not in seen:
+            seen.add(node)
+            matches.append(node)
+            if len(matches) >= limit:
+                break
+    return matches
+
+
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "run":
         sys.argv.pop(1)
@@ -1611,6 +1649,9 @@ def main() -> int:
         printable_result: Mapping[str, object] = result
     else:
         printable_result = _public_status(result)
+        if exit_code != 0 or status == "FAILED":
+            for failed_node in _extract_sanitized_pytest_failures(output):
+                print(failed_node, file=sys.stderr)
     print(json.dumps(printable_result, sort_keys=True))
     return exit_code if exit_code != 0 else (1 if status == "FAILED" else 0)
 

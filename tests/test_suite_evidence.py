@@ -1243,3 +1243,80 @@ def test_suite_evidence_main_pytest_runner_appends_addopts_override(
     assert len(executed_commands) == 1
     cmd = executed_commands[0]
     assert ("-o", "addopts=") in itertools.pairwise(cmd)
+
+
+def test_github_actions_failure_emits_only_sanitized_pytest_node_ids_to_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    unix_host_path = "/" + "Users" + "/ci-runner"
+    win_host_path = "C:" + "\\" + "Users" + "\\" + "ci-runner"
+    lines = [
+        "SECRET_ENV_VALUE=super-secret-token",
+        f"Traceback at {unix_host_path}/work/repo/tests/test_alpha.py:12",
+        f"FAILED tests/test_alpha.py::test_one - AssertionError: SECRET_ENV_VALUE leaked at {unix_host_path}/foo",
+        "FAILED core/python/tests.py::TestSuite::test_param[aegis_cognition/a.py-IMPORT] - RuntimeError: boom",
+        f"ERROR tests/test_alpha.py::test_setup_err - fixture error {win_host_path}\\secret",
+        f"FAILED tests/test_leak.py::test_bad[{unix_host_path}/secret] - should be dropped",
+        "FAILED tests/test_alpha.py::test_one - duplicate node id must be deduped",
+    ] + [f"FAILED tests/test_many.py::test_case_{idx} - AssertionError: detail_{idx}" for idx in range(25)]
+    fake_output = "\n".join(lines) + "\n"
+
+    out_file = tmp_path / "receipt.json"
+    status_file = tmp_path / "status.json"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(suite, "run_command", lambda _cmd, _timeout: (fake_output, "", 1, False))
+    monkeypatch.setattr(
+        suite,
+        "_pytest_report",
+        lambda _path: (
+            {"discovered": 30, "passed": 2, "failed": 28, "ignored": 0, "filtered": 0, "skipped": 0},
+            "a" * 64,
+            128,
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "suite_evidence.py",
+            "--name",
+            "pytest-ci-fail",
+            "--gate-id",
+            "pytest-ci-fail",
+            "--owner-id",
+            "ci-test",
+            "--timeout-seconds",
+            "10",
+            "--output",
+            str(out_file),
+            "--status-output",
+            str(status_file),
+            "--",
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/",
+        ],
+    )
+
+    assert suite.main() == 1
+    captured = capsys.readouterr()
+
+    public_status = json.loads(captured.out)
+    assert public_status["schema"] == "aegis-suite-status-v1"
+    assert public_status["status"] == "FAILED"
+    assert "SECRET_ENV_VALUE" not in captured.out
+    assert unix_host_path not in captured.out
+
+    err_lines = captured.err.splitlines()
+    assert len(err_lines) == 20
+    assert err_lines[0] == "FAILED tests/test_alpha.py::test_one"
+    assert err_lines[1] == "FAILED core/python/tests.py::TestSuite::test_param[aegis_cognition/a.py-IMPORT]"
+    assert err_lines[2] == "ERROR tests/test_alpha.py::test_setup_err"
+    assert all("test_leak" not in line for line in err_lines)
+    assert "SECRET_ENV_VALUE" not in captured.err
+    assert unix_host_path not in captured.err
+    assert win_host_path not in captured.err
+    assert "AssertionError" not in captured.err

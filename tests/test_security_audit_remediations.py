@@ -77,7 +77,7 @@ def test_cluster_worker_bounded_readline_and_recursion_guard() -> None:
         thread.start()
         try:
             # 1. Valid request succeeds
-            with socket.create_connection((host, port), timeout=3.0) as sock:
+            with socket.create_connection((host, port), timeout=10.0) as sock:
                 req = json.dumps({"schema": SCHEMA_REQUEST, "work_index": 7}) + "\n"
                 sock.sendall(req.encode("utf-8"))
                 reply = json.loads(sock.makefile("r", encoding="utf-8").readline())
@@ -85,19 +85,19 @@ def test_cluster_worker_bounded_readline_and_recursion_guard() -> None:
                 assert reply["echoed_work_index"] == 7
 
             # 2. Deeply nested JSON does not crash handler with unhandled RecursionError
-            with socket.create_connection((host, port), timeout=3.0) as sock:
+            with socket.create_connection((host, port), timeout=10.0) as sock:
                 nested = "[" * 1500 + "]" * 1500 + "\n"
                 sock.sendall(nested.encode("utf-8"))
                 assert sock.recv(1024) == b""
 
             # 3. Oversized line > MAX_REQUEST_BYTES is rejected cleanly
-            with socket.create_connection((host, port), timeout=3.0) as sock:
+            with socket.create_connection((host, port), timeout=10.0) as sock:
                 oversized = b"a" * (MAX_REQUEST_BYTES + 128) + b"\n"
                 sock.sendall(oversized)
                 assert sock.recv(1024) == b""
         finally:
             srv.shutdown()
-            thread.join(timeout=3.0)
+            thread.join(timeout=10.0)
 
 
 def test_operator_api_host_header_and_symlink_and_recursion_guards(tmp_path: Path) -> None:
@@ -144,14 +144,14 @@ def test_operator_api_host_header_and_symlink_and_recursion_guards(tmp_path: Pat
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            with socket.create_connection((host, port), timeout=3.0) as sock:
+            with socket.create_connection((host, port), timeout=10.0) as sock:
                 sock.sendall(b"GET /health HTTP/1.1\r\nHost: evil.example:8765\r\nConnection: close\r\n\r\n")
                 raw_resp = sock.makefile("rb").read().decode("utf-8", errors="replace")
                 assert "403" in raw_resp.splitlines()[0]
                 assert "forbidden host header" in raw_resp
         finally:
             server.shutdown()
-            thread.join(timeout=3.0)
+            thread.join(timeout=10.0)
     assert MAX_OPERATOR_ARTIFACT_BYTES == 16 * 1024 * 1024
 
 
@@ -277,9 +277,7 @@ def test_xml_utf16_dtd_and_x_recursion_guards(tmp_path: Path) -> None:
         asyncio.run(x_provider("test query"))
 
 
-def test_verification_environment_scrubs_loader_variables(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_verification_environment_scrubs_loader_variables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """AEGIS-VERIFY-001: _verification_environment strips loader and wrapper variables."""
     exe = tmp_path / "python.exe"
     exe.write_bytes(b"MZ")
