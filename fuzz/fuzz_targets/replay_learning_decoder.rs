@@ -44,13 +44,7 @@ fuzz_target!(|payload: &[u8]| {
         if h.iter().all(|&b| b == 0) {
             h[0] = 1;
         }
-        let ev = RunEvent::checkpoint_sealed(
-            (idx as u64) + 1,
-            run_id,
-            (idx as u128) + 10,
-            h,
-            prev,
-        );
+        let ev = RunEvent::checkpoint_sealed((idx as u64) + 1, run_id, (idx as u128) + 10, h, prev);
         let _ = ev.is_valid();
         prev = ev.event_hash;
         events.push(ev);

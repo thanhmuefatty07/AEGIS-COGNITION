@@ -4406,8 +4406,8 @@
   "mode": "SHADOW",
   "phase": "PHASE_1_CLAIM_EVIDENCE_GRAPH",
   "schema": "aese-shadow-claim-evidence-graph-v1",
-  "source_head": "1ad2b58c8bbda03509437853687c39fec0747715",
-  "source_tree_sha256": "6135032c1971ef610fe51302d3132ca427a3d83d1cd697778c1db4393bf3c5a1",
+  "source_head": "885cb7c078f098f61d0eb762c511968e8829e0ae",
+  "source_tree_sha256": "7e59d565abffa87269bdd109f012fbad581783f7b5d8a32cfed7d13e6367a621",
   "status": "SHADOW_GRAPH_PARTIAL_MAPPING_SELECTION_DISABLED",
   "surfaces": [
     {
@@ -9703,6 +9703,6 @@
       "source_id": "AESE-011"
     }
   ],
-  "worktree_epoch": "e8c28d3b0c2130cc72a99b115d48d6896eee5c58383be68f28e239b300ea50c3",
+  "worktree_epoch": "448cbfa97a9a9f2ba94f6e5d99036ccf047c737fb82c51f4c8ccf3b9bee8da90",
   "worktree_status": "DIRTY"
 }

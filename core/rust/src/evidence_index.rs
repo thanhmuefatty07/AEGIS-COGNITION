@@ -1955,7 +1955,11 @@ impl HotLexicalIndex {
 
     /// Okapi BM25 (`k1 = 1.2`, `b = 0.75`) ranked lexical retrieval with IDF weighting
     /// and document-length normalization, returning `EvidenceCandidateTier::LexicalBm25`.
-    pub fn query_bm25_top_k(&self, query_terms: &[&str], limit: usize) -> Vec<CandidateEvidenceRef> {
+    pub fn query_bm25_top_k(
+        &self,
+        query_terms: &[&str],
+        limit: usize,
+    ) -> Vec<CandidateEvidenceRef> {
         let mut scratch = self.query_scratch();
         self.query_bm25_top_k_into_scratch(query_terms, limit, &mut scratch)
             .to_vec()
@@ -1990,8 +1994,9 @@ impl HotLexicalIndex {
                     let tf = f64::from(posting.term_frequency);
                     let dl = f64::from(self.docs[posting.doc_index].doc_len.max(1));
                     let denom = tf + K1 * (1.0 - B + B * (dl / avgdl));
-                    let contribution =
-                        ((idf * (tf * (K1 + 1.0)) / denom) * SCORE_SCALE).round().max(1.0) as u32;
+                    let contribution = ((idf * (tf * (K1 + 1.0)) / denom) * SCORE_SCALE)
+                        .round()
+                        .max(1.0) as u32;
                     if scratch.score_epochs[posting.doc_index] != scratch.query_epoch {
                         scratch.score_epochs[posting.doc_index] = scratch.query_epoch;
                         scratch.scores[posting.doc_index] = contribution;
@@ -2037,7 +2042,8 @@ impl HotLexicalIndex {
                 let raw = u64::from(scratch.scores[doc_index]);
                 let quantized = ((raw.saturating_mul(u64::from(CANDIDATE_SCORE_PPM_MAX)))
                     / u64::from(max_score))
-                .clamp(1, u64::from(CANDIDATE_SCORE_PPM_MAX)) as u32;
+                .clamp(1, u64::from(CANDIDATE_SCORE_PPM_MAX))
+                    as u32;
                 scratch.results.push(CandidateEvidenceRef::new(
                     doc.evidence_ref_hash,
                     doc.segment_id,

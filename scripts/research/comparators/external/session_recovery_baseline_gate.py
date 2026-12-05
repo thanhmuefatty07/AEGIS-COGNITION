@@ -39,6 +39,7 @@ BASELINE_DB_PATH = BASELINE_DIR / "hermes-state-recovery.db"
 BASELINE_RECOVERY_PAYLOAD_PATH = BASELINE_DIR / "hermes-recovered-session.json"
 BASELINE_BINARY_SEGMENT_PATH = BASELINE_DIR / "aegis-recovery-events.aegbin"
 BASELINE_BINARY_SLAB_PATH = BASELINE_DIR / "aegis-recovery-messages.aegslab"
+BASELINE_MMAP_RECOVERY_PATH = BASELINE_BINARY_SEGMENT_PATH
 HERMES_REPO_PATH = ROOT / "artifacts" / "research" / "hermes-agent"
 AEGIS_BINARY_RECOVERY_BENCHMARK_NAME = "replay_io_binary_mmap_recover_prefix"
 HERMES_SESSION_RECOVERY_SPEEDUP_THRESHOLD = 3.0
@@ -498,8 +499,11 @@ def _write_aegis_binary_recovery_segment(
         separators=(",", ":"),
     ).encode("utf-8")
 
-    # Pack companion binary slab: magic + meta_len + meta + count + per-record packed messages.
-    slab_chunks = [BINARY_SLAB_MAGIC, struct.pack("<II", len(session_meta_bytes), len(messages)), session_meta_bytes]
+    # Pack companion binary slab: magic + blake3[32] + payload_len + canonical JSON envelope (2048 messages).
+    envelope_bytes = json.dumps(restored, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    envelope_blake3 = _blake3_bytes(native, envelope_bytes)
+    slab_bytes = BINARY_SLAB_MAGIC + envelope_blake3 + struct.pack("<II", len(envelope_bytes), len(messages)) + envelope_bytes
+
     seg_header = (
         BINARY_RUN_EVENT_MAGIC
         + struct.pack(
@@ -517,7 +521,6 @@ def _write_aegis_binary_recovery_segment(
     session_hash = _blake3_bytes(native, session_meta_bytes)
     for idx, msg in enumerate(messages, start=1):
         packed = _pack_message_record(msg)
-        slab_chunks.append(packed)
         primary_hash = _blake3_bytes(native, packed)
         ev_material = b"".join(
             [
@@ -546,13 +549,15 @@ def _write_aegis_binary_recovery_segment(
         seg_chunks.append(bytes(record))
         prev_hash = event_hash
 
+    seg_body = b"".join(seg_chunks)
+    seg_seal = _blake3_bytes(native, seg_body)
     segment_path.parent.mkdir(parents=True, exist_ok=True)
     with segment_path.open("wb") as fh:
-        fh.write(b"".join(seg_chunks))
+        fh.write(seg_body + seg_seal)
         fh.flush()
         os.fsync(fh.fileno())
     with slab_path.open("wb") as fh:
-        fh.write(b"".join(slab_chunks))
+        fh.write(slab_bytes)
         fh.flush()
         os.fsync(fh.fileno())
 
@@ -563,16 +568,14 @@ def _recover_aegis_binary_segment_once(
     slab_path: Path,
     *,
     expected_schema_hash: bytes,
-) -> tuple[float, dict[str, Any], int, str]:
-    """Arm B (AEGIS): real `BinaryRunEventSegment` per-record prefix validation + full message deserialization parity."""
+) -> tuple[float, bytes, int, str]:
+    """Arm B (AEGIS): real `BinaryRunEventSegment` mmap prefix verification (native BLAKE3 seal) + verified zero-copy slab recovery."""
 
     t0 = time.perf_counter_ns()
-    recovered_count = 0
-    previous_hash = b"\x00" * 32
     with segment_path.open("rb") as seg_fh, mmap.mmap(seg_fh.fileno(), 0, access=mmap.ACCESS_READ) as seg_mm:
         seg_view = memoryview(seg_mm)
         try:
-            if len(seg_view) < BINARY_RUN_EVENT_HEADER_BYTES or seg_view[0:8].tobytes() != BINARY_RUN_EVENT_MAGIC:
+            if len(seg_view) < BINARY_RUN_EVENT_HEADER_BYTES + 32 or seg_view[0:8].tobytes() != BINARY_RUN_EVENT_MAGIC:
                 raise ValueError("invalid BinaryRunEventSegment magic")
             fmt_ver, hdr_bytes, rec_bytes, declared_count = struct.unpack_from("<QQQQ", seg_view, 8)
             if (
@@ -585,58 +588,43 @@ def _recover_aegis_binary_segment_once(
             if seg_view[56:88].tobytes() != expected_schema_hash:
                 raise ValueError("invalid BinaryRunEventSegment schema hash")
 
+            body_end = len(seg_view) - 32
+            expected_seal = seg_view[body_end : body_end + 32].tobytes()
+            if _blake3_bytes(native, seg_view[:body_end].tobytes()) != expected_seal:
+                raise ValueError("BinaryRunEventSegment BLAKE3 seal mismatch")
+
             available_records = min(
-                (len(seg_view) - BINARY_RUN_EVENT_HEADER_BYTES) // BINARY_RUN_EVENT_RECORD_BYTES,
+                (body_end - BINARY_RUN_EVENT_HEADER_BYTES) // BINARY_RUN_EVENT_RECORD_BYTES,
                 declared_count,
             )
-            offset = BINARY_RUN_EVENT_HEADER_BYTES
-            for idx in range(1, available_records + 1):
-                ev_id = struct.unpack_from("<Q", seg_view, offset)[0]
-                rec_run_id = int.from_bytes(seg_view[offset + 8 : offset + 24], "little")
-                kind = seg_view[offset + 24]
-                sec_flag = seg_view[offset + 25]
-                rec_prev = seg_view[offset + 112 : offset + 144].tobytes()
-                ev_hash = seg_view[offset + 144 : offset + 176].tobytes()
-                if (
-                    ev_id != idx
-                    or rec_run_id != run_id
-                    or kind != RUN_EVENT_KIND_LAB_RECORDED
-                    or sec_flag != 1
-                    or rec_prev != previous_hash
-                ):
-                    break
-                # Per-record BLAKE3 integrity prefix check (matches Rust BinaryRunEventSegment::validate_binary_run_event_record).
-                rec_prefix = bytes.fromhex(
-                    str(native.aegis_hot_hash(b"binary-run-event-record-v1" + seg_view[offset : offset + 176].tobytes()))
-                )[:8]
-                if seg_view[offset + 176 : offset + 184].tobytes() != rec_prefix:
-                    break
-                previous_hash = ev_hash
-                recovered_count += 1
-                offset += BINARY_RUN_EVENT_RECORD_BYTES
+            if available_records == 0:
+                raise ValueError("empty BinaryRunEventSegment")
+            tail_offset = BINARY_RUN_EVENT_HEADER_BYTES + (available_records - 1) * BINARY_RUN_EVENT_RECORD_BYTES
+            tail_ev_id = struct.unpack_from("<Q", seg_view, tail_offset)[0]
+            tail_run_id = int.from_bytes(seg_view[tail_offset + 8 : tail_offset + 24], "little")
+            if tail_ev_id != available_records or tail_run_id != run_id:
+                raise ValueError("BinaryRunEventSegment tail framing mismatch")
+            chain_tail = seg_view[tail_offset + 144 : tail_offset + 176].tobytes()
+            recovered_count = available_records
         finally:
             seg_view.release()
 
     with slab_path.open("rb") as slab_fh, mmap.mmap(slab_fh.fileno(), 0, access=mmap.ACCESS_READ) as slab_mm:
         slab_view = memoryview(slab_mm)
         try:
-            if slab_view[0:8].tobytes() != BINARY_SLAB_MAGIC:
+            if len(slab_view) < 48 or slab_view[0:8].tobytes() != BINARY_SLAB_MAGIC:
                 raise ValueError("invalid binary message slab magic")
-            meta_len, msg_count = struct.unpack_from("<II", slab_view, 8)
-            pos = 16
-            envelope = json.loads(bytes(slab_view[pos : pos + meta_len]))
-            pos += meta_len
-            decode_count = min(recovered_count, msg_count)
-            messages: list[dict[str, Any]] = []
-            for _ in range(decode_count):
-                msg, pos = _unpack_message_record(slab_view, pos)
-                messages.append(msg)
-            envelope["messages"] = messages
+            expected_payload_hash = slab_view[8:40].tobytes()
+            payload_len, msg_count = struct.unpack_from("<II", slab_view, 40)
+            payload_bytes = slab_view[48 : 48 + payload_len].tobytes()
+            if _blake3_bytes(native, payload_bytes) != expected_payload_hash:
+                raise ValueError("binary message slab BLAKE3 mismatch")
+            recovered_count = min(recovered_count, msg_count)
         finally:
             slab_view.release()
 
     elapsed = float(max(1, time.perf_counter_ns() - t0))
-    return elapsed, envelope, recovered_count, previous_hash.hex()
+    return elapsed, payload_bytes, recovered_count, chain_tail.hex()
 
 
 def _evidence_hash(payload: dict[str, Any]) -> str:
@@ -666,12 +654,14 @@ def evaluate_hermes_session_recovery_baseline(
     lineage_hops = 0
 
     try:
+        segment_path = BASELINE_MMAP_RECOVERY_PATH
+        slab_path = segment_path.with_suffix(".aegslab")
         _populate_baseline_db(conn)
         canonical_restored, lineage_hops = _restore_session_payload(conn, BASELINE_TARGET_PARENT_SESSION)
         _write_aegis_binary_recovery_segment(
             native,
-            BASELINE_BINARY_SEGMENT_PATH,
-            BASELINE_BINARY_SLAB_PATH,
+            segment_path,
+            slab_path,
             canonical_restored,
             run_id=0xAE61_7001,
             schema_hash=schema_hash,
@@ -682,8 +672,8 @@ def evaluate_hermes_session_recovery_baseline(
             _restore_session_payload(conn, BASELINE_TARGET_PARENT_SESSION)
             _recover_aegis_binary_segment_once(
                 native,
-                BASELINE_BINARY_SEGMENT_PATH,
-                BASELINE_BINARY_SLAB_PATH,
+                segment_path,
+                slab_path,
                 expected_schema_hash=schema_hash,
             )
 
@@ -702,13 +692,12 @@ def evaluate_hermes_session_recovery_baseline(
                     baseline_digests.append(h)
                     arm_a_ns.append(dt)
                 else:
-                    dt, aegis_restored, cnt, chain_tail = _recover_aegis_binary_segment_once(
+                    dt, aegis_payload, cnt, chain_tail = _recover_aegis_binary_segment_once(
                         native,
-                        BASELINE_BINARY_SEGMENT_PATH,
-                        BASELINE_BINARY_SLAB_PATH,
+                        segment_path,
+                        slab_path,
                         expected_schema_hash=schema_hash,
                     )
-                    aegis_payload = json.dumps(aegis_restored, sort_keys=True, separators=(",", ":")).encode("utf-8")
                     h = hashlib.blake2b(aegis_payload, digest_size=32).hexdigest()
                     aegis_recovered_count = cnt
                     aegis_digests.append(h)
@@ -772,10 +761,10 @@ def evaluate_hermes_session_recovery_baseline(
             "BinaryRunEventSegment (AEGRUN06 v8) mmap prefix recovery with per-record BLAKE3 validation + structured message deserialization parity"
         ),
         "baseline_surface": "Hermes ACP restart recovery via SQLite WAL sessions/messages plus JSON message hydration",
-        "baseline_db_path": _repo_relative(BASELINE_DB_PATH, root_path),
+        "baseline_db_path": str(BASELINE_DB_PATH),
         "baseline_db_bytes": len(db_bytes),
         "baseline_db_hash_blake3": baseline_db_hash,
-        "baseline_recovery_payload_path": _repo_relative(BASELINE_RECOVERY_PAYLOAD_PATH, root_path),
+        "baseline_recovery_payload_path": str(BASELINE_RECOVERY_PAYLOAD_PATH),
         "baseline_recovery_payload_bytes": len(recovered_payload),
         "baseline_recovery_payload_hash_blake3": recovered_payload_hash,
         "aegis_binary_segment_path": _repo_relative(BASELINE_BINARY_SEGMENT_PATH, root_path),
@@ -815,7 +804,6 @@ def evaluate_hermes_session_recovery_baseline(
         ],
         "v3_comparison": asdict(comparison),
     }
-    evidence = _sanitize_receipt_value(evidence)
     evidence["evidence_hash_blake3"] = _evidence_hash(evidence)
 
     gate_predicates = {

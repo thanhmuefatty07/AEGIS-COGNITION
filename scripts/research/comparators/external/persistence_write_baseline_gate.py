@@ -666,10 +666,10 @@ def evaluate_hermes_persistence_baseline(
         "durability_mode": "explicit_fsync_parity (SQLite WAL synchronous=FULL vs Rust SegmentedArrowAuditStream sync_all + BinaryRunEventSegment os.fsync)",
         "aegis_replacement_surface": "SegmentedArrowAuditStream + BinaryRunEventSegment durable append/flush with replay sidecar evidence",
         "baseline_surface": "Hermes ACP save path SessionManager._persist -> SessionDB.replace_messages full transcript rewrite (WAL mode, synchronous=FULL)",
-        "baseline_db_path": _repo_relative(BASELINE_DB_PATH, root_path),
+        "baseline_db_path": str(BASELINE_DB_PATH),
         "baseline_db_bytes": len(db_bytes),
         "baseline_db_hash_blake3": baseline_db_hash,
-        "baseline_transcript_path": _repo_relative(BASELINE_TRANSCRIPT_PATH, root_path),
+        "baseline_transcript_path": str(BASELINE_TRANSCRIPT_PATH),
         "baseline_transcript_bytes": len(transcript),
         "baseline_transcript_hash_blake3": transcript_hash,
         "paired_blocks": BASELINE_PAIRED_BLOCKS,
@@ -710,7 +710,6 @@ def evaluate_hermes_persistence_baseline(
         ],
         "v3_comparison": asdict(comparison),
     }
-    evidence = _sanitize_receipt_value(evidence)
     evidence["evidence_hash_blake3"] = _evidence_hash(evidence)
 
     gate_predicates = {

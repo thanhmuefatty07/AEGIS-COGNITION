@@ -376,25 +376,26 @@ def evaluate_hermes_rpc_baseline(
     aegis_digests: list[str] = []
     hydrated_count = 0
     mmap_hydrated_count = 0
-    with MmapBridgeFrame(BASELINE_MMAP_PATH) as mmap_frame:
-        host_before = BenchmarkHostSample.capture()
-        for _ in range(BASELINE_WARMUPS):
-            _run_json_rpc_once(frames)
-            _decode_mmap_frames_once(mmap_frame)
-        for order in paired_ab_ba_schedule(BASELINE_ROUNDS):
-            exec_order.append(order)
-            for arm in order:
-                if arm == "A":
-                    dt_a, dig_a, cnt_a = _run_json_rpc_once(frames)
-                    arm_a_ns.append(dt_a)
-                    baseline_digests.append(dig_a)
-                    hydrated_count = cnt_a
-                else:
-                    dt_b, dig_b, cnt_b = _decode_mmap_frames_once(mmap_frame)
-                    arm_b_ns.append(dt_b)
-                    aegis_digests.append(dig_b)
-                    mmap_hydrated_count = cnt_b
-        host_after = BenchmarkHostSample.capture()
+    deterministic_flags: list[bool] = []
+    host_before = BenchmarkHostSample.capture()
+    for _ in range(BASELINE_WARMUPS):
+        _measure_json_rpc_context_ns(frames, rounds=1)
+        _measure_equal_workload_mmap_frames_ns(BASELINE_MMAP_PATH, frames, rounds=1)
+    for order in paired_ab_ba_schedule(BASELINE_ROUNDS):
+        exec_order.append(order)
+        for arm in order:
+            if arm == "A":
+                dt_a, dig_a, cnt_a, det_a = _measure_json_rpc_context_ns(frames, rounds=1)
+                arm_a_ns.append(float(dt_a))
+                baseline_digests.append(str(dig_a))
+                hydrated_count = int(cnt_a)
+                deterministic_flags.append(bool(det_a))
+            else:
+                dt_b, dig_b, cnt_b = _measure_equal_workload_mmap_frames_ns(BASELINE_MMAP_PATH, frames, rounds=1)
+                arm_b_ns.append(float(dt_b))
+                aegis_digests.append(str(dig_b))
+                mmap_hydrated_count = int(cnt_b)
+    host_after = BenchmarkHostSample.capture()
 
     env = EnvironmentFingerprintV3.capture_host(
         host_before, after=host_after, network_policy="offline", workspace_root=ROOT
