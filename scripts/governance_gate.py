@@ -12,7 +12,7 @@ REQUIRED_DEPENDENCIES = {
     "arrow-buffer": "60",
     "blake3": "1.8",
     "pyo3": "0.29.2",
-        "wasmtime": "50.0.3",
+        "wasmtime": "50.0.4",
 }
 GOVERNANCE_DOMAINS = [
     "runtime",

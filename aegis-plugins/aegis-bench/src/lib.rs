@@ -4,7 +4,9 @@ pub mod stats;
 
 pub use environment::{
     ContaminationVerdict, EnvironmentCheckReport, EnvironmentFingerprintV3, HostSampleV3,
-    compute_steal_ratio, parse_darwin_pmset_therm, parse_proc_stat_steal,
+    compute_steal_ratio, compute_windows_load_avg, detect_allocator_from_env, format_cpu_list,
+    parse_darwin_pmset_therm, parse_linux_cpus_allowed_list,
+    parse_linux_physical_cores_from_cpuinfo, parse_proc_stat_steal, parse_python_version_output,
 };
 pub use open_loop::{
     HDR_MAX_VALUE_NS, HdrHistogramLog, LatencyPercentiles, OpenLoopCalibration, OpenLoopConfig,
@@ -19,16 +21,17 @@ pub use stats::{
     McNemarResult, MetricDirection, NewcombeWilsonDiffCi, PairedComparisonV3,
     PairedEstimandComparisonV3, SensitivitySelfTestReport, SesoiPolicy, SutCanaryReport,
     WilcoxonResult, WilsonScoreCi, apply_holm_bonferroni_to_comparisons, bca_confidence_interval,
-    cliffs_delta, evaluate_paired_comparison_v3, evaluate_paired_comparison_v3_configured,
-    evaluate_paired_comparison_v3_enforced, exact_mcnemar_test, hodges_lehmann_pseudomedian,
-    holm_bonferroni, lemire_bounded_index, mann_whitney_u_test, matched_rank_biserial,
-    newcombe_wilson_diff_ci, normal_cdf, normal_inv_cdf, pass_at_k_with_bca_ci,
-    quantile_type7_sorted, run_canary_sensitivity_self_test, run_sut_canary_check, seed_from_label,
-    sha256_hex, splitmix64_next, unbiased_pass_at_k, wilcoxon_signed_rank_test, wilson_score_ci,
+    bca_confidence_interval_with_min_resamples, blake2b_256_hex, cliffs_delta,
+    compute_sut_canary_attestation_hash, evaluate_paired_comparison_v3,
+    evaluate_paired_comparison_v3_configured, evaluate_paired_comparison_v3_enforced,
+    exact_mcnemar_test, hodges_lehmann_pseudomedian, holm_bonferroni, lemire_bounded_index,
+    mann_whitney_u_test, matched_rank_biserial, newcombe_wilson_diff_ci, normal_cdf,
+    normal_inv_cdf, pass_at_k_with_bca_ci, quantile_type7_sorted, run_canary_sensitivity_self_test,
+    run_sut_canary_check, seed_from_label, sha256_hex, splitmix64_next, unbiased_pass_at_k,
+    wilcoxon_signed_rank_test, wilson_score_ci,
 };
 
 use serde::{Deserialize, Serialize};
-use stats::bca_confidence_interval_with_min_resamples;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -166,6 +169,25 @@ where
     EmpiricalDistribution::from_samples(metric_name, &samples, MIN_DEV_BOOTSTRAP_RESAMPLES)
 }
 
+fn format_payload_tag(idx: usize, buf: &mut [u8; 24]) -> &str {
+    buf[0] = b'p';
+    if idx == 0 {
+        buf[1] = b'0';
+        return std::str::from_utf8(&buf[..2]).unwrap_or("p0");
+    }
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    let mut value = idx;
+    while value > 0 {
+        pos -= 1;
+        digits[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    let len = digits.len() - pos;
+    buf[1..1 + len].copy_from_slice(&digits[pos..]);
+    std::str::from_utf8(&buf[..1 + len]).unwrap_or("p")
+}
+
 /// Measure a real closure while folding every iteration's output bytes into an in-loop
 /// SHA-256 accumulator, preventing timing-vs-validation split and dead-code elimination.
 pub fn measure_closure_with_output_digest<F>(
@@ -186,11 +208,14 @@ where
     }
     let mut acc = InLoopOutputAccumulator::new();
     let mut samples = Vec::with_capacity(payloads.len());
+    let mut tag_buf = [0u8; 24];
     for (idx, payload) in payloads.iter().enumerate() {
         let start = std::time::Instant::now();
         let out = std::hint::black_box(op(payload));
-        acc.fold_iteration(idx, &format!("p{idx}"), &out);
-        samples.push(start.elapsed().as_secs_f64() * 1_000_000_000.0);
+        let elapsed_ns = start.elapsed().as_secs_f64() * 1_000_000_000.0;
+        let tag = format_payload_tag(idx, &mut tag_buf);
+        acc.fold_iteration(idx, tag, &out);
+        samples.push(elapsed_ns);
     }
     let dist =
         EmpiricalDistribution::from_samples(metric_name, &samples, MIN_DEV_BOOTSTRAP_RESAMPLES)?;
@@ -936,5 +961,282 @@ mod tests {
         );
         let ratio = compute_steal_ratio(Some((20, 1000)), Some((25, 2000))).unwrap();
         assert!((ratio - 0.005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn blake2b_256_and_sut_canary_hash_match_python_benchmark_gate_golden_vectors() {
+        // RFC 7693 BLAKE2b-256 standard vectors
+        assert_eq!(
+            blake2b_256_hex(b""),
+            "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8"
+        );
+        assert_eq!(
+            blake2b_256_hex(b"abc"),
+            "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+        );
+        // Multi-block input (>128 bytes) produces deterministic 64-hex digest
+        let multi = vec![0x42u8; 300];
+        let multi_dig = blake2b_256_hex(&multi);
+        assert_eq!(multi_dig.len(), 64);
+        assert_ne!(multi_dig, blake2b_256_hex(&multi[..299]));
+
+        // Independent golden hashes computed by scripts/benchmark_gate.py::_expected_canary_attestation_hash
+        let h1 = compute_sut_canary_attestation_hash(
+            "WORKLOAD_SCALING",
+            &"1".repeat(64),
+            true,
+            2.125,
+            &["a".repeat(64), "b".repeat(64)],
+            true,
+            true,
+            Some(&"c".repeat(64)),
+            Some(&"d".repeat(64)),
+        );
+        assert_eq!(
+            h1,
+            "50f20ead974a07d75ddb242fb38f69e5b12582eff02eef81b132d3795dd79b23"
+        );
+
+        let h2 = compute_sut_canary_attestation_hash(
+            "WORKLOAD_SCALING",
+            &"2".repeat(64),
+            false,
+            0.000015,
+            &["e".repeat(64), "f".repeat(64)],
+            true,
+            false,
+            Some(&"3".repeat(64)),
+            Some(&"4".repeat(64)),
+        );
+        assert_eq!(
+            h2,
+            "d8bc8260fe662ae8a7396db32de69d5381040e91672b98fe59e29ebb8dabd452"
+        );
+
+        let h3 = compute_sut_canary_attestation_hash(
+            "WORKTREE_SUT_PERTURBATION",
+            &"5".repeat(64),
+            true,
+            2.0,
+            &["6".repeat(64), "7".repeat(64)],
+            true,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(
+            h3,
+            "b14d922ef2143fa104e493f6ba5772274bcd18c4e5729709bdfccd0708fdb1b3"
+        );
+
+        // Live run_sut_canary_check populates unified schema/mode/acc_*_digest and self-consistent BLAKE2b hash
+        let payload_n = vec![7u8; 4096];
+        let payload_2n = vec![7u8; 16_384];
+        let fresh_a: &[u8] = b"canary-fresh-alpha";
+        let fresh_b: &[u8] = b"canary-fresh-beta";
+        let kernel = |input: &[u8]| -> Vec<u8> {
+            let mut acc = 0u64;
+            for (idx, &b) in input.iter().enumerate() {
+                for _ in 0..8 {
+                    acc = acc
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(u64::from(b) ^ (idx as u64));
+                }
+            }
+            acc.to_le_bytes().to_vec()
+        };
+        let report = run_sut_canary_check(
+            b"sut-v3-bytes",
+            &payload_n,
+            &payload_2n,
+            &[fresh_a, fresh_b],
+            12,
+            1.15,
+            kernel,
+            |inp, out, _dig| out == kernel(inp).as_slice(),
+        )
+        .unwrap();
+        assert_eq!(report.schema, "aegis-sut-canary-report-v3");
+        assert_eq!(report.mode, "WORKLOAD_SCALING");
+        assert_eq!(report.acc_n_digest.len(), 64);
+        assert_eq!(report.acc_2n_digest.len(), 64);
+        assert_ne!(report.acc_n_digest, report.acc_2n_digest);
+        let recomputed = compute_sut_canary_attestation_hash(
+            &report.mode,
+            &report.sut_provenance_hash,
+            report.passed,
+            report.scaling_ratio,
+            &report.fresh_input_digests,
+            report.valid_output_accepted,
+            report.corrupted_output_rejected,
+            Some(&report.acc_n_digest),
+            Some(&report.acc_2n_digest),
+        );
+        assert_eq!(report.canary_attestation_hash, recomputed);
+    }
+
+    #[test]
+    fn measure_closure_with_output_digest_matches_zero_alloc_tags_and_excludes_hash_from_timer() {
+        let payloads: [&[u8]; 3] = [b"alpha", b"beta", b"gamma"];
+        let sut = |input: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(input.len());
+            for &b in input {
+                out.push(b.wrapping_add(1));
+            }
+            out
+        };
+        let (dist, digest, distinct) =
+            measure_closure_with_output_digest("tag_parity", 1, &payloads, sut).unwrap();
+        assert_eq!(dist.sample_count, 3);
+        assert_eq!(distinct, 3);
+
+        // Verify exact tag sequence "p0", "p1", "p2" parity with InLoopOutputAccumulator
+        let mut expected_acc = InLoopOutputAccumulator::new();
+        for (idx, payload) in payloads.iter().enumerate() {
+            let out = sut(payload);
+            let tag = format!("p{idx}");
+            expected_acc.fold_iteration(idx, &tag, &out);
+        }
+        assert_eq!(digest, expected_acc.digest());
+    }
+
+    #[test]
+    fn open_loop_sharded_workers_hdr_merge_and_concurrent_calibration() {
+        // 1. HdrHistogramLog::merge preserves exact counts, sum, min, max, and quantiles
+        let mut h1 = HdrHistogramLog::new();
+        let mut h2 = HdrHistogramLog::new();
+        let mut combined_direct = HdrHistogramLog::new();
+        for v in 1..=500u64 {
+            let ns = v * 1_000;
+            h1.record_ns(ns);
+            combined_direct.record_ns(ns);
+        }
+        for v in 501..=1_000u64 {
+            let ns = v * 1_000;
+            h2.record_ns(ns);
+            combined_direct.record_ns(ns);
+        }
+        h1.merge(&h2);
+        let merged_summary = h1.summary();
+        let direct_summary = combined_direct.summary();
+        assert_eq!(merged_summary.count, direct_summary.count);
+        assert!((merged_summary.mean_ns - direct_summary.mean_ns).abs() < 1e-9);
+        assert!((merged_summary.p50_ns - direct_summary.p50_ns).abs() < 1e-9);
+        assert!((merged_summary.p99_ns - direct_summary.p99_ns).abs() < 1e-9);
+        assert_eq!(merged_summary.max_ns, direct_summary.max_ns);
+
+        // 2. Real concurrent multi-worker calibration succeeds and tracks worker concurrency
+        let cal = OpenLoopHarness::calibrate_capacity_concurrent(128, 4, || {
+            let mut st = 0x1234_5678u64;
+            move || {
+                let mut acc = 0u64;
+                for _ in 0..32 {
+                    acc ^= splitmix64_next(&mut st);
+                }
+                std::hint::black_box(acc);
+            }
+        })
+        .unwrap();
+        assert!(cal.stable);
+        assert!(cal.mu_max_ops_per_sec > 0.0);
+        assert_eq!(cal.peak_queue_depth, 4);
+        assert!(cal.probe_requests >= 128);
+
+        // 3. Multi-worker lock-free sharded sweep completes cleanly without losing accounting
+        let cfg = OpenLoopConfig {
+            utilization_levels: vec![0.25],
+            requests_per_point: 40,
+            epochs: 4,
+            queue_capacity: 64,
+            worker_threads: 4,
+            request_timeout_ns: 5_000_000_000,
+            bootstrap_resamples: 200,
+            alpha: 0.05,
+            seed: 0xAE61_500E,
+        };
+        let report = OpenLoopHarness::sweep_closure("sharded_4w", &cfg, || {
+            let mut st = 0xBEEF_u64;
+            move || {
+                let mut acc = 0u64;
+                for _ in 0..64 {
+                    acc ^= splitmix64_next(&mut st);
+                }
+                std::hint::black_box(acc);
+            }
+        })
+        .unwrap();
+        assert_eq!(report.execution_mode, OpenLoopMode::LiveConcurrentOpenLoop);
+        assert_eq!(report.points.len(), 1);
+        let pt = &report.points[0];
+        assert_eq!(pt.offered, 40);
+        assert_eq!(pt.admitted + pt.rejected_queue_full, 40);
+        assert_eq!(pt.completed + pt.timed_out, pt.admitted);
+        assert!(pt.completed > 0);
+        assert_eq!(pt.service_latency.count, pt.completed as u64);
+        assert_eq!(pt.sojourn_latency.count, pt.completed as u64);
+    }
+
+    #[test]
+    fn environment_probes_parse_linux_windows_allocator_and_python_version() {
+        assert_eq!(format_cpu_list(&[]), "unpinned");
+        assert_eq!(format_cpu_list(&[3]), "3");
+        assert_eq!(format_cpu_list(&[0, 1, 2, 3]), "0-3");
+        assert_eq!(format_cpu_list(&[5, 0, 2, 3, 2, 7, 8]), "0,2-3,5,7-8");
+
+        let proc_status = "Name:\taegis\nCpus_allowed:\t0000000f\nCpus_allowed_list:\t0-3,8\n";
+        assert_eq!(
+            parse_linux_cpus_allowed_list(proc_status).as_deref(),
+            Some("0-3,8")
+        );
+        assert_eq!(parse_linux_cpus_allowed_list("Name:\taegis\n"), None);
+
+        let cpuinfo_ht = concat!(
+            "processor\t: 0\nphysical id\t: 0\ncore id\t\t: 0\n\n",
+            "processor\t: 1\nphysical id\t: 0\ncore id\t\t: 0\n\n",
+            "processor\t: 2\nphysical id\t: 0\ncore id\t\t: 1\n\n",
+            "processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n",
+        );
+        assert_eq!(parse_linux_physical_cores_from_cpuinfo(cpuinfo_ht), Some(3));
+        assert_eq!(parse_linux_physical_cores_from_cpuinfo(""), None);
+
+        assert_eq!(
+            parse_python_version_output("Python 3.14.7\r\n").as_deref(),
+            Some("3.14.7")
+        );
+        assert_eq!(parse_python_version_output("not python"), None);
+
+        assert_eq!(
+            detect_allocator_from_env(Some("custom-alloc"), None, None),
+            "custom-alloc"
+        );
+        assert_eq!(
+            detect_allocator_from_env(None, Some("/usr/lib/libjemalloc.so.2"), None),
+            "jemalloc"
+        );
+        assert_eq!(
+            detect_allocator_from_env(None, Some("libmimalloc.so"), None),
+            "mimalloc"
+        );
+        assert_eq!(
+            detect_allocator_from_env(None, None, Some("background_thread:true")),
+            "jemalloc"
+        );
+        let default_alloc = detect_allocator_from_env(None, None, None);
+        assert!(!default_alloc.is_empty());
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        assert_ne!(default_alloc, "system");
+
+        // Windows GetSystemTimes math: 50% busy on 4 logical CPUs => load_avg = 2.0
+        let load = compute_windows_load_avg(100, 200, 100, 300, 500, 200, 4).unwrap();
+        assert!((load - 2.0).abs() < 1e-12, "load={load}");
+        // Counter rollback or zero delta fails closed to None
+        assert!(compute_windows_load_avg(200, 200, 100, 100, 200, 100, 4).is_none());
+        assert!(compute_windows_load_avg(100, 200, 100, 100, 200, 100, 4).is_none());
+
+        let env = EnvironmentFingerprintV3::capture_local_best_effort("offline");
+        assert!(env.logical_cpus > 0);
+        assert!(!env.allocator.trim().is_empty());
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        assert_ne!(env.pinned_cores, "unpinned");
     }
 }

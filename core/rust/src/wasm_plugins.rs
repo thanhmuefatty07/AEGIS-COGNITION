@@ -1,4 +1,4 @@
-//! Bounded native Wasmtime 50.0.3 execution for untrusted, compute-only WebAssembly plugins.
+//! Bounded native Wasmtime 50.0.4 execution for untrusted, compute-only WebAssembly plugins.
 //!
 //! Replaces external git-pinned Extism wrapper with an audited, zero-IO, zero-network
 //! `extism:host/env` guest ABI hosted directly on `wasmtime::Engine` + `PoolingAllocationConfig`.

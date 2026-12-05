@@ -47,6 +47,7 @@ thiserror = "2"
 aegis-graph-core = { path = "crates/aegis-graph-core" }
 aegis-accel-kernels = { path = "crates/aegis-accel-kernels" }
 aegis-wire-fec = { path = "crates/aegis-wire-fec" }
+aegis-bench = { path = "../../aegis-plugins/aegis-bench" }
 memmap2 = "0.9"
 notify = "8.2.0"
 parking_lot = "0.12"
@@ -63,7 +64,7 @@ serde_json = "1.0"
 regex = "1.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-wasmtime = { version = "=50.0.3", default-features = false, features = ["cranelift", "pooling-allocator", "parallel-compilation", "runtime", "std"] }
+wasmtime = { version = "=50.0.4", default-features = false, features = ["cranelift", "pooling-allocator", "parallel-compilation", "runtime", "std"] }
 wasmparser = { version = "=0.261.0", optional = true }
 wat = "=1.261.0"
 blake3 = "1.8"

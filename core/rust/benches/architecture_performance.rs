@@ -12,12 +12,53 @@ use aegis_nerve::ipc::MpmcFrameRing;
 use aegis_nerve::memory::frame::{MemoryEdge, MemoryGraph, SemanticNode};
 use aegis_nerve::message::MessageFrame;
 use aegis_nerve::sandbox::WasmtimeSandbox;
-use aegis_nerve::shm::{create_region, read_seqlock_frame, write_seqlock_frame};
+use aegis_nerve::shm::{
+    SEQLOCK_HEADER_BYTES, SharedMemoryRegion, create_region, read_seqlock_frame_into,
+    write_seqlock_frame,
+};
 use aegis_nerve::task_ledger::{TaskCard, TaskLedger};
-use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
+};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+#[derive(Clone, Copy)]
+struct SendShmRegion {
+    ptr: *mut u8,
+    size: usize,
+    alignment: usize,
+}
+
+// SAFETY: Backing `MmapMut` lives strictly longer than all reader threads which are joined
+// before `_mmap` drops; concurrent readers use `read_seqlock_frame_into` atomic protocol.
+unsafe impl Send for SendShmRegion {}
+unsafe impl Sync for SendShmRegion {}
+
+impl SendShmRegion {
+    fn as_region(self) -> SharedMemoryRegion {
+        SharedMemoryRegion {
+            ptr: self.ptr,
+            size: self.size,
+            alignment: self.alignment,
+        }
+    }
+}
+
+#[inline]
+fn touch_all_pages_stride_4096(buf: &[u8]) -> u64 {
+    let mut acc = 0u64;
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        acc = acc.wrapping_add(u64::from(buf[offset]));
+        offset += 4096;
+    }
+    if let Some(&last) = buf.last() {
+        acc = acc.wrapping_add(u64::from(last));
+    }
+    acc
+}
 
 const SAMPLE_SIZE: usize = 200;
 const WARMUP_SECS: u64 = 3;
@@ -207,67 +248,170 @@ fn benchmark_communication_payloads(c: &mut Criterion) {
         ("IPC-005_payload_16MiB", 16 * 1024 * 1024),
     ] {
         let payload = deterministic_bytes(bytes, 0x5A);
+        let batch_size = if bytes >= 1024 * 1024 {
+            // Prevents multi-gigabyte Criterion batch allocation spikes on 1 MiB / 16 MiB payloads.
+            BatchSize::PerIteration
+        } else {
+            BatchSize::SmallInput
+        };
         group.throughput(Throughput::Bytes(bytes as u64));
         group.bench_function(id, |bencher| {
             bencher.iter_batched(
                 || payload.clone(),
                 |buf| {
                     let frame = MessageFrame::new(black_box(buf));
-                    black_box((frame.is_valid(), frame.payload.len()))
+                    let page_acc = touch_all_pages_stride_4096(&frame.payload);
+                    black_box((frame.is_valid(), frame.payload.len(), page_acc))
                 },
-                BatchSize::SmallInput,
+                batch_size,
             );
         });
     }
 
-    // Concurrent multi-thread producer/consumer contention on MpmcFrameRing
-    let ring = Arc::new(MpmcFrameRing::with_capacity(256).expect("mpmc ring"));
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let bg_ring = Arc::clone(&ring);
-    let bg_stop = Arc::clone(&stop_flag);
-    let bg_payload = deterministic_bytes(1024, 0x77);
-    let bg_handle = std::thread::spawn(move || {
-        let mut seq = 10u128;
-        while !bg_stop.load(Ordering::Relaxed) {
-            let f = MessageFrame::with_identity(seq, 2, bg_payload.clone());
-            if bg_ring.try_send(f).is_err() {
-                std::hint::spin_loop();
-            } else {
-                seq += 1;
-            }
-            if bg_ring.try_recv().is_none() {
-                std::thread::yield_now();
-            }
-        }
-    });
-
-    let ring_payload = deterministic_bytes(1024, 0x5A);
-    group.throughput(Throughput::Bytes(1024));
-    group.bench_function("IPC-006_mpmc_ring_send_recv_1KiB", |bencher| {
-        bencher.iter_batched(
-            || MessageFrame::with_identity(1, 1, ring_payload.clone()),
-            |frame| {
-                let sent = ring.try_send(black_box(frame));
-                let recvd = ring.try_recv();
-                black_box((sent.is_ok(), recvd.is_some()))
-            },
-            BatchSize::SmallInput,
-        );
-    });
-    stop_flag.store(true, Ordering::Relaxed);
-    bg_handle.join().expect("join MPMC contention worker");
-
-    let shm_file = tempfile::NamedTempFile::new().expect("shm file");
-    let (_mmap, region) =
-        create_region(shm_file.path().to_str().expect("utf8 path"), 8192, 64).expect("region");
-    let seqlock_payload = deterministic_bytes(1024, 0x3C);
-    group.throughput(Throughput::Bytes(1024));
-    group.bench_function("IPC-007_shm_seqlock_roundtrip_1KiB", |bencher| {
-        bencher.iter(|| unsafe {
-            write_seqlock_frame(&region, black_box(&seqlock_payload)).expect("seqlock write");
-            black_box(read_seqlock_frame(&region, 16).expect("seqlock read"));
+    // Full-page-touched 16 MiB MmapBridgeFrame verification (stride-4096 fault + BLAKE3).
+    let mmap_16m_file = tempfile::NamedTempFile::new().expect("16MiB mmap frame");
+    let mmap_16m_payload = deterministic_bytes(16 * 1024 * 1024, 0x91);
+    write_mmap_bridge_frame(mmap_16m_file.path(), 1, 2, &mmap_16m_payload)
+        .expect("write 16MiB mmap frame");
+    group.throughput(Throughput::Bytes((16 * 1024 * 1024) as u64));
+    group.bench_function("IPC-005b_mmap_bridge_16MiB_full_page", |bencher| {
+        bencher.iter(|| {
+            let view = open_mmap_bridge_view(black_box(mmap_16m_file.path())).expect("open 16MiB");
+            let hash_ok = view.payload_hash_matches().expect("hash check");
+            let payload_slice = view.payload().expect("payload slice");
+            let page_acc = touch_all_pages_stride_4096(payload_slice);
+            black_box((hash_ok, page_acc))
         });
     });
+
+    // Multi-thread scaling (1, 2, 4, 8 producer/consumer contention threads) on MpmcFrameRing.
+    let ring_payload = deterministic_bytes(1024, 0x5A);
+    group.throughput(Throughput::Bytes(1024));
+    for &worker_threads in &[1usize, 2, 4, 8] {
+        let ring = Arc::new(MpmcFrameRing::with_capacity(512).expect("mpmc ring"));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut bg_handles = Vec::with_capacity(worker_threads);
+        for tid in 0..worker_threads {
+            let bg_ring = Arc::clone(&ring);
+            let bg_stop = Arc::clone(&stop_flag);
+            let bg_payload = deterministic_bytes(1024, (0x70u8).wrapping_add(tid as u8));
+            bg_handles.push(std::thread::spawn(move || {
+                let mut seq = ((tid as u128) + 1) * 1_000_000;
+                while !bg_stop.load(Ordering::Acquire) {
+                    let f = MessageFrame::with_identity(seq, (tid as u128) + 2, bg_payload.clone());
+                    if bg_ring.try_send(f).is_err() {
+                        std::hint::spin_loop();
+                    } else {
+                        seq += 1;
+                    }
+                    if bg_ring.try_recv().is_none() {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+
+        group.bench_with_input(
+            BenchmarkId::new(
+                "IPC-006_mpmc_ring_send_recv_1KiB",
+                format!("{worker_threads}t"),
+            ),
+            &worker_threads,
+            |bencher, _| {
+                bencher.iter_batched(
+                    || MessageFrame::with_identity(1, 1, ring_payload.clone()),
+                    |frame| {
+                        let sent = ring.try_send(black_box(frame));
+                        let recvd = ring.try_recv();
+                        black_box((sent.is_ok(), recvd.is_some()))
+                    },
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+        stop_flag.store(true, Ordering::Release);
+        for handle in bg_handles {
+            handle.join().expect("join MPMC contention worker");
+        }
+    }
+
+    // Real multi-thread concurrent reader/writer contention on SHM seqlock (1, 2, 4, 8 readers).
+    let shm_file = tempfile::NamedTempFile::new().expect("shm file");
+    let (_mmap, region) = create_region(
+        shm_file.path().to_str().expect("utf8 path"),
+        SEQLOCK_HEADER_BYTES + 8192,
+        SEQLOCK_HEADER_BYTES,
+    )
+    .expect("region");
+    let send_region = SendShmRegion {
+        ptr: region.ptr,
+        size: region.size,
+        alignment: region.alignment,
+    };
+    let seqlock_payload = deterministic_bytes(1024, 0x3C);
+    // SAFETY: `_mmap` is live and aligned to `SEQLOCK_HEADER_BYTES`; single initial publish.
+    unsafe {
+        write_seqlock_frame(&region, &seqlock_payload).expect("initial seqlock publish");
+    }
+    group.throughput(Throughput::Bytes(1024));
+    for &reader_threads in &[1usize, 2, 4, 8] {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let torn_reads = Arc::new(AtomicU64::new(0));
+        let mut readers = Vec::with_capacity(reader_threads);
+        for _ in 0..reader_threads {
+            let stop_c = Arc::clone(&stop_flag);
+            let torn_c = Arc::clone(&torn_reads);
+            readers.push(std::thread::spawn(move || {
+                let mut reader_scratch = Vec::with_capacity(1024);
+                let local_region = send_region.as_region();
+                while !stop_c.load(Ordering::Acquire) {
+                    // SAFETY: `local_region` points into `_mmap` which outlives this joined thread.
+                    match unsafe {
+                        read_seqlock_frame_into(&local_region, 128, &mut reader_scratch)
+                    } {
+                        Ok(_) => {
+                            if reader_scratch.len() != 1024 {
+                                torn_c.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err("seqlock read contention budget exhausted") => {
+                            std::thread::yield_now();
+                        }
+                        Err(_) => {
+                            torn_c.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }));
+        }
+
+        let mut writer_scratch = Vec::with_capacity(1024);
+        group.bench_with_input(
+            BenchmarkId::new(
+                "IPC-007_shm_seqlock_contention_1KiB",
+                format!("1w_{reader_threads}r"),
+            ),
+            &reader_threads,
+            |bencher, _| {
+                bencher.iter(|| unsafe {
+                    let seq = write_seqlock_frame(&region, black_box(&seqlock_payload))
+                        .expect("seqlock write");
+                    let rseq = read_seqlock_frame_into(&region, 128, &mut writer_scratch)
+                        .expect("seqlock read");
+                    black_box((seq, rseq, writer_scratch.len()))
+                });
+            },
+        );
+        stop_flag.store(true, Ordering::Release);
+        for handle in readers {
+            handle.join().expect("join seqlock reader");
+        }
+        assert_eq!(
+            torn_reads.load(Ordering::Acquire),
+            0,
+            "seqlock observed torn/corrupt read under {reader_threads}-reader contention"
+        );
+    }
 
     let connected_graph = build_connected_memory_graph(1_000);
     group.throughput(Throughput::Elements(1_000));

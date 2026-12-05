@@ -71,7 +71,9 @@ use aegis_nerve::skill_registry::{
 };
 use aegis_nerve::task_ledger::{TaskCard, TaskLedger};
 use aegis_nerve::tool_gateway::{ToolExecutionGateway, evidence_contract_hash};
-use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
+};
 use std::path::PathBuf;
 
 struct BenchAdapter;
@@ -317,79 +319,136 @@ fn bench_layout_validation(c: &mut Criterion) {
     });
 }
 
+const REALISTIC_FRAME_SIZES: &[(&str, usize)] = &[
+    ("256B", 256),
+    ("4KiB", 4 * 1024),
+    ("64KiB", 64 * 1024),
+    ("1MiB", 1024 * 1024),
+];
+
+fn bench_realistic_payload(len: usize, salt: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = (len as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(u64::from(salt));
+    for idx in 0..len {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        out.push(((state >> 56) as u8) ^ ((idx & 0xFF) as u8));
+    }
+    out
+}
+
 fn bench_message_to_zero_copy(c: &mut Criterion) {
-    let message = MessageFrame::with_identity(1, 2, vec![1, 2, 3, 4]);
-    c.bench_function("message_to_zero_copy", |b| {
-        b.iter(|| black_box(message_to_zero_copy(black_box(&message)).is_ok()))
-    });
+    let mut group = c.benchmark_group("message_to_zero_copy");
+    for &(label, size) in REALISTIC_FRAME_SIZES {
+        let message = MessageFrame::with_identity(1, 2, bench_realistic_payload(size, 0x11));
+        group.throughput(Throughput::Bytes(size as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(label), &size, |b, _| {
+            b.iter(|| black_box(message_to_zero_copy(black_box(&message)).is_ok()));
+        });
+    }
+    group.finish();
 }
 
 fn bench_zero_copy_roundtrip(c: &mut Criterion) {
-    let message = MessageFrame::with_identity(1, 2, vec![1, 2, 3, 4]);
-
-    c.bench_function("zero_copy_roundtrip", |b| {
-        b.iter(|| {
-            let zero_copy =
-                message_to_zero_copy(black_box(&message)).expect("message should be valid");
-            // SAFETY: `zero_copy` points into the immutable `message`, which
-            // remains alive for the duration of this benchmark iteration.
-            let rebuilt = unsafe {
-                zero_copy_to_message(black_box(&zero_copy)).expect("zero-copy should be valid")
-            };
-            black_box((rebuilt.header.payload_len, rebuilt.payload))
-        })
-    });
+    let mut group = c.benchmark_group("zero_copy_roundtrip");
+    for &(label, size) in REALISTIC_FRAME_SIZES {
+        let message = MessageFrame::with_identity(1, 2, bench_realistic_payload(size, 0x22));
+        group.throughput(Throughput::Bytes(size as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(label), &size, |b, _| {
+            b.iter(|| {
+                let zero_copy =
+                    message_to_zero_copy(black_box(&message)).expect("message should be valid");
+                // SAFETY: `zero_copy` points into the immutable `message`, which
+                // remains alive for the duration of this benchmark iteration.
+                let rebuilt = unsafe {
+                    zero_copy_to_message(black_box(&zero_copy)).expect("zero-copy should be valid")
+                };
+                black_box((rebuilt.header.payload_len, rebuilt.payload))
+            });
+        });
+    }
+    group.finish();
 }
 
 fn bench_zero_copy_validation(c: &mut Criterion) {
-    let message = MessageFrame::with_identity(1, 2, vec![1, 2, 3, 4]);
-    let zero_copy = message_to_zero_copy(&message).expect("message should be valid");
-
-    c.bench_function("zero_copy_validation", |b| {
-        b.iter(|| {
-            black_box(
-                validate_zero_copy(black_box(&zero_copy), &aegis_nerve::schema::NERVE_SCHEMA)
-                    .is_ok(),
-            )
-        })
-    });
+    let mut group = c.benchmark_group("zero_copy_validation");
+    for &(label, size) in REALISTIC_FRAME_SIZES {
+        let message = MessageFrame::with_identity(1, 2, bench_realistic_payload(size, 0x33));
+        let zero_copy = message_to_zero_copy(&message).expect("message should be valid");
+        group.throughput(Throughput::Bytes(size as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(label), &size, |b, _| {
+            b.iter(|| {
+                black_box(
+                    validate_zero_copy(black_box(&zero_copy), &aegis_nerve::schema::NERVE_SCHEMA)
+                        .is_ok(),
+                )
+            });
+        });
+    }
+    group.finish();
 }
 
 fn bench_runtime_ingest(c: &mut Criterion) {
-    c.bench_function("runtime_ingest", |b| {
-        b.iter_batched(
-            || {
-                (
-                    NerveRuntime::new(),
-                    MessageFrame::with_identity(1, 2, vec![1, 2, 3, 4]),
-                )
-            },
-            |(mut runtime, message)| black_box(runtime.ingest_message(black_box(message)).is_ok()),
-            BatchSize::SmallInput,
-        )
-    });
+    let mut group = c.benchmark_group("runtime_ingest");
+    for &(label, size) in REALISTIC_FRAME_SIZES {
+        let payload = bench_realistic_payload(size, 0x44);
+        let batch_size = if size >= 64 * 1024 {
+            BatchSize::PerIteration
+        } else {
+            BatchSize::SmallInput
+        };
+        group.throughput(Throughput::Bytes(size as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(label), &size, |b, _| {
+            b.iter_batched(
+                || {
+                    (
+                        NerveRuntime::new(),
+                        MessageFrame::with_identity(1, 2, payload.clone()),
+                    )
+                },
+                |(mut runtime, message)| {
+                    black_box(runtime.ingest_message(black_box(message)).is_ok())
+                },
+                batch_size,
+            );
+        });
+    }
+    group.finish();
 }
 
 fn bench_runtime_ingest_batch(c: &mut Criterion) {
-    let messages: Vec<MessageFrame> = (1..=128)
-        .map(|index| {
-            MessageFrame::with_identity(index as u128, (index + 1) as u128, vec![1, 2, 3, 4])
-        })
-        .collect();
-    c.bench_function("runtime_ingest_batch", |b| {
-        b.iter_batched(
-            || NerveRuntime::with_memory_capacity(messages.len()),
-            |mut runtime| {
-                for message in &messages {
-                    runtime
-                        .ingest_message_ref(black_box(message))
-                        .expect("runtime ingest batch message");
-                }
-                black_box(runtime.processed_count())
-            },
-            BatchSize::SmallInput,
-        )
-    });
+    let mut group = c.benchmark_group("runtime_ingest_batch");
+    for &(label, size) in REALISTIC_FRAME_SIZES {
+        let batch_count: usize = if size >= 1024 * 1024 { 8 } else { 64 };
+        let messages: Vec<MessageFrame> = (1..=batch_count)
+            .map(|index| {
+                MessageFrame::with_identity(
+                    index as u128,
+                    (index + 1) as u128,
+                    bench_realistic_payload(size, (index & 0xFF) as u8),
+                )
+            })
+            .collect();
+        group.throughput(Throughput::Bytes((batch_count * size) as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(label), &size, |b, _| {
+            b.iter_batched(
+                || NerveRuntime::with_memory_capacity(messages.len()),
+                |mut runtime| {
+                    for message in &messages {
+                        runtime
+                            .ingest_message_ref(black_box(message))
+                            .expect("runtime ingest batch message");
+                    }
+                    black_box(runtime.processed_count())
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
 }
 
 fn bench_llm_route(c: &mut Criterion) {
@@ -3537,19 +3596,30 @@ fn bench_hot_term_dictionary_prefix_expand(c: &mut Criterion) {
 }
 
 fn bench_runtime_latest_summary(c: &mut Criterion) {
-    c.bench_function("runtime_latest_summary", |b| {
-        b.iter_batched(
-            || {
-                let mut runtime = NerveRuntime::new();
-                runtime
-                    .ingest_message(MessageFrame::with_identity(1, 2, vec![1, 2, 3, 4]))
-                    .expect("runtime latest summary setup ingest");
-                runtime
-            },
-            |runtime| black_box(runtime.latest_session_summary()),
-            BatchSize::SmallInput,
-        )
-    });
+    let mut group = c.benchmark_group("runtime_latest_summary");
+    for &(label, size) in REALISTIC_FRAME_SIZES {
+        let payload = bench_realistic_payload(size, 0x55);
+        let batch_size = if size >= 64 * 1024 {
+            BatchSize::PerIteration
+        } else {
+            BatchSize::SmallInput
+        };
+        group.throughput(Throughput::Bytes(size as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(label), &size, |b, _| {
+            b.iter_batched(
+                || {
+                    let mut runtime = NerveRuntime::new();
+                    runtime
+                        .ingest_message(MessageFrame::with_identity(1, 2, payload.clone()))
+                        .expect("runtime latest summary setup ingest");
+                    runtime
+                },
+                |runtime| black_box(runtime.latest_session_summary()),
+                batch_size,
+            );
+        });
+    }
+    group.finish();
 }
 
 fn bench_runtime_is_ready(c: &mut Criterion) {

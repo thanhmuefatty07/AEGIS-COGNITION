@@ -71,6 +71,8 @@ pub mod wasm_plugins;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_proptest_extended;
 
 pub use cli::run as run_cli;
 

@@ -2342,12 +2342,13 @@ impl AdmissionController {
             && request.priority == Priority::Background
         {
             if self.queued_requests.len() < self.queue_limit {
-                let position = self
-                    .enqueue(request, now_ms)
-                    .expect("validated request must be enqueueable");
-                return AdmissionDecision::Queued {
-                    position,
-                    reason: "critical host memory pressure deferred background work".to_string(),
+                return match self.enqueue(request, now_ms) {
+                    Ok(position) => AdmissionDecision::Queued {
+                        position,
+                        reason: "critical host memory pressure deferred background work"
+                            .to_string(),
+                    },
+                    Err(reason) => AdmissionDecision::Rejected { reason },
                 };
             }
             return AdmissionDecision::Rejected {
@@ -3981,5 +3982,27 @@ mod tests {
         if cfg!(target_arch = "aarch64") {
             assert!(features.neon);
         }
+    }
+
+    #[test]
+    fn critical_memory_pressure_conflicting_duplicate_background_request_rejects_without_panic() {
+        let mut controller = AdmissionController::new(capacity(), 4);
+        controller.memory_pressure_state = MemoryPressureState::Critical;
+
+        let mut req1 = ResourceRequest::minimal(77, WorkKind::NativeTask);
+        req1.priority = Priority::Background;
+        req1.host_memory.bytes = 1024;
+        assert!(matches!(
+            controller.admit(req1, 100),
+            AdmissionDecision::Queued { .. }
+        ));
+
+        let mut req2 = ResourceRequest::minimal(77, WorkKind::NativeTask);
+        req2.priority = Priority::Background;
+        req2.host_memory.bytes = 2048;
+        assert!(matches!(
+            controller.admit(req2, 101),
+            AdmissionDecision::Rejected { .. }
+        ));
     }
 }

@@ -31,11 +31,14 @@ TASK=$(get_metadata "task" "verification")
 HEAD_SHA=$(get_metadata "head_sha" "HEAD")
 RUN_ID=$(get_metadata "run_id" "manual-$(date +%s)")
 ARTIFACT_REGISTRY=$(get_metadata "artifact_registry" "us-central1-docker.pkg.dev/aegis-verification-2026/aegis-research-images")
+GOLDEN_IMAGE=$(get_metadata "golden_image" "")
+PRIVATE_GOOGLE_ACCESS=$(get_metadata "private_google_access" "true")
 FUZZ_MAX_TOTAL_TIME=$(get_metadata "fuzz_max_total_time" "300")
 FUZZ_RUNS=$(get_metadata "fuzz_runs" "0")
 SCCACHE_PREFIX=$(get_metadata "sccache_prefix" "")
 SECRET_NAMES=$(get_metadata "secret_names" "")
 MAX_RUNTIME_SEC=$(get_metadata "max_runtime_sec" "3600")
+MAX_USD=$(get_metadata "max_usd" "15.00")
 REPO_ARCHIVE_SHA256=$(get_metadata "repo_archive_sha256" "")
 RUSTUP_INIT_SHA256=$(get_metadata "rustup_init_sha256" "")
 UV_ARCHIVE_SHA256=$(get_metadata "uv_archive_sha256" "")
@@ -76,6 +79,15 @@ fi
 if [ -n "${ARTIFACT_REGISTRY}" ]; then
     validate_metadata_field "artifact_registry" "${ARTIFACT_REGISTRY}" '^[A-Za-z0-9._/-]{1,256}$'
 fi
+if [ -n "${GOLDEN_IMAGE}" ]; then
+    validate_metadata_field "golden_image" "${GOLDEN_IMAGE}" '^[A-Za-z0-9._/-]{1,256}(:[A-Za-z0-9._-]{1,64}|@sha256:[0-9a-fA-F]{64})?$'
+fi
+validate_metadata_field "private_google_access" "${PRIVATE_GOOGLE_ACCESS}" '^(true|false)$'
+validate_metadata_field "max_usd" "${MAX_USD}" '^[0-9]+(\.[0-9]{1,4})?$'
+if [ "${MAX_RUNTIME_SEC}" -lt 60 ] || [ "${MAX_RUNTIME_SEC}" -gt 14400 ]; then
+    echo "[-] Fail-closed: max_runtime_sec (${MAX_RUNTIME_SEC}) outside [60, 14400]" >&2
+    exit 1
+fi
 if [ -n "${SCCACHE_PREFIX}" ]; then
     validate_metadata_field "sccache_prefix" "${SCCACHE_PREFIX}" '^gs://[a-z0-9][a-z0-9._/-]{1,256}$'
 fi
@@ -106,6 +118,9 @@ echo "    Project:           ${PROJECT_ID}"
 echo "    Tier:              ${TIER}"
 echo "    GCS Run URI:       ${GCS_RUN_URI}"
 echo "    Artifact Registry: ${ARTIFACT_REGISTRY}"
+echo "    Golden Image:      ${GOLDEN_IMAGE:-<cold-install-fallback>}"
+echo "    Private Google Acc:${PRIVATE_GOOGLE_ACCESS}"
+echo "    Max Runtime (s):   ${MAX_RUNTIME_SEC} (Budget Cap: \$${MAX_USD})"
 echo "    Run ID:            ${RUN_ID}"
 echo "    Fuzz Budget (s):   ${FUZZ_MAX_TOTAL_TIME}"
 
@@ -161,29 +176,70 @@ trap 'teardown_self' EXIT ERR SIGTERM SIGINT
 if [[ "${MAX_RUNTIME_SEC}" =~ ^[0-9]+$ ]] && [ "${MAX_RUNTIME_SEC}" -ge 60 ]; then
     (
         sleep "${MAX_RUNTIME_SEC}"
-        echo "[!] Hard max_runtime_sec (${MAX_RUNTIME_SEC}s) reached; forcing immediate VM teardown."
+        echo "[!] Hard max_runtime_sec (${MAX_RUNTIME_SEC}s) reached; forcing immediate diagnostics upload and VM deletion."
+        if [ -n "${GCS_BUCKET}" ]; then
+            echo "TIMEOUT_WATCHDOG ${MAX_RUNTIME_SEC}s $(date -u +"%Y-%m-%dT%H:%M:%SZ")" > /tmp/FAILURE
+            gcloud storage cp /tmp/FAILURE "${GCS_RUN_URI}/FAILURE-${VM_NAME}" 2>/dev/null || true
+            if [ -f "${LOG_FILE}" ]; then
+                gcloud storage cp "${LOG_FILE}" "${GCS_RUN_URI}/startup-failure-${VM_NAME}.log" 2>/dev/null || true
+            fi
+        fi
         kill -TERM $$ 2>/dev/null || true
         sleep 15
+        gcloud compute instances delete "${VM_NAME}" --zone="${ZONE}" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
         shutdown -h now || true
     ) &
     WATCHDOG_PID=$!
 fi
 
-# 1. System packages & Artifact Registry Docker auth
-echo "[+] Step 1: Installing minimal base system dependencies..."
+# 1. Minimal Docker / Artifact Registry Auth via Private Google Access
+echo "[+] Step 1: Preparing container runtime and Artifact Registry auth (Private Google Access=${PRIVATE_GOOGLE_ACCESS})..."
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y -q
-apt-get install -y -q \
-    build-essential \
-    curl \
-    git \
-    pkg-config \
-    libssl-dev \
-    clang \
-    llvm \
-    ca-certificates \
-    docker.io \
-    jq
+GOLDEN_HYDRATED=0
+if [ -n "${GOLDEN_IMAGE}" ] && command -v docker &>/dev/null; then
+    AR_HOST="${GOLDEN_IMAGE%%/*}"
+    gcloud auth configure-docker "${AR_HOST}" --quiet || true
+    echo "[+] Pulling pre-baked golden image ${GOLDEN_IMAGE} via Private Google Access..."
+    if docker pull "${GOLDEN_IMAGE}"; then
+        CID=$(docker create "${GOLDEN_IMAGE}")
+        mkdir -p /opt/rustup /opt/cargo /opt/venv /opt/uv-python /opt/aegis-bench-suite /opt/aegis-portable-bundle /opt/sccache
+        docker cp "${CID}:/opt/rustup/." /opt/rustup/ 2>/dev/null || true
+        docker cp "${CID}:/opt/cargo/." /opt/cargo/ 2>/dev/null || true
+        docker cp "${CID}:/opt/venv/." /opt/venv/ 2>/dev/null || true
+        docker cp "${CID}:/opt/uv-python/." /opt/uv-python/ 2>/dev/null || true
+        docker cp "${CID}:/usr/local/bin/uv" /usr/local/bin/uv 2>/dev/null || true
+        docker cp "${CID}:/opt/aegis-bench-suite/." /opt/aegis-bench-suite/ 2>/dev/null || true
+        docker cp "${CID}:/opt/aegis-portable-bundle/." /opt/aegis-portable-bundle/ 2>/dev/null || true
+        docker rm -f "${CID}" >/dev/null 2>&1 || true
+        if [ -x /opt/cargo/bin/rustc ] && [ -x /opt/venv/bin/python ]; then
+            export RUSTUP_HOME="/opt/rustup"
+            export CARGO_HOME="/opt/cargo"
+            export UV_PYTHON_INSTALL_DIR="/opt/uv-python"
+            export VIRTUAL_ENV="/opt/venv"
+            export PATH="/opt/venv/bin:/opt/cargo/bin:/usr/local/bin:${PATH}"
+            GOLDEN_HYDRATED=1
+            echo "[+] Hydrated pre-baked golden image toolchains (skipped 15-min cold install)."
+        fi
+    else
+        echo "[!] Golden image pull failed; falling back to checksum-verified cold install."
+    fi
+fi
+
+if [ "${GOLDEN_HYDRATED}" -eq 0 ]; then
+    echo "[+] Step 1b: Installing minimal base system dependencies (cold-install fallback)..."
+    apt-get update -y -q
+    apt-get install -y -q \
+        build-essential \
+        curl \
+        git \
+        pkg-config \
+        libssl-dev \
+        clang \
+        llvm \
+        ca-certificates \
+        docker.io \
+        jq
+fi
 
 if [ -n "${ARTIFACT_REGISTRY}" ]; then
     AR_HOST="${ARTIFACT_REGISTRY%%/*}"
@@ -243,11 +299,13 @@ if [ -n "${SECRET_NAMES}" ]; then
     done
 fi
 
-# 4. Pinned Rust Toolchain from rust-toolchain.toml + sccache
-echo "[+] Step 4: Configuring pinned Rust toolchain and sccache..."
-export RUSTUP_HOME="/root/.rustup"
-export CARGO_HOME="/root/.cargo"
-export PATH="${CARGO_HOME}/bin:/root/.local/bin:${PATH}"
+# 4. Pinned Rust Toolchain from rust-toolchain.toml + sccache (fast-path if golden image hydrated)
+echo "[+] Step 4: Configuring pinned Rust toolchain and sccache (golden_hydrated=${GOLDEN_HYDRATED})..."
+if [ "${GOLDEN_HYDRATED}" -eq 0 ]; then
+    export RUSTUP_HOME="/root/.rustup"
+    export CARGO_HOME="/root/.cargo"
+    export PATH="${CARGO_HOME}/bin:/root/.local/bin:${PATH}"
+fi
 
 RUST_CHANNEL="1.100.1"
 if [ -f "${WORKSPACE}/rust-toolchain.toml" ]; then
@@ -259,7 +317,7 @@ fi
 echo "    Pinned Rust toolchain: ${RUST_CHANNEL}"
 
 ARCH="$(uname -m)"
-if ! command -v rustup &>/dev/null; then
+if [ "${GOLDEN_HYDRATED}" -eq 0 ] && ! command -v rustup &>/dev/null; then
     RUSTUP_INIT_BIN="/tmp/rustup-init"
     RUSTUP_URL="https://static.rust-lang.org/rustup/dist/${ARCH}-unknown-linux-gnu/rustup-init"
     curl --proto '=https' --tlsv1.2 -fsSL "${RUSTUP_URL}" -o "${RUSTUP_INIT_BIN}"
@@ -280,10 +338,13 @@ if ! command -v rustup &>/dev/null; then
 fi
 
 [ -f "${CARGO_HOME}/env" ] && source "${CARGO_HOME}/env" || true
-rustup toolchain install "${RUST_CHANNEL}" --profile minimal --component rustfmt,clippy
-rustup default "${RUST_CHANNEL}"
-rustup toolchain install nightly --profile minimal --component miri,rust-src,llvm-tools-preview
-cargo install --locked cargo-fuzz || true
+if [ "${GOLDEN_HYDRATED}" -eq 0 ]; then
+    rustup toolchain install "${RUST_CHANNEL}" --profile minimal --component rustfmt,clippy
+    rustup default "${RUST_CHANNEL}"
+    rustup toolchain install nightly --profile minimal --component miri,rust-src,llvm-tools-preview
+    cargo install --locked cargo-fuzz || true
+    cargo install --locked cargo-nextest || true
+fi
 
 if command -v sccache &>/dev/null || cargo install --locked sccache >/dev/null 2>&1; then
     export SCCACHE_DIR="/opt/sccache"
@@ -294,10 +355,10 @@ if command -v sccache &>/dev/null || cargo install --locked sccache >/dev/null 2
     export RUSTC_WRAPPER="sccache"
 fi
 
-# 5. Pinned uv + CPython 3.14.7 Environment (checksum-verified archive; no piped shell installer)
-echo "[+] Step 5: Installing pinned uv and CPython 3.14.7..."
+# 5. Pinned uv + CPython 3.14.7 Environment (fast-path if golden image hydrated)
+echo "[+] Step 5: Configuring pinned uv and CPython 3.14.7..."
 UV_VERSION="0.12.9"
-if ! command -v uv &>/dev/null; then
+if [ "${GOLDEN_HYDRATED}" -eq 0 ] && ! command -v uv &>/dev/null; then
     UV_ARCHIVE="/tmp/uv-${UV_VERSION}-${ARCH}-unknown-linux-gnu.tar.gz"
     UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${ARCH}-unknown-linux-gnu.tar.gz"
     curl --proto '=https' --tlsv1.2 -fsSL "${UV_URL}" -o "${UV_ARCHIVE}"
@@ -319,8 +380,10 @@ if ! command -v uv &>/dev/null; then
     export PATH="/root/.local/bin:${PATH}"
 fi
 
-uv python install 3.14.7
-uv venv --python 3.14.7 /opt/venv
+if [ "${GOLDEN_HYDRATED}" -eq 0 ]; then
+    uv python install 3.14.7
+    uv venv --python 3.14.7 /opt/venv
+fi
 export VIRTUAL_ENV="/opt/venv"
 export PATH="/opt/venv/bin:${PATH}"
 
@@ -451,7 +514,12 @@ echo "[+] [NV-007] Running cargo fuzz campaign..."
 FUZZ_RECEIPT="${EVIDENCE_DIR}/fuzz_campaign_receipt.json"
 if [ -d "fuzz" ]; then
     cd fuzz
-    fuzz_targets=("resource_contract" "protocol_frame" "archive_prefix" "runtime_ffi_contract")
+    fuzz_targets=(
+        "resource_contract" "protocol_frame" "archive_prefix" "runtime_ffi_contract"
+        "wasm_bridge_frame" "datalog_policy_kernel" "aip_v2_codec_frame" "hypergraph_csr_parser"
+        "browser_witness_packet" "replay_learning_decoder" "wasm_sandbox_guard"
+        "shm_seqlock_frame" "mvcc_transaction_log" "artifact_sealer_envelope" "resource_admission_request"
+    )
     fuzz_failures=0
     total_crashes=0
     fuzz_extra_args=("-max_total_time=${FUZZ_MAX_TOTAL_TIME}")
@@ -488,7 +556,7 @@ if [ -d "fuzz" ]; then
   "verified": ${FUZZ_VERIFIED},
   "duration_seconds_per_target": ${FUZZ_MAX_TOTAL_TIME},
   "max_runs_cap": ${FUZZ_RUNS},
-  "targets_exercised": ["resource_contract", "protocol_frame", "archive_prefix", "runtime_ffi_contract"],
+  "targets_exercised": ["resource_contract", "protocol_frame", "archive_prefix", "runtime_ffi_contract", "wasm_bridge_frame", "datalog_policy_kernel", "aip_v2_codec_frame", "hypergraph_csr_parser", "browser_witness_packet", "replay_learning_decoder", "wasm_sandbox_guard", "shm_seqlock_frame", "mvcc_transaction_log", "artifact_sealer_envelope", "resource_admission_request"],
   "crashes_discovered": ${total_crashes},
   "fuzz_failures": ${fuzz_failures},
   "verified_at_utc": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
@@ -615,7 +683,7 @@ NV017_RECEIPT="${EVIDENCE_DIR}/quickjs_full_interpreter_cold_start_capture.json"
 if [ -f "scripts/quickjs_cold_start_gate.py" ]; then
     if [ -f "artifacts/quickjs_full_interpreter.wasm" ]; then
         if ! command -v wasmtime &>/dev/null; then
-            WASMTIME_VERSION="v50.0.3"
+            WASMTIME_VERSION="v50.0.4"
             WASMTIME_TARBALL="wasmtime-${WASMTIME_VERSION}-${ARCH}-linux.tar.xz"
             WASMTIME_URL="https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/${WASMTIME_TARBALL}"
             if curl --proto '=https' --tlsv1.2 -fsSL "${WASMTIME_URL}" -o "/tmp/${WASMTIME_TARBALL}"; then

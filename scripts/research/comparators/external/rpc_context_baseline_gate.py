@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import statistics
 import struct
 import subprocess
@@ -44,6 +45,25 @@ BASELINE_WARMUPS = 10
 BASELINE_FRAME_COUNT = 256
 BASELINE_CONTEXT_BYTES = 2_048
 BASELINE_PAYLOAD_BYTES = BASELINE_FRAME_COUNT * BASELINE_CONTEXT_BYTES
+PAGE_BYTES = 4096
+_HOST_PATH_SANITIZE_RE = re.compile(r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'\"<>|]+|/(?:Users|home)/[^\s'\"<>|]+)")
+
+
+def _sanitize_receipt_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _HOST_PATH_SANITIZE_RE.sub("[REDACTED_PATH]", value)
+    if isinstance(value, dict):
+        return {k: _sanitize_receipt_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_receipt_value(item) for item in value]
+    return value
+
+
+def _repo_relative(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.name
 
 
 @dataclass(frozen=True)
@@ -87,14 +107,14 @@ def _git_commit(path: Path) -> str | None:
 
 
 def _source_refs(root: Path) -> dict[str, str]:
-    refs = {
+    del root
+    return {
         "hermes_gateway_json_rpc_frame": "artifacts/research/hermes-agent/apps/shared/src/json-rpc-gateway.ts:33",
         "hermes_gateway_json_stringify": "artifacts/research/hermes-agent/apps/shared/src/json-rpc-gateway.ts:245",
         "hermes_gateway_json_parse": "artifacts/research/hermes-agent/apps/shared/src/json-rpc-gateway.ts:261",
         "hermes_acp_stdio_reserved": "artifacts/research/hermes-agent/acp_adapter/entry.py:1",
         "aegis_mmap_payload_view": "core/python/bridge_mmap.py:47",
     }
-    return {key: str(root / value) for key, value in refs.items()}
 
 
 def _write_synthetic_mmap_frame(path: Path, payload: bytes) -> None:
@@ -193,9 +213,10 @@ def _run_json_rpc_once(frames: list[dict[str, Any]]) -> tuple[float, str, int]:
                 context=list(payload.get("context") or []),
             )
         )
+    elapsed = float(max(1, time.perf_counter_ns() - start))
+    # Canonical verification serialization stays strictly OUTSIDE the timed window on both arms.
     logical = json.dumps(hydrated, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.blake2b(logical, digest_size=32).hexdigest()
-    elapsed = float(max(1, time.perf_counter_ns() - start))
     return elapsed, digest, len(hydrated)
 
 
@@ -210,7 +231,7 @@ def _measure_json_rpc_context_ns(frames: list[dict[str, Any]]) -> tuple[float, s
     return float(statistics.median(samples)), digests[0], hydrated_count, len(set(digests)) == 1
 
 
-def _measure_mmap_payload_view_ns(path: Path, iterations: int = 2_000, rounds: int = 7) -> float:
+def _measure_mmap_payload_view_ns(path: Path, iterations: int = 200, rounds: int = 7) -> float:
     samples: list[float] = []
     checksum = 0
     with MmapBridgeFrame(path) as frame:
@@ -219,7 +240,11 @@ def _measure_mmap_payload_view_ns(path: Path, iterations: int = 2_000, rounds: i
             for _ in range(iterations):
                 view = frame.payload_view()
                 try:
-                    checksum ^= view[0] ^ view[-1] ^ (len(view) & 0xFF)
+                    page_xor = 0
+                    for offset in range(0, len(view), PAGE_BYTES):
+                        page_xor ^= view[offset]
+                    page_xor ^= view[-1]
+                    checksum ^= page_xor ^ (len(view) & 0xFF)
                 finally:
                     view.release()
             samples.append((time.perf_counter_ns() - start) / iterations)
@@ -302,9 +327,10 @@ def _decode_mmap_frames_once(mmap_frame: MmapBridgeFrame) -> tuple[float, str, i
             )
     finally:
         view.release()
+    elapsed = float(max(1, time.perf_counter_ns() - start))
+    # Canonical verification serialization stays strictly OUTSIDE the timed window on both arms.
     logical = json.dumps(hydrated, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.blake2b(logical, digest_size=32).hexdigest()
-    elapsed = float(max(1, time.perf_counter_ns() - start))
     return elapsed, digest, len(hydrated)
 
 
@@ -341,16 +367,15 @@ def evaluate_hermes_rpc_baseline(
     mmap_payload = _encode_binary_context_frames(frames)
     _write_synthetic_mmap_frame(BASELINE_MMAP_PATH, mmap_payload)
 
-    # Check if unit tests mocked individual measures or run full live AB/BA paired comparison.
-    baseline_estimate_ns, logical_hash, hydrated_count, deterministic_digest_ok = _measure_json_rpc_context_ns(frames)
     aegis_raw_view_ns = _measure_mmap_payload_view_ns(BASELINE_MMAP_PATH)
-    aegis_estimate_ns, mmap_logical_hash, mmap_hydrated_count = _measure_equal_workload_mmap_frames_ns(
-        BASELINE_MMAP_PATH, frames
-    )
 
     arm_a_ns: list[float] = []
     arm_b_ns: list[float] = []
     exec_order: list[str] = []
+    baseline_digests: list[str] = []
+    aegis_digests: list[str] = []
+    hydrated_count = 0
+    mmap_hydrated_count = 0
     with MmapBridgeFrame(BASELINE_MMAP_PATH) as mmap_frame:
         host_before = BenchmarkHostSample.capture()
         for _ in range(BASELINE_WARMUPS):
@@ -360,13 +385,20 @@ def evaluate_hermes_rpc_baseline(
             exec_order.append(order)
             for arm in order:
                 if arm == "A":
-                    dt_a, _, _ = _run_json_rpc_once(frames)
+                    dt_a, dig_a, cnt_a = _run_json_rpc_once(frames)
                     arm_a_ns.append(dt_a)
+                    baseline_digests.append(dig_a)
+                    hydrated_count = cnt_a
                 else:
-                    dt_b, _, _ = _decode_mmap_frames_once(mmap_frame)
+                    dt_b, dig_b, cnt_b = _decode_mmap_frames_once(mmap_frame)
                     arm_b_ns.append(dt_b)
+                    aegis_digests.append(dig_b)
+                    mmap_hydrated_count = cnt_b
+        host_after = BenchmarkHostSample.capture()
 
-    env = EnvironmentFingerprintV3.capture_host(host_before, network_policy="offline", workspace_root=ROOT)
+    env = EnvironmentFingerprintV3.capture_host(
+        host_before, after=host_after, network_policy="offline", workspace_root=ROOT
+    )
     resamples = DEFAULT_BOOTSTRAP_RESAMPLES if ci_enforced else MIN_DEV_BOOTSTRAP_RESAMPLES
     comparison = evaluate_paired_benchmark_v3(
         BenchmarkProtocolV3(
@@ -393,10 +425,16 @@ def evaluate_hermes_rpc_baseline(
         enforce_clean_worktree=ci_enforced,
     )
 
-    equal_workload_digest_ok = mmap_logical_hash == logical_hash and mmap_hydrated_count == hydrated_count
-    speedup = baseline_estimate_ns / aegis_estimate_ns if aegis_estimate_ns and aegis_estimate_ns > 0 else None
+    # Derive speedup strictly from the interleaved V3 paired comparison (not separate un-interleaved rounds).
+    baseline_estimate_ns = comparison.arm_a.p50 if comparison.arm_a else 0.0
+    aegis_estimate_ns = comparison.arm_b.p50 if comparison.arm_b else 0.0
+    logical_hash = baseline_digests[0] if baseline_digests else ""
+    mmap_logical_hash = aegis_digests[0] if aegis_digests else ""
+    deterministic_digest_ok = len(set(baseline_digests)) == 1 and len(set(aegis_digests)) == 1
+    equal_workload_digest_ok = bool(logical_hash) and mmap_logical_hash == logical_hash and mmap_hydrated_count == hydrated_count
+    speedup = baseline_estimate_ns / aegis_estimate_ns if aegis_estimate_ns > 0.0 else None
     aegis_mmap_overhead_percent = (
-        (aegis_estimate_ns / baseline_estimate_ns) * 100.0 if baseline_estimate_ns > 0 else None
+        (aegis_estimate_ns / baseline_estimate_ns) * 100.0 if baseline_estimate_ns > 0.0 else None
     )
     baseline_payload_hash = _blake3_hex(json_rpc_payload)
     mmap_payload_hash = _blake3_hex(mmap_payload)
@@ -409,10 +447,10 @@ def evaluate_hermes_rpc_baseline(
         "protocol_version": "aegis-bench-protocol-v3",
         "aegis_replacement_surface": "Binary length-indexed context frame table hydrated via zero-copy MmapBridgeFrame.payload_view",
         "baseline_surface": "Hermes JSON-RPC context frames via JSON.stringify/JSON.parse and hydrated event payloads",
-        "baseline_json_rpc_payload_path": str(BASELINE_PAYLOAD_PATH),
+        "baseline_json_rpc_payload_path": _repo_relative(BASELINE_PAYLOAD_PATH, root_path),
         "baseline_json_rpc_payload_bytes": len(json_rpc_payload),
         "baseline_json_rpc_payload_hash_blake3": baseline_payload_hash,
-        "baseline_mmap_path": str(BASELINE_MMAP_PATH),
+        "baseline_mmap_path": _repo_relative(BASELINE_MMAP_PATH, root_path),
         "baseline_mmap_payload_bytes": len(mmap_payload),
         "baseline_mmap_payload_hash_blake3": mmap_payload_hash,
         "baseline_frame_count": BASELINE_FRAME_COUNT,
@@ -438,10 +476,12 @@ def evaluate_hermes_rpc_baseline(
         "aegis_symbols": ["MmapBridgeFrame", "payload_view", "python_mmap_bridge_payload_view"],
         "v3_comparison": asdict(comparison),
     }
+    evidence = _sanitize_receipt_value(evidence)
     evidence["evidence_hash_blake3"] = _evidence_hash(evidence)
 
     gate_predicates = {
         "v3_comparison_pass": comparison.status == "PASS",
+        "statistically_significant": comparison.statistically_significant,
         "speedup_present": speedup is not None,
         "speedup_threshold_met": speedup is not None and speedup >= HERMES_RPC_SPEEDUP_THRESHOLD,
         "mmap_overhead_present": aegis_mmap_overhead_percent is not None,

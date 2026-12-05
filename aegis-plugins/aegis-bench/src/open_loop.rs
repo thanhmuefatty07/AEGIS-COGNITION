@@ -4,9 +4,8 @@ use crate::stats::{
     seed_from_label, uniform_open0_closed1,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -178,6 +177,24 @@ impl HdrHistogramLog {
         }
     }
 
+    /// Merge another thread-local histogram into this histogram in O(HDR_TOTAL_SLOTS) time.
+    pub fn merge(&mut self, other: &Self) {
+        if other.total_count == 0 {
+            return;
+        }
+        for (dst, &src) in self.counts.iter_mut().zip(other.counts.iter()) {
+            *dst = dst.saturating_add(src);
+        }
+        self.total_count = self.total_count.saturating_add(other.total_count);
+        self.sum_ns = self.sum_ns.saturating_add(other.sum_ns);
+        if other.min_ns < self.min_ns {
+            self.min_ns = other.min_ns;
+        }
+        if other.max_ns > self.max_ns {
+            self.max_ns = other.max_ns;
+        }
+    }
+
     pub fn quantile(&self, q: f64) -> f64 {
         if self.total_count == 0 {
             return 0.0;
@@ -335,9 +352,26 @@ pub fn simulate_open_loop_queue(
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct QueuedRequest {
     scheduled_ns: u64,
+    epoch_idx: usize,
+}
+
+struct WorkerOutcome {
+    service_hist: HdrHistogramLog,
+    sojourn_hist: HdrHistogramLog,
+    completed_samples: Vec<(usize, u64, u64)>,
+}
+
+struct PanicAbortGuard<'a>(&'a AtomicBool);
+
+impl Drop for PanicAbortGuard<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Real concurrent open-loop harness pacing Poisson arrivals onto worker threads.
@@ -358,6 +392,7 @@ impl OpenLoopHarness {
         }
         let warmup = probe_requests.clamp(16, 256);
         for _ in 0..warmup {
+            std::hint::black_box(&mut op);
             op();
         }
         let start = Instant::now();
@@ -371,6 +406,116 @@ impl OpenLoopHarness {
             probe_requests,
             elapsed_secs,
             peak_queue_depth: 1,
+            stable: mu_max.is_finite() && mu_max > 0.0,
+        })
+    }
+
+    /// Measure real aggregate multi-worker saturation throughput concurrently across
+    /// `worker_threads` rather than extrapolating `single_thread_mu * worker_threads`.
+    pub fn calibrate_capacity_concurrent<F, Factory>(
+        probe_requests: usize,
+        worker_threads: usize,
+        factory: Factory,
+    ) -> Result<OpenLoopCalibration, BenchError>
+    where
+        Factory: Fn() -> F + Send + Sync,
+        F: FnMut() + Send,
+    {
+        if probe_requests == 0 {
+            return Err(BenchError::InvalidParameter(
+                "calibration probe_requests must be >= 1",
+            ));
+        }
+        let total_workers = worker_threads.max(1);
+        if total_workers == 1 {
+            let mut op = factory();
+            return Self::calibrate_capacity(probe_requests, &mut op);
+        }
+
+        let per_worker_probe = probe_requests.div_ceil(total_workers).max(1);
+        let total_measured = per_worker_probe.saturating_mul(total_workers);
+        let per_worker_warmup = probe_requests.clamp(16, 256).div_ceil(total_workers).max(4);
+
+        let ready = AtomicUsize::new(0);
+        let go = AtomicBool::new(false);
+        let aborted = AtomicBool::new(false);
+        let mut worker_panicked = false;
+        let mut start_opt: Option<Instant> = None;
+        let mut max_end: Option<Instant> = None;
+
+        thread::scope(|scope| {
+            let ready_ref = &ready;
+            let go_ref = &go;
+            let aborted_ref = &aborted;
+            let factory_ref = &factory;
+            let mut handles = Vec::with_capacity(total_workers);
+
+            for _ in 0..total_workers {
+                handles.push(scope.spawn(move || -> Option<Instant> {
+                    let _panic_guard = PanicAbortGuard(aborted_ref);
+                    let mut op = factory_ref();
+                    for _ in 0..per_worker_warmup {
+                        std::hint::black_box(&mut op);
+                        op();
+                    }
+                    ready_ref.fetch_add(1, Ordering::AcqRel);
+                    while !go_ref.load(Ordering::Acquire) {
+                        if aborted_ref.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    for _ in 0..per_worker_probe {
+                        op();
+                    }
+                    Some(Instant::now())
+                }));
+            }
+
+            while ready_ref.load(Ordering::Acquire) < total_workers
+                && !aborted_ref.load(Ordering::Acquire)
+            {
+                thread::yield_now();
+            }
+
+            if !aborted_ref.load(Ordering::Acquire) {
+                start_opt = Some(Instant::now());
+            }
+            go_ref.store(true, Ordering::Release);
+
+            for handle in handles {
+                match handle.join() {
+                    Ok(Some(end_ts)) => {
+                        max_end = Some(match max_end {
+                            Some(prev) if prev >= end_ts => prev,
+                            _ => end_ts,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(_) => worker_panicked = true,
+                }
+            }
+        });
+
+        if worker_panicked || aborted.load(Ordering::Acquire) {
+            return Err(BenchError::GateFailed(
+                "open-loop calibration worker thread panicked".to_string(),
+            ));
+        }
+
+        let start = start_opt.ok_or_else(|| {
+            BenchError::GateFailed("open-loop calibration failed to start".to_string())
+        })?;
+        let elapsed_secs = max_end
+            .map(|end| end.saturating_duration_since(start).as_secs_f64())
+            .unwrap_or_else(|| start.elapsed().as_secs_f64())
+            .max(1e-9);
+        let mu_max = (total_measured as f64) / elapsed_secs;
+        Ok(OpenLoopCalibration {
+            mu_max_ops_per_sec: mu_max,
+            probe_requests: total_measured,
+            elapsed_secs,
+            peak_queue_depth: total_workers,
             stable: mu_max.is_finite() && mu_max > 0.0,
         })
     }
@@ -399,11 +544,13 @@ impl OpenLoopHarness {
                 "requests_per_point >= 30, epochs >= 1, queue_capacity >= 1 required",
             ));
         }
-        let mut cal_op = factory();
-        let calibration =
-            Self::calibrate_capacity(config.requests_per_point.clamp(64, 512), &mut cal_op)?;
         let total_workers = config.worker_threads.max(1);
-        let capacity_total = calibration.mu_max_ops_per_sec * (total_workers as f64);
+        let calibration = Self::calibrate_capacity_concurrent(
+            config.requests_per_point.clamp(64, 512),
+            total_workers,
+            &factory,
+        )?;
+        let capacity_total = calibration.mu_max_ops_per_sec;
 
         let mut points = Vec::with_capacity(config.utilization_levels.len());
         let mut max_co_ratio = 1.0f64;
@@ -416,16 +563,18 @@ impl OpenLoopHarness {
                 config.seed ^ ((level_idx as u64 + 1) * 0x9E37_79B9),
             )?;
 
-            let service_hist = Arc::new(Mutex::new(HdrHistogramLog::new()));
-            let sojourn_hist = Arc::new(Mutex::new(HdrHistogramLog::new()));
-            let completed_vec = Arc::new(Mutex::new(Vec::<(usize, u64, u64)>::with_capacity(
-                config.requests_per_point,
-            )));
-            let timed_out_count = Arc::new(Mutex::new(0usize));
-            let in_flight = Arc::new(AtomicUsize::new(0));
+            let in_flight = AtomicUsize::new(0);
+            let timed_out_count = AtomicUsize::new(0);
 
-            let (tx, rx) = sync_channel::<QueuedRequest>(config.queue_capacity);
-            let shared_rx = Arc::new(Mutex::new(rx));
+            let per_worker_cap = config.queue_capacity.div_ceil(total_workers).max(1);
+            let mut worker_txs = Vec::with_capacity(total_workers);
+            let mut worker_rxs = Vec::with_capacity(total_workers);
+            for _ in 0..total_workers {
+                let (tx, rx) = sync_channel::<QueuedRequest>(per_worker_cap);
+                worker_txs.push(tx);
+                worker_rxs.push(rx);
+            }
+
             let epoch_count = config.epochs.max(1);
             let per_epoch = (config.requests_per_point / epoch_count).max(1);
 
@@ -434,59 +583,54 @@ impl OpenLoopHarness {
             let mut rejected_queue_full = 0usize;
             let mut disconnected = 0usize;
             let mut worker_panicked = false;
+            let mut worker_outcomes: Vec<WorkerOutcome> = Vec::with_capacity(total_workers);
 
             let run_start = Instant::now();
             thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(total_workers);
-                for _ in 0..total_workers {
-                    let rx_clone = Arc::clone(&shared_rx);
-                    let svc_h = Arc::clone(&service_hist);
-                    let soj_h = Arc::clone(&sojourn_hist);
-                    let comp_v = Arc::clone(&completed_vec);
-                    let to_cnt = Arc::clone(&timed_out_count);
-                    let flight_ref = Arc::clone(&in_flight);
-                    let timeout_ns = config.request_timeout_ns;
-                    let mut worker_op = factory();
+                let in_flight_ref = &in_flight;
+                let timed_out_ref = &timed_out_count;
+                let factory_ref = &factory;
+                let timeout_ns = config.request_timeout_ns;
+                let expected_per_worker = config.requests_per_point.div_ceil(total_workers);
 
-                    handles.push(scope.spawn(move || {
-                        loop {
-                            let req = {
-                                let Ok(guard) = rx_clone.lock() else {
-                                    break;
-                                };
-                                match guard.recv() {
-                                    Ok(item) => item,
-                                    Err(_) => break,
-                                }
-                            };
+                let mut handles = Vec::with_capacity(total_workers);
+                for rx in worker_rxs {
+                    handles.push(scope.spawn(move || -> WorkerOutcome {
+                        let mut worker_op = factory_ref();
+                        let mut local_svc_hist = HdrHistogramLog::new();
+                        let mut local_soj_hist = HdrHistogramLog::new();
+                        let mut local_completed =
+                            Vec::<(usize, u64, u64)>::with_capacity(expected_per_worker);
+
+                        while let Ok(req) = rx.recv() {
                             let start = Instant::now();
                             worker_op();
                             let end = Instant::now();
-                            flight_ref.fetch_sub(1, Ordering::AcqRel);
+                            in_flight_ref.fetch_sub(1, Ordering::AcqRel);
                             let svc_ns = end.duration_since(start).as_nanos() as u64;
                             let end_rel_ns = end.duration_since(run_start).as_nanos() as u64;
                             let soj_ns = end_rel_ns.saturating_sub(req.scheduled_ns).max(svc_ns);
                             if soj_ns > timeout_ns {
-                                if let Ok(mut guard) = to_cnt.lock() {
-                                    *guard += 1;
-                                }
+                                timed_out_ref.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
-                            if let Ok(mut g) = svc_h.lock() {
-                                g.record_ns(svc_ns.max(1));
-                            }
-                            if let Ok(mut g) = soj_h.lock() {
-                                g.record_ns(soj_ns.max(1));
-                            }
-                            if let Ok(mut g) = comp_v.lock() {
-                                let epoch_idx = g.len() / per_epoch;
-                                g.push((epoch_idx, svc_ns.max(1), soj_ns.max(1)));
-                            }
+                            let svc_clamped = svc_ns.max(1);
+                            let soj_clamped = soj_ns.max(1);
+                            local_svc_hist.record_ns(svc_clamped);
+                            local_soj_hist.record_ns(soj_clamped);
+                            local_completed.push((req.epoch_idx, svc_clamped, soj_clamped));
+                        }
+
+                        WorkerOutcome {
+                            service_hist: local_svc_hist,
+                            sojourn_hist: local_soj_hist,
+                            completed_samples: local_completed,
                         }
                     }));
                 }
 
-                for sched_ns in arrivals {
+                let mut next_worker = 0usize;
+                for (req_idx, sched_ns) in arrivals.into_iter().enumerate() {
                     loop {
                         let elapsed = run_start.elapsed().as_nanos() as u64;
                         if elapsed >= sched_ns {
@@ -499,24 +643,57 @@ impl OpenLoopHarness {
                             std::hint::spin_loop();
                         }
                     }
-                    match tx.try_send(QueuedRequest {
+
+                    // Enforce exact global queue_capacity ceiling across sharded channels.
+                    let cur_in_flight = in_flight_ref.load(Ordering::Acquire);
+                    if cur_in_flight.saturating_sub(total_workers) >= config.queue_capacity {
+                        rejected_queue_full += 1;
+                        continue;
+                    }
+
+                    let req = QueuedRequest {
                         scheduled_ns: sched_ns,
-                    }) {
-                        Ok(()) => {
-                            let prev_in_flight = in_flight.fetch_add(1, Ordering::AcqRel);
-                            if prev_in_flight >= total_workers {
-                                queued += 1;
+                        epoch_idx: (req_idx / per_epoch).min(epoch_count - 1),
+                    };
+                    let start_shard = next_worker % total_workers;
+                    next_worker = next_worker.wrapping_add(1);
+
+                    let mut sent = false;
+                    let mut saw_full = false;
+                    let mut disconnected_shards = 0usize;
+                    for offset in 0..total_workers {
+                        let shard = (start_shard + offset) % total_workers;
+                        match worker_txs[shard].try_send(req) {
+                            Ok(()) => {
+                                let prev_in_flight = in_flight_ref.fetch_add(1, Ordering::AcqRel);
+                                if prev_in_flight >= total_workers {
+                                    queued += 1;
+                                }
+                                admitted += 1;
+                                sent = true;
+                                break;
                             }
-                            admitted += 1;
+                            Err(TrySendError::Full(_)) => {
+                                saw_full = true;
+                            }
+                            Err(TrySendError::Disconnected(_)) => {
+                                disconnected_shards += 1;
+                            }
                         }
-                        Err(TrySendError::Full(_)) => rejected_queue_full += 1,
-                        Err(TrySendError::Disconnected(_)) => disconnected += 1,
+                    }
+                    if !sent {
+                        if disconnected_shards == total_workers && !saw_full {
+                            disconnected += 1;
+                        } else {
+                            rejected_queue_full += 1;
+                        }
                     }
                 }
-                drop(tx);
+                drop(worker_txs);
                 for handle in handles {
-                    if handle.join().is_err() {
-                        worker_panicked = true;
+                    match handle.join() {
+                        Ok(outcome) => worker_outcomes.push(outcome),
+                        Err(_) => worker_panicked = true,
                     }
                 }
             });
@@ -526,29 +703,27 @@ impl OpenLoopHarness {
                 ));
             }
 
-            let svc_summary = service_hist
-                .lock()
-                .map_err(|_| BenchError::GateFailed("service histogram lock poisoned".to_string()))?
-                .summary();
-            let soj_summary = sojourn_hist
-                .lock()
-                .map_err(|_| BenchError::GateFailed("sojourn histogram lock poisoned".to_string()))?
-                .summary();
-            let timed_out = *timed_out_count
-                .lock()
-                .map_err(|_| BenchError::GateFailed("timeout lock poisoned".to_string()))?
-                + disconnected;
-
-            let samples_by_epoch = completed_vec
-                .lock()
-                .map_err(|_| BenchError::GateFailed("epoch samples lock poisoned".to_string()))?;
+            let mut merged_service_hist = HdrHistogramLog::new();
+            let mut merged_sojourn_hist = HdrHistogramLog::new();
             let mut epoch_svc_hists = vec![HdrHistogramLog::new(); epoch_count];
             let mut epoch_soj_hists = vec![HdrHistogramLog::new(); epoch_count];
-            for &(ep, svc, soj) in samples_by_epoch.iter() {
-                let idx = ep.min(epoch_count - 1);
-                epoch_svc_hists[idx].record_ns(svc);
-                epoch_soj_hists[idx].record_ns(soj);
+            let mut completed_total = 0usize;
+
+            for outcome in &worker_outcomes {
+                merged_service_hist.merge(&outcome.service_hist);
+                merged_sojourn_hist.merge(&outcome.sojourn_hist);
+                completed_total += outcome.completed_samples.len();
+                for &(ep, svc, soj) in &outcome.completed_samples {
+                    let idx = ep.min(epoch_count - 1);
+                    epoch_svc_hists[idx].record_ns(svc);
+                    epoch_soj_hists[idx].record_ns(soj);
+                }
             }
+
+            let svc_summary = merged_service_hist.summary();
+            let soj_summary = merged_sojourn_hist.summary();
+            let timed_out = timed_out_count.load(Ordering::Acquire) + disconnected;
+
             let epoch_svc_p99: Vec<f64> = epoch_svc_hists
                 .iter()
                 .filter(|h| h.total_count > 0)
@@ -596,7 +771,7 @@ impl OpenLoopHarness {
                 offered: config.requests_per_point,
                 admitted,
                 queued,
-                completed: samples_by_epoch.len(),
+                completed: completed_total,
                 rejected_queue_full,
                 timed_out,
                 service_latency: svc_summary,

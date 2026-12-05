@@ -32,11 +32,15 @@ SCOPES: Final[tuple[tuple[str, str, tuple[str, ...]], ...]] = (
     ("tests", "PYTHON_TEST", (".py",)),
     ("core/rust/tests", "RUST_INTEGRATION_TEST", (".rs",)),
     ("core/rust/benches", "RUST_BENCHMARK", (".rs",)),
+    ("core/rust/crates/*/benches", "RUST_BENCHMARK", (".rs",)),
+    ("aegis-plugins/*/benches", "RUST_BENCHMARK", (".rs",)),
+    ("benchmarks", "RUST_BENCHMARK", (".rs",)),
     ("fuzz/fuzz_targets", "FUZZ_TARGET", (".rs",)),
     ("core/rust/src", "RUST_UNIT_TEST", (".rs",)),
     ("scripts", "SCRIPT_OR_GATE", (".py",)),
     (".github/workflows", "HOSTED_WORKFLOW", (".yml", ".yaml")),
 )
+OPTIONAL_SCOPES: Final[frozenset[str]] = frozenset({"benchmarks"})
 RUST_TEST_RE: Final[re.Pattern[str]] = re.compile(r"#\[(?:cfg\(test\)|test)\]")
 PYTHON_BENCHMARK_STEMS: Final[frozenset[str]] = frozenset(
     {
@@ -85,10 +89,18 @@ def _tracked_paths() -> list[str]:
     )
 
 
+def _matches_scope_prefix(normalized_path: str, prefix: str) -> bool:
+    if "*" not in prefix:
+        return normalized_path == prefix or normalized_path.startswith(f"{prefix}/")
+    parts = [re.escape(seg) if seg != "*" else r"[^/]+" for seg in prefix.split("/")]
+    pattern = "^" + "/".join(parts) + r"(?:/|$)"
+    return re.match(pattern, normalized_path) is not None
+
+
 def _scope_for(path: str) -> tuple[str, str] | None:
     normalized = path.replace("\\", "/")
     for prefix, kind, suffixes in SCOPES:
-        if not (normalized == prefix or normalized.startswith(f"{prefix}/")):
+        if not _matches_scope_prefix(normalized, prefix):
             continue
         if Path(normalized).suffix.lower() in suffixes:
             return kind, prefix
@@ -215,7 +227,8 @@ def build_inventory(root: Path = ROOT) -> dict[str, object]:
     missing = [
         f"{prefix}/** ({','.join(suffixes)})"
         for prefix, _kind, suffixes in SCOPES
-        if not any(path == prefix or path.startswith(f"{prefix}/") for path in selected_paths)
+        if prefix not in OPTIONAL_SCOPES
+        and not any(_matches_scope_prefix(path, prefix) for path in selected_paths)
     ]
     dispositions: dict[str, int] = {}
     for entry in selected:

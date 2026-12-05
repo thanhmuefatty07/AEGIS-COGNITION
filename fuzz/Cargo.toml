@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 aegis-nerve = { path = "../core/rust", default-features = false }
+arrow = "60"
 libfuzzer-sys = "0.4"
 serde_json = "1"
 
@@ -85,6 +86,34 @@ bench = false
 [[bin]]
 name = "wasm_sandbox_guard"
 path = "fuzz_targets/wasm_sandbox_guard.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shm_seqlock_frame"
+path = "fuzz_targets/shm_seqlock_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mvcc_transaction_log"
+path = "fuzz_targets/mvcc_transaction_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "artifact_sealer_envelope"
+path = "fuzz_targets/artifact_sealer_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resource_admission_request"
+path = "fuzz_targets/resource_admission_request.rs"
 test = false
 doc = false
 bench = false

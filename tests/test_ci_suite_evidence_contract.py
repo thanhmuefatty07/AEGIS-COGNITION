@@ -1058,8 +1058,6 @@ def test_deep_workflow_dispatch_runs_only_the_selected_wp12_native_gate() -> Non
         "platform-enforcement-matrix",
         "platform-enforcement-evidence-completeness",
         "security-and-replay",
-        "rust-resource-benchmark",
-        "hardware-buffer-benchmark",
         "fuzz-resource-contract",
         "miri-and-sanitizers",
     }

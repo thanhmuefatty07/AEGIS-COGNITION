@@ -1,0 +1,57 @@
+[package]
+name = "aegis-bench-suite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Cross-platform 8-pillar apples-to-apples benchmark comparator CLI emitting canonical AEGIS V3 JSON"
+
+[[bin]]
+name = "aegis-bench-suite"
+path = "src/main.rs"
+
+[dependencies]
+# Local AEGIS crates (strictly isolated in standalone benchmarks/ workspace)
+aegis-accel-kernels = { path = "../../../core/rust/crates/aegis-accel-kernels" }
+aegis-bench = { path = "../../../aegis-plugins/aegis-bench" }
+aegis-bench-datasets = { path = "../aegis-bench-datasets" }
+aegis-graph-core = { path = "../../../core/rust/crates/aegis-graph-core" }
+aegis-nerve = { path = "../../../core/rust", default-features = false }
+aegis-sandbox = { path = "../../../aegis-plugins/aegis-sandbox" }
+aegis-transport = { path = "../../../core/rust/crates/aegis-transport" }
+aegis-wire-fec = { path = "../../../core/rust/crates/aegis-wire-fec" }
+
+# Serialization comparators
+bincode = "1.3"
+ciborium = "0.2.2"
+flatbuffers = "25.12"
+postcard = { version = "1.1", features = ["alloc"] }
+prost = "0.13"
+rkyv = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+simd-json = { version = "0.14", features = ["serde_impl"] }
+
+# Storage & replay comparators
+arrow = "60"
+fjall = "2.11"
+redb = "2.6"
+rusqlite = { version = "0.42", features = ["bundled"] }
+
+# Search & ANN comparators
+instant-distance = "0.6"
+tantivy = "0.22"
+
+# Runtime, CLI, Sandbox & Telemetry
+blake3 = "1.8"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+memmap2 = "0.9"
+parking_lot = "0.12"
+rayon = "1.12"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+wasmtime = { version = "=50.0.4", default-features = false, features = ["cranelift", "pooling-allocator", "parallel-compilation", "runtime", "std"] }
+wat = "=1.261.0"

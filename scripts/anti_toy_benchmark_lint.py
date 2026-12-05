@@ -1,4 +1,4 @@
-"""Static CI linter banning toy Rust and Python benchmark anti-patterns.
+r"""Static CI linter banning toy Rust and Python benchmark anti-patterns.
 
 Enforces:
 - Rust (preferring native `syn 2.0` AST via `aegis_nerve.aegis_lint_rust_bench_json`
@@ -10,7 +10,10 @@ Enforces:
   - Rejects allocations & anti-patterns inside Criterion timed closures (`.clone()`,
     `vec![]`, `format!()`, `Vec::with_capacity`, `String::from`, `String::with_capacity`,
     `.to_string()`, `.to_owned()`, `remove_dir_all`, `bench_hash`) and missing `black_box(...)`.
-  - Scans both `core/rust/benches/**/*.rs` and `aegis-plugins/*/benches/**/*.rs`.
+  - Scans `core/rust/benches/**/*.rs`, `core/rust/crates/*/benches/**/*.rs`,
+    `aegis-plugins/*/benches/**/*.rs`, and `benchmarks/**/*.rs`.
+  - Rejects 2-byte partial touches on large buffers (> 4096 bytes) and absolute host
+    paths (`C:\`, `/Users/`, `/home/`) emitted into receipts.
 - Python (AST + constant-propagation dataflow):
   - Rejects `"PROVEN"` without AEGIS SUT import and unused AEGIS imports never invoked
     inside timed scopes (`PYTHON_SUT_NOT_INVOKED_IN_TIMED_SCOPE`).
@@ -77,6 +80,9 @@ _FABRICATED_NUMERIC_TELEMETRY_KEYS = frozenset(
     }
 )
 _FABRICATED_STRING_TELEMETRY_KEYS = frozenset({"thermal_state"})
+_PAGE_BYTES = 4096
+_HOST_PATH_RE = re.compile(r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|/(?:Users|home)/)")
+_REGEX_CALL_NAMES = frozenset({"compile", "sub", "subn", "search", "match", "fullmatch", "findall", "finditer"})
 
 
 @dataclass(frozen=True)
@@ -495,13 +501,125 @@ def _collect_rust_non_quick_ints(expr: str, env: dict[str, int], quick_vars: set
     return []
 
 
+def _lint_rust_extra_rules(source: str, path: str) -> list[LintFinding]:
+    """Supplemental Rust lint rules run in both native syn-2.0 and fallback modes."""
+
+    findings: list[LintFinding] = []
+    comments_stripped = _strip_rust_comments_only(source)
+    masked = _mask_rust_comments_and_strings(source)
+
+    # Detect absolute host paths (`C:\`, `/Users/`, `/home/`) inside string literals
+    # (excluding explicit leak-checker / host-path sanitizer functions and Regex::new patterns).
+    _sanitizer_fn_re = re.compile(
+        r"\bfn\s+(?:verify_zero_host_paths|check_no_host_paths|sanitize_\w*path\w*|redact_\w*path\w*|strip_host_path\w*)\b"
+    )
+    sanitizer_ranges: list[tuple[int, int]] = []
+    for fn_match in _sanitizer_fn_re.finditer(comments_stripped):
+        brace_idx = comments_stripped.find("{", fn_match.end())
+        if brace_idx < 0:
+            continue
+        depth = 1
+        pos = brace_idx + 1
+        while pos < len(comments_stripped) and depth > 0:
+            if comments_stripped[pos] == "{":
+                depth += 1
+            elif comments_stripped[pos] == "}":
+                depth -= 1
+            pos += 1
+        sanitizer_ranges.append((fn_match.start(), pos))
+
+    for smatch in re.finditer(r'(?<![A-Za-z0-9_])"((?:[^"\\]|\\.)*)"', comments_stripped):
+        if any(lo <= smatch.start() < hi for lo, hi in sanitizer_ranges):
+            continue
+        prefix_ctx = comments_stripped[max(0, smatch.start() - 32) : smatch.start()]
+        if "Regex::new" in prefix_ctx:
+            continue
+        raw_val = smatch.group(1)
+        unescaped = raw_val.replace("\\\\", "\\")
+        if _HOST_PATH_RE.search(unescaped):
+            findings.append(
+                LintFinding(
+                    rule_id="RUST_HOST_PATH_IN_RECEIPT",
+                    language="rust",
+                    path=path,
+                    line=_line_for_offset(comments_stripped, smatch.start()),
+                    message="Absolute host path literal (`C:\\`, `/Users/`, `/home/`) must not be emitted into benchmark receipts.",
+                )
+            )
+
+    # Detect 2-byte partial touches (`buf[0] ^ buf[buf.len() - 1]`) on large buffers (> 4096 B).
+    rust_int_env: dict[str, int] = {}
+    for bmatch in re.finditer(
+        r"\b(?:const|static|let(?:\s+mut)?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*([^;]+);",
+        comments_stripped,
+    ):
+        val = _eval_rust_const_int(bmatch.group(2), rust_int_env)
+        if val is not None:
+            rust_int_env[bmatch.group(1)] = val
+    has_large_buffer = any(v > _PAGE_BYTES for v in rust_int_env.values()) or any(
+        int(m.group(1).replace("_", "")) > _PAGE_BYTES
+        for m in re.finditer(r"\b([0-9][0-9_]{3,})(?:usize|u64|u32)?\b", masked)
+    )
+    if not has_large_buffer:
+        for mul_match in re.finditer(r"\b([0-9][0-9_]*)\s*\*\s*([0-9][0-9_]*)\b", masked):
+            lhs = int(mul_match.group(1).replace("_", ""))
+            rhs = int(mul_match.group(2).replace("_", ""))
+            if lhs * rhs > _PAGE_BYTES:
+                has_large_buffer = True
+                break
+    if has_large_buffer:
+        partial_xor_patterns = (
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*0\s*\]\s*\^\s*\1\s*\[\s*(?:\1\s*\.\s*len\s*\(\s*\)|[A-Za-z_][A-Za-z0-9_]*)\s*-\s*1\s*\]",
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(?:\1\s*\.\s*len\s*\(\s*\)|[A-Za-z_][A-Za-z0-9_]*)\s*-\s*1\s*\]\s*\^\s*\1\s*\[\s*0\s*\]",
+        )
+        full_scan_re = re.compile(r"\.\s*(?:step_by|chunks|chunks_exact|iter)\s*\(|blake3|for\s+")
+        for match in re.finditer(
+            r"\.\s*(iter_batched_ref|iter_batched|iter_with_setup|iter_with_large_drop|iter_custom|iter)\s*\(",
+            masked,
+        ):
+            method = match.group(1)
+            open_idx = match.end() - 1
+            extracted = _extract_balanced_parens(masked, open_idx)
+            if extracted is None:
+                continue
+            arg_text, _ = extracted
+            args = _split_top_level_args(arg_text)
+            if method in {"iter", "iter_custom", "iter_with_large_drop"}:
+                if not arg_text.strip():
+                    continue
+                routine_body, routine_rel_offset = args[0]
+            else:
+                if len(args) < 2:
+                    continue
+                routine_body, routine_rel_offset = args[1]
+            if full_scan_re.search(routine_body):
+                continue
+            routine_abs_offset = open_idx + 1 + routine_rel_offset
+            for pat in partial_xor_patterns:
+                findings.extend(
+                    LintFinding(
+                        rule_id="RUST_PARTIAL_BUFFER_TOUCH",
+                        language="rust",
+                        path=path,
+                        line=_line_for_offset(masked, routine_abs_offset + hit.start()),
+                        message=(
+                            f"2-byte partial buffer touch on `{hit.group(1)}` for buffer > {_PAGE_BYTES} bytes; "
+                            "touch every 4096-byte page (e.g. `.step_by(4096)`) or hash the full payload."
+                        ),
+                    )
+                    for hit in re.finditer(pat, routine_body)
+                )
+    return findings
+
+
 def lint_rust_bench_source(source: str, path: str = "<mem>", *, prefer_native: bool = True) -> list[LintFinding]:
     """Check a Rust Criterion benchmark source against anti-toy rules (native `syn 2.0` preferred)."""
 
+    extra_findings = _lint_rust_extra_rules(source, path)
     if prefer_native:
         native_findings = _try_native_rust_bench_lint(source, path)
         if native_findings is not None:
-            return native_findings
+            return native_findings + extra_findings
 
     comments_stripped = _strip_rust_comments_only(source)
     masked = _mask_rust_comments_and_strings(source)
@@ -685,6 +803,36 @@ def lint_rust_bench_source(source: str, path: str = "<mem>", *, prefer_native: b
                 )
             )
 
+    return findings + extra_findings
+
+
+def lint_receipt_host_paths(payload: object, *, path: str = "<receipt>") -> list[LintFinding]:
+    """Recursively inspect a parsed JSON receipt and reject absolute host paths (`C:\\`, `/Users/`, `/home/`)."""
+
+    findings: list[LintFinding] = []
+
+    def _walk(value: object, field_path: str) -> None:
+        if isinstance(value, str):
+            if _HOST_PATH_RE.search(value):
+                findings.append(
+                    LintFinding(
+                        rule_id="RECEIPT_HOST_PATH_LEAK",
+                        language="json",
+                        path=path,
+                        line=1,
+                        message=f"Receipt field `{field_path}` contains an absolute host path (`C:\\`, `/Users/`, `/home/`).",
+                    )
+                )
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                key_str = str(k)
+                _walk(key_str, f"{field_path}.<key>")
+                _walk(v, f"{field_path}.{key_str}")
+        elif isinstance(value, (list, tuple)):
+            for idx, item in enumerate(value):
+                _walk(item, f"{field_path}[{idx}]")
+
+    _walk(payload, "$")
     return findings
 
 
@@ -846,6 +994,10 @@ def _eval_py_const(node: ast.AST, env: dict[str, object], depth: int = 0) -> tup
                     return True, vl * vr
                 if isinstance(node.op, ast.Div) and vr != 0:
                     return True, vl / vr
+                if isinstance(node.op, ast.FloorDiv) and vr != 0:
+                    return True, vl // vr
+                if isinstance(node.op, ast.LShift) and isinstance(vl, int) and isinstance(vr, int) and 0 <= vr <= 40:
+                    return True, vl << vr
         return False, None
     if isinstance(node, ast.JoinedStr):
         parts: list[str] = []
@@ -1734,6 +1886,278 @@ def lint_python_benchmark_source(
                 )
             )
 
+    # 9. Detect 2-byte partial touches (`view[0] ^ view[-1]` or lone `view[0]`) on large buffers (> 4096 bytes).
+    def _collect_max_int_in_value(val: object) -> int:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        if isinstance(val, (list, tuple, set)):
+            return max((_collect_max_int_in_value(item) for item in val), default=0)
+        if isinstance(val, dict):
+            return max((_collect_max_int_in_value(item) for item in val.values()), default=0)
+        return 0
+
+    def _collect_max_buffer_bytes(stmts: Sequence[ast.stmt], env: dict[str, object]) -> int:
+        max_bytes = max((_collect_max_int_in_value(v) for v in env.values()), default=0)
+        local_env = dict(env)
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign):
+                ok_v, v = _eval_py_const(stmt.value, local_env)
+                if ok_v:
+                    max_bytes = max(max_bytes, _collect_max_int_in_value(v))
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Name):
+                            local_env[tgt.id] = v
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                ok_v, v = _eval_py_const(stmt.value, local_env)
+                if ok_v:
+                    max_bytes = max(max_bytes, _collect_max_int_in_value(v))
+                    if isinstance(stmt.target, ast.Name):
+                        local_env[stmt.target.id] = v
+            for sub in ast.walk(stmt):
+                if isinstance(sub, (ast.Constant, ast.BinOp)):
+                    ok_s, sv = _eval_py_const(sub, local_env)
+                    if ok_s and isinstance(sv, int) and not isinstance(sv, bool):
+                        max_bytes = max(max_bytes, sv)
+        return max_bytes
+
+    def _subscript_target_and_index(node: ast.AST) -> tuple[str | None, str | None]:
+        """Return (var_name, 'first'|'last') for `v[0]`, `v[-1]`, or `v[len(v) - 1]`."""
+        if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Name):
+            return None, None
+        var = node.value.id
+        sl = node.slice
+        if isinstance(sl, ast.Constant) and sl.value == 0 and not isinstance(sl.value, bool):
+            return var, "first"
+        if (
+            isinstance(sl, ast.UnaryOp)
+            and isinstance(sl.op, ast.USub)
+            and isinstance(sl.operand, ast.Constant)
+            and sl.operand.value == 1
+        ):
+            return var, "last"
+        if (
+            isinstance(sl, ast.BinOp)
+            and isinstance(sl.op, ast.Sub)
+            and isinstance(sl.right, ast.Constant)
+            and sl.right.value == 1
+            and isinstance(sl.left, ast.Call)
+            and isinstance(sl.left.func, ast.Name)
+            and sl.left.func.id == "len"
+            and len(sl.left.args) == 1
+            and isinstance(sl.left.args[0], ast.Name)
+            and sl.left.args[0].id == var
+        ):
+            return var, "last"
+        return None, None
+
+    def _scope_has_full_page_touch(stmts: Sequence[ast.stmt], buf_var: str) -> bool:
+        for stmt in stmts:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, (ast.For, ast.AsyncFor)):
+                    for body_stmt in sub.body:
+                        for n in ast.walk(body_stmt):
+                            if (
+                                isinstance(n, ast.Subscript)
+                                and isinstance(n.value, ast.Name)
+                                and n.value.id == buf_var
+                                and not isinstance(n.slice, (ast.Constant, ast.UnaryOp))
+                            ):
+                                return True
+                if (
+                    isinstance(sub, ast.Subscript)
+                    and isinstance(sub.value, ast.Name)
+                    and sub.value.id == buf_var
+                    and isinstance(sub.slice, ast.Slice)
+                    and sub.slice.step is not None
+                ):
+                    return True
+                if isinstance(sub, ast.Call):
+                    _, attr = _call_attr_and_module(sub)
+                    if attr in {
+                        "blake2b",
+                        "sha256",
+                        "update",
+                        "crc32",
+                        "adler32",
+                        "aegis_hot_hash",
+                        "aegis_hot_commit_buffer",
+                    } and any(isinstance(a, ast.Name) and a.id == buf_var for a in sub.args):
+                        return True
+        return False
+
+    def _buffer_vars_in_scope(stmts: Sequence[ast.stmt]) -> set[str]:
+        buf_vars: set[str] = set()
+        for stmt in stmts:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call):
+                    owner, attr = _call_attr_and_module(sub.value)
+                    if attr in {"payload_view", "memoryview", "mmap", "bytearray", "bytes"} or owner == "mmap":
+                        for tgt in sub.targets:
+                            if isinstance(tgt, ast.Name):
+                                buf_vars.add(tgt.id)
+                elif isinstance(sub, ast.With):
+                    for item in sub.items:
+                        if isinstance(item.context_expr, ast.Call):
+                            _, attr = _call_attr_and_module(item.context_expr)
+                            if attr in {"mmap", "MmapBridgeFrame"} and isinstance(item.optional_vars, ast.Name):
+                                buf_vars.add(item.optional_vars.id)
+        return buf_vars
+
+    module_max_bytes = _collect_max_buffer_bytes(tree.body, module_const_env)
+    for scope_name, body in scopes:
+        effective_body = (
+            [s for s in body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+            if scope_name == "<module>"
+            else body
+        )
+        scope_max_bytes = max(module_max_bytes, _collect_max_buffer_bytes(effective_body, module_const_env))
+        if scope_max_bytes <= _PAGE_BYTES:
+            continue
+        buf_vars = _buffer_vars_in_scope(effective_body)
+        flagged_partial_lines: set[int] = set()
+        for stmt in effective_body:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitXor):
+                    by_var: dict[str, set[str]] = {}
+                    for sub in ast.walk(node):
+                        vname, pos = _subscript_target_and_index(sub)
+                        if vname and pos:
+                            by_var.setdefault(vname, set()).add(pos)
+                    for vname, positions in by_var.items():
+                        if (
+                            positions == {"first", "last"}
+                            and not _scope_has_full_page_touch(effective_body, vname)
+                            and node.lineno not in flagged_partial_lines
+                        ):
+                            flagged_partial_lines.add(node.lineno)
+                            findings.append(
+                                LintFinding(
+                                    rule_id="PYTHON_PARTIAL_BUFFER_TOUCH",
+                                    language="python",
+                                    path=path,
+                                    line=node.lineno,
+                                    message=(
+                                        f"2-byte partial touch (`{vname}[0] ^ {vname}[-1]`) on large buffer "
+                                        f"(>{_PAGE_BYTES} bytes); touch every 4096-byte page across the full payload."
+                                    ),
+                                )
+                            )
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == "_"
+                ):
+                    vname, pos = _subscript_target_and_index(node.value)
+                    if (
+                        vname in buf_vars
+                        and pos == "first"
+                        and not _scope_has_full_page_touch(effective_body, vname)
+                        and node.lineno not in flagged_partial_lines
+                    ):
+                        flagged_partial_lines.add(node.lineno)
+                        findings.append(
+                            LintFinding(
+                                rule_id="PYTHON_PARTIAL_BUFFER_TOUCH",
+                                language="python",
+                                path=path,
+                                line=node.lineno,
+                                message=(
+                                    f"Single-byte touch (`_ = {vname}[0]`) on large buffer (>{_PAGE_BYTES} bytes); "
+                                    "touch every 4096-byte page across the full payload."
+                                ),
+                            )
+                        )
+
+    # 10. Detect absolute host paths (`C:\`, `/Users/`, `/home/`) or raw host-path runtime calls emitted into receipts.
+    regex_arg_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            owner, attr = _call_attr_and_module(node)
+            if (owner == "re" or owner is None) and attr in _REGEX_CALL_NAMES and node.args:
+                regex_arg_ids.add(id(node.args[0]))
+
+    host_path_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if id(node) in docstring_ids or id(node) in regex_arg_ids:
+            continue
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if _HOST_PATH_RE.search(node.value) and node.lineno not in host_path_lines:
+                host_path_lines.add(node.lineno)
+                findings.append(
+                    LintFinding(
+                        rule_id="PYTHON_HOST_PATH_IN_RECEIPT",
+                        language="python",
+                        path=path,
+                        line=node.lineno,
+                        message="Absolute host path literal (`C:\\`, `/Users/`, `/home/`) must not be emitted into benchmark receipts.",
+                    )
+                )
+        elif isinstance(node, ast.Dict):
+            for val_node in node.values:
+                if val_node is None or id(val_node) in regex_arg_ids:
+                    continue
+                ok_v, folded_val = _eval_py_const(val_node, module_const_env)
+                if (
+                    ok_v
+                    and isinstance(folded_val, str)
+                    and _HOST_PATH_RE.search(folded_val)
+                    and val_node.lineno not in host_path_lines
+                ):
+                    host_path_lines.add(val_node.lineno)
+                    findings.append(
+                        LintFinding(
+                            rule_id="PYTHON_HOST_PATH_IN_RECEIPT",
+                            language="python",
+                            path=path,
+                            line=val_node.lineno,
+                            message="Constant-propagated absolute host path emitted into receipt dictionary.",
+                        )
+                    )
+                for sub in ast.walk(val_node):
+                    if isinstance(sub, ast.Name) and sub.id == "__file__" and val_node.lineno not in host_path_lines:
+                        host_path_lines.add(val_node.lineno)
+                        findings.append(
+                            LintFinding(
+                                rule_id="PYTHON_HOST_PATH_IN_RECEIPT",
+                                language="python",
+                                path=path,
+                                line=val_node.lineno,
+                                message="Host `__file__` path must not be emitted into benchmark receipts; use repo-relative or basename.",
+                            )
+                        )
+                        break
+                    if isinstance(sub, ast.Call):
+                        owner, attr = _call_attr_and_module(sub)
+                        is_getattr_file = (
+                            owner is None
+                            and attr == "getattr"
+                            and len(sub.args) >= 2
+                            and isinstance(sub.args[1], ast.Constant)
+                            and sub.args[1].value == "__file__"
+                        )
+                        is_host_dir_call = attr in {"getcwd", "home", "cwd", "expanduser"} and owner in {
+                            "os",
+                            "Path",
+                            "path",
+                            None,
+                        }
+                        if (is_getattr_file or is_host_dir_call) and val_node.lineno not in host_path_lines:
+                            host_path_lines.add(val_node.lineno)
+                            findings.append(
+                                LintFinding(
+                                    rule_id="PYTHON_HOST_PATH_IN_RECEIPT",
+                                    language="python",
+                                    path=path,
+                                    line=val_node.lineno,
+                                    message=(
+                                        f"Host filesystem path call (`{attr}`) must not be emitted directly into benchmark receipts; "
+                                        "strip host prefixes or emit repo-relative paths."
+                                    ),
+                                )
+                            )
+                            break
+
     return findings
 
 
@@ -1742,16 +2166,28 @@ def _discover_rust_bench_files(root: Path) -> list[Path]:
     core_benches = root / "core" / "rust" / "benches"
     if core_benches.exists():
         rust_files.extend(core_benches.rglob("*.rs"))
+    crates_dir = root / "core" / "rust" / "crates"
+    if crates_dir.exists():
+        for crate_benches in crates_dir.glob("*/benches"):
+            if crate_benches.is_dir():
+                rust_files.extend(crate_benches.rglob("*.rs"))
     plugins_dir = root / "aegis-plugins"
     if plugins_dir.exists():
         for plugin_benches in plugins_dir.glob("*/benches"):
             if plugin_benches.is_dir():
                 rust_files.extend(plugin_benches.rglob("*.rs"))
+    benchmarks_dir = root / "benchmarks"
+    if benchmarks_dir.exists():
+        rust_files.extend(
+            candidate
+            for candidate in benchmarks_dir.rglob("*.rs")
+            if "target" not in candidate.relative_to(benchmarks_dir).parts
+        )
     return sorted(dict.fromkeys(rust_files))
 
 
 def run_lint(root: Path = ROOT, *, target_paths: Sequence[Path | str] | None = None) -> LintReport:
-    """Lint Rust benches (`core/rust/benches` + `aegis-plugins/*/benches`) and Python benchmark scripts."""
+    """Lint Rust benches (`core/rust/benches`, `core/rust/crates/*/benches`, `aegis-plugins/*/benches`, `benchmarks`) and Python benchmark scripts."""
 
     findings: list[LintFinding] = []
     rust_files: list[Path] = []

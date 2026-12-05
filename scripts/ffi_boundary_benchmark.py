@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import sys
 import tempfile
 import time
@@ -36,12 +37,42 @@ from aegis_cognition.benchmark import (  # noqa: E402
     paired_ab_ba_schedule,
 )
 from core.python.aegis.native import native_module  # noqa: E402
-from core.python.bridge_mmap import MmapBridgeFrame  # noqa: E402
+from core.python.bridge_mmap import MmapBridgeFrame, MmapBridgeWriter  # noqa: E402
 
 SCHEMA = "aegis-ffi-boundary-benchmark-v3"
 DEFAULT_OUTPUT = ROOT / "artifacts" / "ffi_boundary_benchmark.json"
 DEFAULT_TRIALS = 40
 DEFAULT_WARMUPS = 12
+PAGE_BYTES = 4096
+_HOST_PATH_SANITIZE_RE = re.compile(r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'\"<>|]+|/(?:Users|home)/[^\s'\"<>|]+)")
+
+
+def _sanitize_receipt_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _HOST_PATH_SANITIZE_RE.sub("[REDACTED_PATH]", value)
+    if isinstance(value, dict):
+        return {k: _sanitize_receipt_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_receipt_value(item) for item in value]
+    return value
+
+
+def _sanitized_native_module_name(native: Any) -> str:
+    raw = getattr(native, "__name__", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return "aegis_nerve"
+
+
+def _full_page_stride_checksum(buf: bytes | memoryview) -> int:
+    n = len(buf)
+    if n == 0:
+        return 0
+    acc = 0
+    for offset in range(0, n, PAGE_BYTES):
+        acc ^= buf[offset]
+    acc ^= buf[-1]
+    return acc
 
 
 def _make_v3_protocol(
@@ -225,23 +256,32 @@ def run_ffi_benchmark(
     finally:
         payload_mv.release()
 
-    # FFI-004: cross-language Rust mmap writer -> Python zero-copy MmapBridgeFrame -> Rust validator.
+    # FFI-004: cross-language Rust mmap writer -> Python zero-copy MmapBridgeFrame (full-page touch) -> Rust validator.
+    ffi004_payload = bytes(((i * 29 + 11) & 0xFF) for i in range(16_384))
+    expected_ffi004_checksum = _full_page_stride_checksum(ffi004_payload)
     ffi004_samples: list[float] = []
     with tempfile.TemporaryDirectory(prefix="aegis-ffi004-") as tmpdir:
         frame_path = Path(tmpdir) / "bridge-frame.aegmmap"
         frame_str = str(frame_path)
         for idx in range(total_calls):
             t0 = time.perf_counter_ns()
-            header = native.aegis_write_mmap_bridge_pattern(frame_str, idx + 1, 77, 16_384)
+            with MmapBridgeWriter(frame_path, idx + 1, 77, len(ffi004_payload)) as writer:
+                writer.write(ffi004_payload)
+                header = writer.finish()
             with MmapBridgeFrame(frame_path) as bridge:
                 view = bridge.payload_view()
                 try:
-                    checksum = view[0] ^ view[-1] ^ (len(view) & 0xFF)
+                    if len(view) != len(ffi004_payload):
+                        raise RuntimeError("FFI-004 mmap bridge payload length mismatch")
+                    checksum = 0
+                    for offset in range(0, len(view), PAGE_BYTES):
+                        checksum ^= view[offset]
+                    checksum ^= view[-1]
                 finally:
                     view.release()
             valid = native.aegis_validate_mmap_bridge_frame(frame_str)
             elapsed_ns = float(max(1, time.perf_counter_ns() - t0))
-            if not valid or len(header) != 5 or checksum < 0:
+            if not valid or header.payload_len != len(ffi004_payload) or checksum != expected_ffi004_checksum:
                 raise RuntimeError("FFI-004 mmap bridge roundtrip contract failed")
             ffi004_samples.append(elapsed_ns)
 
@@ -317,7 +357,8 @@ def run_ffi_benchmark(
     }
     statuses = {result["status"] for result in results.values()}
     all_pass = statuses == {"PASS"}
-    return {
+    native_module_name = _sanitized_native_module_name(native)
+    report = {
         "schema": SCHEMA,
         "truth_claim": False,
         "status": "MEASURED_LOCAL_ONLY"
@@ -327,11 +368,12 @@ def run_ffi_benchmark(
         "platform": platform.platform(),
         "python": platform.python_version(),
         "pid": os.getpid(),
-        "native_module_path": getattr(native, "__file__", "unknown"),
+        "native_module_name": native_module_name,
         "environment_hash": env.environment_hash,
         "results": results,
         "open_loop_tail": asdict(open_loop_report),
     }
+    return _sanitize_receipt_value(report)
 
 
 def main() -> int:

@@ -847,7 +847,7 @@ flatbuffers = "25.12"
 pyo3 = { version = "0.29.2", features = ["extension-module"] }
 rayon = "1.12"
 rusqlite = { version = "0.42", features = ["bundled", "backup"] }
-wasmtime = { version = "=50.0.3", default-features = false, features = ["cranelift", "pooling-allocator", "parallel-compilation", "runtime", "std"] }
+wasmtime = { version = "=50.0.4", default-features = false, features = ["cranelift", "pooling-allocator", "parallel-compilation", "runtime", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = "0.61.2"
@@ -871,7 +871,7 @@ checksum = "{idx:064x}"
                     ("pyo3", "0.29.2"),
                     ("rayon", "1.12.0"),
                     ("rusqlite", "0.42.0"),
-                    ("wasmtime", "50.0.3"),
+                    ("wasmtime", "50.0.4"),
                     ("windows-sys", "0.61.2"),
                 ),
                 start=1,

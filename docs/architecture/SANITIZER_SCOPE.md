@@ -1,15 +1,23 @@
-# Miri, AddressSanitizer, and fuzz scope
+# Miri, Sanitizers (ASan / TSan / UBSan), Proptest, Mutation & Fuzz Scope
 
-The deep workflow intentionally uses selected probes. A selected probe is
-evidence for its listed path only; it is not whole-workspace memory-safety
-proof.
+Dynamic Rust verification lanes use explicit module-scoped probes orchestrated
+through [`scripts/run_rust_dynamic_security.py`](../../scripts/run_rust_dynamic_security.py),
+which normalizes host-path-free findings into `VerifiedAuditLedger` and OASIS
+SARIF 2.1.0. A passing probe is evidence for its listed scope only; it is never
+whole-workspace memory-safety proof.
 
-| Lane | Exact scope | Target/features | Exclusions and boundary | Status |
+| Lane | Exact scope | Target / features / flags | Exclusions and boundary | Status |
 |---|---|---|---|---|
-| Miri | `core/rust` library tests filtered to `resource::tests` | nightly + `miri`, `rust-src`, `MIRIFLAGS=-Zmiri-disable-isolation`, `--no-default-features` | No native OS controller, PyO3 extension, Wasmtime host, network, or full workspace | NOT VERIFIED until current final-SHA run is retained |
-| AddressSanitizer | `core/rust` library tests filtered to `resource::tests` | nightly, `RUSTFLAGS=-Z sanitizer=address`, `-Zbuild-std`, `x86_64-unknown-linux-gnu`, `--no-default-features` | Selected resource paths only; no Python/native extension or platform controller proof | NOT VERIFIED until current final-SHA run is retained |
-| Fuzz | `resource_contract`, `protocol_frame`, `runtime_ffi_contract`, `archive_prefix` | nightly cargo-fuzz; 900 seconds per target in deep campaign | Corpus/crash retention and exact execution counts must be in uploaded artifact; no claim for unlisted targets | NOT VERIFIED until campaign artifact is retained |
+| **Miri** | `core/rust` lib tests: `shm::tests`, `ipc::tests`, `bridge_mmap::decode_regression_tests`, `mvcc::tests`, `policy::`, `resource::tests`, `memory::pool`, `memory::csr_lsm` | nightly + `miri`, `rust-src`, `MIRIFLAGS=-Zmiri-disable-isolation`, `--no-default-features` | No native OS kernel syscalls (`resource_platform.rs` FFI), PyO3 CPython extension, Wasmtime JIT, or live network | NOT VERIFIED until current final-SHA run is retained |
+| **AddressSanitizer (ASan)** | Top `unsafe` Rust modules: `resource_platform`, `execution`, `security::artifact_sealer`, `shm::tests`, `security::scan_read`, `memory::pool`, `memory::csr_lsm`, `resource::tests`, `replay::`, `ipc::tests`, `bridge_mmap::decode_regression_tests`, `artifact_promotion::tests` | nightly, `RUSTFLAGS=-Z sanitizer=address`, `-Zbuild-std`, Linux `x86_64`/`aarch64` or macOS `arm64`, `--no-default-features` | Native Rust library paths only; no CPython/PyO3 ABI or Windows MSVC ASan proof | NOT VERIFIED until current final-SHA run is retained |
+| **ThreadSanitizer (TSan)** | Concurrent lock-free & atomic modules: `shm::tests::seqlock_concurrent_writer_readers_never_observe_torn_payload`, `ipc::tests` (`MpmcFrameRing`), `mvcc::tests` (`MvccStore` reader pinning) | nightly, `RUSTFLAGS=-Z sanitizer=thread`, `-Zbuild-std`, Linux `x86_64`/`aarch64` or macOS `arm64`, `--no-default-features` | Covers Rust-level atomic synchronization protocols; does not cover cross-process mmap races across distinct OS processes | NOT VERIFIED until current final-SHA run is retained |
+| **UndefinedBehaviorSanitizer (UBSan)** | Same top `unsafe` Rust modules as ASan (`resource_platform`, `execution`, `security::artifact_sealer`, `shm`, `security::scan_read`, `memory::pool`, `memory::csr_lsm`, `resource`, `replay`, `ipc`, `bridge_mmap`, `artifact_promotion`) | nightly, `RUSTFLAGS=-Z sanitizer=undefined -C opt-level=1`, `-Zbuild-std`, `--no-default-features` | Covers LLVM-detectable UB (alignment, shift/overflow, null/invalid casts) on exercised unit paths only | NOT VERIFIED until current final-SHA run is retained |
+| **LibFuzzer (`cargo-fuzz`, 15 targets)** | All 15 targets in `fuzz/Cargo.toml`: `resource_contract`, `protocol_frame`, `runtime_ffi_contract`, `archive_prefix`, `wasm_bridge_frame`, `datalog_policy_kernel`, `aip_v2_codec_frame`, `hypergraph_csr_parser`, `browser_witness_packet`, `replay_learning_decoder`, `wasm_sandbox_guard`, `shm_seqlock_frame`, `mvcc_transaction_log`, `artifact_sealer_envelope`, `resource_admission_request` | nightly `cargo-fuzz`; deep campaign up to 900s/target (bounded smoke via `--fuzz-seconds`) | Corpus/crash retention and exact execution counts must be retained in archived evidence; no claim for unlisted targets | NOT VERIFIED until campaign artifact is retained |
+| **Extended Proptest** | `core/rust/src/tests_proptest_extended.rs` (`shm`, `ipc`, `bridge_mmap`, `mvcc`, `policy`, `goal_intake`, `artifact_promotion`, `security::artifact_sealer`, `security::scan_read`, `replay`, `resource`) | pinned Rust `1.100.1`, `PROPTEST_CASES=10000`, `--no-default-features` | Probabilistic input-space exploration; bounded by case count and generator strategies | NOT VERIFIED until current final-SHA run is retained |
+| **Rust Mutation (`cargo-mutants`)** | Security-critical paths: `security/artifact_sealer.rs`, `security/scan_read.rs`, `artifact_promotion.rs`, `shm.rs`, `ipc.rs`, `bridge_mmap.rs`, `policy.rs`, `resource.rs` | pinned Rust `1.100.1`, `cargo-mutants --no-shuffle -- --no-default-features` | Oracle-sensitivity diagnostic on security-critical paths; equivalent mutants reviewed explicitly rather than masked | NOT VERIFIED until current final-SHA run is retained |
 
-The Miri/ASan jobs are allowed to be non-blocking only as an explicit
-platform/toolchain limitation. A green selected probe does not close the
-broader hostile-kernel, FFI, Wasmtime, or archive campaign.
+## Operational Policy & Honest Reporting
+
+- Every lane runs via `uv run --locked --no-sync python scripts/run_rust_dynamic_security.py` on authorized Linux/macOS/GCP runners (never on constrained 4 GB Windows hosts).
+- Missing tools (`cargo-fuzz`, `cargo-mutants`, nightly `miri`, or non-Unix sanitizer targets) emit `NOT_VERIFIED` rather than `PASS`.
+- All exported ledger/SARIF records strip absolute host paths before persistence or upload (`scripts/anti_leak_gate.py`).
