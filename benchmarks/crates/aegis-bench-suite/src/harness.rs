@@ -404,14 +404,20 @@ where
     }
 
     let latency = hist.summary();
-    let dist = DistributionV3::from_samples(
+    let dist = match DistributionV3::from_samples(
         &format!("{pillar}::{workload}::{arm_id}"),
         &samples_ns,
         cfg.alpha,
         cfg.resamples,
         cfg.seed ^ (n as u64),
-    )
-    .ok();
+    ) {
+        Ok(summary) => Some(summary),
+        Err(err) => {
+            validator_passed = false;
+            failure_reason = Some(format!("distribution_v3_failed: {err}"));
+            None
+        }
+    };
 
     let throughput_ops_per_sec = if latency.p50_ns > 0.0 {
         1_000_000_000.0 / latency.p50_ns
