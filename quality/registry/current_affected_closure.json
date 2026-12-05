@@ -26,7 +26,7 @@
     "core/rust/src/security/bench_lint.rs",
     "core/rust/src/telemetry.rs"
   ],
-  "artifact_hash": "5f6e72268a225c15f4693d442b022c320889993dc450ec1162e10142a9c8183a",
+  "artifact_hash": "280c0fed54042390c1a3efe587c41eb8b91165761d22123bbe65c9df65daf357",
   "changed_paths": [
     "core/rust/src/gt96.rs"
   ],
@@ -578,6 +578,7 @@
     "scripts/memory_context_live_eval.py",
     "scripts/mmap_stream_buffer_benchmark.py",
     "scripts/mock_429_llm_server.py",
+    "scripts/nv011_gt96_closure_probe.py",
     "scripts/platform_enforcement_probe.py",
     "scripts/production_closure.py",
     "scripts/production_packaging_smoke_gate.py",
@@ -682,6 +683,7 @@
     "tests/test_memory_context_benchmark.py",
     "tests/test_memory_context_live_eval.py",
     "tests/test_mmap_stream_buffer_benchmark.py",
+    "tests/test_nv011_gt96_closure_probe.py",
     "tests/test_oauth_keeper_and_chaos.py",
     "tests/test_operator_api_healthcheck.py",
     "tests/test_orchestration_v2.py",
@@ -736,9 +738,9 @@
   "phase": "PHASE_3_DETERMINISTIC_AFFECTED_CLOSURE",
   "plan_widened": false,
   "provenance": {
-    "claim_graph_source_tree_sha256": "da6d843df9e881b43ac01bf81ad768246ab0c474f9814773a9fd77969ca7ae66",
+    "claim_graph_source_tree_sha256": "230cf2329ae2cbcc36b2afcb03c77c8346fd6e6e2cee4958755cc386cdd00cda",
     "claim_scope": "LOCAL_CHECKOUT_ONLY",
-    "edge_digest": "1772715f9d7e5be3370103edfb23aa0b74ff005e353724814c317d895fa10298",
+    "edge_digest": "eb6b016aed4da9c823d2bfbdb9bea45def4b189a1f599615c63a0f8bc0dd7cf5",
     "environment": {
       "executable": "python.exe",
       "implementation": "CPython",
@@ -748,14 +750,14 @@
       "release": "11"
     },
     "evidence_class": "PLANNING_ONLY",
-    "inventory_source_tree_sha256": "3eeeccba8d5bd8fb8d6e4d6b3a07554cd87a6cd41b00d96f897e15cdb51d6acf",
-    "mapping_artifact_hash": "17be9bc8f849aa50c958ae70355578944f71db59a29f2e3e5a77c20167154b44",
-    "origin_main_sha": "11d297a275db2c58310ee33ec93c920f53597199",
+    "inventory_source_tree_sha256": "b8adb91489188b90ecd90abb9fa50ef39a3fdb848e754a34bef3f4bc8db03a17",
+    "mapping_artifact_hash": "c4bd745adf04c26b26b5ded81c34c21c2c46bbf12b13c78663f7271b1cf9f6f2",
+    "origin_main_sha": "d56116dc4fdae69cfb7725c90cea4063723a426f",
     "promotion": "DISABLED_IN_SHADOW",
-    "source_sha": "619d84462de059499d5aea59e85a3c2163d713d6",
+    "source_sha": "d56116dc4fdae69cfb7725c90cea4063723a426f",
     "validator": "scripts/aese_affected_closure.py"
   },
-  "reproducible_hash": "9a1500557a3159a96ec752624a0d24bca26404b312f3fc59283a1f8383f9eea9",
+  "reproducible_hash": "5f049fc1324dceda774662dc25c915fa419febdf9c5057c4390aee65cab883e5",
   "schema": "aese-affected-closure-v1",
   "shadow_selection": {
     "authority": "RETAINED_LEGACY_AUTHORITY",
@@ -790,8 +792,8 @@
     ],
     "would_skip_item_ids": []
   },
-  "source_head": "619d84462de059499d5aea59e85a3c2163d713d6",
-  "source_tree_sha256": "da6d843df9e881b43ac01bf81ad768246ab0c474f9814773a9fd77969ca7ae66",
+  "source_head": "d56116dc4fdae69cfb7725c90cea4063723a426f",
+  "source_tree_sha256": "230cf2329ae2cbcc36b2afcb03c77c8346fd6e6e2cee4958755cc386cdd00cda",
   "status": "AFFECTED_CLOSURE_PLAN_ONLY_SELECTION_DISABLED",
   "traversed_edges": [
     {
@@ -2374,6 +2376,7 @@
     "AESE-PYTHON_TEST-77DF12F0EBACE0E4",
     "AESE-PYTHON_TEST-7A18FE79FCE59D49",
     "AESE-PYTHON_TEST-7A8D4FB4D8CE9A51",
+    "AESE-PYTHON_TEST-7F396CCA682301FE",
     "AESE-PYTHON_TEST-7F4FF721350D8C62",
     "AESE-PYTHON_TEST-8481EB816B51A2C9",
     "AESE-PYTHON_TEST-8B4C1D49248A5B93",
@@ -2552,6 +2555,7 @@
     "AESE-SCRIPT_OR_GATE-A34AF20B6118B6B4",
     "AESE-SCRIPT_OR_GATE-A62C02206FC85D60",
     "AESE-SCRIPT_OR_GATE-AD06010ED55C0891",
+    "AESE-SCRIPT_OR_GATE-AE03E6F7BE4E5589",
     "AESE-SCRIPT_OR_GATE-AF1C4A9C0ACF7C40",
     "AESE-SCRIPT_OR_GATE-B05E47CF0E712757",
     "AESE-SCRIPT_OR_GATE-B179930A319949B1",
@@ -2728,6 +2732,7 @@
     "scripts/memory_context_live_eval.py",
     "scripts/mmap_stream_buffer_benchmark.py",
     "scripts/mock_429_llm_server.py",
+    "scripts/nv011_gt96_closure_probe.py",
     "scripts/platform_enforcement_probe.py",
     "scripts/production_closure.py",
     "scripts/production_packaging_smoke_gate.py",
@@ -2827,6 +2832,7 @@
     "tests/test_memory_context_benchmark.py",
     "tests/test_memory_context_live_eval.py",
     "tests/test_mmap_stream_buffer_benchmark.py",
+    "tests/test_nv011_gt96_closure_probe.py",
     "tests/test_oauth_keeper_and_chaos.py",
     "tests/test_operator_api_healthcheck.py",
     "tests/test_orchestration_v2.py",

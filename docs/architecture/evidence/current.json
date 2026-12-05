@@ -141,6 +141,18 @@
       "nv015_evidence_id": "EV-NV-015-B3DAE554CE644BAC",
       "status": "LIVE_VERIFIED_MAIN_PUSH",
       "reason": "5/5 origin/main push workflows (30/30 jobs) passed on attempt 1 with PROVEN 3-OS cross-platform attestation and live main branch protection; subsequent commits require fresh runner evidence bound to HEAD."
+    },
+    {
+      "commit": "d56116dc4fdae69cfb7725c90cea4063723a426f",
+      "ci_run_id": 47537727421,
+      "aegis_plugins_run_id": 47537727327,
+      "license_policy_run_id": 47537727385,
+      "deep_run_id": 47539064284,
+      "nv002_evidence_id": "EV-NV-002-93FA6A05415C4F85",
+      "nv011_evidence_id": "EV-NV-011-63BCE266E7A1DBAF",
+      "nv015_evidence_id": "EV-NV-015-0E57047BB457F0F1",
+      "status": "LIVE_VERIFIED_MAIN_PUSH_AND_DEEP",
+      "reason": "PR #1 merged linearly to origin/main with 24/24 push jobs (CI 22/22, aegis-plugins 1/1, License policy 1/1) plus 7/7 active Deep evidence jobs (3-OS platform probes, Cargo deny on wasmtime 50.0.4, 4-target libFuzzer, Miri+ASan) and 35/35 GT96 NV-011 closure verified live."
     }
   ],
   "requirements": [

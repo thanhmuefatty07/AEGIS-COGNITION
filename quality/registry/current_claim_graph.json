@@ -1138,8 +1138,8 @@
     "future_obligations": 20,
     "invariants": 46,
     "mapped_surfaces": 24,
-    "surfaces": 333,
-    "unmapped_surfaces": 309,
+    "surfaces": 335,
+    "unmapped_surfaces": 311,
     "unmapped_verifications": 35,
     "unresolved_code_references": 0,
     "verifications": 92
@@ -3978,7 +3978,7 @@
       "classification": "FUTURE_ANCHOR_OR_RELEASE_OBLIGATION",
       "id": "AESE-BLOCKER-NV-002",
       "source_id": "NV-002",
-      "status": "LIVE VERIFIED (LOCAL WINDOWS IOCP)",
+      "status": "LIVE VERIFIED (LOCAL + WINDOWS CI IOCP)",
       "title": "Windows Job Object live process enforcement"
     },
     {
@@ -4041,7 +4041,7 @@
       "classification": "FUTURE_ANCHOR_OR_RELEASE_OBLIGATION",
       "id": "AESE-BLOCKER-NV-011",
       "source_id": "NV-011",
-      "status": "IN PROGRESS",
+      "status": "LIVE VERIFIED (RUST + PYTHON + DEEP CI)",
       "title": "GT96 requirement closure"
     },
     {
@@ -4401,13 +4401,13 @@
     "all_surfaces_mapped": false,
     "critical_high_risk_mapped": false,
     "criticality_known": false,
-    "unmapped_surface_count": 309
+    "unmapped_surface_count": 311
   },
   "mode": "SHADOW",
   "phase": "PHASE_1_CLAIM_EVIDENCE_GRAPH",
   "schema": "aese-shadow-claim-evidence-graph-v1",
-  "source_head": "619d84462de059499d5aea59e85a3c2163d713d6",
-  "source_tree_sha256": "da6d843df9e881b43ac01bf81ad768246ab0c474f9814773a9fd77969ca7ae66",
+  "source_head": "d56116dc4fdae69cfb7725c90cea4063723a426f",
+  "source_tree_sha256": "230cf2329ae2cbcc36b2afcb03c77c8346fd6e6e2cee4958755cc386cdd00cda",
   "status": "SHADOW_GRAPH_PARTIAL_MAPPING_SELECTION_DISABLED",
   "surfaces": [
     {
@@ -5961,6 +5961,19 @@
       "kind": "PYTHON_TEST",
       "mapping_status": "NOT_MAPPED",
       "path": "tests/test_suite_evidence_runtime.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-PYTHON_TEST-7F396CCA682301FE",
+      "kind": "PYTHON_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "tests/test_nv011_gt96_closure_probe.py",
       "release_critical": "UNKNOWN",
       "release_criticality": "UNKNOWN",
       "risk": "UNKNOWN",
@@ -8499,6 +8512,19 @@
     },
     {
       "claim_refs": [],
+      "id": "AESE-SCRIPT_OR_GATE-AE03E6F7BE4E5589",
+      "kind": "SCRIPT_OR_GATE",
+      "mapping_status": "NOT_MAPPED",
+      "path": "scripts/nv011_gt96_closure_probe.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
       "id": "AESE-SCRIPT_OR_GATE-AF1C4A9C0ACF7C40",
       "kind": "SCRIPT_OR_GATE",
       "mapping_status": "NOT_MAPPED",
@@ -9703,6 +9729,6 @@
       "source_id": "AESE-011"
     }
   ],
-  "worktree_epoch": "7b1c755cbec25bf787a1464810bca6bcea2f059f956768fe22b73a43413a6961",
+  "worktree_epoch": "2a9f4514803ff13a820164a94204fc611fe1564f9a3e929b198203189b79029f",
   "worktree_status": "DIRTY"
 }
