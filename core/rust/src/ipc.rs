@@ -224,6 +224,7 @@ impl MpmcFrameRing {
             return Err(frame);
         }
         let mut pos = self.enqueue_pos.0.load(Ordering::Relaxed);
+        let mut spins: u32 = 0;
         loop {
             let slot = &self.slots[pos & self.mask];
             let seq = slot.sequence.load(Ordering::Acquire);
@@ -252,13 +253,19 @@ impl MpmcFrameRing {
             } else {
                 pos = self.enqueue_pos.0.load(Ordering::Relaxed);
             }
-            std::hint::spin_loop();
+            if spins < 32 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
         }
     }
 
     /// Attempt to dequeue the oldest `MessageFrame` without blocking.
     pub fn try_recv(&self) -> Option<MessageFrame> {
         let mut pos = self.dequeue_pos.0.load(Ordering::Relaxed);
+        let mut spins: u32 = 0;
         loop {
             let slot = &self.slots[pos & self.mask];
             let seq = slot.sequence.load(Ordering::Acquire);
@@ -289,7 +296,12 @@ impl MpmcFrameRing {
             } else {
                 pos = self.dequeue_pos.0.load(Ordering::Relaxed);
             }
-            std::hint::spin_loop();
+            if spins < 32 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
         }
     }
 }

@@ -660,3 +660,101 @@ fn update_optional_u64(hasher: &mut Hasher, value: Option<u64>) {
         None => update_u8(hasher, 0),
     }
 }
+
+#[cfg(test)]
+mod mutant_regression_tests {
+    use super::*;
+
+    fn nz(seed: u8) -> [u8; 32] {
+        [seed; 32]
+    }
+
+    #[test]
+    fn goal_intake_rejects_each_invalid_input_individually() {
+        assert_eq!(
+            GoalIntakePacket::from_goal_text(0, nz(1), nz(2), nz(3), "read audit log"),
+            Err(GoalIntakeError::InvalidInput)
+        );
+        assert_eq!(
+            GoalIntakePacket::from_goal_text(1, [0; 32], nz(2), nz(3), "read audit log"),
+            Err(GoalIntakeError::InvalidInput)
+        );
+        assert_eq!(
+            GoalIntakePacket::from_goal_text(1, nz(1), [0; 32], nz(3), "read audit log"),
+            Err(GoalIntakeError::InvalidInput)
+        );
+        assert_eq!(
+            GoalIntakePacket::from_goal_text(1, nz(1), nz(2), [0; 32], "read audit log"),
+            Err(GoalIntakeError::InvalidInput)
+        );
+        assert_eq!(
+            GoalIntakePacket::from_verified_normalized_goal(
+                1,
+                nz(1),
+                [0; 32],
+                nz(3),
+                nz(4),
+                "read audit log"
+            ),
+            Err(GoalIntakeError::InvalidInput)
+        );
+        assert_eq!(
+            GoalIntakePacket::from_verified_normalized_goal(
+                1,
+                nz(1),
+                nz(2),
+                [0; 32],
+                nz(4),
+                "read audit log"
+            ),
+            Err(GoalIntakeError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn goal_intake_is_valid_detects_every_tampered_field() {
+        let base =
+            GoalIntakePacket::from_goal_text(7, nz(1), nz(2), nz(3), "read audit log").unwrap();
+        assert!(base.is_valid());
+
+        let mut p = base.clone();
+        p.goal_id = 0;
+        assert!(!p.is_valid());
+
+        let mut p = base.clone();
+        p.session_id = 0;
+        assert!(!p.is_valid());
+
+        let mut p = base.clone();
+        p.operator_id_hash = [0; 32];
+        assert!(!p.is_valid());
+
+        let mut p = base.clone();
+        p.raw_goal_ref_hash = [0; 32];
+        assert!(!p.is_valid());
+
+        let mut p = base.clone();
+        p.normalized_goal_hash = [0; 32];
+        assert!(!p.is_valid());
+
+        let mut p = base.clone();
+        p.policy_window_hash = [0; 32];
+        assert!(!p.is_valid());
+
+        let mut p = base.clone();
+        p.classifier_rule_bits = 0;
+        assert!(!p.is_valid());
+
+        let mut p = base.clone();
+        p.classified_risk = RiskClass::R4;
+        assert!(!p.is_valid());
+
+        let mut p = base.clone();
+        p.packet_hash[0] ^= 0xff;
+        assert!(!p.is_valid());
+
+        let mut p = base;
+        p.packet_hash = [0; 32];
+        assert!(!p.is_valid());
+    }
+}

@@ -194,6 +194,36 @@ pub struct HotTermDictionary {
     terms: Vec<DictionaryTerm>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct LazyIndexHash(std::sync::OnceLock<[u8; 32]>);
+
+impl LazyIndexHash {
+    fn with_hash(hash: [u8; 32]) -> Self {
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(hash);
+        Self(cell)
+    }
+
+    #[inline]
+    fn get_or_init<F: FnOnce() -> [u8; 32]>(&self, f: F) -> [u8; 32] {
+        *self.0.get_or_init(f)
+    }
+
+    #[inline]
+    fn invalidate(&mut self) {
+        self.0 = std::sync::OnceLock::new();
+    }
+}
+
+impl PartialEq for LazyIndexHash {
+    fn eq(&self, _other: &Self) -> bool {
+        // Cached digest is a pure deterministic function of the owning index's semantic fields.
+        true
+    }
+}
+
+impl Eq for LazyIndexHash {}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ColdVectorIndex {
     index_epoch_hash: [u8; 32],
@@ -201,7 +231,7 @@ pub struct ColdVectorIndex {
     vectors: Vec<ColdVectorDocMeta>,
     vector_values: Vec<Box<[i16]>>,
     doc_index_by_key: BTreeMap<LexicalDocKey, usize>,
-    index_hash: [u8; 32],
+    index_hash: LazyIndexHash,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -341,7 +371,8 @@ pub struct HotLexicalIndex {
     docs: Vec<LexicalDocMeta>,
     doc_index_by_key: BTreeMap<LexicalDocKey, usize>,
     postings_by_token: BTreeMap<u64, Vec<LexicalPosting>>,
-    index_hash: [u8; 32],
+    total_doc_len: u64,
+    index_hash: LazyIndexHash,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -352,7 +383,7 @@ pub struct HotEvidenceIndex {
     doc_indices_by_segment: BTreeMap<u64, Vec<usize>>,
     doc_indices_by_ast_signature: BTreeMap<[u8; 32], Vec<usize>>,
     document_texts: Vec<Box<[u8]>>,
-    index_hash: [u8; 32],
+    index_hash: LazyIndexHash,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -398,6 +429,7 @@ struct LexicalDocKey {
 struct LexicalDocMeta {
     evidence_ref_hash: [u8; 32],
     segment_id: u64,
+    doc_len: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -833,7 +865,11 @@ impl ColdVectorIndex {
             vectors: Vec::new(),
             vector_values: Vec::new(),
             doc_index_by_key: BTreeMap::new(),
-            index_hash: cold_vector_index_hash(index_epoch_hash, dimension, &[]),
+            index_hash: LazyIndexHash::with_hash(cold_vector_index_hash(
+                index_epoch_hash,
+                dimension,
+                &[],
+            )),
         })
     }
 
@@ -846,7 +882,9 @@ impl ColdVectorIndex {
     }
 
     pub fn index_hash(&self) -> [u8; 32] {
-        self.index_hash
+        self.index_hash.get_or_init(|| {
+            cold_vector_index_hash(self.index_epoch_hash, self.dimension, &self.vectors)
+        })
     }
 
     pub fn expansion_config_hash(&self) -> [u8; 32] {
@@ -900,8 +938,7 @@ impl ColdVectorIndex {
         self.vectors.push(meta);
         self.vector_values.push(vector.to_vec().into_boxed_slice());
         self.doc_index_by_key.insert(key, doc_index);
-        self.index_hash =
-            cold_vector_index_hash(self.index_epoch_hash, self.dimension, &self.vectors);
+        self.index_hash.invalidate();
         Ok(())
     }
 
@@ -1846,7 +1883,10 @@ impl HotLexicalIndex {
             docs: Vec::new(),
             doc_index_by_key: BTreeMap::new(),
             postings_by_token: BTreeMap::new(),
-            index_hash: empty_agentic_evidence_lexical_index_hash(index_epoch_hash),
+            total_doc_len: 0,
+            index_hash: LazyIndexHash::with_hash(empty_agentic_evidence_lexical_index_hash(
+                index_epoch_hash,
+            )),
         })
     }
 
@@ -1873,10 +1913,12 @@ impl HotLexicalIndex {
         }
 
         let mut frequencies = BTreeMap::<u64, u16>::new();
+        let mut doc_len: u32 = 0;
         for term in terms {
             if let Some(token_hash) = lexical_token_hash(term) {
                 let count = frequencies.entry(token_hash).or_insert(0);
                 *count = count.saturating_add(1);
+                doc_len = doc_len.saturating_add(1);
             }
         }
         if frequencies.is_empty() {
@@ -1894,7 +1936,9 @@ impl HotLexicalIndex {
         self.docs.push(LexicalDocMeta {
             evidence_ref_hash,
             segment_id,
+            doc_len,
         });
+        self.total_doc_len = self.total_doc_len.saturating_add(u64::from(doc_len));
         self.doc_index_by_key.insert(doc_key, doc_index);
         for (token_hash, term_frequency) in frequencies {
             self.postings_by_token
@@ -1905,8 +1949,105 @@ impl HotLexicalIndex {
                     term_frequency,
                 });
         }
-        self.index_hash = compute_agentic_evidence_lexical_index_hash(self);
+        self.index_hash.invalidate();
         Ok(())
+    }
+
+    /// Okapi BM25 (`k1 = 1.2`, `b = 0.75`) ranked lexical retrieval with IDF weighting
+    /// and document-length normalization, returning `EvidenceCandidateTier::LexicalBm25`.
+    pub fn query_bm25_top_k(&self, query_terms: &[&str], limit: usize) -> Vec<CandidateEvidenceRef> {
+        let mut scratch = self.query_scratch();
+        self.query_bm25_top_k_into_scratch(query_terms, limit, &mut scratch)
+            .to_vec()
+    }
+
+    pub fn query_bm25_top_k_into_scratch<'a>(
+        &self,
+        query_terms: &[&str],
+        limit: usize,
+        scratch: &'a mut HotLexicalQueryScratch,
+    ) -> &'a [CandidateEvidenceRef] {
+        scratch.prepare_for_query(self.docs.len(), limit);
+        if limit == 0 || self.docs.is_empty() {
+            return &scratch.results;
+        }
+        normalized_query_tokens_into(query_terms, &mut scratch.query_tokens);
+        if scratch.query_tokens.is_empty() {
+            return &scratch.results;
+        }
+
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+        const SCORE_SCALE: f64 = 16_384.0;
+        let n_docs = self.docs.len() as f64;
+        let avgdl = (self.total_doc_len as f64 / n_docs.max(1.0)).max(1.0);
+
+        for token_hash in &scratch.query_tokens {
+            if let Some(postings) = self.postings_by_token.get(token_hash) {
+                let df = postings.len() as f64;
+                let idf = (1.0 + (n_docs - df + 0.5) / (df + 0.5)).ln().max(0.01);
+                for posting in postings {
+                    let tf = f64::from(posting.term_frequency);
+                    let dl = f64::from(self.docs[posting.doc_index].doc_len.max(1));
+                    let denom = tf + K1 * (1.0 - B + B * (dl / avgdl));
+                    let contribution =
+                        ((idf * (tf * (K1 + 1.0)) / denom) * SCORE_SCALE).round().max(1.0) as u32;
+                    if scratch.score_epochs[posting.doc_index] != scratch.query_epoch {
+                        scratch.score_epochs[posting.doc_index] = scratch.query_epoch;
+                        scratch.scores[posting.doc_index] = contribution;
+                        scratch.touched_doc_indices.push(posting.doc_index);
+                    } else {
+                        scratch.scores[posting.doc_index] =
+                            scratch.scores[posting.doc_index].saturating_add(contribution);
+                    }
+                }
+            }
+        }
+
+        for doc_index in scratch.touched_doc_indices.iter().copied() {
+            if scratch.top_doc_indices.len() < limit {
+                push_ranked_doc(
+                    &mut scratch.top_doc_indices,
+                    doc_index,
+                    &scratch.scores,
+                    &self.docs,
+                );
+            } else if scratch.top_doc_indices.last().is_some_and(|worst| {
+                lexical_rank_order(doc_index, *worst, &scratch.scores, &self.docs).is_lt()
+            }) {
+                let last_index = scratch.top_doc_indices.len() - 1;
+                scratch.top_doc_indices[last_index] = doc_index;
+                bubble_ranked_doc(
+                    &mut scratch.top_doc_indices,
+                    last_index,
+                    &scratch.scores,
+                    &self.docs,
+                );
+            }
+        }
+
+        let max_score = scratch
+            .top_doc_indices
+            .first()
+            .map(|&idx| scratch.scores[idx])
+            .unwrap_or(1)
+            .max(1);
+        for doc_index in scratch.top_doc_indices.iter().copied() {
+            if let Some(doc) = self.docs.get(doc_index) {
+                let raw = u64::from(scratch.scores[doc_index]);
+                let quantized = ((raw.saturating_mul(u64::from(CANDIDATE_SCORE_PPM_MAX)))
+                    / u64::from(max_score))
+                .clamp(1, u64::from(CANDIDATE_SCORE_PPM_MAX)) as u32;
+                scratch.results.push(CandidateEvidenceRef::new(
+                    doc.evidence_ref_hash,
+                    doc.segment_id,
+                    EvidenceCandidateTier::LexicalBm25,
+                    quantized,
+                    self.index_epoch_hash,
+                ));
+            }
+        }
+        &scratch.results
     }
 
     pub fn query_top_k(&self, query_terms: &[&str], limit: usize) -> Vec<CandidateEvidenceRef> {
@@ -2007,7 +2148,9 @@ impl HotEvidenceIndex {
             doc_indices_by_segment: BTreeMap::new(),
             doc_indices_by_ast_signature: BTreeMap::new(),
             document_texts: Vec::new(),
-            index_hash: empty_agentic_evidence_exact_index_hash(index_epoch_hash),
+            index_hash: LazyIndexHash::with_hash(empty_agentic_evidence_exact_index_hash(
+                index_epoch_hash,
+            )),
         })
     }
 
@@ -2072,7 +2215,7 @@ impl HotEvidenceIndex {
             .entry(ast_signature_hash)
             .or_default()
             .push(doc_index);
-        self.index_hash = compute_agentic_evidence_exact_index_hash(self);
+        self.index_hash.invalidate();
         Ok(())
     }
 
@@ -2949,7 +3092,9 @@ pub fn agentic_evidence_required_primitive_hash(
 }
 
 pub fn agentic_evidence_lexical_index_hash(index: &HotLexicalIndex) -> [u8; 32] {
-    index.index_hash
+    index
+        .index_hash
+        .get_or_init(|| compute_agentic_evidence_lexical_index_hash(index))
 }
 
 fn empty_agentic_evidence_lexical_index_hash(index_epoch_hash: [u8; 32]) -> [u8; 32] {
@@ -2983,7 +3128,9 @@ fn compute_agentic_evidence_lexical_index_hash(index: &HotLexicalIndex) -> [u8; 
 }
 
 pub fn agentic_evidence_exact_index_hash(index: &HotEvidenceIndex) -> [u8; 32] {
-    index.index_hash
+    index
+        .index_hash
+        .get_or_init(|| compute_agentic_evidence_exact_index_hash(index))
 }
 
 fn empty_agentic_evidence_exact_index_hash(index_epoch_hash: [u8; 32]) -> [u8; 32] {

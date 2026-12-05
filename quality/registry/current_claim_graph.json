@@ -1134,12 +1134,12 @@
     "claims": 46,
     "code_nodes": 31,
     "contracts": 46,
-    "edges": 497,
+    "edges": 499,
     "future_obligations": 20,
     "invariants": 46,
-    "mapped_surfaces": 23,
-    "surfaces": 302,
-    "unmapped_surfaces": 279,
+    "mapped_surfaces": 24,
+    "surfaces": 333,
+    "unmapped_surfaces": 309,
     "unmapped_verifications": 35,
     "unresolved_code_references": 0,
     "verifications": 92
@@ -3017,6 +3017,16 @@
       "to": "AESE-TEST_OR_PROOF-GT96-027"
     },
     {
+      "from": "AESE-RUST_UNIT_TEST-3C61A4E79AB2D720",
+      "relation": "IMPLEMENTS_OR_EXERCISES",
+      "to": "AESE-CLAIM-GT96-001"
+    },
+    {
+      "from": "AESE-RUST_UNIT_TEST-3C61A4E79AB2D720",
+      "relation": "IMPLEMENTS_OR_EXERCISES",
+      "to": "AESE-CLAIM-GT96-021"
+    },
+    {
       "from": "AESE-RUST_UNIT_TEST-627B7C3B524D6D59",
       "relation": "IMPLEMENTS_OR_EXERCISES",
       "to": "AESE-CLAIM-GT96-012"
@@ -4391,13 +4401,13 @@
     "all_surfaces_mapped": false,
     "critical_high_risk_mapped": false,
     "criticality_known": false,
-    "unmapped_surface_count": 279
+    "unmapped_surface_count": 309
   },
   "mode": "SHADOW",
   "phase": "PHASE_1_CLAIM_EVIDENCE_GRAPH",
   "schema": "aese-shadow-claim-evidence-graph-v1",
-  "source_head": "11d297a275db2c58310ee33ec93c920f53597199",
-  "source_tree_sha256": "74d43fc569859b479b6bf362d76c53360aa884c7c8d997282499ae8b69385b31",
+  "source_head": "1ad2b58c8bbda03509437853687c39fec0747715",
+  "source_tree_sha256": "6135032c1971ef610fe51302d3132ca427a3d83d1cd697778c1db4393bf3c5a1",
   "status": "SHADOW_GRAPH_PARTIAL_MAPPING_SELECTION_DISABLED",
   "surfaces": [
     {
@@ -4454,6 +4464,45 @@
     },
     {
       "claim_refs": [],
+      "id": "AESE-FUZZ_TARGET-63ACF6DC8EC6D58A",
+      "kind": "FUZZ_TARGET",
+      "mapping_status": "NOT_MAPPED",
+      "path": "fuzz/fuzz_targets/shm_seqlock_frame.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-FUZZ_TARGET-721752C8E7155F65",
+      "kind": "FUZZ_TARGET",
+      "mapping_status": "NOT_MAPPED",
+      "path": "fuzz/fuzz_targets/mvcc_transaction_log.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-FUZZ_TARGET-731A1E24C901EDC8",
+      "kind": "FUZZ_TARGET",
+      "mapping_status": "NOT_MAPPED",
+      "path": "fuzz/fuzz_targets/resource_admission_request.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
       "id": "AESE-FUZZ_TARGET-849E21CC12DE2882",
       "kind": "FUZZ_TARGET",
       "mapping_status": "NOT_MAPPED",
@@ -4484,6 +4533,19 @@
       "kind": "FUZZ_TARGET",
       "mapping_status": "NOT_MAPPED",
       "path": "fuzz/fuzz_targets/runtime_ffi_contract.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-FUZZ_TARGET-AD6F23AB8E36E9D2",
+      "kind": "FUZZ_TARGET",
+      "mapping_status": "NOT_MAPPED",
+      "path": "fuzz/fuzz_targets/artifact_sealer_envelope.rs",
       "release_critical": "UNKNOWN",
       "release_criticality": "UNKNOWN",
       "risk": "UNKNOWN",
@@ -5379,6 +5441,19 @@
     },
     {
       "claim_refs": [],
+      "id": "AESE-PYTHON_TEST-2E91CFDCC252DADA",
+      "kind": "PYTHON_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "tests/test_extreme_testing_exit_codes.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
       "id": "AESE-PYTHON_TEST-2EAE0B226C89AC4F",
       "kind": "PYTHON_TEST",
       "mapping_status": "NOT_MAPPED",
@@ -5409,6 +5484,19 @@
       "kind": "PYTHON_TEST",
       "mapping_status": "NOT_MAPPED",
       "path": "tests/test_learning_manager.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-PYTHON_TEST-32DE339BD1697F6D",
+      "kind": "PYTHON_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "tests/test_rust_bench_ffi_parity.py",
       "release_critical": "UNKNOWN",
       "release_criticality": "UNKNOWN",
       "risk": "UNKNOWN",
@@ -5921,6 +6009,19 @@
     },
     {
       "claim_refs": [],
+      "id": "AESE-PYTHON_TEST-8F2B125B7E703314",
+      "kind": "PYTHON_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "tests/test_security_overhaul_3repo.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
       "id": "AESE-PYTHON_TEST-935DF7DE8CD1A05A",
       "kind": "PYTHON_TEST",
       "mapping_status": "NOT_MAPPED",
@@ -6174,6 +6275,19 @@
     },
     {
       "claim_refs": [],
+      "id": "AESE-PYTHON_TEST-D1C719154C55E750",
+      "kind": "PYTHON_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "tests/test_windows_job_object_probe.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
       "id": "AESE-PYTHON_TEST-D360D2BD4D944F44",
       "kind": "PYTHON_TEST",
       "mapping_status": "NOT_MAPPED",
@@ -6232,6 +6346,19 @@
       "kind": "PYTHON_TEST",
       "mapping_status": "NOT_MAPPED",
       "path": "tests/test_aese_self_integrity.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-PYTHON_TEST-DD9844904D3DCED8",
+      "kind": "PYTHON_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "tests/test_anti_toy_lint_coverage.py",
       "release_critical": "UNKNOWN",
       "release_criticality": "UNKNOWN",
       "risk": "UNKNOWN",
@@ -6517,6 +6644,32 @@
       "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
     },
     {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-065FDB5C1F9A8047",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/pillars/search_hybrid.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-0B6921099370F38C",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-datasets/src/envelopes.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
       "claim_refs": [
         "AESE-CLAIM-GT96-012",
         "AESE-CLAIM-GT96-017",
@@ -6536,10 +6689,75 @@
     },
     {
       "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-2ACAD468122D7E66",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/pillars/scheduler_fec.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-2FA007D515AEDE41",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/pillars/graph_engines.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
       "id": "AESE-RUST_BENCHMARK-320AA3A9FEA0E3FE",
       "kind": "RUST_BENCHMARK",
       "mapping_status": "NOT_MAPPED",
       "path": "core/rust/benches/skill_improvement.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-43C61D46DCAC59E6",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-datasets/src/adversarial.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-499D2F8EF823072C",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/pillars/ipc_concurrency.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-5146E9E295DDA867",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/harness.rs",
       "release_critical": "UNKNOWN",
       "release_criticality": "UNKNOWN",
       "risk": "UNKNOWN",
@@ -6561,6 +6779,58 @@
       "security_criticality": "UNKNOWN",
       "target": null,
       "unknown_dependency_policy": null
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-8525636F611F9D16",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-datasets/src/graph.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-8E7071C83CD4356E",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/main.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-922F73D642902AEC",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-datasets/src/search.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-958FA03921C728A0",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/pillars/storage_replay.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
     },
     {
       "claim_refs": [],
@@ -6590,10 +6860,88 @@
     },
     {
       "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-B073C6E548667792",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-datasets/src/payloads.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-B8C20EE1595C9EB5",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/pillars/mod.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-BC5A7AC651C79348",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-datasets/src/prng.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-C52E01A7381193BA",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/pillars/sandbox_os.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-CB016FAAA74B1037",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/pillars/serialization.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
       "id": "AESE-RUST_BENCHMARK-D6C0F4D92F1AC58D",
       "kind": "RUST_BENCHMARK",
       "mapping_status": "NOT_MAPPED",
       "path": "core/rust/benches/shadow_sealer_throughput.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-E92AADC5DC52B452",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-suite/src/pillars/gt96_aese.rs",
       "release_critical": "UNKNOWN",
       "release_criticality": "UNKNOWN",
       "risk": "UNKNOWN",
@@ -6622,6 +6970,19 @@
       "security_criticality": "UNKNOWN",
       "target": null,
       "unknown_dependency_policy": null
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_BENCHMARK-EBBFB815E5A545EA",
+      "kind": "RUST_BENCHMARK",
+      "mapping_status": "NOT_MAPPED",
+      "path": "benchmarks/crates/aegis-bench-datasets/src/lib.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
     },
     {
       "claim_refs": [],
@@ -6809,6 +7170,22 @@
       "security_criticality": "UNKNOWN",
       "target": null,
       "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [
+        "AESE-CLAIM-GT96-001",
+        "AESE-CLAIM-GT96-021"
+      ],
+      "id": "AESE-RUST_UNIT_TEST-3C61A4E79AB2D720",
+      "kind": "RUST_UNIT_TEST",
+      "mapping_status": "MAPPED_EXACT",
+      "path": "core/rust/src/goal_intake.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": null
     },
     {
       "claim_refs": [],
@@ -7174,6 +7551,19 @@
       "kind": "RUST_UNIT_TEST",
       "mapping_status": "NOT_MAPPED",
       "path": "core/rust/src/memory/ast_extract.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_UNIT_TEST-9DC6F8018E62FF63",
+      "kind": "RUST_UNIT_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "core/rust/src/tests_proptest_extended.rs",
       "release_critical": "UNKNOWN",
       "release_criticality": "UNKNOWN",
       "risk": "UNKNOWN",
@@ -8070,6 +8460,19 @@
     },
     {
       "claim_refs": [],
+      "id": "AESE-SCRIPT_OR_GATE-A34AF20B6118B6B4",
+      "kind": "SCRIPT_OR_GATE",
+      "mapping_status": "NOT_MAPPED",
+      "path": "scripts/run_rust_dynamic_security.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
       "id": "AESE-SCRIPT_OR_GATE-A62C02206FC85D60",
       "kind": "SCRIPT_OR_GATE",
       "mapping_status": "NOT_MAPPED",
@@ -8199,6 +8602,19 @@
       "security_criticality": "UNKNOWN",
       "target": null,
       "unknown_dependency_policy": null
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-SCRIPT_OR_GATE-CC1CA1944231B0BA",
+      "kind": "SCRIPT_OR_GATE",
+      "mapping_status": "NOT_MAPPED",
+      "path": "scripts/cloud_m8/cloud_tco_benchmark.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
     },
     {
       "claim_refs": [],
@@ -9287,6 +9703,6 @@
       "source_id": "AESE-011"
     }
   ],
-  "worktree_epoch": "12c391d7333f9cbfa0e935b62c777ae92934f0ee522d5282c221d01877a9b73c",
+  "worktree_epoch": "e8c28d3b0c2130cc72a99b115d48d6896eee5c58383be68f28e239b300ea50c3",
   "worktree_status": "DIRTY"
 }

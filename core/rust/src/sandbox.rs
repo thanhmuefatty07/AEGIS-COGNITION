@@ -11,7 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use wasmtime::{
-    Caller, Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+    Caller, Config, Engine, InstanceAllocationStrategy, InstancePre, Linker, Module,
+    PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder,
 };
 
 #[derive(Debug, PartialEq)]
@@ -281,22 +282,53 @@ impl WasmtimeSandbox {
         Self::try_new().expect("Failed to create Wasmtime sandbox")
     }
 
+    fn build_hardened_engine(max_memory_pages: u32) -> Result<Engine, TrapReason> {
+        let base_config = || {
+            let mut cfg = Config::new();
+            cfg.consume_fuel(true);
+            cfg.epoch_interruption(true);
+            cfg.native_unwind_info(true);
+            cfg.wasm_multi_memory(false);
+            cfg.wasm_memory64(false);
+            cfg
+        };
+        // Prefer Wasmtime PoolingAllocationStrategy (3.4x x86 / 17-19x ARM64 faster cached
+        // instantiation) with graceful fallback to OnDemand if virtual address space is restricted.
+        let pool_mem_bytes =
+            u64::from(max_memory_pages.clamp(256, 1024)) * QUICKJS_LINEAR_MEMORY_PAGE_BYTES as u64;
+        let mut pooled_cfg = base_config();
+        let mut pooling = PoolingAllocationConfig::default();
+        pooling
+            .total_core_instances(32)
+            .total_memories(32)
+            .total_tables(32)
+            .max_memories_per_module(1)
+            .max_tables_per_module(1)
+            .max_memory_size(pool_mem_bytes as usize)
+            .table_elements(10_000);
+        pooled_cfg
+            .memory_reservation(pool_mem_bytes)
+            .memory_reservation_for_growth(0)
+            .memory_may_move(false)
+            .allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
+        if let Ok(engine) = Engine::new(&pooled_cfg) {
+            return Ok(engine);
+        }
+        let fallback_cfg = base_config();
+        Engine::new(&fallback_cfg).map_err(|_| TrapReason::InvariantViolation)
+    }
+
     /// Construct the Wasmtime backend without panicking on runtime setup
     /// failures. Compatibility callers may keep using `new`, while FFI and
     /// other untrusted boundaries can fail closed through this result.
     pub fn try_new() -> Result<Self, TrapReason> {
-        let mut wasm_config = Config::new();
-        wasm_config.consume_fuel(true);
-        wasm_config.epoch_interruption(true);
-        wasm_config.native_unwind_info(true);
-        wasm_config.wasm_multi_memory(false);
-        wasm_config.wasm_memory64(false);
-        let engine = Engine::new(&wasm_config).map_err(|_| TrapReason::InvariantViolation)?;
+        let config = SandboxBackendConfig::wasmtime_hardened(10);
+        let engine = Self::build_hardened_engine(config.max_memory_pages)?;
         let epoch_ticker = EpochTicker::try_new(&engine)?;
         let quickjs_bridge_linker =
             quickjs_bridge_linker(&engine).map_err(|_| TrapReason::InvariantViolation)?;
         Ok(Self {
-            config: SandboxBackendConfig::wasmtime_hardened(10),
+            config,
             guardrail: FirstOrderGuardrail,
             timeout_ms: 1000,
             wasm_linker: Linker::new(&engine),
@@ -313,13 +345,7 @@ impl WasmtimeSandbox {
         if !config.is_hardened() {
             return Err(TrapReason::InvariantViolation);
         }
-        let mut wasm_config = Config::new();
-        wasm_config.consume_fuel(true);
-        wasm_config.epoch_interruption(true);
-        wasm_config.native_unwind_info(true);
-        wasm_config.wasm_multi_memory(false);
-        wasm_config.wasm_memory64(false);
-        let engine = Engine::new(&wasm_config).map_err(|_| TrapReason::InvariantViolation)?;
+        let engine = Self::build_hardened_engine(config.max_memory_pages)?;
         let epoch_ticker = EpochTicker::try_new(&engine)?;
         Ok(Self {
             config,

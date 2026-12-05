@@ -327,7 +327,7 @@ pub fn run(scale: ScaleTier, cfg: &SuiteRunConfig) -> PillarReportV3 {
     let mut hot_lex_rankings: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
     for q in &corpus.queries {
         let term_refs: Vec<&str> = q.terms.iter().map(String::as_str).collect();
-        let hits = hot_lex.query_top_k(&term_refs, top_k);
+        let hits = hot_lex.query_bm25_top_k(&term_refs, top_k);
         hot_lex_rankings.insert(q.query_id, hits.into_iter().map(|c| c.segment_id).collect());
     }
     let hot_lex_ir = evaluate_ranking(&hot_lex_rankings, &corpus.qrels);
@@ -345,7 +345,7 @@ pub fn run(scale: ScaleTier, cfg: &SuiteRunConfig) -> PillarReportV3 {
         |iter| {
             let q = &corpus.queries[iter % corpus.queries.len()];
             let term_refs: Vec<&str> = q.terms.iter().map(String::as_str).collect();
-            let hits = hot_lex.query_top_k_into_scratch(&term_refs, top_k, &mut lex_scratch);
+            let hits = hot_lex.query_bm25_top_k_into_scratch(&term_refs, top_k, &mut lex_scratch);
             let mut out = Vec::with_capacity(hits.len() * 8 + 1);
             out.push(hits.len() as u8);
             for h in hits {
@@ -357,8 +357,8 @@ pub fn run(scale: ScaleTier, cfg: &SuiteRunConfig) -> PillarReportV3 {
     arm_hot_lex.build_time_ms = Some(hot_lex_build_ms);
     arm_hot_lex.quality_metrics = Some(hot_lex_ir);
 
-    // SessionSearchIndex (in-memory scoped projection on same corpus capped at 10k for build speed)
-    let sess_cap = corpus.documents.len().min(10_000);
+    // SessionSearchIndex (full-corpus in-memory BM25 projection; no artificial 10k cap now that O(N^2) hash is fixed)
+    let sess_cap = corpus.documents.len();
     let sess_t0 = Instant::now();
     let mut sess_idx = SessionSearchIndex::new(index_epoch).expect("session search");
     let mut learn_ledger = LearningLedger::new();
