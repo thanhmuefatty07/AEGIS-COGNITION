@@ -15,12 +15,13 @@
     {
       "id": "NV-002",
       "title": "Windows Job Object live process enforcement",
-      "status": "LIVE VERIFIED (LOCAL WINDOWS IOCP)",
+      "status": "LIVE VERIFIED (LOCAL + WINDOWS CI IOCP)",
       "closing_evidence_id": "EV-NV-002-93FA6A05415C4F85",
+      "closing_commit": "d56116dc4fdae69cfb7725c90cea4063723a426f",
       "closing_date": "2026-12-05",
       "receipt_path": "artifacts/nv002_windows_job_object_receipt.json",
       "receipt_sha256": "93fa6a05415c4f8538ca951d22b56d90d801c89df5a9d185b4109dc9d92d0a12",
-      "notes": "Live Windows 11 Job Object IOCP (JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT=9) verified on 48 MiB allocation-pressure child (peak_process_memory_used_bytes=49573888 <= 50331648, TerminateJobObject exit_code=137, not_verified=[]); hosted windows-latest CI re-observation follows branch push."
+      "notes": "Live Windows 11 Job Object IOCP (JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT=9) verified on 48 MiB allocation-pressure child (peak_process_memory_used_bytes=49573888 <= 50331648, TerminateJobObject exit_code=137, not_verified=[]), and re-observed LIVE VERIFIED on GitHub hosted windows-latest in Deep evidence run 47539064284 at d56116dc4fdae69cfb7725c90cea4063723a426f."
     },
     {
       "id": "NV-003",
@@ -107,7 +108,13 @@
     {
       "id": "NV-011",
       "title": "GT96 requirement closure",
-      "status": "IN PROGRESS"
+      "status": "LIVE VERIFIED (RUST + PYTHON + DEEP CI)",
+      "closing_evidence_id": "EV-NV-011-63BCE266E7A1DBAF",
+      "closing_commit": "d56116dc4fdae69cfb7725c90cea4063723a426f",
+      "closing_date": "2026-12-05",
+      "receipt_path": "artifacts/nv011_gt96_closure_receipt.json",
+      "receipt_sha256": "63bce266e7a1dbaf6fcffcda07faf43d07d4e3e6eee2db7b884e1e0ea9ffe878",
+      "notes": "All 35/35 GT96-001..GT96-035 requirements executed and verified live via scripts/nv011_gt96_closure_probe.py (Rust cargo-nextest + Python pytest, 0 failed, 0 skipped, 0 host-path leaks) bound to origin/main d56116dc4fdae69cfb7725c90cea4063723a426f with green CI (47537727421, 22/22) and green Deep evidence (47539064284, 7/7 active jobs)."
     },
     {
       "id": "NV-012",
@@ -139,11 +146,11 @@
       "id": "NV-015",
       "title": "GitHub hosted-runner evidence for current head",
       "status": "LIVE VERIFIED (GITHUB ACTIONS)",
-      "closing_evidence_id": "EV-NV-015-B3DAE554CE644BAC",
-      "closing_commit": "06bc18e77e5422ead52cf2aadc879c7947cba8e1",
-      "closing_date": "2026-12-04",
+      "closing_evidence_id": "EV-NV-015-0E57047BB457F0F1",
+      "closing_commit": "d56116dc4fdae69cfb7725c90cea4063723a426f",
+      "closing_date": "2026-12-05",
       "receipt_path": "artifacts/nv015_hosted_ci_receipt.json",
-      "receipt_sha256": "b3dae554ce644bac63b540924274aafe4b474970ef5403df77c66c168362a042"
+      "receipt_sha256": "0e57047bb457f0f184d09f0492d3c9ccefbd806da43aaded73a52b59cc8c992b"
     },
     {
       "id": "NV-016",

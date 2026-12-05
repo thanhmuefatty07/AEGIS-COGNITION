@@ -8,7 +8,7 @@ machine-readable registry remains authoritative.
 | ID | Title | Registry status | Blocks production | Policy classification |
 |---|---|---|---|---|
 | NV-001 | Linux cgroup v2 enforcement | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
-| NV-002 | Windows Job Object live process enforcement | LIVE VERIFIED (LOCAL WINDOWS IOCP) | NO | non_blocking_registry_ids |
+| NV-002 | Windows Job Object live process enforcement | LIVE VERIFIED (LOCAL + WINDOWS CI IOCP) | NO | non_blocking_registry_ids |
 | NV-003 | macOS resource enforcement | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
 | NV-004 | External signed release attestation | LIVE VERIFIED (GCP / REMOTE) | YES | external_signed_attestation_missing |
 | NV-005 | Hardware policy freeze for H0-H2 | NOT VERIFIED | NO | non_blocking_registry_ids |
@@ -17,7 +17,7 @@ machine-readable registry remains authoritative.
 | NV-008 | Tier-1 wheel parity | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
 | NV-009 | Restore from external release backup | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
 | NV-010 | Branch protection and hosted CI observation | LIVE VERIFIED (GITHUB API) | NO | non_blocking_registry_ids |
-| NV-011 | GT96 requirement closure | IN PROGRESS | NO | non_blocking_registry_ids |
+| NV-011 | GT96 requirement closure | LIVE VERIFIED (RUST + PYTHON + DEEP CI) | NO | non_blocking_registry_ids |
 | NV-012 | Production migration rehearsal | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
 | NV-013 | Miri and AddressSanitizer evidence | LIVE VERIFIED (GCP / REMOTE) | NO | non_blocking_registry_ids |
 | NV-014 | Communication exporter | NOT VERIFIED | NO | non_blocking_registry_ids |

@@ -404,6 +404,7 @@ where
     }
 
     let latency = hist.summary();
+    let mut extra: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let dist = match DistributionV3::from_samples(
         &format!("{pillar}::{workload}::{arm_id}"),
         &samples_ns,
@@ -414,7 +415,10 @@ where
         Ok(summary) => Some(summary),
         Err(err) => {
             validator_passed = false;
-            failure_reason = Some(format!("distribution_v3_failed: {err}"));
+            extra.insert(
+                "distribution_v3_error".to_string(),
+                serde_json::json!(err.to_string()),
+            );
             None
         }
     };
@@ -454,7 +458,7 @@ where
         distinct_output_digests: acc.distinct_digest_count(),
         validator_passed,
         hdr_log_rel_path: Some(hdr_rel),
-        extra: BTreeMap::new(),
+        extra,
     };
 
     (arm, samples_ns, hdr_artifact)
