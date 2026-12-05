@@ -26,7 +26,7 @@
     "core/rust/src/security/bench_lint.rs",
     "core/rust/src/telemetry.rs"
   ],
-  "artifact_hash": "53998e8571b397080d1068f48d243af65ea6877b4ae7d3ee1952e935b2f07b50",
+  "artifact_hash": "3299c1b91a01da6118cd533b96c33e519980751066febf6fd6a0e9b29f71ffb6",
   "changed_paths": [
     "core/rust/src/gt96.rs"
   ],
@@ -738,7 +738,7 @@
   "phase": "PHASE_3_DETERMINISTIC_AFFECTED_CLOSURE",
   "plan_widened": false,
   "provenance": {
-    "claim_graph_source_tree_sha256": "5aa192616f91ace615612ecb103f94bce76a0a4c2e4730707d29a8dcc7bc6f36",
+    "claim_graph_source_tree_sha256": "28477b56d65165b6d75874b3961177a1c36ddcbc623b9ede279442a8fae8a757",
     "claim_scope": "LOCAL_CHECKOUT_ONLY",
     "edge_digest": "82c44ab1fbde1d8c9ac6dfcefa9e3a38308b76a07865fc6e6893734e32ff4134",
     "environment": {
@@ -751,13 +751,13 @@
     },
     "evidence_class": "PLANNING_ONLY",
     "inventory_source_tree_sha256": "89d8c8aeec654de341891c5a269f3f88743c5a8ae7c87bfb3dd60efad3e5c989",
-    "mapping_artifact_hash": "b81b9095a16b343dffb9364b59e2eabce210ec323facd2ad1e6b01888e7d3d0f",
-    "origin_main_sha": "d56116dc4fdae69cfb7725c90cea4063723a426f",
+    "mapping_artifact_hash": "f54c30864ed7cee3348f6c58dd3bf587724e58af08584ef3601b1ab41ee1b9f0",
+    "origin_main_sha": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
     "promotion": "DISABLED_IN_SHADOW",
-    "source_sha": "0c0e8a0154db9c72535f8d730220be47f88946b1",
+    "source_sha": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
     "validator": "scripts/aese_affected_closure.py"
   },
-  "reproducible_hash": "59291af948be3d8971483b8b2edaf32dcd6de85c8786dc31a1a184fa91ceee60",
+  "reproducible_hash": "76cd01b024f9404ba62f4d5b2335b8e3df561f37f7f3f5b021190a6f602c1b41",
   "schema": "aese-affected-closure-v1",
   "shadow_selection": {
     "authority": "RETAINED_LEGACY_AUTHORITY",
@@ -792,8 +792,8 @@
     ],
     "would_skip_item_ids": []
   },
-  "source_head": "0c0e8a0154db9c72535f8d730220be47f88946b1",
-  "source_tree_sha256": "5aa192616f91ace615612ecb103f94bce76a0a4c2e4730707d29a8dcc7bc6f36",
+  "source_head": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
+  "source_tree_sha256": "28477b56d65165b6d75874b3961177a1c36ddcbc623b9ede279442a8fae8a757",
   "status": "AFFECTED_CLOSURE_PLAN_ONLY_SELECTION_DISABLED",
   "traversed_edges": [
     {

@@ -3999,7 +3999,7 @@
       "classification": "FUTURE_ANCHOR_OR_RELEASE_OBLIGATION",
       "id": "AESE-BLOCKER-NV-005",
       "source_id": "NV-005",
-      "status": "NOT VERIFIED",
+      "status": "LIVE VERIFIED (H0 BARE-METAL + H1 + H2)",
       "title": "Hardware policy freeze for H0-H2"
     },
     {
@@ -4062,7 +4062,7 @@
       "classification": "FUTURE_ANCHOR_OR_RELEASE_OBLIGATION",
       "id": "AESE-BLOCKER-NV-014",
       "source_id": "NV-014",
-      "status": "NOT VERIFIED",
+      "status": "LIVE VERIFIED (H0 BARE-METAL + H1 + H2)",
       "title": "Communication exporter"
     },
     {
@@ -4406,8 +4406,8 @@
   "mode": "SHADOW",
   "phase": "PHASE_1_CLAIM_EVIDENCE_GRAPH",
   "schema": "aese-shadow-claim-evidence-graph-v1",
-  "source_head": "0c0e8a0154db9c72535f8d730220be47f88946b1",
-  "source_tree_sha256": "5aa192616f91ace615612ecb103f94bce76a0a4c2e4730707d29a8dcc7bc6f36",
+  "source_head": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
+  "source_tree_sha256": "28477b56d65165b6d75874b3961177a1c36ddcbc623b9ede279442a8fae8a757",
   "status": "SHADOW_GRAPH_PARTIAL_MAPPING_SELECTION_DISABLED",
   "surfaces": [
     {
@@ -9729,6 +9729,6 @@
       "source_id": "AESE-011"
     }
   ],
-  "worktree_epoch": "7c1fe700b35a68c81c5b8df7bf502b2057cae4aac17f1c7961e767e52cece236",
+  "worktree_epoch": "6b41536c31593f9a5a8eb015bd92d498f4f1aada286ba8d1ecf73a4164967726",
   "worktree_status": "DIRTY"
 }

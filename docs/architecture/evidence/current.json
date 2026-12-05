@@ -153,6 +153,15 @@
       "nv015_evidence_id": "EV-NV-015-0E57047BB457F0F1",
       "status": "LIVE_VERIFIED_MAIN_PUSH_AND_DEEP",
       "reason": "PR #1 merged linearly to origin/main with 24/24 push jobs (CI 22/22, aegis-plugins 1/1, License policy 1/1) plus 7/7 active Deep evidence jobs (3-OS platform probes, Cargo deny on wasmtime 50.0.4, 4-target libFuzzer, Miri+ASan) and 35/35 GT96 NV-011 closure verified live."
+    },
+    {
+      "commit": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
+      "ci_run_id": 47552849506,
+      "nv005_evidence_id": "EV-NV-005-69FEA508B02DB22E",
+      "nv014_evidence_id": "EV-NV-014-7E393A16F310DA97",
+      "h0_suite_report_sha256": "464bb4bcb367942805f52c70b0339effd6a515ef6c751d264b91955f2c4f3866",
+      "status": "LIVE_VERIFIED_20_OF_20_NV_CLOSED",
+      "reason": "PR #2 merged linearly after 22/22 green CI (47552849506), and physical bare-metal Linux H0 USB Debian Live 13.8.0 boot (Intel Core i3-8130U, virtualization=null, 4x intel_pstate=performance, 190/190 valid rows, 70 paired comparisons) closed the final two blockers NV-005 and NV-014 (20/20 NV-* closed)."
     }
   ],
   "requirements": [
