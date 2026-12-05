@@ -1,5 +1,5 @@
 {
-  "artifact_hash": "b22d4c907232687dc6705c5a943313b6fba2c2fef32a17de04ec849ac78e4b78",
+  "artifact_hash": "033792abcde3b229a136105bb99678ebf223f4665aa3ebdad47bc449bd7726f0",
   "development_corpus": [
     {
       "case_id": "DEV-GT96-GOOD",
@@ -332,8 +332,8 @@
   },
   "mode": "SHADOW",
   "provenance": {
-    "artifact_source_sha": "885cb7c078f098f61d0eb762c511968e8829e0ae",
-    "current_head": "885cb7c078f098f61d0eb762c511968e8829e0ae",
+    "artifact_source_sha": "619d84462de059499d5aea59e85a3c2163d713d6",
+    "current_head": "619d84462de059499d5aea59e85a3c2163d713d6",
     "environment": {
       "requires_python": ">=3.14,<3.16"
     },

@@ -37,11 +37,11 @@ fn generate_scale_free_power_law_edges(
     let mut pref_pool: Vec<usize> = Vec::with_capacity(n * m * 2 + 64);
 
     // Seed core clique on nodes 0..m
-    for u in 0..m {
+    for (u, neighbors) in adj.iter_mut().enumerate().take(m) {
         for v in 0..m {
             if u != v {
                 edges.push((u, v, 1.0f32));
-                adj[u].push(v);
+                neighbors.push(v);
                 pref_pool.push(u);
                 pref_pool.push(v);
             }
