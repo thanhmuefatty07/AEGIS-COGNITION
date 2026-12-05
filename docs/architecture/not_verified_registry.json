@@ -46,8 +46,13 @@
     {
       "id": "NV-005",
       "title": "Hardware policy freeze for H0-H2",
-      "status": "NOT VERIFIED",
-      "reopened_reason": "Real AEGIS runtime & 8-pillar benchmarks are now MEASURED LIVE on H1 (bare-metal macOS M1 Pro: 294 suite rows, 111 paired winners, resource_policy p50=0.0275ms/p99=0.0419ms) and H2 (GCP Cloud Server virtualization=gce across c3/n2/e2/t2a-standard-8: 97 common live Scale-M Rust benchmarks + 4-tier Cloud Run TCO); H0 bare-metal Linux cpufreq receipt remains pending physical USB Debian Live boot using the verified zero-libpython x86-64-v2 portable bundle."
+      "status": "LIVE VERIFIED (H0 BARE-METAL + H1 + H2)",
+      "closing_evidence_id": "EV-NV-005-69FEA508B02DB22E",
+      "closing_commit": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
+      "closing_date": "2026-12-06",
+      "receipt_path": "artifacts/nv005_hardware_policy_h0_h2_receipt.json",
+      "receipt_sha256": "69fea508b02db22e5fee3bfc26e435a1a1011d1099a39770b6b17d0851dd3913",
+      "notes": "All three tiers MEASURED LIVE: H0 bare-metal Linux 6.12.117+deb13-amd64 on Intel Core i3-8130U (2c/4t, 3.7 GiB RAM, virtualization=null, bare_metal_verified=true, ac_online=1, 4x intel_pstate performance policies, cpu_steal=0.0, fs_leak=false, sandbox_leak=false, 190/190 valid rows across 8 pillars S/M, 70 paired comparisons, Wasmtime 3.91x / BM25 22.53x wins; pre_run_load_avg=0.381, post_run_load_avg=1.154 from self-load on 2c/4t); H1 bare-metal macOS M1 Pro (294 rows, 111 paired winners); H2 GCP c3/n2/e2/t2a-standard-8 (97 common Scale-M benchmarks + 4-tier Cloud Run TCO)."
     },
     {
       "id": "NV-006",
@@ -139,8 +144,13 @@
     {
       "id": "NV-014",
       "title": "Communication exporter",
-      "status": "NOT VERIFIED",
-      "reopened_reason": "Real AEGIS IPC boundaries (stride-4096 full-page aegis_mmap_bridge_ipc, aegis_shm_seqlock, aegis_mpmc_frame_ring, OS UDS/TCP, zero in-loop tracemalloc) are now MEASURED LIVE on H1 (macOS M1 Pro) and H2 (GCP c3/n2/e2/t2a-standard-8, virtualization=gce); bare-metal Linux cpufreq-pinned H0 capture remains pending physical USB Debian Live boot."
+      "status": "LIVE VERIFIED (H0 BARE-METAL + H1 + H2)",
+      "closing_evidence_id": "EV-NV-014-7E393A16F310DA97",
+      "closing_commit": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
+      "closing_date": "2026-12-06",
+      "receipt_path": "artifacts/nv014_communication_h0_receipt.json",
+      "receipt_sha256": "7e393a16f310da9747ee6fc97822e07860c9f0fdaa1566f3ee8c7f56dc6daa1a",
+      "notes": "Real AEGIS IPC boundaries (full-page stride-4096 aegis_mmap_bridge_frame 64B-4MiB, aegis_shm_seqlock 7.11us 1w1r, aegis_mpmc_frame_ring, os_unix_domain_socket_framed, os_loopback_tcp_framed, zero_copy_claim=false) MEASURED LIVE on bare-metal Linux H0 (virtualization=null, bare_metal_verified=true, 4x intel_pstate performance policies, 137/137 artifact SHA-256 verified), H1 (macOS M1 Pro), and H2 (GCP c3/n2/e2/t2a)."
     },
     {
       "id": "NV-015",
