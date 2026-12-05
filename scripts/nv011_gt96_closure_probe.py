@@ -32,8 +32,11 @@ TRACEABILITY_DETAIL_MD = ROOT / "docs" / "architecture" / "GT96_TRACEABILITY_DET
 
 GT96_ID_RE = re.compile(r"\|\s*(GT96-\d{3})\s*\|")
 RUST_TEST_LINE_RE = re.compile(r"^test\s+([^\s]+)\s+\.\.\.\s+(ok|FAILED|ignored)\b")
-NEXTEST_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP|IGNORED)\s+\[[^\]]+\]\s+(?:\([^)]+\)\s+)?\S+\s+([^\s]+)\s*$")
+NEXTEST_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP|IGNORED)\s+\[[^\]]+\]\s+(?:\([^)]+\)\s+)?(?:\S+\s+)?([^\s]+)\s*$")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+XML_FORBIDDEN_ENTITY_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 900
+MAX_DIAGNOSTIC_EXCERPT_CHARS = 1200
 HOST_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"']+"),
     re.compile(r"/Users/[^/\s\"']+"),
@@ -262,10 +265,16 @@ def parse_rust_test_output(stdout_text: str) -> dict[str, str]:
 
 
 def parse_junit_xml(xml_path: Path) -> dict[str, str]:
-    """Parse pytest JUnit XML into `{test_name: outcome}` (`passed`/`failed`/`skipped`)."""
+    """Parse pytest JUnit XML into `{test_name: outcome}` (`passed`/`failed`/`skipped`).
+
+    Rejects XML documents containing `<!DOCTYPE` or `<!ENTITY` declarations fail-closed
+    to prevent XXE / entity-expansion attacks without introducing external dependencies.
+    """
+    raw_xml = xml_path.read_text(encoding="utf-8")
+    if XML_FORBIDDEN_ENTITY_RE.search(raw_xml):
+        raise ValueError("Refusing to parse JUnit XML containing DOCTYPE or ENTITY declarations")
     outcomes: dict[str, str] = {}
-    tree = ET.parse(xml_path)
-    root = tree.getroot()
+    root = ET.fromstring(raw_xml)  # nosec B314 - local pytest temp file, DOCTYPE/ENTITY rejected above
     for tc in root.iter("testcase"):
         name = tc.attrib.get("name", "").strip()
         classname = tc.attrib.get("classname", "").strip()
@@ -301,13 +310,23 @@ def evaluate_gt96_closure(
     python_outcomes: Mapping[str, str],
     *,
     commit_sha: str,
+    head_sha_before: str | None = None,
+    head_sha_after: str | None = None,
+    worktree_clean: bool | None = None,
+    require_clean_worktree: bool = False,
     parity_errors: Sequence[str] = (),
     rust_exit_code: int = 0,
     python_exit_code: int = 0,
+    rust_timed_out: bool = False,
+    python_timed_out: bool = False,
+    rust_diagnostic: str = "",
+    python_diagnostic: str = "",
     deep_run_id: int | None = None,
     deep_conclusion: str | None = None,
+    deep_head_sha: str | None = None,
     ci_run_id: int | None = None,
     ci_conclusion: str | None = None,
+    ci_head_sha: str | None = None,
     require_deep_ci: bool = False,
 ) -> dict[str, Any]:
     """Evaluate 35/35 GT96 requirement closure strictly fail-closed."""
@@ -348,6 +367,16 @@ def evaluate_gt96_closure(
     python_skipped_total = sum(1 for v in python_outcomes.values() if v == "skipped")
 
     blockers: list[str] = list(parity_errors)
+    if head_sha_before and head_sha_after and head_sha_before != head_sha_after:
+        blockers.append(f"head_changed_during_run(before={head_sha_before},after={head_sha_after})")
+    if head_sha_before and commit_sha != head_sha_before:
+        blockers.append(f"commit_sha_mismatch_head(commit_sha={commit_sha},head={head_sha_before})")
+    if require_clean_worktree and worktree_clean is not True:
+        blockers.append("dirty_worktree_not_allowed")
+    if rust_timed_out:
+        blockers.append("rust_suite_timed_out")
+    if python_timed_out:
+        blockers.append("python_suite_timed_out")
     if rust_exit_code != 0:
         blockers.append(f"rust_suite_exit_code={rust_exit_code}")
     if python_exit_code != 0:
@@ -360,6 +389,14 @@ def evaluate_gt96_closure(
         blockers.append(f"python_skipped_total={python_skipped_total}")
     if missing_or_failed:
         blockers.append(f"unverified_gt96_rows={missing_or_failed}")
+    if ci_head_sha and ci_head_sha != commit_sha:
+        blockers.append(f"ci_head_sha_mismatch(ci={ci_head_sha},commit={commit_sha})")
+    if deep_head_sha and deep_head_sha != commit_sha:
+        blockers.append(f"deep_head_sha_mismatch(deep={deep_head_sha},commit={commit_sha})")
+
+    both_remote_ci_green = bool(
+        deep_run_id and deep_conclusion == "success" and ci_run_id and ci_conclusion == "success"
+    )
     if require_deep_ci:
         if not deep_run_id or deep_conclusion != "success":
             blockers.append(f"deep_evidence_not_green(run_id={deep_run_id},conclusion={deep_conclusion})")
@@ -369,7 +406,7 @@ def evaluate_gt96_closure(
     verified = len(rows) == 35 and not blockers
     status = (
         "LIVE VERIFIED (RUST + PYTHON + DEEP CI)"
-        if (verified and deep_run_id and deep_conclusion == "success")
+        if (verified and both_remote_ci_green)
         else ("LIVE VERIFIED (LOCAL RUST + PYTHON)" if verified else "NOT VERIFIED")
     )
 
@@ -378,6 +415,7 @@ def evaluate_gt96_closure(
         "nv_id": "NV-011",
         "captured_at_utc": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "commit_sha": commit_sha,
+        "worktree_clean": worktree_clean,
         "platform": {
             "system": platform.system(),
             "machine": platform.machine(),
@@ -391,29 +429,44 @@ def evaluate_gt96_closure(
         "suite_summary": {
             "rust": {
                 "exit_code": rust_exit_code,
+                "timed_out": rust_timed_out,
                 "passed": rust_passed_total,
                 "failed": rust_failed_total,
                 "ignored": sum(1 for v in rust_outcomes.values() if v == "ignored"),
+                "diagnostic_excerpt": rust_diagnostic[:MAX_DIAGNOSTIC_EXCERPT_CHARS] if rust_diagnostic else "",
             },
             "python": {
                 "exit_code": python_exit_code,
+                "timed_out": python_timed_out,
                 "passed": python_passed_total,
                 "failed": python_failed_total,
                 "skipped": python_skipped_total,
+                "diagnostic_excerpt": python_diagnostic[:MAX_DIAGNOSTIC_EXCERPT_CHARS] if python_diagnostic else "",
             },
         },
         "remote_ci": {
             "ci_run_id": ci_run_id,
             "ci_conclusion": ci_conclusion,
+            "ci_head_sha": ci_head_sha,
             "deep_run_id": deep_run_id,
             "deep_conclusion": deep_conclusion,
+            "deep_head_sha": deep_head_sha,
         },
         "requirements": rows,
     }
     return sanitize_value(receipt)
 
 
-def _run_rust_gt96_suite() -> tuple[int, dict[str, str]]:
+def _tail_diagnostic(stdout_text: str, stderr_text: str) -> str:
+    combined = ANSI_ESCAPE_RE.sub("", f"{stderr_text}\n{stdout_text}".strip())
+    if len(combined) <= MAX_DIAGNOSTIC_EXCERPT_CHARS:
+        return combined
+    return combined[-MAX_DIAGNOSTIC_EXCERPT_CHARS:]
+
+
+def _run_rust_gt96_suite(
+    timeout_seconds: int = DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
+) -> tuple[int, dict[str, str], bool, str]:
     env = dict(os.environ)
     env["PYO3_PYTHON"] = sys.executable
     py_dirs = [
@@ -451,13 +504,23 @@ def _run_rust_gt96_suite() -> tuple[int, dict[str, str]]:
             "--",
             "--test-threads=1",
         ]
-    proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(  # nosec B603 - fixed static cargo argv, shell=False
+            cmd, cwd=ROOT, env=env, capture_output=True, text=True, check=False, timeout=timeout_seconds
+        )
+    except subprocess.TimeoutExpired as exc:
+        out_str = exc.stdout if isinstance(exc.stdout, str) else ""
+        err_str = exc.stderr if isinstance(exc.stderr, str) else ""
+        return 124, {}, True, _tail_diagnostic(out_str, err_str)
     combined = f"{proc.stdout}\n{proc.stderr}"
     outcomes = parse_rust_test_output(combined)
-    return proc.returncode, outcomes
+    diag = "" if proc.returncode == 0 else _tail_diagnostic(proc.stdout, proc.stderr)
+    return proc.returncode, outcomes, False, diag
 
 
-def _run_python_gt96_suite() -> tuple[int, dict[str, str]]:
+def _run_python_gt96_suite(
+    timeout_seconds: int = DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
+) -> tuple[int, dict[str, str], bool, str]:
     python_symbols = sorted(
         {symbol for pairs in GT96_REQUIREMENT_ORACLES.values() for suite, symbol in pairs if suite == "python"}
     )
@@ -477,13 +540,49 @@ def _run_python_gt96_suite() -> tuple[int, dict[str, str]]:
             "-q",
             f"--junitxml={junit_path}",
         ]
-        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(  # nosec B603 - fixed static pytest argv, shell=False
+                cmd, cwd=ROOT, env=env, capture_output=True, text=True, check=False, timeout=timeout_seconds
+            )
+        except subprocess.TimeoutExpired as exc:
+            out_str = exc.stdout if isinstance(exc.stdout, str) else ""
+            err_str = exc.stderr if isinstance(exc.stderr, str) else ""
+            return 124, {}, True, _tail_diagnostic(out_str, err_str)
         outcomes = parse_junit_xml(junit_path) if junit_path.is_file() else {}
-        return proc.returncode, outcomes
+        diag = "" if proc.returncode == 0 else _tail_diagnostic(proc.stdout, proc.stderr)
+        return proc.returncode, outcomes, False, diag
 
 
 def _resolve_head_sha() -> str:
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=30).strip()
+
+
+def _is_worktree_clean() -> bool:
+    status = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True, timeout=30)
+    return not status.strip()
+
+
+def _atomic_write_bytes(destination: Path, data: bytes) -> None:
+    """Write receipt atomically via temp file + fsync + os.replace to prevent corruption."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            dir=destination.parent,
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, destination)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -492,30 +591,54 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--commit-sha", type=str, default=None, help="Explicit commit SHA (defaults to HEAD).")
     parser.add_argument("--ci-run-id", type=int, default=None, help="GitHub Actions CI run ID.")
     parser.add_argument("--ci-conclusion", type=str, default=None, help="GitHub Actions CI conclusion.")
+    parser.add_argument("--ci-head-sha", type=str, default=None, help="GitHub Actions CI head SHA.")
     parser.add_argument("--deep-run-id", type=int, default=None, help="GitHub Actions Deep evidence run ID.")
     parser.add_argument("--deep-conclusion", type=str, default=None, help="GitHub Actions Deep evidence conclusion.")
+    parser.add_argument("--deep-head-sha", type=str, default=None, help="GitHub Actions Deep evidence head SHA.")
     parser.add_argument(
         "--require-deep-ci", action="store_true", help="Fail closed unless CI and Deep evidence passed."
     )
+    parser.add_argument(
+        "--require-clean-worktree", action="store_true", help="Fail closed when the checked-out worktree is dirty."
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
+        help="Per-suite subprocess timeout in seconds.",
+    )
     args = parser.parse_args(argv)
 
-    commit_sha = args.commit_sha or _resolve_head_sha()
+    head_before = _resolve_head_sha()
+    worktree_clean = _is_worktree_clean()
+    commit_sha = args.commit_sha or head_before
     manifest_ids, parity_errors = load_manifest_gt96_ids()
-    rust_rc, rust_outcomes = _run_rust_gt96_suite()
-    python_rc, python_outcomes = _run_python_gt96_suite()
+    rust_rc, rust_outcomes, rust_timed_out, rust_diag = _run_rust_gt96_suite(args.timeout_seconds)
+    python_rc, python_outcomes, python_timed_out, python_diag = _run_python_gt96_suite(args.timeout_seconds)
+    head_after = _resolve_head_sha()
 
     receipt = evaluate_gt96_closure(
         manifest_ids,
         rust_outcomes,
         python_outcomes,
         commit_sha=commit_sha,
+        head_sha_before=head_before,
+        head_sha_after=head_after,
+        worktree_clean=worktree_clean,
+        require_clean_worktree=args.require_clean_worktree,
         parity_errors=parity_errors,
         rust_exit_code=rust_rc,
         python_exit_code=python_rc,
+        rust_timed_out=rust_timed_out,
+        python_timed_out=python_timed_out,
+        rust_diagnostic=rust_diag,
+        python_diagnostic=python_diag,
         deep_run_id=args.deep_run_id,
         deep_conclusion=args.deep_conclusion,
+        deep_head_sha=args.deep_head_sha,
         ci_run_id=args.ci_run_id,
         ci_conclusion=args.ci_conclusion,
+        ci_head_sha=args.ci_head_sha,
         require_deep_ci=args.require_deep_ci,
     )
     leaks = lint_receipt_host_paths(receipt)
@@ -526,8 +649,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     encoded = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
     digest = hashlib.sha256(encoded).hexdigest()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_bytes(encoded)
+    _atomic_write_bytes(args.output, encoded)
+    if not receipt["verified"]:
+        if rust_diag:
+            sys.stderr.write(f"[rust diagnostic]\n{sanitize_value(rust_diag)}\n")
+        if python_diag:
+            sys.stderr.write(f"[python diagnostic]\n{sanitize_value(python_diag)}\n")
     print(
         json.dumps(
             {
