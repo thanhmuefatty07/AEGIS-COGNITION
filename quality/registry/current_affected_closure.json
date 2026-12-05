@@ -26,7 +26,7 @@
     "core/rust/src/security/bench_lint.rs",
     "core/rust/src/telemetry.rs"
   ],
-  "artifact_hash": "280c0fed54042390c1a3efe587c41eb8b91165761d22123bbe65c9df65daf357",
+  "artifact_hash": "53998e8571b397080d1068f48d243af65ea6877b4ae7d3ee1952e935b2f07b50",
   "changed_paths": [
     "core/rust/src/gt96.rs"
   ],
@@ -738,9 +738,9 @@
   "phase": "PHASE_3_DETERMINISTIC_AFFECTED_CLOSURE",
   "plan_widened": false,
   "provenance": {
-    "claim_graph_source_tree_sha256": "230cf2329ae2cbcc36b2afcb03c77c8346fd6e6e2cee4958755cc386cdd00cda",
+    "claim_graph_source_tree_sha256": "5aa192616f91ace615612ecb103f94bce76a0a4c2e4730707d29a8dcc7bc6f36",
     "claim_scope": "LOCAL_CHECKOUT_ONLY",
-    "edge_digest": "eb6b016aed4da9c823d2bfbdb9bea45def4b189a1f599615c63a0f8bc0dd7cf5",
+    "edge_digest": "82c44ab1fbde1d8c9ac6dfcefa9e3a38308b76a07865fc6e6893734e32ff4134",
     "environment": {
       "executable": "python.exe",
       "implementation": "CPython",
@@ -750,14 +750,14 @@
       "release": "11"
     },
     "evidence_class": "PLANNING_ONLY",
-    "inventory_source_tree_sha256": "b8adb91489188b90ecd90abb9fa50ef39a3fdb848e754a34bef3f4bc8db03a17",
-    "mapping_artifact_hash": "c4bd745adf04c26b26b5ded81c34c21c2c46bbf12b13c78663f7271b1cf9f6f2",
+    "inventory_source_tree_sha256": "89d8c8aeec654de341891c5a269f3f88743c5a8ae7c87bfb3dd60efad3e5c989",
+    "mapping_artifact_hash": "b81b9095a16b343dffb9364b59e2eabce210ec323facd2ad1e6b01888e7d3d0f",
     "origin_main_sha": "d56116dc4fdae69cfb7725c90cea4063723a426f",
     "promotion": "DISABLED_IN_SHADOW",
-    "source_sha": "d56116dc4fdae69cfb7725c90cea4063723a426f",
+    "source_sha": "0c0e8a0154db9c72535f8d730220be47f88946b1",
     "validator": "scripts/aese_affected_closure.py"
   },
-  "reproducible_hash": "5f049fc1324dceda774662dc25c915fa419febdf9c5057c4390aee65cab883e5",
+  "reproducible_hash": "59291af948be3d8971483b8b2edaf32dcd6de85c8786dc31a1a184fa91ceee60",
   "schema": "aese-affected-closure-v1",
   "shadow_selection": {
     "authority": "RETAINED_LEGACY_AUTHORITY",
@@ -792,8 +792,8 @@
     ],
     "would_skip_item_ids": []
   },
-  "source_head": "d56116dc4fdae69cfb7725c90cea4063723a426f",
-  "source_tree_sha256": "230cf2329ae2cbcc36b2afcb03c77c8346fd6e6e2cee4958755cc386cdd00cda",
+  "source_head": "0c0e8a0154db9c72535f8d730220be47f88946b1",
+  "source_tree_sha256": "5aa192616f91ace615612ecb103f94bce76a0a4c2e4730707d29a8dcc7bc6f36",
   "status": "AFFECTED_CLOSURE_PLAN_ONLY_SELECTION_DISABLED",
   "traversed_edges": [
     {
