@@ -1,0 +1,22 @@
+[workspace]
+members = [
+    "crates/aegis-bench-datasets",
+    "crates/aegis-bench-suite",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+opt-level = 3
+
+[profile.bench]
+lto = "thin"
+codegen-units = 4
+opt-level = 3

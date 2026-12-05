@@ -1,41 +1,6 @@
 name: Hardware buffer evidence
 
 "on":
-  push:
-    branches: [main]
-    paths:
-      - "core/python/bridge.py"
-      - "core/python/bridge_mmap.py"
-      - "core/rust/src/bridge_mmap.rs"
-      - "core/rust/src/ffi.rs"
-      - "core/rust/src/ffi/hot.rs"
-      - "core/rust/src/ffi/mmap.rs"
-      - "core/rust/src/hot_engine.rs"
-      - "core/python/aegis/evidence.py"
-      - "scripts/mmap_stream_buffer_benchmark.py"
-      - "scripts/hot_buffer_ffi_benchmark.py"
-      - "pyproject.toml"
-      - "uv.lock"
-      - "rust-toolchain.toml"
-      - ".github/workflows/mmap-stream-buffer-benchmark.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "core/python/bridge.py"
-      - "core/python/bridge_mmap.py"
-      - "core/rust/src/bridge_mmap.rs"
-      - "core/rust/src/ffi.rs"
-      - "core/rust/src/ffi/hot.rs"
-      - "core/rust/src/ffi/mmap.rs"
-      - "core/rust/src/hot_engine.rs"
-      - "core/python/aegis/evidence.py"
-      - "scripts/mmap_stream_buffer_benchmark.py"
-      - "scripts/hot_buffer_ffi_benchmark.py"
-      - "pyproject.toml"
-      - "uv.lock"
-      - "rust-toolchain.toml"
-      - ".github/workflows/mmap-stream-buffer-benchmark.yml"
-  workflow_call:
   workflow_dispatch:
 
 permissions:

@@ -20,12 +20,12 @@ sandbox_tree = "\n".join(
 cli = (ROOT / "core" / "rust" / "src" / "cli" / "mod.rs").read_text(encoding="utf-8")
 source = (sandbox + sandbox_tree + cli).lower()
 
-required_manifest = ("50.0.3", "=50.0.3")
+required_manifest = ("50.0.4", "=50.0.4")
 required_symbols = ("consume_fuel", "epoch_interruption", "memory", "wasi")
 
 missing = []
 if wasmtime_version not in required_manifest:
-    missing.append("wasmtime pinned to 50.0.3")
+    missing.append("wasmtime pinned to 50.0.4")
 missing.extend(symbol for symbol in required_symbols if symbol not in source)
 if missing:
     raise SystemExit("Wasmtime migration gate failed: " + ", ".join(missing))

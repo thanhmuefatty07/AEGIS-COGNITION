@@ -39,14 +39,52 @@ from .sarif_export import SarifFinding, export_sarif_2_1_0
 from .store import VerificationStore
 
 AUDIT_LEDGER_SCHEMA: Final[str] = "aegis-verified-audit-ledger-v1"
+AUDIT_COVERAGE_LEDGER_SCHEMA: Final[str] = "aegis-audit-coverage-ledger-v1"
 AUDIT_VERDICTS: Final[frozenset[str]] = frozenset({"confirmed", "needs_validation", "rejected"})
 AUDIT_SEVERITIES: Final[frozenset[str]] = frozenset({"critical", "high", "medium", "low"})
 AUDIT_SCOPE_STATES: Final[frozenset[str]] = frozenset({"OPEN", "CLEAN", "MARKED", "STALE", "BLOCKED"})
+AUDIT_TRACE_KINDS: Final[frozenset[str]] = frozenset({"entrypoint", "propagation", "sink"})
+AUDIT_PRECONDITION_CLASSES: Final[frozenset[str]] = frozenset(
+    {
+        "authentication_level",
+        "authorization_role",
+        "user_interaction",
+        "system_configuration",
+        "network_routing",
+        "environmental_dependency",
+        "data_state",
+        "timing_dependency",
+        "third_party_dependency",
+    }
+)
+COVERAGE_ENTRY_STATES: Final[frozenset[str]] = frozenset(
+    {"in_progress", "gap", "audited_with_findings", "audited_clean"}
+)
+_COVERAGE_STATE_RANK: Final[dict[str, int]] = {
+    "in_progress": 0,
+    "gap": 1,
+    "audited_with_findings": 2,
+    "audited_clean": 3,
+}
 MAX_REPRODUCER_TIMEOUT_SECONDS: Final[float] = 600.0
 
 AuditVerdict = Literal["confirmed", "needs_validation", "rejected"]
 AuditSeverity = Literal["critical", "high", "medium", "low"]
 AuditScopeState = Literal["OPEN", "CLEAN", "MARKED", "STALE", "BLOCKED"]
+AuditTraceKind = Literal["entrypoint", "propagation", "sink"]
+AuditPreconditionClass = Literal[
+    "authentication_level",
+    "authorization_role",
+    "user_interaction",
+    "system_configuration",
+    "network_routing",
+    "environmental_dependency",
+    "data_state",
+    "timing_dependency",
+    "third_party_dependency",
+]
+CoverageEntryState = Literal["in_progress", "gap", "audited_with_findings", "audited_clean"]
+CoverageGapSeverity = Literal["blocking", "advisory"]
 
 
 class AuditLedgerError(ValueError):
@@ -101,15 +139,30 @@ def _severity_to_sarif_level(severity: AuditSeverity) -> str:
     return "note"
 
 
+def compute_snippet_sha256(snippet: str) -> str:
+    """Compute canonical normalized-LF SHA-256 hex digest of a traced source snippet."""
+    if type(snippet) is not str:
+        raise AuditLedgerError("AUDIT_INVALID_SOURCE_TRACE", "snippet must be a string")
+    normalized = snippet.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class AuditSourceTrace:
-    """Exact source span bound cryptographically to a live file SHA-256."""
+    """Exact source span bound cryptographically to a live file SHA-256 and trace role."""
 
     file: str
     line_start: int
     line_end: int
     source_sha256: str
     symbol: str = ""
+    kind: AuditTraceKind = "sink"
+    snippet_hash: str = ""
+
+    @property
+    def line_range(self) -> tuple[int, int]:
+        """Return `(line_start, line_end)` tuple for structured trace consumers."""
+        return (self.line_start, self.line_end)
 
     def validate(self) -> None:
         try:
@@ -125,35 +178,146 @@ class AuditSourceTrace:
         _validate_sha256_hex(self.source_sha256, "source_sha256")
         if type(self.symbol) is not str or has_invisible_unicode(self.symbol):
             raise AuditLedgerError("AUDIT_INVALID_SOURCE_TRACE", "symbol must be a clean string")
+        if self.kind not in AUDIT_TRACE_KINDS:
+            raise AuditLedgerError(
+                "AUDIT_INVALID_SOURCE_TRACE",
+                f"kind must be one of {sorted(AUDIT_TRACE_KINDS)}",
+            )
+        if type(self.snippet_hash) is not str:
+            raise AuditLedgerError("AUDIT_INVALID_SOURCE_TRACE", "snippet_hash must be a string")
+        if self.snippet_hash:
+            _validate_sha256_hex(self.snippet_hash, "snippet_hash")
 
     def matches_live_workspace(self, workspace_root: Path) -> bool:
         live = _live_file_sha256_or_none(workspace_root, self.file)
         return live is not None and live == self.source_sha256
 
+    @classmethod
+    def from_snippet(
+        cls,
+        *,
+        kind: AuditTraceKind,
+        file: str,
+        symbol: str,
+        line_range: tuple[int, int],
+        snippet: str,
+        source_sha256: str | None = None,
+        workspace_root: Path | None = None,
+    ) -> AuditSourceTrace:
+        """Construct a validated typed trace (`entrypoint | propagation | sink`) with snippet digest."""
+        if len(line_range) != 2:
+            raise AuditLedgerError("AUDIT_INVALID_SOURCE_TRACE", "line_range must be a 2-tuple (start, end)")
+        resolved_sha = source_sha256
+        if resolved_sha is None:
+            if workspace_root is None:
+                raise AuditLedgerError("AUDIT_MISSING_SHA256", "source_sha256 or workspace_root is required")
+            resolved_sha = compute_file_sha256(workspace_root / file, root=workspace_root)
+        trace = cls(
+            file=file,
+            line_start=line_range[0],
+            line_end=line_range[1],
+            source_sha256=resolved_sha,
+            symbol=symbol,
+            kind=kind,
+            snippet_hash=compute_snippet_sha256(snippet),
+        )
+        trace.validate()
+        return trace
+
     def as_dict(self) -> dict[str, object]:
         return {
+            "kind": self.kind,
             "file": self.file,
+            "symbol": self.symbol,
             "line_start": self.line_start,
             "line_end": self.line_end,
+            "line_range": [self.line_start, self.line_end],
             "source_sha256": self.source_sha256,
-            "symbol": self.symbol,
+            "snippet_hash": self.snippet_hash,
         }
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, object]) -> AuditSourceTrace:
         line_start = payload.get("line_start")
         line_end = payload.get("line_end")
+        raw_range = payload.get("line_range")
+        if (line_start is None or line_end is None) and isinstance(raw_range, (list, tuple)):
+            seq_range = cast(Sequence[object], raw_range)
+            if len(seq_range) == 2:
+                line_start = seq_range[0]
+                line_end = seq_range[1]
         if type(line_start) is not int or type(line_end) is not int:
             raise AuditLedgerError("AUDIT_INVALID_SOURCE_TRACE", "line_start and line_end must be integers")
+        raw_kind = payload.get("kind", "sink")
         trace = cls(
             file=str(payload.get("file", "")),
             line_start=line_start,
             line_end=line_end,
             source_sha256=str(payload.get("source_sha256", "")),
             symbol=str(payload.get("symbol", "")),
+            kind=cast(AuditTraceKind, str(raw_kind)),
+            snippet_hash=str(payload.get("snippet_hash", "")),
         )
         trace.validate()
         return trace
+
+
+@dataclass(frozen=True, slots=True)
+class AuditPrecondition:
+    """Typed exploit precondition classified across Cloudflare's 9 canonical precondition classes."""
+
+    precondition_class: AuditPreconditionClass
+    requirement: str
+    verified: bool = False
+    evidence: str = ""
+    default_configuration_satisfied: bool = False
+
+    def validate(self) -> None:
+        if self.precondition_class not in AUDIT_PRECONDITION_CLASSES:
+            raise AuditLedgerError(
+                "AUDIT_INVALID_PRECONDITION",
+                f"precondition_class must be one of {sorted(AUDIT_PRECONDITION_CLASSES)}",
+            )
+        _validate_non_empty(self.requirement, "requirement", error_code="AUDIT_INVALID_PRECONDITION")
+        if type(self.verified) is not bool:
+            raise AuditLedgerError("AUDIT_INVALID_PRECONDITION", "verified must be a boolean")
+        if type(self.default_configuration_satisfied) is not bool:
+            raise AuditLedgerError(
+                "AUDIT_INVALID_PRECONDITION",
+                "default_configuration_satisfied must be a boolean",
+            )
+        if type(self.evidence) is not str or has_invisible_unicode(self.evidence):
+            raise AuditLedgerError("AUDIT_INVALID_PRECONDITION", "evidence must be a clean string")
+        if self.verified and not self.evidence.strip():
+            raise AuditLedgerError(
+                "AUDIT_PRECONDITION_EVIDENCE_REQUIRED",
+                "verified precondition requires non-empty evidence",
+            )
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "precondition_class": self.precondition_class,
+            "requirement": self.requirement,
+            "verified": self.verified,
+            "evidence": self.evidence,
+            "default_configuration_satisfied": self.default_configuration_satisfied,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> AuditPrecondition:
+        raw_verified = payload.get("verified", False)
+        raw_default = payload.get("default_configuration_satisfied", False)
+        if type(raw_verified) is not bool or type(raw_default) is not bool:
+            raise AuditLedgerError("AUDIT_INVALID_PRECONDITION", "boolean flags expected on AuditPrecondition")
+        pre = cls(
+            precondition_class=cast(AuditPreconditionClass, str(payload.get("precondition_class", ""))),
+            requirement=str(payload.get("requirement", "")),
+            verified=raw_verified,
+            evidence=str(payload.get("evidence", "")),
+            default_configuration_satisfied=raw_default,
+        )
+        pre.validate()
+        return pre
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +445,9 @@ class AuditFindingRecord:
     counter_evidence: str | None = None
     stale_invalidated: bool = False
     record_hash: str = ""
+    source_traces: tuple[AuditSourceTrace, ...] = ()
+    preconditions: tuple[AuditPrecondition, ...] = ()
+    attack_domain: str | None = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -294,7 +461,7 @@ class AuditFindingRecord:
             object.__setattr__(self, "record_hash", expected_hash)
 
     def _hash_body(self) -> dict[str, object]:
-        return {
+        body: dict[str, object] = {
             "finding_id": self.finding_id,
             "rule_id": self.rule_id,
             "title": self.title,
@@ -311,6 +478,20 @@ class AuditFindingRecord:
             "counter_evidence": self.counter_evidence,
             "stale_invalidated": self.stale_invalidated,
         }
+        if self.source_traces:
+            body["source_traces"] = [tr.as_dict() for tr in self.source_traces]
+        if self.preconditions:
+            body["preconditions"] = [pre.as_dict() for pre in self.preconditions]
+        if self.attack_domain is not None:
+            body["attack_domain"] = self.attack_domain
+        return body
+
+    @property
+    def has_entrypoint_to_sink_trace(self) -> bool:
+        """Return True when typed source traces cover at least an entrypoint and a sink."""
+        all_traces = (self.source_trace, *self.source_traces)
+        kinds = {tr.kind for tr in all_traces}
+        return "entrypoint" in kinds and "sink" in kinds
 
     def validate(self) -> None:
         _validate_non_empty(self.finding_id, "finding_id")
@@ -322,6 +503,12 @@ class AuditFindingRecord:
         if type(self.stale_invalidated) is not bool:
             raise AuditLedgerError("AUDIT_INVALID_FIELD", "stale_invalidated must be a boolean")
         self.source_trace.validate()
+        for extra_trace in self.source_traces:
+            extra_trace.validate()
+        for precondition in self.preconditions:
+            precondition.validate()
+        if self.attack_domain is not None:
+            _validate_non_empty(self.attack_domain, "attack_domain")
 
         if self.cwe is not None:
             _validate_non_empty(self.cwe, "cwe")
@@ -403,14 +590,21 @@ class AuditFindingRecord:
             )
 
     def revalidate_against_workspace(self, workspace_root: Path) -> AuditFindingRecord:
-        """Fail closed if the live workspace file SHA-256 differs from source_trace.source_sha256."""
-        live_sha = _live_file_sha256_or_none(workspace_root, self.source_trace.file)
-        if live_sha is not None and live_sha == self.source_trace.source_sha256:
+        """Fail closed if any traced workspace file SHA-256 differs from its recorded digest."""
+        drifted_trace: AuditSourceTrace | None = None
+        drifted_live_sha: str | None = None
+        for candidate_trace in (self.source_trace, *self.source_traces):
+            live_sha = _live_file_sha256_or_none(workspace_root, candidate_trace.file)
+            if live_sha is None or live_sha != candidate_trace.source_sha256:
+                drifted_trace = candidate_trace
+                drifted_live_sha = live_sha
+                break
+        if drifted_trace is None:
             return self
-        live_label = live_sha[:12] if live_sha is not None else "MISSING_OR_UNSAFE"
+        live_label = drifted_live_sha[:12] if drifted_live_sha is not None else "MISSING_OR_UNSAFE"
         stale_fact = (
-            f"STALE_SOURCE_SHA256: live file {self.source_trace.file} drifted "
-            f"(recorded={self.source_trace.source_sha256[:12]}, live={live_label})"
+            f"STALE_SOURCE_SHA256: live file {drifted_trace.file} drifted "
+            f"(recorded={drifted_trace.source_sha256[:12]}, live={live_label})"
         )
         if self.verdict == "confirmed":
             return AuditFindingRecord(
@@ -429,6 +623,9 @@ class AuditFindingRecord:
                 disproof_rationale=self.disproof_rationale,
                 counter_evidence=self.counter_evidence,
                 stale_invalidated=True,
+                source_traces=self.source_traces,
+                preconditions=self.preconditions,
+                attack_domain=self.attack_domain,
             )
         if self.verdict == "needs_validation":
             combined_fact = (
@@ -451,6 +648,9 @@ class AuditFindingRecord:
                 reproduction=self.reproduction,
                 unresolved_fact=combined_fact,
                 stale_invalidated=True,
+                source_traces=self.source_traces,
+                preconditions=self.preconditions,
+                attack_domain=self.attack_domain,
             )
         # rejected findings remain rejected, but are marked stale_invalidated for auditability
         if self.stale_invalidated:
@@ -470,6 +670,9 @@ class AuditFindingRecord:
             disproof_rationale=self.disproof_rationale,
             counter_evidence=self.counter_evidence,
             stale_invalidated=True,
+            source_traces=self.source_traces,
+            preconditions=self.preconditions,
+            attack_domain=self.attack_domain,
         )
 
     def as_dict(self) -> dict[str, object]:
@@ -483,6 +686,24 @@ class AuditFindingRecord:
         if not isinstance(raw_trace, Mapping):
             raise AuditLedgerError("AUDIT_INVALID_SOURCE_TRACE", "source_trace must be a mapping")
         trace = AuditSourceTrace.from_dict(cast(Mapping[str, object], raw_trace))
+        raw_traces = payload.get("source_traces", ())
+        extra_traces: tuple[AuditSourceTrace, ...] = ()
+        if isinstance(raw_traces, list):
+            extra_traces = tuple(
+                AuditSourceTrace.from_dict(cast(Mapping[str, object], item))
+                for item in cast(list[object], raw_traces)
+                if isinstance(item, Mapping)
+            )
+        raw_preconditions = payload.get("preconditions", ())
+        preconditions: tuple[AuditPrecondition, ...] = ()
+        if isinstance(raw_preconditions, list):
+            preconditions = tuple(
+                AuditPrecondition.from_dict(cast(Mapping[str, object], item))
+                for item in cast(list[object], raw_preconditions)
+                if isinstance(item, Mapping)
+            )
+        raw_domain = payload.get("attack_domain")
+        attack_domain = raw_domain if isinstance(raw_domain, str) else None
         raw_chain = payload.get("exploit_chain")
         chain = (
             AuditExploitChain.from_dict(cast(Mapping[str, object], raw_chain))
@@ -527,6 +748,9 @@ class AuditFindingRecord:
             counter_evidence=counter_evidence,
             stale_invalidated=raw_stale,
             record_hash=str(payload.get("record_hash", "")),
+            source_traces=extra_traces,
+            preconditions=preconditions,
+            attack_domain=attack_domain,
         )
 
 
@@ -1040,22 +1264,433 @@ class VerifiedAuditLedger:
         return body
 
 
+@dataclass(frozen=True, slots=True)
+class CoverageGap:
+    """Explicit gap recorded or inferred in an incremental audit coverage ledger."""
+
+    domain: str
+    reason: str
+    file_path: str | None = None
+    severity: CoverageGapSeverity = "blocking"
+
+    def validate(self) -> None:
+        _validate_non_empty(self.domain, "domain", error_code="AUDIT_INVALID_COVERAGE_GAP")
+        _validate_non_empty(self.reason, "reason", error_code="AUDIT_INVALID_COVERAGE_GAP")
+        if self.file_path is not None:
+            try:
+                normalized = validate_safe_relative_path(self.file_path)
+            except ClosurePathSafetyError as exc:
+                raise AuditLedgerError("AUDIT_INVALID_COVERAGE_GAP", str(exc)) from exc
+            if normalized != self.file_path.replace("\\", "/"):
+                raise AuditLedgerError("AUDIT_INVALID_COVERAGE_GAP", "file_path must be normalized POSIX relative")
+        if self.severity not in {"blocking", "advisory"}:
+            raise AuditLedgerError("AUDIT_INVALID_COVERAGE_GAP", "severity must be 'blocking' or 'advisory'")
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "domain": self.domain,
+            "file_path": self.file_path,
+            "reason": self.reason,
+            "severity": self.severity,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> CoverageGap:
+        raw_fp = payload.get("file_path")
+        gap = cls(
+            domain=str(payload.get("domain", "")),
+            file_path=str(raw_fp) if isinstance(raw_fp, str) else None,
+            reason=str(payload.get("reason", "")),
+            severity=cast(CoverageGapSeverity, str(payload.get("severity", "blocking"))),
+        )
+        gap.validate()
+        return gap
+
+
+@dataclass(frozen=True, slots=True)
+class CoverageAuditRecord:
+    """Single additive audit record binding `(domain, file_path)` to its SHA-256 and auditor."""
+
+    domain: str
+    file_path: str
+    source_sha256: str
+    auditor_id: str
+    state: CoverageEntryState = "audited_clean"
+    finding_ids: tuple[str, ...] = ()
+    notes: str = ""
+    entry_hash: str = ""
+
+    def __post_init__(self) -> None:
+        self.validate()
+        expected = canonical_hash(self._hash_body())
+        if self.entry_hash:
+            if self.entry_hash != expected:
+                raise AuditLedgerError(
+                    "AUDIT_COVERAGE_HASH_MISMATCH",
+                    "entry_hash does not match canonical coverage entry body",
+                )
+        else:
+            object.__setattr__(self, "entry_hash", expected)
+
+    def _hash_body(self) -> dict[str, object]:
+        return {
+            "domain": self.domain,
+            "file_path": self.file_path,
+            "source_sha256": self.source_sha256,
+            "auditor_id": self.auditor_id,
+            "state": self.state,
+            "finding_ids": list(self.finding_ids),
+            "notes": self.notes,
+        }
+
+    def validate(self) -> None:
+        _validate_non_empty(self.domain, "domain", error_code="AUDIT_INVALID_COVERAGE_ENTRY")
+        try:
+            normalized = validate_safe_relative_path(self.file_path)
+        except ClosurePathSafetyError as exc:
+            raise AuditLedgerError("AUDIT_INVALID_COVERAGE_ENTRY", str(exc)) from exc
+        if normalized != self.file_path.replace("\\", "/"):
+            raise AuditLedgerError("AUDIT_INVALID_COVERAGE_ENTRY", "file_path must be normalized POSIX relative")
+        _validate_sha256_hex(self.source_sha256, "source_sha256")
+        _validate_non_empty(self.auditor_id, "auditor_id", error_code="AUDIT_INVALID_COVERAGE_ENTRY")
+        if self.state not in COVERAGE_ENTRY_STATES:
+            raise AuditLedgerError(
+                "AUDIT_INVALID_COVERAGE_ENTRY",
+                f"state must be one of {sorted(COVERAGE_ENTRY_STATES)}",
+            )
+        if self.state == "audited_with_findings" and not self.finding_ids:
+            raise AuditLedgerError(
+                "AUDIT_INVALID_COVERAGE_ENTRY",
+                "audited_with_findings requires at least one finding_id",
+            )
+        if type(self.notes) is not str or has_invisible_unicode(self.notes):
+            raise AuditLedgerError("AUDIT_INVALID_COVERAGE_ENTRY", "notes must be a clean string")
+
+    def as_dict(self) -> dict[str, object]:
+        body = self._hash_body()
+        body["entry_hash"] = self.entry_hash
+        return body
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> CoverageAuditRecord:
+        raw_ids = payload.get("finding_ids", ())
+        finding_ids = tuple(str(item) for item in cast(list[object], raw_ids)) if isinstance(raw_ids, list) else ()
+        return cls(
+            domain=str(payload.get("domain", "")),
+            file_path=str(payload.get("file_path", "")),
+            source_sha256=str(payload.get("source_sha256", "")),
+            auditor_id=str(payload.get("auditor_id", "")),
+            state=cast(CoverageEntryState, str(payload.get("state", "audited_clean"))),
+            finding_ids=finding_ids,
+            notes=str(payload.get("notes", "")),
+            entry_hash=str(payload.get("entry_hash", "")),
+        )
+
+
+@dataclass
+class CoverageLedger:
+    """Incremental, strictly additive coverage ledger tracking audited files, domains, and gaps.
+
+    Modeled after Cloudflare's security-audit-skill coverage tracking: records cannot be
+    silently deleted or downgraded in-place; multi-pass audits merge additively and surface
+    exact unaudited domains, unaudited files, explicit gaps, and drifted live SHA-256 digests.
+    """
+
+    session_id: str
+    expected_domains: tuple[str, ...] = ()
+    expected_files: tuple[str, ...] = ()
+    entries: dict[tuple[str, str], CoverageAuditRecord] = field(
+        default_factory=lambda: dict[tuple[str, str], CoverageAuditRecord]()
+    )
+    recorded_gaps: list[CoverageGap] = field(default_factory=lambda: list[CoverageGap]())
+
+    def __post_init__(self) -> None:
+        _validate_non_empty(self.session_id, "session_id")
+        clean_domains = tuple(
+            dict.fromkeys(_validate_non_empty(dom, "expected_domains[]") for dom in self.expected_domains)
+        )
+        clean_files: list[str] = []
+        for raw_file in self.expected_files:
+            try:
+                norm = validate_safe_relative_path(raw_file)
+            except ClosurePathSafetyError as exc:
+                raise AuditLedgerError("AUDIT_INVALID_COVERAGE_ENTRY", str(exc)) from exc
+            if norm not in clean_files:
+                clean_files.append(norm)
+        self.expected_domains = clean_domains
+        self.expected_files = tuple(clean_files)
+
+    def add_expected_scope(
+        self,
+        *,
+        domains: Sequence[str] = (),
+        files: Sequence[str] = (),
+    ) -> None:
+        """Add expected domains/files incrementally (never removes previously registered scope)."""
+        merged_domains = list(self.expected_domains)
+        for dom in domains:
+            clean = _validate_non_empty(dom, "domain")
+            if clean not in merged_domains:
+                merged_domains.append(clean)
+        merged_files = list(self.expected_files)
+        for fp in files:
+            try:
+                norm = validate_safe_relative_path(fp)
+            except ClosurePathSafetyError as exc:
+                raise AuditLedgerError("AUDIT_INVALID_COVERAGE_ENTRY", str(exc)) from exc
+            if norm not in merged_files:
+                merged_files.append(norm)
+        self.expected_domains = tuple(merged_domains)
+        self.expected_files = tuple(merged_files)
+
+    def record_audit(
+        self,
+        *,
+        domain: str,
+        file_path: str,
+        auditor_id: str,
+        source_sha256: str | None = None,
+        workspace_root: Path | None = None,
+        state: CoverageEntryState = "audited_clean",
+        finding_ids: Sequence[str] = (),
+        notes: str = "",
+    ) -> CoverageAuditRecord:
+        """Record an audited `(domain, file_path)` pair incrementally without erasing prior findings."""
+        resolved_sha = source_sha256
+        if resolved_sha is None:
+            if workspace_root is None:
+                raise AuditLedgerError(
+                    "AUDIT_MISSING_SHA256",
+                    "source_sha256 or workspace_root is required for CoverageLedger.record_audit",
+                )
+            resolved_sha = compute_file_sha256(workspace_root / file_path, root=workspace_root)
+        key = (domain.strip(), validate_safe_relative_path(file_path))
+        existing = self.entries.get(key)
+        merged_findings = tuple(
+            dict.fromkeys(
+                [
+                    *(existing.finding_ids if existing is not None else ()),
+                    *(str(fid) for fid in finding_ids if str(fid).strip()),
+                ]
+            )
+        )
+        effective_state: CoverageEntryState = state
+        if existing is not None:
+            # Never silently regress a completed audit entry on the same unchanged file SHA.
+            if (
+                existing.source_sha256 == resolved_sha
+                and _COVERAGE_STATE_RANK[state] < _COVERAGE_STATE_RANK[existing.state]
+            ):
+                raise AuditLedgerError(
+                    "AUDIT_COVERAGE_REGRESSION_FORBIDDEN",
+                    f"cannot downgrade coverage state for {key} from {existing.state} to {state}",
+                )
+            if merged_findings and effective_state == "audited_clean":
+                effective_state = "audited_with_findings"
+        record = CoverageAuditRecord(
+            domain=key[0],
+            file_path=key[1],
+            source_sha256=resolved_sha,
+            auditor_id=auditor_id,
+            state=effective_state,
+            finding_ids=merged_findings,
+            notes=notes or (existing.notes if existing is not None else ""),
+        )
+        self.entries[key] = record
+        return record
+
+    def record_gap(
+        self,
+        *,
+        domain: str,
+        reason: str,
+        file_path: str | None = None,
+        severity: CoverageGapSeverity = "blocking",
+    ) -> CoverageGap:
+        """Append an explicit coverage gap (e.g., blocked by missing fixture or platform tool)."""
+        gap = CoverageGap(domain=domain, file_path=file_path, reason=reason, severity=severity)
+        gap.validate()
+        if gap not in self.recorded_gaps:
+            self.recorded_gaps.append(gap)
+        return gap
+
+    def merge(self, other: CoverageLedger) -> CoverageLedger:
+        """Return a new CoverageLedger combining both ledgers additively without losing coverage."""
+        merged = CoverageLedger(
+            session_id=self.session_id,
+            expected_domains=tuple(dict.fromkeys((*self.expected_domains, *other.expected_domains))),
+            expected_files=tuple(dict.fromkeys((*self.expected_files, *other.expected_files))),
+        )
+        for key, rec in self.entries.items():
+            merged.entries[key] = rec
+        for key, rec in other.entries.items():
+            existing = merged.entries.get(key)
+            if existing is None:
+                merged.entries[key] = rec
+                continue
+            combined_ids = tuple(dict.fromkeys((*existing.finding_ids, *rec.finding_ids)))
+            higher = rec if _COVERAGE_STATE_RANK[rec.state] >= _COVERAGE_STATE_RANK[existing.state] else existing
+            final_state: CoverageEntryState = (
+                "audited_with_findings" if combined_ids and higher.state == "audited_clean" else higher.state
+            )
+            merged.entries[key] = CoverageAuditRecord(
+                domain=higher.domain,
+                file_path=higher.file_path,
+                source_sha256=higher.source_sha256,
+                auditor_id=higher.auditor_id,
+                state=final_state,
+                finding_ids=combined_ids,
+                notes=higher.notes or existing.notes,
+            )
+        for gap in (*self.recorded_gaps, *other.recorded_gaps):
+            if gap not in merged.recorded_gaps:
+                merged.recorded_gaps.append(gap)
+        return merged
+
+    def audited_domains(self) -> frozenset[str]:
+        return frozenset(
+            rec.domain for rec in self.entries.values() if rec.state in {"audited_clean", "audited_with_findings"}
+        )
+
+    def audited_files(self) -> frozenset[str]:
+        return frozenset(
+            rec.file_path for rec in self.entries.values() if rec.state in {"audited_clean", "audited_with_findings"}
+        )
+
+    def compute_coverage_gaps(self, *, workspace_root: Path | None = None) -> tuple[CoverageGap, ...]:
+        """Compute all unaudited domains, unaudited files, explicit gaps, and drifted files."""
+        gaps: list[CoverageGap] = list(self.recorded_gaps)
+        done_domains = self.audited_domains()
+        done_files = self.audited_files()
+        gaps.extend(
+            CoverageGap(domain=dom, reason="UNAUDITED_DOMAIN", severity="blocking")
+            for dom in self.expected_domains
+            if dom not in done_domains
+        )
+        gaps.extend(
+            CoverageGap(
+                domain="UNASSIGNED",
+                file_path=fp,
+                reason="UNAUDITED_FILE",
+                severity="blocking",
+            )
+            for fp in self.expected_files
+            if fp not in done_files
+        )
+        for key in sorted(self.entries):
+            rec = self.entries[key]
+            if rec.state in {"in_progress", "gap"}:
+                gaps.append(
+                    CoverageGap(
+                        domain=rec.domain,
+                        file_path=rec.file_path,
+                        reason=f"INCOMPLETE_AUDIT_STATE:{rec.state}",
+                        severity="blocking",
+                    )
+                )
+            if workspace_root is not None:
+                live_sha = _live_file_sha256_or_none(workspace_root, rec.file_path)
+                if live_sha != rec.source_sha256:
+                    gaps.append(
+                        CoverageGap(
+                            domain=rec.domain,
+                            file_path=rec.file_path,
+                            reason="STALE_COVERAGE_SOURCE_SHA256",
+                            severity="blocking",
+                        )
+                    )
+        return tuple(dict.fromkeys(gaps))
+
+    def summary(self, *, workspace_root: Path | None = None) -> dict[str, object]:
+        gaps = self.compute_coverage_gaps(workspace_root=workspace_root)
+        done_domains = self.audited_domains()
+        done_files = self.audited_files()
+        return {
+            "session_id": self.session_id,
+            "expected_domains_count": len(self.expected_domains),
+            "audited_domains_count": len(done_domains),
+            "expected_files_count": len(self.expected_files),
+            "audited_files_count": len(done_files),
+            "total_entries": len(self.entries),
+            "blocking_gaps_count": sum(1 for g in gaps if g.severity == "blocking"),
+            "advisory_gaps_count": sum(1 for g in gaps if g.severity == "advisory"),
+            "complete": not any(g.severity == "blocking" for g in gaps),
+        }
+
+    def as_dict(self) -> dict[str, object]:
+        body: dict[str, object] = {
+            "schema": AUDIT_COVERAGE_LEDGER_SCHEMA,
+            "session_id": self.session_id,
+            "expected_domains": list(self.expected_domains),
+            "expected_files": list(self.expected_files),
+            "entries": [self.entries[k].as_dict() for k in sorted(self.entries)],
+            "recorded_gaps": [g.as_dict() for g in self.recorded_gaps],
+        }
+        body["ledger_hash"] = canonical_hash(body)
+        return body
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> CoverageLedger:
+        if payload.get("schema") != AUDIT_COVERAGE_LEDGER_SCHEMA:
+            raise AuditLedgerError("AUDIT_INVALID_COVERAGE_SCHEMA", "unexpected CoverageLedger schema")
+        raw_domains = payload.get("expected_domains", ())
+        raw_files = payload.get("expected_files", ())
+        ledger = cls(
+            session_id=str(payload.get("session_id", "")),
+            expected_domains=tuple(str(d) for d in cast(list[object], raw_domains))
+            if isinstance(raw_domains, list)
+            else (),
+            expected_files=tuple(str(f) for f in cast(list[object], raw_files)) if isinstance(raw_files, list) else (),
+        )
+        raw_entries = payload.get("entries", ())
+        if isinstance(raw_entries, list):
+            for item in cast(list[object], raw_entries):
+                if isinstance(item, Mapping):
+                    rec = CoverageAuditRecord.from_dict(cast(Mapping[str, object], item))
+                    ledger.entries[(rec.domain, rec.file_path)] = rec
+        raw_gaps = payload.get("recorded_gaps", ())
+        if isinstance(raw_gaps, list):
+            for item in cast(list[object], raw_gaps):
+                if isinstance(item, Mapping):
+                    ledger.recorded_gaps.append(CoverageGap.from_dict(cast(Mapping[str, object], item)))
+        expected_hash = payload.get("ledger_hash")
+        if expected_hash and expected_hash != ledger.as_dict()["ledger_hash"]:
+            raise AuditLedgerError(
+                "AUDIT_COVERAGE_HASH_MISMATCH",
+                "CoverageLedger ledger_hash verification failed",
+            )
+        return ledger
+
+
 __all__ = [
+    "AUDIT_COVERAGE_LEDGER_SCHEMA",
     "AUDIT_LEDGER_SCHEMA",
+    "AUDIT_PRECONDITION_CLASSES",
     "AUDIT_SCOPE_STATES",
     "AUDIT_SEVERITIES",
+    "AUDIT_TRACE_KINDS",
     "AUDIT_VERDICTS",
+    "COVERAGE_ENTRY_STATES",
     "MAX_REPRODUCER_TIMEOUT_SECONDS",
     "AuditExploitChain",
     "AuditFindingRecord",
     "AuditLedgerError",
+    "AuditPrecondition",
+    "AuditPreconditionClass",
     "AuditReproductionProof",
     "AuditScopeEntry",
     "AuditScopeState",
     "AuditSeverity",
     "AuditSourceTrace",
+    "AuditTraceKind",
     "AuditVerdict",
+    "CoverageAuditRecord",
+    "CoverageEntryState",
+    "CoverageGap",
+    "CoverageGapSeverity",
+    "CoverageLedger",
     "VerifiedAuditLedger",
     "compute_file_sha256",
+    "compute_snippet_sha256",
     "export_confirmed_audit_findings_to_sarif",
 ]

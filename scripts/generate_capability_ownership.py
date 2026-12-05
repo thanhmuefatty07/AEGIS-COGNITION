@@ -526,7 +526,7 @@ RUST_MODULE_DOMAINS: dict[str, tuple[str, str, list[str]]] = {
         ["aegis_cognition/extensions.py", "core/rust/src/sandbox.rs"],
     ),
     "wasm_plugins": (
-        "Wasmtime 50.0.3 Fuel- & Memory-Bounded Guest Plugin Host",
+        "Wasmtime 50.0.4 Fuel- & Memory-Bounded Guest Plugin Host",
         "L0_core_rust",
         ["core/rust/src/tool_gateway.rs", "scripts/quickjs_cold_start_gate.py"],
     ),

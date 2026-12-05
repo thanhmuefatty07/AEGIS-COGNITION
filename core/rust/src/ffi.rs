@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 mod agent_coordination;
+mod bench_bridge;
 mod compat;
 mod connections;
 mod context;
@@ -32,6 +33,11 @@ mod status;
 mod wasm_plugins;
 pub use agent_coordination::{
     aegis_agent_graph_validate, aegis_detect_graph_resource_conflicts, aegis_resource_keys_conflict,
+};
+pub use bench_bridge::{
+    aegis_bench_bca_ci_json, aegis_bench_environment_fingerprint_json,
+    aegis_bench_evaluate_paired_v3_json, aegis_bench_holm_bonferroni_json,
+    aegis_bench_open_loop_calibration_json, aegis_bench_sut_canary_json,
 };
 pub use compat::{
     aegis_harness_analyze_errors, aegis_harness_generate_skeleton, aegis_hot_hash,
@@ -544,6 +550,15 @@ pub fn aegis_nerve(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(aegis_probe_os_isolation_json, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_lint_rust_bench_json, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_generate_rust_mutants_json, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_bench_bca_ci_json, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_bench_evaluate_paired_v3_json, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_bench_holm_bonferroni_json, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_bench_sut_canary_json, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        aegis_bench_environment_fingerprint_json,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(aegis_bench_open_loop_calibration_json, m)?)?;
     m.add_class::<PyLabController>()?;
     m.add_function(wrap_pyfunction!(aegis_lab_verify_event_chain, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_lab_validate_transition, m)?)?;

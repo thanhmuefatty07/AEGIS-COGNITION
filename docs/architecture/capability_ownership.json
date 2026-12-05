@@ -1,5 +1,5 @@
 {
-  "artifact_hash": "ae4c434fbfb22c926c0cb071f41716ad074cc4bd36448dcb0a01b14a89a0418c",
+  "artifact_hash": "36c3f762681bd535a4e38026e3b9ece4e6f0c5c70feb528e314896c29cc49239",
   "layer_hierarchy": [
     "L0_core_rust",
     "L1_ffi_bridge",
@@ -1536,7 +1536,7 @@
         "core/rust/src/tool_gateway.rs",
         "scripts/quickjs_cold_start_gate.py"
       ],
-      "domain": "Wasmtime 50.0.3 Fuel- & Memory-Bounded Guest Plugin Host",
+      "domain": "Wasmtime 50.0.4 Fuel- & Memory-Bounded Guest Plugin Host",
       "layer": "L0_core_rust",
       "module": "wasm_plugins",
       "owning_tests": [

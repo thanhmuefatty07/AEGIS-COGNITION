@@ -27,6 +27,8 @@ DEFAULT_BOOTSTRAP_RESAMPLES: int = 10_000
 MIN_DEV_BOOTSTRAP_RESAMPLES: int = 2_000
 JACKKNIFE_BLOCK_COUNT: int = 50
 PAIRED_BENCHMARK_ARTIFACT_HASH_SCHEMA = "aegis-paired-v3-observations-v1"
+STATS_ENGINE_RUST: str = "rust_aegis_bench"
+STATS_ENGINE_PYTHON: str = "python_fallback"
 HDR_MAX_VALUE_NS: int = 60_000_000_000
 _HDR_SUB_BUCKET_HALF_COUNT: int = 1024
 _HDR_SUB_BUCKET_COUNT: int = 2048
@@ -60,6 +62,54 @@ def _digest(value: Any) -> str:
     payload = asdict(cast(Any, value)) if is_dataclass(value) else value
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return blake2b(encoded, digest_size=32).hexdigest()
+
+
+def _force_python_stats_engine() -> bool:
+    raw = os.environ.get("AEGIS_BENCH_FORCE_PYTHON", "").strip().casefold()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _load_native_bench_module() -> Any | None:
+    if _force_python_stats_engine():
+        return None
+    top = sys.modules.get("aegis_nerve")
+    if top is not None:
+        return cast(Any, top)
+    pkg = sys.modules.get("aegis_cognition.aegis_nerve")
+    if pkg is not None:
+        return cast(Any, pkg)
+    try:
+        from . import aegis_nerve  # type: ignore[attr-defined]
+
+        return cast(Any, aegis_nerve)
+    except ImportError:
+        try:
+            import aegis_nerve  # type: ignore[import-not-found]
+
+            return cast(Any, aegis_nerve)
+        except ImportError:
+            return None
+
+
+def _native_bench_fn(name: str) -> Callable[..., str] | None:
+    mod = _load_native_bench_module()
+    if mod is None:
+        return None
+    fn = getattr(mod, name, None)
+    return cast(Callable[..., str], fn) if callable(fn) else None
+
+
+def get_benchmark_stats_engine() -> str:
+    """Return the active benchmark statistics engine (`rust_aegis_bench` or `python_fallback`)."""
+
+    required = (
+        "aegis_bench_bca_ci_json",
+        "aegis_bench_evaluate_paired_v3_json",
+        "aegis_bench_holm_bonferroni_json",
+    )
+    if all(_native_bench_fn(name) is not None for name in required):
+        return STATS_ENGINE_RUST
+    return STATS_ENGINE_PYTHON
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +282,7 @@ class BcaConfidenceInterval:
     z0_hat: float
     a_hat: float
     ci_method: str
+    stats_engine: str = STATS_ENGINE_PYTHON
 
 
 @dataclass(frozen=True)
@@ -516,6 +567,41 @@ def _finalize_bca_interval(
     )
 
 
+def _bca_from_native_dict(doc: dict[str, Any], *, default_engine: str = STATS_ENGINE_RUST) -> BcaConfidenceInterval:
+    return BcaConfidenceInterval(
+        estimand=str(doc["estimand"]),
+        estimate=float(doc["estimate"]),
+        ci_low=float(doc["ci_low"]),
+        ci_high=float(doc["ci_high"]),
+        alpha=float(doc["alpha"]),
+        resamples=int(doc["resamples"]),
+        z0_hat=float(doc["z0_hat"]),
+        a_hat=float(doc["a_hat"]),
+        ci_method=str(doc["ci_method"]),
+        stats_engine=str(doc.get("stats_engine") or default_engine),
+    )
+
+
+def _distribution_from_native_dict(doc: dict[str, Any], *, engine: str) -> DistributionV3:
+    return DistributionV3(
+        metric_name=str(doc["metric_name"]),
+        sample_count=int(doc["sample_count"]),
+        mean=float(doc["mean_ns"]),
+        stddev=float(doc["stddev_ns"]),
+        minimum=float(doc["min_ns"]),
+        p50=float(doc["p50_ns"]),
+        p90=float(doc["p90_ns"]),
+        p95=float(doc["p95_ns"]),
+        p99=float(doc["p99_ns"]),
+        maximum=float(doc["max_ns"]),
+        mean_ci=_bca_from_native_dict(cast(dict[str, Any], doc["mean_ci"]), default_engine=engine),
+        p50_ci=_bca_from_native_dict(cast(dict[str, Any], doc["p50_ci"]), default_engine=engine),
+        p90_ci=_bca_from_native_dict(cast(dict[str, Any], doc["p90_ci"]), default_engine=engine),
+        p95_ci=_bca_from_native_dict(cast(dict[str, Any], doc["p95_ci"]), default_engine=engine),
+        p99_ci=_bca_from_native_dict(cast(dict[str, Any], doc["p99_ci"]), default_engine=engine),
+    )
+
+
 def bca_confidence_interval(
     label: str,
     samples: Sequence[float],
@@ -535,6 +621,20 @@ def bca_confidence_interval(
         raise ValueError("alpha must be in (0, 0.5)")
     if not _is_exact_int(resamples) or resamples < min_resamples:
         raise ValueError(f"resamples must be an exact integer >= {min_resamples}")
+
+    native_fn = _native_bench_fn("aegis_bench_bca_ci_json")
+    if native_fn is not None:
+        raw_json = native_fn(
+            label,
+            list(vals),
+            estimand,
+            float(alpha),
+            int(resamples),
+            int(min_resamples),
+            int(seed) & _U64_MASK,
+        )
+        doc = cast(dict[str, Any], json.loads(raw_json))
+        return _bca_from_native_dict(doc, default_engine=STATS_ENGINE_RUST)
 
     n = len(vals)
     estimate = _eval_estimand(vals, estimand)
@@ -1007,14 +1107,27 @@ def cliffs_delta(arm_a: Sequence[float], arm_b: Sequence[float]) -> CliffsDeltaR
     return CliffsDeltaResult(delta=delta, abs_delta=abs_d, magnitude=mag)
 
 
-def holm_bonferroni(p_values: Sequence[float]) -> tuple[float, ...]:
-    """Holm-Bonferroni step-down adjusted p-values preserving original index order."""
+def holm_bonferroni_with_provenance(p_values: Sequence[float]) -> tuple[tuple[float, ...], str]:
+    """Holm-Bonferroni step-down adjusted p-values paired with explicit `stats_engine` provenance."""
 
     if not p_values:
-        return ()
+        native_fn = _native_bench_fn("aegis_bench_holm_bonferroni_json")
+        return (), (STATS_ENGINE_RUST if native_fn is not None else STATS_ENGINE_PYTHON)
     for p in p_values:
         if not _is_finite_real(p) or not 0.0 <= p <= 1.0:
             raise ValueError("p-values must be finite and in [0, 1]")
+    native_fn = _native_bench_fn("aegis_bench_holm_bonferroni_json")
+    if native_fn is not None:
+        raw_json = native_fn([float(p) for p in p_values])
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, dict):
+            parsed_dict = cast(dict[str, Any], parsed)
+            raw_adj = parsed_dict.get("adjusted_p_values")
+            if isinstance(raw_adj, list):
+                engine = str(parsed_dict.get("stats_engine") or STATS_ENGINE_RUST)
+                return tuple(float(x) for x in cast(list[Any], raw_adj)), engine
+        elif isinstance(parsed, list):
+            return tuple(float(x) for x in cast(list[Any], parsed)), STATS_ENGINE_RUST
     m = len(p_values)
     indexed = sorted(enumerate(float(p) for p in p_values), key=lambda pair: pair[1])
     adjusted = [1.0] * m
@@ -1024,7 +1137,14 @@ def holm_bonferroni(p_values: Sequence[float]) -> tuple[float, ...]:
         if candidate > running_max:
             running_max = candidate
         adjusted[orig_idx] = running_max
-    return tuple(adjusted)
+    return tuple(adjusted), STATS_ENGINE_PYTHON
+
+
+def holm_bonferroni(p_values: Sequence[float]) -> tuple[float, ...]:
+    """Holm-Bonferroni step-down adjusted p-values preserving original index order."""
+
+    adjusted, _engine = holm_bonferroni_with_provenance(p_values)
+    return adjusted
 
 
 # ---------------------------------------------------------------------------
@@ -2023,6 +2143,7 @@ class PairedBenchmarkComparisonV3:
     sut_provenance_hash: str = ""
     canary_attestation_hash: str = ""
     sesoi: SesoiPolicy = field(default_factory=SesoiPolicy)
+    stats_engine: str = STATS_ENGINE_PYTHON
 
 
 def _primary_estimand_name(percentile: int | None) -> EstimandName:
@@ -2528,135 +2649,202 @@ def evaluate_paired_benchmark_v3(
     seed = protocol.preregistered_seeds[0]
     min_boot = DEFAULT_BOOTSTRAP_RESAMPLES if protocol.ci_enforced else MIN_DEV_BOOTSTRAP_RESAMPLES
     resamples = protocol.bootstrap_resamples
-    dist_a = DistributionV3.from_samples(
-        f"{protocol.metric}::arm_a",
-        vals_a,
-        alpha=protocol.alpha,
-        resamples=resamples,
-        min_resamples=min_boot,
-        seed=seed ^ 0x11,
-    )
-    dist_b = DistributionV3.from_samples(
-        f"{protocol.metric}::arm_b",
-        vals_b,
-        alpha=protocol.alpha,
-        resamples=resamples,
-        min_resamples=min_boot,
-        seed=seed ^ 0x22,
-    )
-    wilcoxon = wilcoxon_signed_rank_test(vals_a, vals_b)
-    cliff = cliffs_delta(vals_a, vals_b)
-    rank_biserial = matched_rank_biserial(wilcoxon)
-
     estimand_names: tuple[EstimandName, ...] = ("mean", "p50", "p90", "p95", "p99")
-    a_ests = tuple(_eval_estimand(vals_a, k) for k in estimand_names)
-    b_ests = tuple(_eval_estimand(vals_b, k) for k in estimand_names)
-    delta_ests = tuple(b_v - a_v for a_v, b_v in zip(a_ests, b_ests, strict=True))
-    ratio_ests = tuple((b_v / a_v) if a_v > 0.0 else None for a_v, b_v in zip(a_ests, b_ests, strict=True))
 
-    first_a = vals_a[0]
-    first_b = vals_b[0]
-    zero_paired_diff = all(v == first_a for v in vals_a) and all(v == first_b for v in vals_b)
-    n = len(vals_a)
+    native_paired_fn = _native_bench_fn("aegis_bench_evaluate_paired_v3_json")
+    all_non_negative = all(v >= 0.0 for v in vals_a) and all(v >= 0.0 for v in vals_b)
+    stats_engine = STATS_ENGINE_PYTHON
 
-    boot_deltas: list[list[float]] = [[] for _ in range(5)]
-    boot_ratios: list[list[float]] = [[] for _ in range(5)]
-    if zero_paired_diff:
-        for slot in range(5):
-            boot_deltas[slot] = [delta_ests[slot]] * resamples
-            r_val = ratio_ests[slot]
-            if r_val is not None:
-                boot_ratios[slot] = [float(r_val)] * resamples
-    else:
-        state = seed_from_label(protocol.metric, n, seed ^ 0xA5A5)
-        n_float = float(n)
-        sorted_fn = sorted
-        for _ in range(resamples):
-            draw_a: list[float] = []
-            draw_b: list[float] = []
-            sum_a = 0.0
-            sum_b = 0.0
-            for _i in range(n):
-                state, idx = lemire_bounded_index(state, n)
-                va = vals_a[idx]
-                vb = vals_b[idx]
-                draw_a.append(va)
-                draw_b.append(vb)
-                sum_a += va
-                sum_b += vb
-            ma = sum_a / n_float
-            mb = sum_b / n_float
-            boot_deltas[0].append(mb - ma)
-            if ratio_ests[0] is not None:
-                boot_ratios[0].append((mb / ma) if ma > 0.0 else 1.0)
-            sa = sorted_fn(draw_a)
-            sb = sorted_fn(draw_b)
-            for slot, q in ((1, 0.50), (2, 0.90), (3, 0.95), (4, 0.99)):
-                qa = quantile_type7_sorted(sa, q)
-                qb = quantile_type7_sorted(sb, q)
-                boot_deltas[slot].append(qb - qa)
-                if ratio_ests[slot] is not None:
-                    boot_ratios[slot].append((qb / qa) if qa > 0.0 else 1.0)
-
-    k_blocks = n if n < 200 else JACKKNIFE_BLOCK_COUNT
-    jack_deltas: list[list[float]] = [[] for _ in range(5)]
-    jack_ratios: list[list[float]] = [[] for _ in range(5)]
-    if not zero_paired_diff:
-        for blk in range(k_blocks):
-            start = (blk * n) // k_blocks
-            end = ((blk + 1) * n) // k_blocks
-            fold_a = vals_a[:start] + vals_a[end:]
-            fold_b = vals_b[:start] + vals_b[end:]
-            if not fold_a:
-                continue
-            ma = statistics.fmean(fold_a)
-            mb = statistics.fmean(fold_b)
-            jack_deltas[0].append(mb - ma)
-            if ratio_ests[0] is not None:
-                jack_ratios[0].append((mb / ma) if ma > 0.0 else 1.0)
-            s_fa = sorted(fold_a)
-            s_fb = sorted(fold_b)
-            for slot, q in ((1, 0.50), (2, 0.90), (3, 0.95), (4, 0.99)):
-                qa = quantile_type7_sorted(s_fa, q)
-                qb = quantile_type7_sorted(s_fb, q)
-                jack_deltas[slot].append(qb - qa)
-                if ratio_ests[slot] is not None:
-                    jack_ratios[slot].append((qb / qa) if qa > 0.0 else 1.0)
-
-    paired_estimands: list[PairedEstimandComparisonV3] = []
-    for slot, est_name in enumerate(estimand_names):
-        delta_ci = _finalize_bca_interval(
-            f"delta_{est_name}",
-            delta_ests[slot],
-            boot_deltas[slot],
-            jack_deltas[slot],
-            protocol.alpha,
-            zero_paired_diff,
+    if native_paired_fn is not None and all_non_negative and resamples >= MIN_DEV_BOOTSTRAP_RESAMPLES:
+        raw_paired_json = native_paired_fn(
+            protocol.metric,
+            list(vals_a),
+            list(vals_b),
+            float(protocol.alpha),
+            int(resamples),
+            int(seed) & _U64_MASK,
+            primary_estimand,
+            protocol.direction,
+            float(protocol.sesoi.min_abs_cliffs_delta),
+            float(protocol.sesoi.min_relative_delta),
+            None,
+            False,
         )
-        r_est = ratio_ests[slot]
-        ratio_ci = (
-            _finalize_bca_interval(
-                f"ratio_{est_name}",
-                r_est,
-                boot_ratios[slot],
-                jack_ratios[slot],
+        doc = cast(dict[str, Any], json.loads(raw_paired_json))
+        stats_engine = str(doc.get("stats_engine") or STATS_ENGINE_RUST)
+        dist_a = _distribution_from_native_dict(cast(dict[str, Any], doc["arm_a"]), engine=stats_engine)
+        dist_b = _distribution_from_native_dict(cast(dict[str, Any], doc["arm_b"]), engine=stats_engine)
+        w_doc = cast(dict[str, Any], doc["wilcoxon"])
+        wilcoxon = WilcoxonResult(
+            n_total=int(w_doc["n_total"]),
+            n_nonzero=int(w_doc["n_nonzero"]),
+            w_plus=float(w_doc["w_plus"]),
+            w_minus=float(w_doc["w_minus"]),
+            statistic=float(w_doc["statistic"]),
+            p_value=float(w_doc["p_value"]),
+            hodges_lehmann_pseudomedian=float(w_doc["hodges_lehmann_pseudomedian"]),
+            exact=bool(w_doc["exact"]),
+        )
+        c_doc = cast(dict[str, Any], doc["cliffs_delta"])
+        cliff = CliffsDeltaResult(
+            delta=float(c_doc["delta"]),
+            abs_delta=float(c_doc["abs_delta"]),
+            magnitude=str(c_doc["magnitude"]),
+        )
+        rank_biserial = float(doc["matched_rank_biserial"])
+        paired_estimands: list[PairedEstimandComparisonV3] = []
+        for raw_est in cast(list[dict[str, Any]], doc["estimands"]):
+            est_name = cast(EstimandName, str(raw_est["estimand"]))
+            raw_ratio_est = raw_est.get("ratio_estimate")
+            raw_ratio_ci = raw_est.get("ratio_ci")
+            paired_estimands.append(
+                PairedEstimandComparisonV3(
+                    estimand=est_name,
+                    a_estimate=float(raw_est["a_estimate"]),
+                    b_estimate=float(raw_est["b_estimate"]),
+                    delta_estimate=float(raw_est["delta_estimate"]),
+                    delta_ci=_bca_from_native_dict(
+                        cast(dict[str, Any], raw_est["delta_ci"]), default_engine=stats_engine
+                    ),
+                    ratio_estimate=float(raw_ratio_est) if raw_ratio_est is not None else None,
+                    ratio_ci=(
+                        _bca_from_native_dict(cast(dict[str, Any], raw_ratio_ci), default_engine=stats_engine)
+                        if isinstance(raw_ratio_ci, dict)
+                        else None
+                    ),
+                )
+            )
+        a_ests = tuple(item.a_estimate for item in paired_estimands)
+        delta_ests = tuple(item.delta_estimate for item in paired_estimands)
+    else:
+        dist_a = DistributionV3.from_samples(
+            f"{protocol.metric}::arm_a",
+            vals_a,
+            alpha=protocol.alpha,
+            resamples=resamples,
+            min_resamples=min_boot,
+            seed=seed ^ 0x11,
+        )
+        dist_b = DistributionV3.from_samples(
+            f"{protocol.metric}::arm_b",
+            vals_b,
+            alpha=protocol.alpha,
+            resamples=resamples,
+            min_resamples=min_boot,
+            seed=seed ^ 0x22,
+        )
+        wilcoxon = wilcoxon_signed_rank_test(vals_a, vals_b)
+        cliff = cliffs_delta(vals_a, vals_b)
+        rank_biserial = matched_rank_biserial(wilcoxon)
+
+        a_ests = tuple(_eval_estimand(vals_a, k) for k in estimand_names)
+        b_ests = tuple(_eval_estimand(vals_b, k) for k in estimand_names)
+        delta_ests = tuple(b_v - a_v for a_v, b_v in zip(a_ests, b_ests, strict=True))
+        ratio_ests = tuple((b_v / a_v) if a_v > 0.0 else None for a_v, b_v in zip(a_ests, b_ests, strict=True))
+
+        first_a = vals_a[0]
+        first_b = vals_b[0]
+        zero_paired_diff = all(v == first_a for v in vals_a) and all(v == first_b for v in vals_b)
+        n = len(vals_a)
+
+        boot_deltas: list[list[float]] = [[] for _ in range(5)]
+        boot_ratios: list[list[float]] = [[] for _ in range(5)]
+        if zero_paired_diff:
+            for slot in range(5):
+                boot_deltas[slot] = [delta_ests[slot]] * resamples
+                r_val = ratio_ests[slot]
+                if r_val is not None:
+                    boot_ratios[slot] = [float(r_val)] * resamples
+        else:
+            state = seed_from_label(protocol.metric, n, seed ^ 0xA5A5)
+            n_float = float(n)
+            sorted_fn = sorted
+            for _ in range(resamples):
+                draw_a: list[float] = []
+                draw_b: list[float] = []
+                sum_a = 0.0
+                sum_b = 0.0
+                for _i in range(n):
+                    state, idx = lemire_bounded_index(state, n)
+                    va = vals_a[idx]
+                    vb = vals_b[idx]
+                    draw_a.append(va)
+                    draw_b.append(vb)
+                    sum_a += va
+                    sum_b += vb
+                ma = sum_a / n_float
+                mb = sum_b / n_float
+                boot_deltas[0].append(mb - ma)
+                if ratio_ests[0] is not None:
+                    boot_ratios[0].append((mb / ma) if ma > 0.0 else 1.0)
+                sa = sorted_fn(draw_a)
+                sb = sorted_fn(draw_b)
+                for slot, q in ((1, 0.50), (2, 0.90), (3, 0.95), (4, 0.99)):
+                    qa = quantile_type7_sorted(sa, q)
+                    qb = quantile_type7_sorted(sb, q)
+                    boot_deltas[slot].append(qb - qa)
+                    if ratio_ests[slot] is not None:
+                        boot_ratios[slot].append((qb / qa) if qa > 0.0 else 1.0)
+
+        k_blocks = n if n < 200 else JACKKNIFE_BLOCK_COUNT
+        jack_deltas: list[list[float]] = [[] for _ in range(5)]
+        jack_ratios: list[list[float]] = [[] for _ in range(5)]
+        if not zero_paired_diff:
+            for blk in range(k_blocks):
+                start = (blk * n) // k_blocks
+                end = ((blk + 1) * n) // k_blocks
+                fold_a = vals_a[:start] + vals_a[end:]
+                fold_b = vals_b[:start] + vals_b[end:]
+                if not fold_a:
+                    continue
+                ma = statistics.fmean(fold_a)
+                mb = statistics.fmean(fold_b)
+                jack_deltas[0].append(mb - ma)
+                if ratio_ests[0] is not None:
+                    jack_ratios[0].append((mb / ma) if ma > 0.0 else 1.0)
+                s_fa = sorted(fold_a)
+                s_fb = sorted(fold_b)
+                for slot, q in ((1, 0.50), (2, 0.90), (3, 0.95), (4, 0.99)):
+                    qa = quantile_type7_sorted(s_fa, q)
+                    qb = quantile_type7_sorted(s_fb, q)
+                    jack_deltas[slot].append(qb - qa)
+                    if ratio_ests[slot] is not None:
+                        jack_ratios[slot].append((qb / qa) if qa > 0.0 else 1.0)
+
+        paired_estimands = []
+        for slot, est_name in enumerate(estimand_names):
+            delta_ci = _finalize_bca_interval(
+                f"delta_{est_name}",
+                delta_ests[slot],
+                boot_deltas[slot],
+                jack_deltas[slot],
                 protocol.alpha,
                 zero_paired_diff,
             )
-            if r_est is not None
-            else None
-        )
-        paired_estimands.append(
-            PairedEstimandComparisonV3(
-                estimand=est_name,
-                a_estimate=a_ests[slot],
-                b_estimate=b_ests[slot],
-                delta_estimate=delta_ests[slot],
-                delta_ci=delta_ci,
-                ratio_estimate=r_est,
-                ratio_ci=ratio_ci,
+            r_est = ratio_ests[slot]
+            ratio_ci = (
+                _finalize_bca_interval(
+                    f"ratio_{est_name}",
+                    r_est,
+                    boot_ratios[slot],
+                    jack_ratios[slot],
+                    protocol.alpha,
+                    zero_paired_diff,
+                )
+                if r_est is not None
+                else None
             )
-        )
+            paired_estimands.append(
+                PairedEstimandComparisonV3(
+                    estimand=est_name,
+                    a_estimate=a_ests[slot],
+                    b_estimate=b_ests[slot],
+                    delta_estimate=delta_ests[slot],
+                    delta_ci=delta_ci,
+                    ratio_estimate=r_est,
+                    ratio_ci=ratio_ci,
+                )
+            )
 
     p50_rel = abs(delta_ests[1] / a_ests[1]) if abs(a_ests[1]) > 1e-12 else 0.0
     p95_rel = abs(delta_ests[3] / a_ests[3]) if abs(a_ests[3]) > 1e-12 else 0.0
@@ -2745,6 +2933,7 @@ def evaluate_paired_benchmark_v3(
         sut_provenance_hash=resolved_sut,
         canary_attestation_hash=resolved_canary,
         sesoi=protocol.sesoi,
+        stats_engine=stats_engine,
     )
 
 
@@ -4390,6 +4579,8 @@ __all__ = [
     "JACKKNIFE_BLOCK_COUNT",
     "MIN_DEV_BOOTSTRAP_RESAMPLES",
     "PAIRED_BENCHMARK_ARTIFACT_HASH_SCHEMA",
+    "STATS_ENGINE_PYTHON",
+    "STATS_ENGINE_RUST",
     "BcaConfidenceInterval",
     "BenchmarkExecutionAttestation",
     "BenchmarkHostSample",
@@ -4430,8 +4621,10 @@ __all__ = [
     "evaluate_paired_benchmark_v3",
     "exact_mcnemar_test",
     "generate_poisson_arrivals_ns",
+    "get_benchmark_stats_engine",
     "hodges_lehmann_pseudomedian",
     "holm_bonferroni",
+    "holm_bonferroni_with_provenance",
     "lemire_bounded_index",
     "mann_whitney_u_test",
     "matched_rank_biserial",

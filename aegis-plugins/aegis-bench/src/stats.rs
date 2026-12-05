@@ -191,9 +191,21 @@ pub struct EnforcedBenchAttestation {
     pub canary_attestation_hash: String,
 }
 
+fn default_sut_canary_schema() -> String {
+    "aegis-sut-canary-report-v3".to_string()
+}
+
+fn default_sut_canary_mode() -> String {
+    "WORKLOAD_SCALING".to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SutCanaryReport {
+    #[serde(default = "default_sut_canary_schema")]
+    pub schema: String,
     pub passed: bool,
+    #[serde(default = "default_sut_canary_mode")]
+    pub mode: String,
     pub scaling_ratio: f64,
     pub scaling_detected: bool,
     pub fresh_input_digests: Vec<String>,
@@ -204,6 +216,10 @@ pub struct SutCanaryReport {
     pub sut_provenance_hash: String,
     pub canary_attestation_hash: String,
     pub quarantine_status: String,
+    #[serde(default)]
+    pub acc_n_digest: String,
+    #[serde(default)]
+    pub acc_2n_digest: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -230,12 +246,18 @@ impl InLoopOutputAccumulator {
     ) -> String {
         let iter_digest = sha256_hex(output_bytes);
         self.distinct_output_digests.insert(iter_digest.clone());
+        let mut iter_buf = [0u8; 20];
+        let iter_bytes = format_usize_ascii(iteration, &mut iter_buf);
         let mut chain_input = Vec::with_capacity(
-            self.running_digest.len() + payload_tag.len() + iter_digest.len() + 32,
+            self.running_digest.len()
+                + iter_bytes.len()
+                + payload_tag.len()
+                + iter_digest.len()
+                + 3,
         );
         chain_input.extend_from_slice(self.running_digest.as_bytes());
         chain_input.push(b'|');
-        chain_input.extend_from_slice(iteration.to_string().as_bytes());
+        chain_input.extend_from_slice(iter_bytes);
         chain_input.push(b'|');
         chain_input.extend_from_slice(payload_tag.as_bytes());
         chain_input.push(b'|');
@@ -713,7 +735,7 @@ pub fn bca_confidence_interval(
     )
 }
 
-pub(crate) fn bca_confidence_interval_with_min_resamples(
+pub fn bca_confidence_interval_with_min_resamples(
     label: &str,
     samples: &[f64],
     kind: EstimandKind,
@@ -1601,6 +1623,266 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+fn format_usize_ascii(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
+    if value == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut pos = buf.len();
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    &buf[pos..]
+}
+
+/// Pure RFC 7693 unkeyed BLAKE2b-256 (32-byte digest, 64 lowercase hex chars),
+/// matching Python `hashlib.blake2b(data, digest_size=32).hexdigest()`.
+pub fn blake2b_256_hex(data: &[u8]) -> String {
+    const IV: [u64; 8] = [
+        0x6a09_e667_f3bc_c908,
+        0xbb67_ae85_84ca_a73b,
+        0x3c6e_f372_fe94_f82b,
+        0xa54f_f53a_5f1d_36f1,
+        0x510e_527f_ade6_82d1,
+        0x9b05_688c_2b3e_6c1f,
+        0x1f83_d9ab_fb41_bd6b,
+        0x5be0_cd19_137e_2179,
+    ];
+    const SIGMA: [[usize; 16]; 10] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+        [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+        [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+        [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+        [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+        [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+        [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+        [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    ];
+
+    #[inline]
+    fn mix_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+        v[d] = (v[d] ^ v[a]).rotate_right(32);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(24);
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+        v[d] = (v[d] ^ v[a]).rotate_right(16);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(63);
+    }
+
+    fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
+        let mut m = [0u64; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            let off = i * 8;
+            *word = u64::from_le_bytes([
+                block[off],
+                block[off + 1],
+                block[off + 2],
+                block[off + 3],
+                block[off + 4],
+                block[off + 5],
+                block[off + 6],
+                block[off + 7],
+            ]);
+        }
+        let mut v = [0u64; 16];
+        v[..8].copy_from_slice(h);
+        v[8..].copy_from_slice(&IV);
+        v[12] ^= t as u64;
+        v[13] ^= (t >> 64) as u64;
+        if last {
+            v[14] = !v[14];
+        }
+        for r in 0..12 {
+            let s = &SIGMA[r % 10];
+            mix_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+            mix_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+            mix_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+            mix_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+            mix_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+            mix_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+            mix_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+            mix_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        }
+        for (i, slot) in h.iter_mut().enumerate() {
+            *slot ^= v[i] ^ v[i + 8];
+        }
+    }
+
+    let mut h = IV;
+    // Parameter block: fanout=1, depth=1, key_len=0, digest_len=32.
+    h[0] ^= 0x0101_0020;
+
+    if data.is_empty() {
+        let block = [0u8; 128];
+        compress(&mut h, &block, 0, true);
+    } else {
+        let mut offset = 0usize;
+        while data.len() - offset > 128 {
+            let mut block = [0u8; 128];
+            block.copy_from_slice(&data[offset..offset + 128]);
+            offset += 128;
+            compress(&mut h, &block, offset as u128, false);
+        }
+        let mut block = [0u8; 128];
+        let rem = &data[offset..];
+        block[..rem.len()].copy_from_slice(rem);
+        compress(&mut h, &block, data.len() as u128, true);
+    }
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in &h[..4] {
+        for byte in word.to_le_bytes() {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn round_6_ties_even(value: f64) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        return 0.0;
+    }
+    if value.abs() >= 1e15 {
+        return value.round_ties_even();
+    }
+    let scaled = (value * 1_000_000.0).round_ties_even();
+    if scaled == 0.0 {
+        0.0
+    } else {
+        scaled / 1_000_000.0
+    }
+}
+
+fn format_python_json_f64_round6(value: f64) -> String {
+    let r = round_6_ties_even(value);
+    if !r.is_finite() || r == 0.0 {
+        return "0.0".to_string();
+    }
+    let prefix = if r < 0.0 { "-" } else { "" };
+    let a = r.abs();
+    if a < 1e-4 {
+        let micro = (a * 1_000_000.0).round() as u64;
+        if micro == 0 {
+            return "0.0".to_string();
+        }
+        if micro < 10 {
+            return format!("{prefix}{micro}e-06");
+        }
+        let lead = micro / 10;
+        let tail = micro % 10;
+        return if tail == 0 {
+            format!("{prefix}{lead}e-05")
+        } else {
+            format!("{prefix}{lead}.{tail}e-05")
+        };
+    }
+    if a < 1e16 {
+        let mut s = format!("{prefix}{a:.6}");
+        while s.ends_with('0') && !s.ends_with(".0") {
+            s.pop();
+        }
+        return s;
+    }
+    let raw = format!("{a:e}");
+    if let Some((mantissa, exp_str)) = raw.split_once('e')
+        && let Ok(exp) = exp_str.parse::<i32>()
+    {
+        return format!("{prefix}{mantissa}e+{exp:02}");
+    }
+    format!("{prefix}{raw}")
+}
+
+fn push_json_escaped_str(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let code = c as u32;
+                let _ = write!(out, "\\u{code:04x}");
+            }
+            c if c.is_ascii() => out.push(c),
+            c => {
+                use std::fmt::Write;
+                let mut utf16 = [0u16; 2];
+                for unit in c.encode_utf16(&mut utf16) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// Compute the canonical BLAKE2b-256 `canary_attestation_hash` matching Python
+/// `aegis_cognition.benchmark.run_sut_canary_check` and `scripts/benchmark_gate.py`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sut_canary_attestation_hash(
+    mode: &str,
+    sut_provenance_hash: &str,
+    passed: bool,
+    scaling_ratio: f64,
+    fresh_input_digests: &[String],
+    valid_output_accepted: bool,
+    corrupted_output_rejected: bool,
+    acc_n_digest: Option<&str>,
+    acc_2n_digest: Option<&str>,
+) -> String {
+    let mut json = String::with_capacity(512);
+    json.push('{');
+    if mode == "WORKLOAD_SCALING" {
+        json.push_str("\"acc_2n_digest\":");
+        push_json_escaped_str(&mut json, acc_2n_digest.unwrap_or(""));
+        json.push_str(",\"acc_n_digest\":");
+        push_json_escaped_str(&mut json, acc_n_digest.unwrap_or(""));
+        json.push(',');
+    }
+    json.push_str("\"corrupted_output_rejected\":");
+    json.push_str(if corrupted_output_rejected {
+        "true"
+    } else {
+        "false"
+    });
+    json.push_str(",\"fresh_input_digests\":[");
+    for (idx, dig) in fresh_input_digests.iter().enumerate() {
+        if idx > 0 {
+            json.push(',');
+        }
+        push_json_escaped_str(&mut json, dig);
+    }
+    json.push_str("],\"mode\":");
+    push_json_escaped_str(&mut json, mode);
+    json.push_str(",\"passed\":");
+    json.push_str(if passed { "true" } else { "false" });
+    json.push_str(",\"scaling_ratio\":");
+    json.push_str(&format_python_json_f64_round6(scaling_ratio));
+    json.push_str(",\"schema\":\"aegis-sut-canary-attestation-v3\",\"sut_provenance_hash\":");
+    push_json_escaped_str(&mut json, sut_provenance_hash);
+    json.push_str(",\"valid_output_accepted\":");
+    json.push_str(if valid_output_accepted {
+        "true"
+    } else {
+        "false"
+    });
+    json.push('}');
+    blake2b_256_hex(json.as_bytes())
+}
+
 pub fn matched_rank_biserial(wilcoxon: &WilcoxonResult) -> f64 {
     let denom = wilcoxon.w_plus + wilcoxon.w_minus;
     if denom <= 0.0 || !denom.is_finite() {
@@ -2176,26 +2458,30 @@ where
         if iter % 2 == 0 {
             let t0 = Instant::now();
             let out_a = std::hint::black_box(sut_fn(payload_n));
+            let dt_a = t0.elapsed().as_nanos().max(1) as f64;
             acc_n.fold_iteration(iter, "N", &out_a);
-            ns_n.push(t0.elapsed().as_nanos().max(1) as f64);
+            ns_n.push(dt_a);
             last_out_n = out_a;
 
             let t1 = Instant::now();
             let out_b = std::hint::black_box(sut_fn(payload_2n));
+            let dt_b = t1.elapsed().as_nanos().max(1) as f64;
             acc_2n.fold_iteration(iter, "2N", &out_b);
-            ns_2n.push(t1.elapsed().as_nanos().max(1) as f64);
+            ns_2n.push(dt_b);
             last_out_2n = out_b;
         } else {
             let t1 = Instant::now();
             let out_b = std::hint::black_box(sut_fn(payload_2n));
+            let dt_b = t1.elapsed().as_nanos().max(1) as f64;
             acc_2n.fold_iteration(iter, "2N", &out_b);
-            ns_2n.push(t1.elapsed().as_nanos().max(1) as f64);
+            ns_2n.push(dt_b);
             last_out_2n = out_b;
 
             let t0 = Instant::now();
             let out_a = std::hint::black_box(sut_fn(payload_n));
+            let dt_a = t0.elapsed().as_nanos().max(1) as f64;
             acc_n.fold_iteration(iter, "N", &out_a);
-            ns_n.push(t0.elapsed().as_nanos().max(1) as f64);
+            ns_n.push(dt_a);
             last_out_n = out_a;
         }
     }
@@ -2211,29 +2497,32 @@ where
     ns_2n.sort_by(|a, b| a.total_cmp(b));
     let med_n = quantile_type7_sorted(&ns_n, 0.50);
     let med_2n = quantile_type7_sorted(&ns_2n, 0.50);
-    let scaling_ratio = if med_n > 0.0 { med_2n / med_n } else { 0.0 };
+    let raw_scaling_ratio = if med_n > 0.0 { med_2n / med_n } else { 0.0 };
+    let scaling_ratio = round_6_ties_even(raw_scaling_ratio);
     let scaling_detected = scaling_ratio.is_finite() && scaling_ratio >= min_scaling_ratio;
     if !scaling_detected {
         error_codes.push("BENCH_CANARY_INSENSITIVE".to_string());
     }
 
     let passed = error_codes.is_empty();
-    let canary_attestation_hash = sha256_hex(
-        format!(
-            "sut-canary-v3|{}|{}|{:.6}|{}|{}|{}|{}|{}",
-            sut_provenance_hash,
-            passed,
-            scaling_ratio,
-            input_sensitivity_passed,
-            valid_output_accepted,
-            corrupted_output_rejected,
-            acc_n.digest(),
-            acc_2n.digest(),
-        )
-        .as_bytes(),
+    let mode = "WORKLOAD_SCALING".to_string();
+    let acc_n_digest = acc_n.digest().to_string();
+    let acc_2n_digest = acc_2n.digest().to_string();
+    let canary_attestation_hash = compute_sut_canary_attestation_hash(
+        &mode,
+        &sut_provenance_hash,
+        passed,
+        scaling_ratio,
+        &fresh_digests,
+        valid_output_accepted,
+        corrupted_output_rejected,
+        Some(&acc_n_digest),
+        Some(&acc_2n_digest),
     );
     Ok(SutCanaryReport {
+        schema: default_sut_canary_schema(),
         passed,
+        mode,
         scaling_ratio,
         scaling_detected,
         fresh_input_digests: fresh_digests,
@@ -2248,6 +2537,8 @@ where
         } else {
             "INSENSITIVE_TOY".to_string()
         },
+        acc_n_digest,
+        acc_2n_digest,
     })
 }
 

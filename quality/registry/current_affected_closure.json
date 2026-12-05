@@ -26,7 +26,7 @@
     "core/rust/src/security/bench_lint.rs",
     "core/rust/src/telemetry.rs"
   ],
-  "artifact_hash": "c4e28a9efc382f0ab07e7ae5b44a11bef6ca9d93e3ebcf64797a6ed575bb2971",
+  "artifact_hash": "489892ead475f659b85c4fb259589592e123f35ebabf6b7d6691247fb400c818",
   "changed_paths": [
     "core/rust/src/gt96.rs"
   ],
@@ -44,6 +44,7 @@
     "core/rust/src/eac/sandbox/batch.rs",
     "core/rust/src/eac/sandbox/runtime.rs",
     "core/rust/src/fast_worktree.rs",
+    "core/rust/src/ffi/bench_bridge.rs",
     "core/rust/src/ffi/learning.rs",
     "core/rust/src/ffi/source_watcher.rs",
     "core/rust/src/gt96.rs",
@@ -135,6 +136,7 @@
     "aegis-plugins/aegis-sandbox/Cargo.toml",
     "aegis-plugins/aegis-sandbox/src/lib.rs",
     "aegis-plugins/aegis-search-sdk/Cargo.toml",
+    "aegis-plugins/aegis-search-sdk/benches/search_bench.rs",
     "aegis-plugins/aegis-search-sdk/src/lib.rs",
     "aegis-plugins/aegis-search-sdk/tests/evidence_integration.rs",
     "aegis-plugins/aegis-search-sdk/tests/search_sandbox_integration.rs",
@@ -211,10 +213,33 @@
     "aegis_cognition/verification/same_fix.py",
     "aegis_cognition/verification/sarif_export.py",
     "aegis_cognition/verification/security_harness.py",
+    "aegis_cognition/verification/security_triage.py",
     "aegis_cognition/verification/session.py",
+    "aegis_cognition/verification/skill_supply_chain_audit.py",
     "aegis_cognition/verification/store.py",
     "aegis_cognition/verification/surface_router.py",
     "aegis_cognition/vision_adapters.py",
+    "benchmarks/Cargo.toml",
+    "benchmarks/crates/aegis-bench-datasets/Cargo.toml",
+    "benchmarks/crates/aegis-bench-datasets/src/adversarial.rs",
+    "benchmarks/crates/aegis-bench-datasets/src/envelopes.rs",
+    "benchmarks/crates/aegis-bench-datasets/src/graph.rs",
+    "benchmarks/crates/aegis-bench-datasets/src/lib.rs",
+    "benchmarks/crates/aegis-bench-datasets/src/payloads.rs",
+    "benchmarks/crates/aegis-bench-datasets/src/prng.rs",
+    "benchmarks/crates/aegis-bench-datasets/src/search.rs",
+    "benchmarks/crates/aegis-bench-suite/Cargo.toml",
+    "benchmarks/crates/aegis-bench-suite/src/harness.rs",
+    "benchmarks/crates/aegis-bench-suite/src/main.rs",
+    "benchmarks/crates/aegis-bench-suite/src/pillars/graph_engines.rs",
+    "benchmarks/crates/aegis-bench-suite/src/pillars/gt96_aese.rs",
+    "benchmarks/crates/aegis-bench-suite/src/pillars/ipc_concurrency.rs",
+    "benchmarks/crates/aegis-bench-suite/src/pillars/mod.rs",
+    "benchmarks/crates/aegis-bench-suite/src/pillars/sandbox_os.rs",
+    "benchmarks/crates/aegis-bench-suite/src/pillars/scheduler_fec.rs",
+    "benchmarks/crates/aegis-bench-suite/src/pillars/search_hybrid.rs",
+    "benchmarks/crates/aegis-bench-suite/src/pillars/serialization.rs",
+    "benchmarks/crates/aegis-bench-suite/src/pillars/storage_replay.rs",
     "cluster/worker_service.py",
     "core/python/__init__.py",
     "core/python/aegis/__init__.py",
@@ -268,6 +293,7 @@
     "core/rust/benches/shadow_sealer_throughput.rs",
     "core/rust/benches/skill_improvement.rs",
     "core/rust/crates/aegis-accel-kernels/Cargo.toml",
+    "core/rust/crates/aegis-accel-kernels/benches/accel_bench.rs",
     "core/rust/crates/aegis-accel-kernels/src/csr_ppr.rs",
     "core/rust/crates/aegis-accel-kernels/src/cuda_backend.rs",
     "core/rust/crates/aegis-accel-kernels/src/int8_simd.rs",
@@ -352,6 +378,7 @@
     "core/rust/src/fast_worktree.rs",
     "core/rust/src/ffi.rs",
     "core/rust/src/ffi/agent_coordination.rs",
+    "core/rust/src/ffi/bench_bridge.rs",
     "core/rust/src/ffi/compat.rs",
     "core/rust/src/ffi/connections.rs",
     "core/rust/src/ffi/context.rs",
@@ -420,6 +447,7 @@
     "core/rust/src/task_ledger.rs",
     "core/rust/src/telemetry.rs",
     "core/rust/src/tests.rs",
+    "core/rust/src/tests_proptest_extended.rs",
     "core/rust/src/tool_gateway.rs",
     "core/rust/src/wasm_plugins.rs",
     "core/rust/tests/linux_cgroup_native_probe.rs",
@@ -511,6 +539,7 @@
     "scripts/benchmark_wrapper.py",
     "scripts/cloud_m8/__init__.py",
     "scripts/cloud_m8/cloud_run_services.py",
+    "scripts/cloud_m8/cloud_tco_benchmark.py",
     "scripts/cloud_m8/gcp_spot_orchestrator.py",
     "scripts/cloud_m8/m8_master_runner.py",
     "scripts/cloud_m8/nv004_attestation_generator.py",
@@ -564,6 +593,7 @@
     "scripts/research/comparators/external/session_recovery_baseline_gate.py",
     "scripts/resource_policy_benchmark.py",
     "scripts/run_checks.py",
+    "scripts/run_rust_dynamic_security.py",
     "scripts/rust_toolchain.py",
     "scripts/sanitize_fuzz_logs.py",
     "scripts/scan_identifier_hygiene.py",
@@ -598,6 +628,7 @@
     "tests/test_agent_efficiency.py",
     "tests/test_anti_leak_gate.py",
     "tests/test_anti_toy_benchmark_lint.py",
+    "tests/test_anti_toy_lint_coverage.py",
     "tests/test_application_subagents.py",
     "tests/test_architecture_fitness.py",
     "tests/test_benchmark_protocol_v3.py",
@@ -630,6 +661,7 @@
     "tests/test_document_consistency_gate.py",
     "tests/test_evidence_consistency_gate.py",
     "tests/test_extensions.py",
+    "tests/test_extreme_testing_exit_codes.py",
     "tests/test_goal_contract.py",
     "tests/test_graph_memory_core.py",
     "tests/test_hardware_profile_report.py",
@@ -666,12 +698,14 @@
     "tests/test_research_adapters.py",
     "tests/test_runtime_contracts.py",
     "tests/test_runtime_coordination.py",
+    "tests/test_rust_bench_ffi_parity.py",
     "tests/test_sanitize_fuzz_logs.py",
     "tests/test_script_roots.py",
     "tests/test_secret_scan.py",
     "tests/test_security_audit_and_hardening.py",
     "tests/test_security_audit_remediations.py",
     "tests/test_security_oracle_gates.py",
+    "tests/test_security_overhaul_3repo.py",
     "tests/test_sidecar_build_contract.py",
     "tests/test_subagents.py",
     "tests/test_suite_evidence.py",
@@ -683,7 +717,8 @@
     "tests/test_verification_generic_adapter.py",
     "tests/test_verification_local_execution.py",
     "tests/test_verification_session.py",
-    "tests/test_vision_adapters.py"
+    "tests/test_vision_adapters.py",
+    "tests/test_windows_job_object_probe.py"
   ],
   "limitations": [
     "This is a deterministic shadow closure; it never controls execution.",
@@ -697,9 +732,9 @@
   "phase": "PHASE_3_DETERMINISTIC_AFFECTED_CLOSURE",
   "plan_widened": false,
   "provenance": {
-    "claim_graph_source_tree_sha256": "cc1d3e0c9524f03deec459e8e02dd8f6c75fdcf7dbd41dd8890f4033ee5d12b0",
+    "claim_graph_source_tree_sha256": "74d43fc569859b479b6bf362d76c53360aa884c7c8d997282499ae8b69385b31",
     "claim_scope": "LOCAL_CHECKOUT_ONLY",
-    "edge_digest": "6f86ba51036e0a8068bb64c08ada71d27d0d30170334db10014f4e67c63912a3",
+    "edge_digest": "5e197fee1bc770987f2a3800e61c8a87f6781f1d6b0e1876761f6e032cd4a21e",
     "environment": {
       "executable": "python.exe",
       "implementation": "CPython",
@@ -709,14 +744,14 @@
       "release": "11"
     },
     "evidence_class": "PLANNING_ONLY",
-    "inventory_source_tree_sha256": "2f9990784b0abd7621a74994b1835f5235e6826930e39dcc47d24a91cab0f4ce",
-    "mapping_artifact_hash": "09e80e0d3178e6e186a99980fe6a6377b6801a41fdcf938c06f64b1c241b0b29",
-    "origin_main_sha": "06bc18e77e5422ead52cf2aadc879c7947cba8e1",
+    "inventory_source_tree_sha256": "f33df240aa8d6e7dabd4865b13197340d95aae278bb714832e68cf26c5a8faaf",
+    "mapping_artifact_hash": "fddc71fa85d7367f3663f6b9b6f2a7aab3161937d327f06c8ccddd91e5f42ca8",
+    "origin_main_sha": "11d297a275db2c58310ee33ec93c920f53597199",
     "promotion": "DISABLED_IN_SHADOW",
-    "source_sha": "06bc18e77e5422ead52cf2aadc879c7947cba8e1",
+    "source_sha": "11d297a275db2c58310ee33ec93c920f53597199",
     "validator": "scripts/aese_affected_closure.py"
   },
-  "reproducible_hash": "775392d0dde4f29eeb337ca7c1e299c2e8ddf88bc9f4cf3a3772df2ae9824249",
+  "reproducible_hash": "7bebc00a26dc930159dbd67dd492da18495fab9599b82be807eef37ca424abe4",
   "schema": "aese-affected-closure-v1",
   "shadow_selection": {
     "authority": "RETAINED_LEGACY_AUTHORITY",
@@ -751,8 +786,8 @@
     ],
     "would_skip_item_ids": []
   },
-  "source_head": "06bc18e77e5422ead52cf2aadc879c7947cba8e1",
-  "source_tree_sha256": "cc1d3e0c9524f03deec459e8e02dd8f6c75fdcf7dbd41dd8890f4033ee5d12b0",
+  "source_head": "11d297a275db2c58310ee33ec93c920f53597199",
+  "source_tree_sha256": "74d43fc569859b479b6bf362d76c53360aa884c7c8d997282499ae8b69385b31",
   "status": "AFFECTED_CLOSURE_PLAN_ONLY_SELECTION_DISABLED",
   "traversed_edges": [
     {
@@ -938,6 +973,12 @@
     {
       "evidence": "serde::Serialize",
       "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/ffi/bench_bridge.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
       "to": "core/rust/src/ffi/learning.rs",
       "type": "SCHEMA"
     },
@@ -1166,6 +1207,30 @@
     {
       "evidence": "serde::",
       "from": "core/rust/src/fast_worktree.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/ffi/bench_bridge.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/ffi/bench_bridge.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/ffi/bench_bridge.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/ffi/bench_bridge.rs",
       "to": "core/rust/src/schema.rs",
       "type": "SERIALIZATION"
     },
@@ -1310,6 +1375,12 @@
     {
       "evidence": "serde::Serialize",
       "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/ffi/bench_bridge.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
       "to": "core/rust/src/ffi/learning.rs",
       "type": "SCHEMA"
     },
@@ -1647,6 +1718,12 @@
       "evidence": "serde::Serialize",
       "from": "core/rust/src/message.rs",
       "to": "core/rust/src/fast_worktree.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/ffi/bench_bridge.rs",
       "type": "SCHEMA"
     },
     {
@@ -1982,6 +2059,12 @@
     {
       "evidence": "serde::Serialize",
       "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/ffi/bench_bridge.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
       "to": "core/rust/src/ffi/learning.rs",
       "type": "SCHEMA"
     },
@@ -2201,8 +2284,6 @@
     "AESE-HOSTED_WORKFLOW_JOB-4297F5A9DAE87FC2",
     "AESE-HOSTED_WORKFLOW_JOB-5DDE6E71423D05D2",
     "AESE-HOSTED_WORKFLOW_JOB-5E1231BC0DE6B9A5",
-    "AESE-HOSTED_WORKFLOW_JOB-5FB63D9C024E4516",
-    "AESE-HOSTED_WORKFLOW_JOB-88922BEECD136206",
     "AESE-HOSTED_WORKFLOW_JOB-8AB55CF0B4415369",
     "AESE-HOSTED_WORKFLOW_JOB-907D7B4FEA384338",
     "AESE-HOSTED_WORKFLOW_JOB-93B1EBA7891B11BE",
@@ -2331,6 +2412,8 @@
     "AESE-RUST_BENCHMARK-16BA24B31D557E5B",
     "AESE-RUST_BENCHMARK-320AA3A9FEA0E3FE",
     "AESE-RUST_BENCHMARK-56B8EE7D3073C0FD",
+    "AESE-RUST_BENCHMARK-9B599A33011BE227",
+    "AESE-RUST_BENCHMARK-AE95D66560A3578E",
     "AESE-RUST_BENCHMARK-D6C0F4D92F1AC58D",
     "AESE-RUST_BENCHMARK-EB9579A3AA32341B",
     "AESE-RUST_INTEGRATION_TEST-896180209AD388CD",
@@ -2468,11 +2551,13 @@
     ".github/workflows/mmap-stream-buffer-benchmark.yml",
     ".github/workflows/provider-public-catalog-smoke.yml",
     ".github/workflows/release.yml",
+    "aegis-plugins/aegis-search-sdk/benches/search_bench.rs",
     "core/rust/benches/architecture_performance.rs",
     "core/rust/benches/nerve_bench.rs",
     "core/rust/benches/resource_runtime.rs",
     "core/rust/benches/shadow_sealer_throughput.rs",
     "core/rust/benches/skill_improvement.rs",
+    "core/rust/crates/aegis-accel-kernels/benches/accel_bench.rs",
     "core/rust/src/agent_coordination.rs",
     "core/rust/src/artifact_promotion.rs",
     "core/rust/src/auth_keeper.rs",

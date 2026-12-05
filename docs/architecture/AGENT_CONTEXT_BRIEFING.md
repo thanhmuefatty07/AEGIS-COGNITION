@@ -46,7 +46,7 @@ AEGIS-COGNITION maintains **two strictly separated, non-overlapping Rust graph e
 
 - **Python:** `>=3.14,<3.16` (pinned `.python-version` `3.14.7`, locked in `uv.lock`; CI matrix tests `3.14.7` and `3.15.0-rc.1`). **Never** interpret failures under ambient Python 3.11/3.12 as product regressions.
 - **Rust:** Exact channel pinned in `rust-toolchain.toml` (`1.100.1`, `rust-version = "1.100"`, edition `2024`, Cargo workspace `resolver = "3"`). Workspace `default-members` includes **11 crates** (`core/rust`, 4 `core/rust/crates/*` crates, and 6 `aegis-plugins/*` crates) and **explicitly excludes `pocs/*`**. Never add `-C target-cpu=native` to manifests; use runtime SIMD feature dispatch with scalar fallback.
-- **Native FFI & Sandbox:** `pyo3 == 0.29.2`, `wasmtime == 50.0.3`, `maturin == 1.14.1` (building wheel module `aegis_cognition.aegis_nerve` including `core/python/*.py` and `core/python/aegis/*.py`).
+- **Native FFI & Sandbox:** `pyo3 == 0.29.2`, `wasmtime == 50.0.4`, `maturin == 1.14.1` (building wheel module `aegis_cognition.aegis_nerve` including `core/python/*.py` and `core/python/aegis/*.py`).
 - **Desktop:** Node `22.14.0` (pinned in `.github/workflows/ci.yml`), React `19.2.8`, TypeScript `7.0.2`, Vite `8.2.2`, Vitest `5.x`, Playwright `1.63.x`, Tauri `2.11.5` (`@tauri-apps/api 2.11.1`, `@tauri-apps/cli 2.11.4`), PyInstaller `6.22.2` (`desktop` dependency group).
 
 ### 1.4 Core Epistemic & Security Rules
@@ -219,7 +219,7 @@ graphify cycles --top 15
 | `scripts/cloud_m8/test_cloud_m8.py` | Standalone dry-run & fail-closed suite for `scripts/cloud_m8/` (25 tests; not auto-discovered by default `pytest tests`) | `uv run --locked --no-sync python -m pytest -q scripts/cloud_m8/test_cloud_m8.py` |
 | `scripts/extreme_testing_suite.py` | Standalone native load/fuzz/chaos/security smoke harness (uses `--output` under `.local/tmp/` to avoid dirtying `artifacts/`) | `uv run --locked --no-sync python scripts/extreme_testing_suite.py --quick --output .local/tmp/extreme_report.json` |
 | `core/rust/` + `core/rust/crates/*` + `aegis-plugins/*` | Rust 11 default-member crates unit & integration tests (excludes `pocs/*`) | `cargo nextest run --no-default-features` (or `cargo test --no-default-features`; on constrained-RAM hosts pass `--build-jobs 1` to avoid parallel `rustc` OOM compiling `aegis-nerve` test targets) |
-| `core/rust` WASM runtime | Wasmtime 50.0.3 guest sandbox tests | `cargo test --locked --release -p aegis-nerve --features wasm-plugins --lib wasm_plugins::tests` |
+| `core/rust` WASM runtime | Wasmtime 50.0.4 guest sandbox tests | `cargo test --locked --release -p aegis-nerve --features wasm-plugins --lib wasm_plugins::tests` |
 | `desktop/test/` & `desktop/test/e2e/` | Desktop unit/component (Node test + Vitest) & Playwright E2E + Tauri host Rust tests | In `desktop/`: `npm test`, `npm run build`, `npx playwright test`; from root: `cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml` |
 
 ### 6.2 Fast Governance & Quality Gates (Run After Relevant Changes)

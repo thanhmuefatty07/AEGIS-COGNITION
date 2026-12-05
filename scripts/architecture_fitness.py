@@ -220,8 +220,8 @@ def main() -> int:
                 if isinstance(dependencies.get("wasmtime"), dict)
                 else dependencies.get("wasmtime")
             )
-            in {"50.0.3", "=50.0.3"},
-            "PyO3 0.29.2 and Wasmtime 50.0.3 are the approved native boundary versions",
+            in {"50.0.4", "=50.0.4"},
+            "PyO3 0.29.2 and Wasmtime 50.0.4 are the approved native boundary versions",
         ),
         check(
             "resource_runtime_modules",

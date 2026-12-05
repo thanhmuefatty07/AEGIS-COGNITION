@@ -15,7 +15,12 @@
     {
       "id": "NV-002",
       "title": "Windows Job Object live process enforcement",
-      "status": "IMPLEMENTED / PARTIALLY LIVE VERIFIED"
+      "status": "LIVE VERIFIED (LOCAL WINDOWS IOCP)",
+      "closing_evidence_id": "EV-NV-002-93FA6A05415C4F85",
+      "closing_date": "2026-12-05",
+      "receipt_path": "artifacts/nv002_windows_job_object_receipt.json",
+      "receipt_sha256": "93fa6a05415c4f8538ca951d22b56d90d801c89df5a9d185b4109dc9d92d0a12",
+      "notes": "Live Windows 11 Job Object IOCP (JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT=9) verified on 48 MiB allocation-pressure child (peak_process_memory_used_bytes=49573888 <= 50331648, TerminateJobObject exit_code=137, not_verified=[]); hosted windows-latest CI re-observation follows branch push."
     },
     {
       "id": "NV-003",
@@ -41,7 +46,7 @@
       "id": "NV-005",
       "title": "Hardware policy freeze for H0-H2",
       "status": "NOT VERIFIED",
-      "reopened_reason": "Phase -1 audit established that prior closing evidence (scripts/resource_policy_benchmark.py) executed synthetic non-AEGIS XOR loops rather than AEGIS runtime boundaries; reopened pending real AEGIS verification across bare-metal hardware tiers (GCP virtualized n2-standard-8 lacks /sys/devices/system/cpu/cpu0/cpufreq)."
+      "reopened_reason": "Real AEGIS runtime & 8-pillar benchmarks are now MEASURED LIVE on H1 (bare-metal macOS M1 Pro: 294 suite rows, 111 paired winners, resource_policy p50=0.0275ms/p99=0.0419ms) and H2 (GCP Cloud Server virtualization=gce across c3/n2/e2/t2a-standard-8: 97 common live Scale-M Rust benchmarks + 4-tier Cloud Run TCO); H0 bare-metal Linux cpufreq receipt remains pending physical USB Debian Live boot using the verified zero-libpython x86-64-v2 portable bundle."
     },
     {
       "id": "NV-006",
@@ -128,7 +133,7 @@
       "id": "NV-014",
       "title": "Communication exporter",
       "status": "NOT VERIFIED",
-      "reopened_reason": "Phase -1 audit established that prior closing evidence (scripts/communication_payload_benchmark.py) exercised non-AEGIS Python stdlib buffers/sockets with in-loop tracemalloc rather than real AEGIS IPC boundaries; reopened pending real AEGIS IPC verification on bare-metal Linux (GCP virtualized n2-standard-8 lacks /sys/devices/system/cpu/cpu0/cpufreq)."
+      "reopened_reason": "Real AEGIS IPC boundaries (stride-4096 full-page aegis_mmap_bridge_ipc, aegis_shm_seqlock, aegis_mpmc_frame_ring, OS UDS/TCP, zero in-loop tracemalloc) are now MEASURED LIVE on H1 (macOS M1 Pro) and H2 (GCP c3/n2/e2/t2a-standard-8, virtualization=gce); bare-metal Linux cpufreq-pinned H0 capture remains pending physical USB Debian Live boot."
     },
     {
       "id": "NV-015",

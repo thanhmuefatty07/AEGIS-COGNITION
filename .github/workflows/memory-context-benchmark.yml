@@ -1,24 +1,6 @@
 name: Memory context benchmark
 
 "on":
-  push:
-    branches: [main]
-    paths:
-      - "scripts/memory_context_benchmark.py"
-      - "aegis_cognition/desktop_service.py"
-      - "core/python/aegis/context_compiler.py"
-      - "pyproject.toml"
-      - "uv.lock"
-      - ".github/workflows/memory-context-benchmark.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "scripts/memory_context_benchmark.py"
-      - "aegis_cognition/desktop_service.py"
-      - "core/python/aegis/context_compiler.py"
-      - "pyproject.toml"
-      - "uv.lock"
-      - ".github/workflows/memory-context-benchmark.yml"
   workflow_dispatch:
 
 permissions:

@@ -737,7 +737,7 @@ def validate_v3_comparison_record(
 
 
 def _expected_canary_attestation_hash(canary: Mapping[str, object]) -> str | None:
-    """Recompute the canonical BLAKE2b canary attestation hash matching `run_sut_canary_check`."""
+    """Recompute the canonical BLAKE2b-256 canary attestation hash shared by Python & Rust `run_sut_canary_check`."""
 
     mode = str(canary.get("mode", "")).strip()
     if mode not in {"WORKLOAD_SCALING", "WORKTREE_SUT_PERTURBATION"}:
@@ -786,11 +786,19 @@ def validate_v3_canary_record(
     """Validate one serialized SutCanaryReport (Python or Rust aegis-bench) fail-closed."""
 
     errors: list[str] = []
+    if "schema" in canary and str(canary.get("schema", "")).strip() != "aegis-sut-canary-report-v3":
+        errors.append("BENCH_CANARY_SCHEMA_MISMATCH")
     if canary.get("passed") is not True:
         raw_codes = canary.get("error_codes")
         if isinstance(raw_codes, (list, tuple)) and raw_codes:
             errors.extend(str(c) for c in cast(Sequence[object], raw_codes) if str(c).strip())
         else:
+            errors.append("BENCH_CANARY_INSENSITIVE")
+    else:
+        raw_codes = canary.get("error_codes")
+        if isinstance(raw_codes, (list, tuple)) and any(str(c).strip() for c in cast(Sequence[object], raw_codes)):
+            errors.append("BENCH_CANARY_INSENSITIVE")
+        if "quarantine_status" in canary and str(canary.get("quarantine_status", "")).strip() != "SENSITIVE_OK":
             errors.append("BENCH_CANARY_INSENSITIVE")
     if canary.get("input_sensitivity_passed") is not True:
         errors.append("BENCH_MEMOIZATION_OR_INPUT_INSENSITIVE")
@@ -826,9 +834,11 @@ def validate_v3_canary_record(
             errors.append("BENCH_CANARY_ATTESTATION_MISMATCH")
 
     dedup_errors = list(dict.fromkeys(errors))
+    mode = str(canary.get("mode", "UNKNOWN"))
     summary: dict[str, object] = {
         "ok": not dedup_errors,
-        "mode": str(canary.get("mode", "UNKNOWN")),
+        "schema": str(canary.get("schema", "aegis-sut-canary-report-v3")),
+        "mode": mode,
         "scaling_ratio": float(cast(int | float, raw_ratio))
         if type(raw_ratio) in (int, float) and not isinstance(raw_ratio, bool)
         else None,
@@ -838,6 +848,9 @@ def validate_v3_canary_record(
         "scaling_detected": bool(canary.get("scaling_detected") is True),
         "sut_provenance_hash": sut_prov,
         "canary_attestation_hash": canary_att,
+        "acc_n_digest": str(canary.get("acc_n_digest", "")).strip(),
+        "acc_2n_digest": str(canary.get("acc_2n_digest", "")).strip(),
+        "quarantine_status": str(canary.get("quarantine_status", "")).strip(),
         "error_codes": dedup_errors,
     }
     return (not dedup_errors, dedup_errors, summary)
