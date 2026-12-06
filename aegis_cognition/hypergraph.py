@@ -19,6 +19,7 @@ import time
 import unicodedata
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -58,6 +59,10 @@ _NATIVE_SAFE_FRAME_BYTES = 12 * 1024 * 1024
 _NATIVE_SINGLE_SHOT_NODE_LIMIT = 2_500
 _NATIVE_NODE_CHUNK_SIZE = 2_500
 _NATIVE_EDGE_CHUNK_SIZE = 5_000
+MAX_HYPERGRAPH_DELTA_JSON_BYTES = 8 * 1024 * 1024
+MAX_HYPERGRAPH_DELTA_NODES = 5_000
+MAX_HYPERGRAPH_DELTA_EDGES = 20_000
+MAX_HYPERGRAPH_DELTA_REMOVALS = 10_000
 _NATIVE_REFLECT_CHUNK_SIZE = 5_000
 _WORKSPACE_IGNORED_DIRS: frozenset[str] = frozenset(
     {
@@ -1509,13 +1514,33 @@ class HypergraphEngine:
         raw = fn(resolved_db, resolved_csr)
         if type(raw) is int and raw > 0:
             self._native_handle_id = raw
-            if self.nodes or self.hyperedges:
-                self.upsert_delta_native(
-                    nodes=list(self.nodes.values()),
-                    edges=list(self.hyperedges.values()),
-                )
+            try:
+                if self.nodes or self.hyperedges:
+                    self.upsert_delta_native(
+                        nodes=list(self.nodes.values()),
+                        edges=list(self.hyperedges.values()),
+                    )
+            except BaseException:
+                with suppress(Exception):
+                    self.close_native_handle()
+                raise
             return raw
         return None
+
+    def __enter__(self) -> HypergraphEngine:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        with suppress(Exception):
+            self.close_native_handle()
+        with suppress(Exception):
+            self.close_native_session()
+
+    def __del__(self) -> None:
+        with suppress(Exception):
+            self.close_native_handle()
+        with suppress(Exception):
+            self.close_native_session()
 
     def close_native_handle(self) -> bool:
         if self._native_handle_id is None:
@@ -1527,6 +1552,94 @@ class HypergraphEngine:
         if not callable(fn):
             return False
         return bool(fn(hid))
+
+    def _encode_native_delta_batches(
+        self,
+        *,
+        node_dicts: list[dict[str, Any]],
+        edge_dicts: list[dict[str, Any]],
+        rm_n: list[int],
+        rm_e: list[int],
+        deduplicate: bool,
+        recluster: bool,
+    ) -> list[str]:
+        def _dump(
+            n_slice: list[dict[str, Any]],
+            e_slice: list[dict[str, Any]],
+            rn_slice: list[int],
+            re_slice: list[int],
+            *,
+            run_dedup: bool,
+            run_recluster: bool,
+        ) -> str:
+            return json.dumps(
+                {
+                    "nodes": n_slice,
+                    "hyperedges": e_slice,
+                    "remove_node_ids": rn_slice,
+                    "remove_edge_ids": re_slice,
+                    "deduplicate": run_dedup,
+                    "recluster": run_recluster,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+
+        raw_batches: list[tuple[list[dict[str, Any]], list[dict[str, Any]], list[int], list[int]]] = [
+            ([], [], rm_n[idx : idx + MAX_HYPERGRAPH_DELTA_REMOVALS], rm_e[idx : idx + MAX_HYPERGRAPH_DELTA_REMOVALS])
+            for idx in range(0, max(len(rm_n), len(rm_e)), MAX_HYPERGRAPH_DELTA_REMOVALS)
+        ]
+        raw_batches.extend(
+            (node_dicts[idx : idx + MAX_HYPERGRAPH_DELTA_NODES], [], [], [])
+            for idx in range(0, len(node_dicts), MAX_HYPERGRAPH_DELTA_NODES)
+        )
+        raw_batches.extend(
+            ([], edge_dicts[idx : idx + MAX_HYPERGRAPH_DELTA_EDGES], [], [])
+            for idx in range(0, len(edge_dicts), MAX_HYPERGRAPH_DELTA_EDGES)
+        )
+        if not raw_batches:
+            raw_batches.append(([], [], [], []))
+
+        sized_batches: list[tuple[list[dict[str, Any]], list[dict[str, Any]], list[int], list[int]]] = []
+        stack = list(reversed(raw_batches))
+        while stack:
+            n_slice, e_slice, rn_slice, re_slice = stack.pop()
+            encoded = _dump(n_slice, e_slice, rn_slice, re_slice, run_dedup=False, run_recluster=False)
+            if len(encoded.encode("utf-8")) <= MAX_HYPERGRAPH_DELTA_JSON_BYTES:
+                sized_batches.append((n_slice, e_slice, rn_slice, re_slice))
+                continue
+            total_items = len(n_slice) + len(e_slice) + len(rn_slice) + len(re_slice)
+            if total_items <= 1:
+                raise ValueError("single hypergraph delta record exceeds 8 MiB native JSON limit")
+            if len(n_slice) > 1:
+                mid = len(n_slice) // 2
+                stack.append((n_slice[mid:], e_slice, [], []))
+                stack.append((n_slice[:mid], [], rn_slice, re_slice))
+            elif len(e_slice) > 1:
+                mid = len(e_slice) // 2
+                stack.append(([], e_slice[mid:], [], []))
+                stack.append((n_slice, e_slice[:mid], rn_slice, re_slice))
+            elif len(rn_slice) > 1:
+                mid = len(rn_slice) // 2
+                stack.append(([], [], rn_slice[mid:], re_slice))
+                stack.append(([], [], rn_slice[:mid], []))
+            else:
+                mid = len(re_slice) // 2
+                stack.append(([], [], [], re_slice[mid:]))
+                stack.append(([], [], [], re_slice[:mid]))
+
+        last_idx = len(sized_batches) - 1
+        return [
+            _dump(
+                n_slice,
+                e_slice,
+                rn_slice,
+                re_slice,
+                run_dedup=(bool(deduplicate) and idx == last_idx),
+                run_recluster=(bool(recluster) and idx == last_idx),
+            )
+            for idx, (n_slice, e_slice, rn_slice, re_slice) in enumerate(sized_batches)
+        ]
 
     def upsert_delta_native(
         self,
@@ -1553,27 +1666,28 @@ class HypergraphEngine:
             nerve = _load_native_nerve()
             fn = getattr(nerve, "aegis_hypergraph_upsert_delta", None) if nerve is not None else None
             if callable(fn):
-                payload = json.dumps(
-                    {
-                        "nodes": [n.to_rust_dict() for n in nodes],
-                        "hyperedges": [e.to_rust_dict() for e in edges],
-                        "remove_node_ids": rm_n,
-                        "remove_edge_ids": rm_e,
-                        "deduplicate": bool(deduplicate),
-                        "recluster": bool(recluster),
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
+                batches = self._encode_native_delta_batches(
+                    node_dicts=[n.to_rust_dict() for n in nodes],
+                    edge_dicts=[e.to_rust_dict() for e in edges],
+                    rm_n=rm_n,
+                    rm_e=rm_e,
+                    deduplicate=deduplicate,
+                    recluster=recluster,
                 )
-                raw = fn(
-                    self._native_handle_id,
-                    payload,
-                    str(Path(db_path).resolve()) if db_path is not None else None,
-                )
-                if isinstance(raw, (str, bytes, bytearray)):
-                    res = cast(dict[str, Any], json.loads(raw))
-                    res["authority"] = "rust_stateful"
-                    return res
+                resolved_db = str(Path(db_path).resolve()) if db_path is not None else None
+                last_res: dict[str, Any] | None = None
+                for idx, payload in enumerate(batches):
+                    raw = fn(
+                        self._native_handle_id,
+                        payload,
+                        resolved_db if idx == len(batches) - 1 else None,
+                    )
+                    if isinstance(raw, (str, bytes, bytearray)):
+                        last_res = cast(dict[str, Any], json.loads(raw))
+                if last_res is not None:
+                    last_res["authority"] = "rust_stateful"
+                    last_res["delta_batches"] = len(batches)
+                    return last_res
         return {
             "authority": "python_fallback",
             "node_count": len(self.nodes),

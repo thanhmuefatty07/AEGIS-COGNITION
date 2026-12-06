@@ -28,6 +28,7 @@ from aegis_cognition.desktop_service import (
 )
 from aegis_cognition.runtime import _native_module
 from aegis_cognition.desktop_services.workspace_svc import is_readable_indexed_source
+from aegis_cognition.extensions import ExtensionError
 from aegis_cognition.mcp_server import (
     CODE_MODE_TOOL_NAME,
     AegisAcpClient,
@@ -257,6 +258,8 @@ def test_mcp_split_audit_open_packet_and_role_scoped_cast_vote() -> None:
 
     priv_1, pub_1 = generate_ed25519_keypair()
     priv_2, pub_2 = generate_ed25519_keypair()
+    srv.register_trusted_auditor_key("worker:auditor-1", pub_1)
+    srv.register_trusted_auditor_key("worker:auditor-2", pub_2)
     v1 = AuditVote.signed(
         auditor_id="worker:auditor-1",
         submission_digest=submission_digest,
@@ -427,7 +430,9 @@ def test_harness_delegation_agy_cli_patch_store_and_acp_roundtrip(tmp_path: Path
 
     srv = AegisMcpServer(workspace_root=repo)
     srv.delegation_adapter = HarnessDelegationAdapter(repo, runner=_fake_runner)
-    outcome = srv.delegation_adapter.delegate("antigravity", "update x")
+    with pytest.raises(ExtensionError, match="Dual-Mode ToS Policy Gate"):
+        srv.delegation_adapter.delegate("antigravity", "update x")
+    outcome = srv.delegation_adapter.delegate("codex", "update x")
     assert outcome.isolated_worktree_cleaned is True
     assert outcome.patch_persisted is True
     assert outcome.patch_handle.startswith("@patch:")
@@ -1115,8 +1120,9 @@ def test_ed25519_verify_rejects_small_order_torsion_points_and_non_canonical_s()
     # Forged R=identity on valid pubkey must also fail
     assert ed25519_verify(pub_hex, b"valid-message", identity_hex + sig_hex[64:]) is False
 
-    # End-to-end MCP aegis_audit_cast_vote rejects identity-point forgery
+    # End-to-end MCP aegis_audit_cast_vote rejects identity-point forgery even if key registered
     srv = AegisMcpServer()
+    srv.register_trusted_auditor_key("aud-forger", identity_pt.hex())
     opened = _mcp_tool_call(
         srv,
         "aegis_audit_open_packet",
@@ -1134,6 +1140,7 @@ def test_ed25519_verify_rejects_small_order_torsion_points_and_non_canonical_s()
         {
             "packet_id": opened["packet_id"],
             "auditor_id": "aud-forger",
+            "voter_role": "auditor",
             "approved": True,
             "auditor_pubkey_hex": identity_pt.hex(),
             "signature_hex": (identity_pt + zero_s).hex(),

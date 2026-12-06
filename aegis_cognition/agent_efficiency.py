@@ -160,6 +160,40 @@ class ObservationPack:
                 recall_handle=f"observation:{content_hash}" if use_pack else None,
             )
 
+    def pack_delta(
+        self,
+        tool_call_id: str,
+        text: str,
+        *,
+        previous_handle: str | None = None,
+        successful_text: bool = True,
+    ) -> ObservationProjection:
+        """Emit a compact `@obs:` unchanged stub when content matches `previous_handle`."""
+
+        _require_text(tool_call_id, "tool_call_id", 256)
+        _require_text(text, "observation text", 64 * 1024 * 1024)
+        raw = text.encode("utf-8")
+        content_hash = _sha256_bytes(raw)
+        expected_handle = f"observation:{content_hash}"
+        if successful_text and previous_handle == expected_handle:
+            line_count = text.count("\n") + 1
+            with self._lock:
+                self._persist(content_hash, raw)
+                self._store_cache_locked(content_hash, raw)
+            return ObservationProjection(
+                schema=OBSERVATION_PACK_SCHEMA_V1,
+                tool_call_id=tool_call_id,
+                content_hash=content_hash,
+                byte_length=len(raw),
+                line_count=line_count,
+                inline_text=(
+                    f"@obs:{content_hash[:12]} unchanged (sha256={content_hash} bytes={len(raw)} lines={line_count})"
+                ),
+                archived=True,
+                recall_handle=expected_handle,
+            )
+        return self.pack(tool_call_id, text, successful_text=successful_text)
+
     def recall(self, handle: str) -> str:
         if type(handle) is not str or not handle.startswith("observation:"):
             raise ValueError("observation recall handle is invalid")
@@ -494,10 +528,10 @@ def _ignore_disposable_worktree_entries(directory: str, names: list[str]) -> set
         if (
             entry.is_symlink()
             or is_junction
-            or normalized.startswith(".env")
             or normalized in _DISPOSABLE_COPY_IGNORED_NAMES
             or normalized in _DISPOSABLE_COPY_IGNORED_FILES
             or entry.suffix.casefold() in _DISPOSABLE_COPY_IGNORED_SUFFIXES
+            or not is_worktree_path_allowed(name)
         ):
             ignored.add(name)
     return ignored
@@ -726,7 +760,7 @@ class DisposableWorktree:
                     self._cleanup_failed_git_add(temporary, scratch_root)
                     raise RuntimeError("could not lock disposable Git worktree")
             if self._use_worktreeinclude:
-                _apply_worktreeinclude(self.repository, temporary, clone_policy="cow_or_hardlink")
+                _apply_worktreeinclude(self.repository, temporary, clone_policy="cow_or_copy")
         else:
             temporary.rmdir()
             try:
@@ -874,7 +908,7 @@ def _apply_worktreeinclude(
     repository: Path,
     target_root: Path,
     *,
-    clone_policy: Literal["cow_or_copy", "cow_or_hardlink"] = "cow_or_hardlink",
+    clone_policy: Literal["cow_or_copy", "cow_or_hardlink"] = "cow_or_copy",
     skip_paths: set[str] | None = None,
 ) -> tuple[int, int, int, int, int, set[str]]:
     patterns = _parse_worktreeinclude(repository)
@@ -955,7 +989,7 @@ class FastWorktreeManager:
         *,
         scratch_root: Path | None = None,
         tracked_clone_policy: Literal["cow_or_copy", "cow_or_hardlink"] = "cow_or_copy",
-        include_clone_policy: Literal["cow_or_copy", "cow_or_hardlink"] = "cow_or_hardlink",
+        include_clone_policy: Literal["cow_or_copy", "cow_or_hardlink"] = "cow_or_copy",
         max_pool_size: int = 4,
     ) -> None:
         raw_repo = repository.expanduser().resolve(strict=True)

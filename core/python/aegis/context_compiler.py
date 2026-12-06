@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .cache_economics import build_b6_cache_prompt_plan
 from .hashing import stable_hash
 
 MAX_SELECTOR_CONTEXT_ITEMS = 100
@@ -756,6 +758,52 @@ class ContextCompiler:
                 _CONTEXT_RENDER_FOOTER,
             )
         )
+
+    def compile_with_cache_plan(
+        self,
+        query: str,
+        candidates: tuple[Any, ...] | list[Any],
+        *,
+        provider: str = "openai",
+        model: str | None = None,
+        namespace: str = "aegis-context",
+        system_instructions: str = "You are AEGIS.",
+        repo_skeleton: str = "",
+        delta_handles: Sequence[str] = (),
+        scope_kind: str = "USER_PRIVATE",
+        owner_id: str | None = None,
+        mandatory_session_ids: tuple[int, ...] = (),
+        active_memories: tuple[Any, ...] | list[Any] = (),
+        verified_file_relations: tuple[Any, ...] | list[Any] = (),
+        prompt_cache_ttl: str | None = None,
+    ) -> dict[str, object]:
+        """Compile authorized context and bind a cache-pinned prompt split with delta handles."""
+
+        compilation = self.compile(
+            query,
+            candidates,
+            scope_kind=scope_kind,
+            owner_id=owner_id,
+            mandatory_session_ids=mandatory_session_ids,
+            active_memories=active_memories,
+            verified_file_relations=verified_file_relations,
+        )
+        dynamic_parts = [part for part in (compilation.rendered, query) if part]
+        plan = build_b6_cache_prompt_plan(
+            provider=provider,
+            model=model,
+            namespace=namespace,
+            system_instructions=system_instructions,
+            repo_skeleton=repo_skeleton,
+            delta_handles=delta_handles,
+            dynamic_query="\n\n".join(dynamic_parts),
+            prompt_cache_ttl=prompt_cache_ttl,
+        )
+        return {
+            "compilation": compilation,
+            "cache_plan": plan,
+            "delta_handles": [str(h) for h in delta_handles if str(h).strip()],
+        }
 
 
 __all__ = [

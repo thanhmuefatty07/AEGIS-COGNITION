@@ -397,11 +397,15 @@ def test_harness_delegation_adapter_isolates_and_cleans_disposable_worktree(tmp_
         return (0, '{"status":"ok"}', "")
 
     adapter = HarnessDelegationAdapter(repo, runner=_fake_runner)
-    for harness in ("claude_code", "codex", "antigravity", "dsh"):
+    for harness in ("codex", "dsh", "grok_build"):
         outcome = adapter.delegate(harness, "Refactor main.py safely", timeout_seconds=30.0)
         assert outcome.exit_code == 0
         assert outcome.patch_handle.startswith("@patch:")
         assert outcome.isolated_worktree_cleaned is True
+
+    for blocked_harness in ("claude_code", "antigravity", "copilot", "claude_acp", "antigravity_acp"):
+        with pytest.raises(ExtensionError, match="Dual-Mode ToS Policy Gate"):
+            adapter.delegate(blocked_harness, "Refactor main.py safely", timeout_seconds=30.0)
 
     # Primary working tree MUST remain 100% untouched and sandbox directories removed!
     assert primary_file.read_text(encoding="utf-8") == "print('untouched primary tree')\n"
@@ -945,8 +949,9 @@ def test_audit_consensus_blocks_receipt_poisoning_veto_overwrite_case_self_vote_
     packet_id = str(opened["packet_id"])
     digest = str(opened["submission_digest"])
 
-    # 3. Honest aud-1 records a FATAL_COUNTEREXAMPLE veto
+    # 3. Honest aud-1 records a FATAL_COUNTEREXAMPLE veto (must use host-registered trusted key)
     priv_1, pub_1 = generate_ed25519_keypair()
+    srv.register_trusted_auditor_key("aud-1", pub_1)
     veto_finding = ChallengeFinding(
         severity="FATAL_COUNTEREXAMPLE",
         description="bypass found",
@@ -1024,6 +1029,7 @@ def test_audit_consensus_blocks_receipt_poisoning_veto_overwrite_case_self_vote_
     assert res_self["isError"] is True
 
     # 6. Reusing one Ed25519 pubkey across two distinct auditor_ids must be rejected
+    srv.register_trusted_auditor_key("aud-2", pub_atk)
     v_a = AuditVote.signed(
         auditor_id="aud-2",
         submission_digest=digest,
@@ -1043,6 +1049,7 @@ def test_audit_consensus_blocks_receipt_poisoning_veto_overwrite_case_self_vote_
         },
     )
     assert res_a["isError"] is False
+    srv.register_trusted_auditor_key("aud-3", pub_atk)
     v_b = AuditVote.signed(
         auditor_id="aud-3",
         submission_digest=digest,
@@ -1317,17 +1324,17 @@ def test_aese_verify_change_blocks_cli_flag_injection_and_workspace_escapes(tmp_
 
 
 def test_harness_delegation_terminates_positional_prompt_options() -> None:
-    """SEC-SDK-007: positional prompt harnesses emit '--' and flag-taking harnesses reject leading '-' prompts."""
+    """S3B-01: positional harnesses emit '--' and ALL harnesses reject leading '-' prompts."""
 
     import argparse
 
-    codex_cmd = HarnessDelegationAdapter.build_cli_command("codex", "--config=sandbox=none")
-    assert codex_cmd == ("codex", "exec", "--json", "--ephemeral", "--", "--config=sandbox=none")
+    codex_cmd = HarnessDelegationAdapter.build_cli_command("codex", "Refactor auth safely")
+    assert codex_cmd == ("codex", "exec", "--json", "--ephemeral", "--", "Refactor auth safely")
 
-    dsh_cmd = HarnessDelegationAdapter.build_cli_command("dsh", "--unsafe-flag")
-    assert dsh_cmd == ("dsh", "run", "--non-interactive", "--", "--unsafe-flag")
+    dsh_cmd = HarnessDelegationAdapter.build_cli_command("dsh", "Refactor auth safely")
+    assert dsh_cmd == ("dsh", "run", "--non-interactive", "--", "Refactor auth safely")
 
-    # Verify standard CLI parser treats payload after '--' strictly as positional prompt, not option
+    # Verify standard CLI parser treats payload after '--' strictly as positional prompt
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--ephemeral", action="store_true")
@@ -1335,8 +1342,8 @@ def test_harness_delegation_terminates_positional_prompt_options() -> None:
     parser.add_argument("prompt")
     parsed = parser.parse_args(list(codex_cmd[2:]))
     assert parsed.config is None
-    assert parsed.prompt == "--config=sandbox=none"
+    assert parsed.prompt == "Refactor auth safely"
 
-    for harness in ("claude_code", "antigravity", "cursor"):
+    for harness in HarnessDelegationAdapter.SUPPORTED:
         with pytest.raises(ExtensionError, match="option prefix"):
             HarnessDelegationAdapter.build_cli_command(harness, "--dangerously-skip-permissions")

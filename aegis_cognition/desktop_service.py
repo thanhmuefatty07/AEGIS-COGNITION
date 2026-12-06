@@ -209,6 +209,7 @@ try:
     from core.python.aegis.provider_models import is_reasoning_effort_value
     from core.python.aegis.provider_registry import (
         CUSTOM_PROVIDER_KIND,
+        provider_auth_flows,
         provider_choices,
         provider_spec,
     )
@@ -272,6 +273,7 @@ except ImportError:
     from aegis.provider_models import is_reasoning_effort_value  # type: ignore[import-not-found]
     from aegis.provider_registry import (  # type: ignore[import-not-found]
         CUSTOM_PROVIDER_KIND,
+        provider_auth_flows,
         provider_choices,
         provider_spec,
     )
@@ -2189,6 +2191,9 @@ class DesktopService:
         self._pending_tool_approvals: OrderedDict[str, _PendingProviderToolApproval] = OrderedDict()
         self._pending_tool_approval_lock = threading.RLock()
         self._resolving_tool_approvals: set[str] = set()
+        self._telemetry_lock = threading.RLock()
+        self._session_cache_telemetry: dict[str, dict[str, int]] = {}
+        self._provider_rate_limits: dict[str, dict[str, object]] = {}
         self._verification_facade = VerificationFacade()
         self.session_budgets = session_budgets or DesktopSessionBudgets.from_env()
         self.event_hub = DesktopEventHub()
@@ -2965,6 +2970,7 @@ class DesktopService:
             "verification.cancel_run": self._verification_cancel_run,
             "verification.resume_session": self._verification_resume_session,
             "verification.read_report": self._verification_read_report,
+            "objects.inspect": self._inspect_object,
         }
 
     def ready_payload(self) -> dict[str, Any]:
@@ -4061,7 +4067,225 @@ class DesktopService:
             ):
                 value["secret_ref"] = None
             records.append(value)
-        return {"records": records, "providers": provider_choices()}
+        auth_flows_by_provider = {
+            str(choice["provider_kind"]): [
+                {
+                    "mode": flow.mode,
+                    "label": flow.label,
+                    "authorization_endpoint": flow.authorization_endpoint,
+                    "token_endpoint": flow.token_endpoint,
+                    "device_authorization_endpoint": flow.device_authorization_endpoint,
+                    "default_scopes": list(flow.default_scopes),
+                    "env_var_hint": flow.env_var_hint,
+                    "cli_binary": flow.cli_binary,
+                    "requires_user_client_id": flow.requires_user_client_id,
+                    "mode_a_only": bool(
+                        getattr(flow, "mode_a_only", flow.mode in {"oauth2_pkce_loopback", "oauth2_device_code"})
+                    ),
+                }
+                for flow in provider_auth_flows(str(choice["provider_kind"]))
+            ]
+            for choice in provider_choices()
+            if isinstance(choice.get("provider_kind"), str)
+        }
+        return {"records": records, "providers": provider_choices(), "auth_flows_by_provider": auth_flows_by_provider}
+
+    def record_api_telemetry(
+        self,
+        *,
+        session_id: str,
+        provider_kind: str,
+        cache_usage: Mapping[str, Any] | None = None,
+        response_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """Record compliant cache-hit telemetry and official API response-header rate limits."""
+
+        sid = session_id.strip() or "default"
+        pkind = provider_kind.strip().casefold() or "unknown"
+        with self._telemetry_lock:
+            if cache_usage is not None:
+                entry = self._session_cache_telemetry.setdefault(
+                    sid,
+                    {
+                        "requests": 0,
+                        "input_tokens": 0,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0,
+                    },
+                )
+                entry["requests"] += 1
+                entry["input_tokens"] += max(0, int(cache_usage.get("input_tokens", 0) or 0))
+                entry["cached_tokens"] += max(0, int(cache_usage.get("cached_tokens", 0) or 0))
+                entry["cache_write_tokens"] += max(0, int(cache_usage.get("cache_write_tokens", 0) or 0))
+                entry["output_tokens"] += max(0, int(cache_usage.get("output_tokens", 0) or 0))
+            if response_headers is not None:
+                lowered = {str(k).strip().casefold(): str(v).strip() for k, v in response_headers.items()}
+                rate_entry: dict[str, object] = {
+                    "provider_kind": pkind,
+                    "updated_at_ms": int(time.time() * 1000),
+                }
+                header_map = {
+                    "requests_remaining": ("x-ratelimit-remaining-requests", "anthropic-ratelimit-requests-remaining"),
+                    "requests_limit": ("x-ratelimit-limit-requests", "anthropic-ratelimit-requests-limit"),
+                    "tokens_remaining": ("x-ratelimit-remaining-tokens", "anthropic-ratelimit-tokens-remaining"),
+                    "tokens_limit": ("x-ratelimit-limit-tokens", "anthropic-ratelimit-tokens-limit"),
+                    "reset_at": (
+                        "x-ratelimit-reset-requests",
+                        "anthropic-ratelimit-requests-reset",
+                        "retry-after",
+                    ),
+                }
+                for field_name, header_names in header_map.items():
+                    for hdr in header_names:
+                        if lowered.get(hdr):
+                            rate_entry[field_name] = lowered[hdr]
+                            break
+                if len(rate_entry) > 2:
+                    self._provider_rate_limits[pkind] = rate_entry
+
+    def discover_acp_agents(
+        self,
+        *,
+        include_registry: bool = False,
+        registry_payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Discover local ACP-capable harnesses and optional signed ACP Registry entries."""
+
+        from .mcp_server import AcpRegistryClient, HarnessDelegationAdapter
+
+        adapter = HarnessDelegationAdapter(self._opened_root or Path.cwd())
+        agents = adapter.discover_acp_agents()
+        registry_entries: list[dict[str, object]] = []
+        registry_error: str | None = None
+        if registry_payload is not None:
+            try:
+                registry_entries = AcpRegistryClient().parse_registry_payload(registry_payload)
+            except Exception as exc:
+                registry_error = str(exc)
+        elif include_registry:
+            try:
+                registry_entries = AcpRegistryClient().fetch_registry()
+            except Exception as exc:
+                registry_error = str(exc)
+        return {
+            "kind": "acp_agents",
+            "agents": agents,
+            "registry_entries": registry_entries,
+            "registry_error": registry_error,
+        }
+
+    def auth_flow_status(self, *, provider_kind: str | None = None) -> dict[str, Any]:
+        """Return clean-room PKCE, Device-Flow, and CLI auth posture without leaking secrets."""
+
+        connections: list[dict[str, object]] = []
+        if self._opened_root is not None:
+            catalog = self._connections_for_request()
+            with self._session_secret_lock:
+                active_session_refs = {f"session:{key}" for key in self._session_secrets}
+            for record in catalog.list_connections():
+                if provider_kind and record.provider_kind.casefold() != provider_kind.casefold():
+                    continue
+                has_secret = bool(record.secret_ref) and (
+                    not str(record.secret_ref).startswith("session:") or record.secret_ref in active_session_refs
+                )
+                connections.append(
+                    {
+                        "connection_id": record.connection_id,
+                        "provider_kind": record.provider_kind,
+                        "protocol": record.protocol,
+                        "endpoint": record.endpoint,
+                        "enabled": bool(record.enabled),
+                        "has_secret_ref": has_secret,
+                    }
+                )
+        target_kinds = (
+            [provider_kind]
+            if provider_kind
+            else [
+                str(choice["provider_kind"])
+                for choice in provider_choices()
+                if isinstance(choice.get("provider_kind"), str)
+            ]
+        )
+        flows = {
+            kind: [
+                {
+                    "mode": flow.mode,
+                    "label": flow.label,
+                    "authorization_endpoint": flow.authorization_endpoint,
+                    "token_endpoint": flow.token_endpoint,
+                    "device_authorization_endpoint": flow.device_authorization_endpoint,
+                    "requires_user_client_id": flow.requires_user_client_id,
+                    "cli_binary": flow.cli_binary,
+                    "cli_available": bool(shutil.which(flow.cli_binary)) if flow.cli_binary else None,
+                    "mode_a_only": bool(
+                        getattr(flow, "mode_a_only", flow.mode in {"oauth2_pkce_loopback", "oauth2_device_code"})
+                    ),
+                }
+                for flow in provider_auth_flows(kind)
+            ]
+            for kind in target_kinds
+        }
+        return {
+            "kind": "auth_status",
+            "connections": connections,
+            "auth_flows": flows,
+        }
+
+    def session_telemetry(self, *, session_id: str | None = None) -> dict[str, Any]:
+        """Return compliant session cache-hit ratios and official response-header rate-limit telemetry."""
+
+        with self._telemetry_lock:
+            if session_id is not None:
+                raw = dict(
+                    self._session_cache_telemetry.get(
+                        session_id,
+                        {
+                            "requests": 0,
+                            "input_tokens": 0,
+                            "cached_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "output_tokens": 0,
+                        },
+                    )
+                )
+                inp = int(raw.get("input_tokens", 0))
+                cached = int(raw.get("cached_tokens", 0))
+                raw_ratio = round(cached / inp, 4) if inp > 0 else 0.0
+                cache_summary: dict[str, Any] = {**raw, "cache_hit_ratio": raw_ratio, "session_id": session_id}
+            else:
+                sessions_out: dict[str, Any] = {}
+                for sid, stats in self._session_cache_telemetry.items():
+                    inp = int(stats.get("input_tokens", 0))
+                    cached = int(stats.get("cached_tokens", 0))
+                    sessions_out[sid] = {
+                        **stats,
+                        "cache_hit_ratio": round(cached / inp, 4) if inp > 0 else 0.0,
+                    }
+                cache_summary = {"sessions": sessions_out}
+            rate_limits = {k: dict(v) for k, v in self._provider_rate_limits.items()}
+        return {
+            "kind": "session_telemetry",
+            "cache_telemetry": cache_summary,
+            "rate_limits": rate_limits,
+        }
+
+    def _inspect_object(self, payload: dict[str, Any]) -> Mapping[str, Any]:
+        kind = _require_text(payload, "kind", max_length=64)
+        if kind == "acp_agents":
+            return self.discover_acp_agents(include_registry=bool(payload.get("include_registry", False)))
+        if kind == "auth_status":
+            raw_provider = payload.get("provider_kind")
+            provider_kind = (
+                _require_text(payload, "provider_kind", max_length=128) if raw_provider is not None else None
+            )
+            return self.auth_flow_status(provider_kind=provider_kind)
+        if kind == "session_telemetry":
+            raw_sid = payload.get("session_id")
+            session_id = _require_text(payload, "session_id", max_length=256) if raw_sid is not None else None
+            return self.session_telemetry(session_id=session_id)
+        raise DesktopServiceError("INVALID_ARGUMENT", f"unsupported objects.inspect kind: {kind}")
 
     def _save_connection(self, payload: dict[str, Any]) -> Mapping[str, Any]:
         catalog = self._connections_for_request()
@@ -6480,7 +6704,7 @@ class DesktopService:
             tool_name = approval.get("tool_name")
             spec = self._extension_registry.get_tool_spec(tool_name) if type(tool_name) is str else None
             approval["effect_class"] = spec.effect_class if spec is not None else "unknown"
-        return {"inspection": projection}
+        return {"inspection": projection, "telemetry": self.session_telemetry(session_id=conversation_id)}
 
     def _can_resolve_tool_approval(self, approval_id: object) -> bool:
         if type(approval_id) is not str:
@@ -11721,13 +11945,17 @@ class DesktopService:
 
             denied_reason: str | None = None
             if command in {
+                "service.shutdown",
                 "extensions.add_mcp_metadata",
                 "extensions.test_mcp",
                 "extensions.activate_mcp",
                 "workspace.open_external",
             }:
                 denied_reason = f"daemon command {command!r} requires native host confirmation"
-            elif command == "extensions.set_state" and payload.get("approved") is True:
+            elif (
+                command in {"extensions.set_state", "extensions.mcp_skill_set_state"}
+                and payload.get("approved") is True
+            ):
                 denied_reason = "daemon client cannot self-approve privileged capabilities"
             elif command in {"extensions.import_skill", "extensions.import_pack", "extensions.import_archive"}:
                 if not _path_in_allowed_roots(payload.get("source_path")):
