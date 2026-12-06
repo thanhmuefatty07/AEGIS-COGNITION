@@ -14,6 +14,7 @@ export type AppShellState = {
   commandPaletteOpen: boolean;
   sidecarRestarts: number;
   pushConnected: boolean;
+  pushReplayError: string | null;
   error: string | null;
 };
 
@@ -27,6 +28,7 @@ const initialAppShellState: AppShellState = {
   commandPaletteOpen: false,
   sidecarRestarts: 0,
   pushConnected: false,
+  pushReplayError: null,
   error: null,
 };
 
@@ -40,6 +42,14 @@ export function noteSidecarRestarted(): void {
   appShellStore.setState((prev) => ({
     ...prev,
     sidecarRestarts: prev.sidecarRestarts + 1,
+    pushReplayError: null,
+  }));
+}
+
+export function notePushReplayError(message: string | null): void {
+  appShellStore.setState((prev) => ({
+    ...prev,
+    pushReplayError: message,
   }));
 }
 

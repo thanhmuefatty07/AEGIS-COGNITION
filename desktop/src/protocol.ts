@@ -233,6 +233,39 @@ export type Conversation = {
   updated_at_ms: number;
 };
 
+export type AuthFlowMode =
+  | "api_key"
+  | "oauth2_pkce_loopback"
+  | "oauth2_device_code"
+  | "cloud_adc_iam"
+  | "cli_delegated"
+  | "loopback_bridge";
+
+export type AuthFlowSpec = {
+  mode: AuthFlowMode;
+  label: string;
+  authorization_endpoint?: string | null;
+  token_endpoint?: string | null;
+  device_authorization_endpoint?: string | null;
+  default_scopes?: string[];
+  env_var_hint?: string | null;
+  cli_binary?: string | null;
+  requires_user_client_id?: boolean;
+};
+
+export type AcpAgentDescriptor = {
+  agent_id: string;
+  label: string;
+  command: string;
+  args?: string[];
+  transport: "stdio";
+  compliance_mode: "mode_a_interactive_acp";
+  available?: boolean;
+  version?: string | null;
+  registry_source?: string | null;
+  policy_note?: string;
+};
+
 export type ConnectionRecord = {
   connection_id: string;
   provider_kind: string;
@@ -242,6 +275,8 @@ export type ConnectionRecord = {
   enabled: boolean;
   revision: number;
   updated_at_ms: number;
+  auth_mode?: AuthFlowMode;
+  execution_mode?: "mode_a_interactive_acp" | "mode_b_autonomous";
 };
 
 export type ProviderChoice = {
@@ -250,11 +285,13 @@ export type ProviderChoice = {
   endpoint: string | null;
   protocol: string;
   requires_endpoint: boolean;
+  auth_flows?: AuthFlowSpec[];
 };
 
 export type ConnectionListResult = {
   records: ConnectionRecord[];
   providers: ProviderChoice[];
+  acp_agents?: AcpAgentDescriptor[];
 };
 
 export type ProviderIdentity = {
@@ -580,17 +617,45 @@ export type ConversationSnapshot = {
   parts: ConversationPart[];
 };
 
+export type RateLimitTelemetry = {
+  source: "response_headers" | "none";
+  remaining_requests?: number | null;
+  limit_requests?: number | null;
+  remaining_tokens?: number | null;
+  limit_tokens?: number | null;
+  reset_at_ms?: number | null;
+  retry_after_seconds?: number | null;
+  status?: "OK" | "THROTTLED" | "EXHAUSTED" | "UNKNOWN";
+};
+
+export type CacheEconomicsTelemetry = {
+  cache_hit_ratio?: number | null;
+  estimated_savings_usd?: number | null;
+  uncached_cost_usd?: number | null;
+  actual_cost_usd?: number | null;
+  total_input_tokens?: number | null;
+  total_cached_read_tokens?: number | null;
+  total_cache_write_tokens?: number | null;
+  total_output_tokens?: number | null;
+};
+
 export type PromptCacheUsage = {
   provider_input_tokens: number;
   cached_read_tokens: number;
   cache_write_tokens: number;
   output_tokens: number;
   cache_status: "HIT" | "WRITE" | "UNKNOWN";
+  cache_hit_ratio?: number | null;
+  estimated_savings_usd?: number | null;
+  uncached_cost_usd?: number | null;
+  actual_cost_usd?: number | null;
 };
 
 export type ConversationSendResult = {
   snapshot: ConversationSnapshot;
   prompt_cache_usage: PromptCacheUsage | null;
+  cache_economics?: CacheEconomicsTelemetry | null;
+  rate_limit?: RateLimitTelemetry | null;
 };
 
 export type DesktopRunStatus = {
@@ -698,6 +763,8 @@ export type ConversationInspection = {
       payload_bytes: number;
     } | null;
     request_attempt_count?: number;
+    cache_economics?: CacheEconomicsTelemetry | null;
+    rate_limit?: RateLimitTelemetry | null;
     sensitive_content: "REDACTED";
   };
   timeline: Array<{
@@ -1286,7 +1353,16 @@ export function parseConversationSendResult(value: unknown): ConversationSendRes
   const snapshot = parseConversationSnapshot(value);
   const promptCache = isRecord(value.prompt_cache) ? value.prompt_cache : null;
   const rawUsage = promptCache?.usage;
-  if (rawUsage === undefined) return { snapshot, prompt_cache_usage: null };
+  const cacheEconomics = parseOptionalCacheEconomics(value.cache_economics ?? promptCache?.economics);
+  const rateLimit = parseOptionalRateLimit(value.rate_limit);
+  if (rawUsage === undefined) {
+    return {
+      snapshot,
+      prompt_cache_usage: null,
+      ...(cacheEconomics !== undefined ? { cache_economics: cacheEconomics } : {}),
+      ...(rateLimit !== undefined ? { rate_limit: rateLimit } : {}),
+    };
+  }
   if (!isRecord(rawUsage)
     || !isNonnegativeSafeInteger(rawUsage.provider_input_tokens)
     || !isNonnegativeSafeInteger(rawUsage.cached_read_tokens)
@@ -1303,7 +1379,13 @@ export function parseConversationSendResult(value: unknown): ConversationSendRes
       cache_write_tokens: rawUsage.cache_write_tokens,
       output_tokens: rawUsage.output_tokens,
       cache_status: rawUsage.cache_status,
+      ...(isOptionalFiniteNumber(rawUsage.cache_hit_ratio) ? { cache_hit_ratio: rawUsage.cache_hit_ratio } : {}),
+      ...(isOptionalFiniteNumber(rawUsage.estimated_savings_usd) ? { estimated_savings_usd: rawUsage.estimated_savings_usd } : {}),
+      ...(isOptionalFiniteNumber(rawUsage.uncached_cost_usd) ? { uncached_cost_usd: rawUsage.uncached_cost_usd } : {}),
+      ...(isOptionalFiniteNumber(rawUsage.actual_cost_usd) ? { actual_cost_usd: rawUsage.actual_cost_usd } : {}),
     },
+    ...(cacheEconomics !== undefined ? { cache_economics: cacheEconomics } : {}),
+    ...(rateLimit !== undefined ? { rate_limit: rateLimit } : {}),
   };
 }
 
@@ -1351,6 +1433,8 @@ export function parseConversationInspection(value: unknown): ConversationInspect
     || !isOptionalContextInspectionField(inspection.context, "request_attempt", isProviderRequestAttemptInspection)
     || (inspection.context.request_attempt_count !== undefined
       && !isNonnegativeSafeInteger(inspection.context.request_attempt_count))
+    || !isOptionalContextInspectionField(inspection.context, "cache_economics", isCacheEconomicsTelemetry)
+    || !isOptionalContextInspectionField(inspection.context, "rate_limit", isRateLimitTelemetry)
     || !inspection.timeline.every(isRecord)
     || !inspection.approvals.every((approval) => isRecord(approval)
       && typeof approval.approval_id === "string"
@@ -1407,7 +1491,8 @@ export function parseConnectionList(value: unknown): ConnectionListResult {
       || !isNullableString(provider.endpoint)
       || typeof provider.protocol !== "string"
       || typeof provider.requires_endpoint !== "boolean"
-      || provider.requires_endpoint === (provider.endpoint !== null)) {
+      || provider.requires_endpoint === (provider.endpoint !== null)
+      || (provider.auth_flows !== undefined && (!Array.isArray(provider.auth_flows) || !provider.auth_flows.every(isAuthFlowSpec)))) {
       throw new Error("Desktop service returned an invalid provider choice");
     }
     return provider as unknown as ProviderChoice;
@@ -1415,7 +1500,16 @@ export function parseConnectionList(value: unknown): ConnectionListResult {
   if (providers.length === 0 || new Set(providers.map((provider) => provider.provider_kind)).size !== providers.length) {
     throw new Error("Desktop service returned an empty or duplicated provider list");
   }
-  return { records: value.records.map(parseConnectionRecord), providers };
+  const acpAgents = value.acp_agents === undefined
+    ? undefined
+    : Array.isArray(value.acp_agents) && value.acp_agents.every(isAcpAgentDescriptor)
+      ? (value.acp_agents as unknown as AcpAgentDescriptor[])
+      : (() => { throw new Error("Desktop service returned invalid ACP agent metadata"); })();
+  return {
+    records: value.records.map(parseConnectionRecord),
+    providers,
+    ...(acpAgents !== undefined ? { acp_agents: acpAgents } : {}),
+  };
 }
 
 export function parseConnectionRecordResult(value: unknown): ConnectionRecord {
@@ -2220,6 +2314,95 @@ function isNullableString(value: unknown): value is string | null {
   return value === null || typeof value === "string";
 }
 
+function isOptionalFiniteNumber(value: unknown): value is number | null | undefined {
+  return value === undefined || value === null || (typeof value === "number" && Number.isFinite(value));
+}
+
+function isCacheEconomicsTelemetry(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return isOptionalFiniteNumber(value.cache_hit_ratio)
+    && isOptionalFiniteNumber(value.estimated_savings_usd)
+    && isOptionalFiniteNumber(value.uncached_cost_usd)
+    && isOptionalFiniteNumber(value.actual_cost_usd)
+    && isOptionalFiniteNumber(value.total_input_tokens)
+    && isOptionalFiniteNumber(value.total_cached_read_tokens)
+    && isOptionalFiniteNumber(value.total_cache_write_tokens)
+    && isOptionalFiniteNumber(value.total_output_tokens);
+}
+
+function parseOptionalCacheEconomics(value: unknown): CacheEconomicsTelemetry | null | undefined {
+  if (value === undefined || value === null) return value;
+  if (!isCacheEconomicsTelemetry(value)) {
+    throw new Error("Desktop service returned invalid cache economics telemetry");
+  }
+  return value as CacheEconomicsTelemetry;
+}
+
+function isRateLimitTelemetry(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (value.source === "response_headers" || value.source === "none")
+    && isOptionalFiniteNumber(value.remaining_requests)
+    && isOptionalFiniteNumber(value.limit_requests)
+    && isOptionalFiniteNumber(value.remaining_tokens)
+    && isOptionalFiniteNumber(value.limit_tokens)
+    && isOptionalFiniteNumber(value.reset_at_ms)
+    && isOptionalFiniteNumber(value.retry_after_seconds)
+    && (value.status === undefined
+      || value.status === "OK"
+      || value.status === "THROTTLED"
+      || value.status === "EXHAUSTED"
+      || value.status === "UNKNOWN");
+}
+
+function parseOptionalRateLimit(value: unknown): RateLimitTelemetry | null | undefined {
+  if (value === undefined || value === null) return value;
+  if (!isRateLimitTelemetry(value)) {
+    throw new Error("Desktop service returned invalid rate-limit telemetry");
+  }
+  return value as RateLimitTelemetry;
+}
+
+const VALID_AUTH_FLOW_MODES = new Set<string>([
+  "api_key",
+  "oauth2_pkce_loopback",
+  "oauth2_device_code",
+  "cloud_adc_iam",
+  "cli_delegated",
+  "loopback_bridge",
+]);
+
+function isAuthFlowSpec(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return typeof value.mode === "string"
+    && VALID_AUTH_FLOW_MODES.has(value.mode)
+    && typeof value.label === "string"
+    && value.label.length > 0
+    && (value.authorization_endpoint === undefined || isNullableString(value.authorization_endpoint))
+    && (value.token_endpoint === undefined || isNullableString(value.token_endpoint))
+    && (value.device_authorization_endpoint === undefined || isNullableString(value.device_authorization_endpoint))
+    && (value.default_scopes === undefined || isStringArray(value.default_scopes))
+    && (value.env_var_hint === undefined || isNullableString(value.env_var_hint))
+    && (value.cli_binary === undefined || isNullableString(value.cli_binary))
+    && (value.requires_user_client_id === undefined || typeof value.requires_user_client_id === "boolean");
+}
+
+function isAcpAgentDescriptor(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return typeof value.agent_id === "string"
+    && value.agent_id.length > 0
+    && typeof value.label === "string"
+    && value.label.length > 0
+    && typeof value.command === "string"
+    && value.command.length > 0
+    && (value.args === undefined || isStringArray(value.args))
+    && value.transport === "stdio"
+    && value.compliance_mode === "mode_a_interactive_acp"
+    && (value.available === undefined || typeof value.available === "boolean")
+    && (value.version === undefined || isNullableString(value.version))
+    && (value.registry_source === undefined || isNullableString(value.registry_source))
+    && (value.policy_note === undefined || typeof value.policy_note === "string");
+}
+
 function isNonnegativeSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
@@ -2430,10 +2613,23 @@ export async function replayDesktopEvents(sinceSeq: number): Promise<DesktopEven
   return replayPreviewBufferSince(sinceSeq);
 }
 
+export type DesktopEventReplayErrorContext = {
+  reason: "initial" | "sidecar_restarted";
+  attempt: number;
+  willRetry: boolean;
+};
+
+export type SubscribeDesktopEventsOptions = {
+  initialSinceSeq?: number;
+  onReplayError?: (error: Error, context: DesktopEventReplayErrorContext) => void;
+  maxReplayRetries?: number;
+  replayRetryDelayMs?: number;
+};
+
 /** Subscribe to real Tauri `aegis://event` push events with seq-based reconnect replay. */
 export function subscribeDesktopEvents(
   onEvent: (event: DesktopPushEvent) => void,
-  options?: { initialSinceSeq?: number },
+  options?: SubscribeDesktopEventsOptions,
 ): () => void {
   if (desktopEventSubscribeOverride) {
     const cleanupPromiseOrFn = desktopEventSubscribeOverride(onEvent);
@@ -2450,6 +2646,51 @@ export function subscribeDesktopEvents(
   let lastSeq = options?.initialSinceSeq ?? 0;
   let unlistenTauri: UnlistenFn | null = null;
   let unlistenPreview: (() => void) | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const maxRetries = Math.max(0, Math.min(5, options?.maxReplayRetries ?? 2));
+  const baseRetryDelayMs = Math.max(10, Math.min(5_000, options?.replayRetryDelayMs ?? 400));
+
+  const triggerReplay = (reason: "initial" | "sidecar_restarted", attempt = 0) => {
+    clearRetryTimer();
+    if (disposed) return;
+    void replayDesktopEvents(lastSeq)
+      .then((replay) => {
+        if (disposed) return;
+        for (const missed of replay.events) {
+          deliver(missed);
+        }
+        for (const pending of replay.pending_approvals) {
+          onEvent(pending);
+        }
+      })
+      .catch((err: unknown) => {
+        if (disposed) return;
+        const error = err instanceof Error ? err : new Error(String(err ?? "Desktop event replay failed"));
+        const willRetry = attempt < maxRetries;
+        options?.onReplayError?.(error, {
+          reason,
+          attempt: attempt + 1,
+          willRetry,
+        });
+        if (willRetry) {
+          const delayMs = baseRetryDelayMs * (2 ** attempt);
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (!disposed) {
+              triggerReplay(reason, attempt + 1);
+            }
+          }, delayMs);
+        }
+      });
+  };
 
   const deliver = (ev: DesktopPushEvent) => {
     if (disposed || !isRecord(ev) || ev.schema !== EVENT_SCHEMA) {
@@ -2464,15 +2705,7 @@ export function subscribeDesktopEvents(
     }
     onEvent(ev);
     if (ev.event === "sidecar/restarted") {
-      void replayDesktopEvents(lastSeq).then((replay) => {
-        if (disposed) return;
-        for (const missed of replay.events) {
-          deliver(missed);
-        }
-        for (const pending of replay.pending_approvals) {
-          onEvent(pending);
-        }
-      });
+      triggerReplay("sidecar_restarted", 0);
     }
   };
 
@@ -2480,23 +2713,25 @@ export function subscribeDesktopEvents(
   if (nativeRuntime) {
     void listen<DesktopPushEvent>("aegis://event", (tauriEvent) => {
       deliver(tauriEvent.payload);
-    }).then((unlisten) => {
-      if (disposed) {
-        unlisten();
-      } else {
-        unlistenTauri = unlisten;
-      }
-    });
-    if ((options?.initialSinceSeq ?? -1) >= 0) {
-      void replayDesktopEvents(lastSeq).then((replay) => {
+    })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          unlistenTauri = unlisten;
+        }
+      })
+      .catch((err: unknown) => {
         if (disposed) return;
-        for (const missed of replay.events) {
-          deliver(missed);
-        }
-        for (const pending of replay.pending_approvals) {
-          onEvent(pending);
-        }
+        const error = err instanceof Error ? err : new Error(String(err ?? "Desktop event listen failed"));
+        options?.onReplayError?.(error, {
+          reason: "initial",
+          attempt: 1,
+          willRetry: false,
+        });
       });
+    if ((options?.initialSinceSeq ?? -1) >= 0) {
+      triggerReplay("initial", 0);
     }
   } else {
     unlistenPreview = addPreviewEventListener(deliver);
@@ -2504,6 +2739,7 @@ export function subscribeDesktopEvents(
 
   return () => {
     disposed = true;
+    clearRetryTimer();
     if (unlistenPreview) {
       unlistenPreview();
       unlistenPreview = null;

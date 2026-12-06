@@ -90,6 +90,10 @@ import {
   type WorkspaceSnapshot,
   type DesktopSettings,
   type CapabilityStateResult,
+  type AcpAgentDescriptor,
+  type AuthFlowSpec,
+  type CacheEconomicsTelemetry,
+  type RateLimitTelemetry,
 } from "./protocol";
 import { deriveTaskState, interruptedDesktopRunStatus, isProjectSwitchBlocked, isTaskRunActive, popQueuedPromptForEdit, reorderTaskQueue, shouldDrainTaskQueue, taskStateLabel } from "./task_state.js";
 import { resolveWorkbenchShortcut, workbenchCommands, workbenchInspectorCommands } from "./command_registry.js";
@@ -107,6 +111,9 @@ import {
 } from "./mcp_registry_selection.js";
 import { AegisBrandLogo, Icon, type IconName } from "./components/DesktopIcon";
 import { SwarmBoardView } from "./components/SwarmBoardView";
+import { CockpitTelemetryPill } from "./components/CockpitTelemetryPill";
+import { AcpAgentsSection, ProviderAuthFlowsPanel } from "./components/AcpAgentsSection";
+import { MODE_B_BADGE_META } from "./cockpit_control_plane";
 import { CommandPaletteModal } from "./components/CommandPaletteModal";
 import { SearchOverlayModal, type SearchSettingTuple } from "./components/SearchOverlayModal";
 import { SidebarView } from "./components/SidebarView";
@@ -127,7 +134,7 @@ const SEARCH_SETTINGS_ITEMS: SearchSettingTuple[] = [
   ["AI", "Agent defaults and permissions", "cpu"],
   ["Shortcuts", "Keyboard shortcuts", "keyboard"],
   ["Instructions", "Global agent instructions", "files"],
-  ["Models", "Model configuration", "layers"],
+  ["Models", "Model providers, OAuth/IAM, and Mode A ACP agents", "layers"],
   ["Skills", "Local skills", "skill"],
   ["MCP", "MCP servers", "server"],
   ["Plugins", "Installed extensions", "blocks"],
@@ -709,6 +716,9 @@ export default function App() {
   const [customProviderEndpoint, setCustomProviderEndpoint] = useState("");
   const [providerChoices, setProviderChoices] = useState<ProviderChoice[]>([]);
   const [selectedProviderKind, setSelectedProviderKind] = useState("");
+  const [acpAgents, setAcpAgents] = useState<AcpAgentDescriptor[]>([]);
+  const [selectedAuthFlowMode, setSelectedAuthFlowMode] = useState<AuthFlowSpec["mode"]>("api_key");
+  const [oauthClientIdDraft, setOauthClientIdDraft] = useState("");
   const [connectionBusy, setConnectionBusy] = useState<"connect" | "disconnect" | null>(null);
   const [connectionNotice, setConnectionNotice] = useState<string | null>(null);
   const selectedProvider = providerChoices.find((item) => item.provider_kind === selectedProviderKind) ?? null;
@@ -763,6 +773,8 @@ export default function App() {
   const [availableModels, setAvailableModels] = useState<ModelDescriptor[]>([]);
   const [modelCatalogState, setModelCatalogState] = useState<ModelCatalogState>("UNAVAILABLE");
   const [lastPromptCacheUsage, setLastPromptCacheUsage] = useState<PromptCacheUsage | null>(null);
+  const [lastCacheEconomics, setLastCacheEconomics] = useState<CacheEconomicsTelemetry | null>(null);
+  const [lastRateLimit, setLastRateLimit] = useState<RateLimitTelemetry | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [capabilityQuery, setCapabilityQuery] = useState("");
   const [instructionsDraft, setInstructionsDraft] = useState("Use the local workspace context, preserve evidence boundaries, and report uncertainty explicitly.");
@@ -1030,6 +1042,11 @@ export default function App() {
           if (convId && activeConversationIdRef.current === convId) {
             void loadConversation(convId, true);
           }
+        }
+      },
+      onReplayError: (replayErr, context) => {
+        if (!context.willRetry) {
+          setError(`Desktop event replay failed: ${replayErr.message}`);
         }
       },
     });
@@ -2578,6 +2595,7 @@ export default function App() {
     const connectionList = await desktopRequest("connections.list", {}, parseConnectionList);
     const records = connectionList.records;
     setProviderChoices(connectionList.providers);
+    setAcpAgents(connectionList.acp_agents ?? []);
     setSelectedProviderKind((current) => connectionList.providers.some((item) => item.provider_kind === current) ? current : "");
     // A persisted record without a live session secret is intentionally not
     // treated as connected. Bootstrap must never create a synthetic provider
@@ -3222,6 +3240,8 @@ export default function App() {
     setConversation(null);
     setConversationInspection(null);
     setLastPromptCacheUsage(null);
+    setLastCacheEconomics(null);
+    setLastRateLimit(null);
     setSubagentResult(null);
     setSubagentRunId(null);
     setSubagentStatus(null);
@@ -3261,6 +3281,8 @@ export default function App() {
     setConversation(null);
     setConversationInspection(null);
     setLastPromptCacheUsage(null);
+    setLastCacheEconomics(null);
+    setLastRateLimit(null);
     setSubagentResult(null);
     setSubagentRunId(null);
     setSubagentStatus(null);
@@ -3431,6 +3453,9 @@ export default function App() {
           setMessage("");
           setPendingImages([]);
           setConversation(result.snapshot);
+          setLastPromptCacheUsage(result.prompt_cache_usage);
+          setLastCacheEconomics(result.cache_economics ?? null);
+          setLastRateLimit(result.rate_limit ?? null);
           const inspection = await desktopRequest("conversations.inspect", { conversation_id: conversationId }, parseConversationInspection);
           setConversationInspection(inspection);
           void loadConversations();
@@ -4354,6 +4379,17 @@ export default function App() {
           <div className="ct-right">
             <div className="ct-actions">
               {homeProjectName && <span className="ct-project-label" title={homeProjectName}><Icon name="folder" size={12} />{homeProjectName}</span>}
+              <CockpitTelemetryPill
+                usage={lastPromptCacheUsage}
+                cacheEconomics={lastCacheEconomics ?? conversationInspection?.context.cache_economics ?? null}
+                rateLimit={lastRateLimit ?? conversationInspection?.context.rate_limit ?? null}
+                contextTokens={conversationInspection?.context.token_count ?? null}
+                contextBudget={conversationInspection?.context.token_budget ?? null}
+                onOpenContextTab={() => {
+                  setWorkTab("context");
+                  setWorkPanelOpen(true);
+                }}
+              />
               <button className="ct-detail-button" type="button" onClick={() => { setWorkTab("context"); setWorkPanelOpen((current) => !current); }} aria-expanded={workPanelOpen} title={activeProjectName ? "Show project details" : "Show chat details"}><Icon name="panel" size={14} /><span>Details</span></button>
               <button className="ct-icon-btn" type="button" onClick={startNewTask} disabled={!workspace || conversationActionBusy || projectSwitcherBusy} aria-label="New chat" title="New chat"><Icon name="new-chat" size={16} /></button>
               <button className="ct-icon-btn" type="button" onClick={() => openQuickOpen()} aria-label="Search" title="Search"><Icon name="search" size={16} /></button>
@@ -4473,6 +4509,8 @@ export default function App() {
         selectedTaskState={selectedTaskState}
         activityItems={activityItems}
         lastPromptCacheUsage={lastPromptCacheUsage}
+        lastCacheEconomics={lastCacheEconomics}
+        lastRateLimit={lastRateLimit}
         nativeWindowAvailable={hasNativeWindow()}
         shortPath={shortPath}
         onSetWorkTab={setWorkTab}
@@ -4645,9 +4683,23 @@ export default function App() {
     ) : settingsSection === "Models" ? (
       <div className="model-configuration-page">
         <section className="model-section model-onboarding-section">
-          <div className="model-section-heading"><div><h2>Connect a model provider</h2><p>Choose the provider first, then add its API key. AEGIS checks connected catalogs while the app is open; provider results are cached for five minutes. Use Refresh catalog to bypass the cache now.</p></div><span className="model-security-badge"><Icon name="shield" size={12} />Host boundary</span></div>
-          <label className="model-key-field"><span>Provider</span><select aria-label="Provider" value={selectedProviderKind} onChange={(event) => { setSelectedProviderKind(event.target.value); setCustomProviderEndpoint(""); setConnectionNotice(null); }} disabled={connectionBusy !== null}><option value="">Choose a provider…</option>{providerChoices.map((provider) => <option key={provider.provider_kind} value={provider.provider_kind}>{provider.provider_label}</option>)}</select></label>
-          {selectedProvider && <div className="provider-selection-card" role="status"><div><strong>{selectedProvider.provider_label}</strong><span>Selected by you</span></div><small>Key destination: <strong>{selectedProviderDestination}</strong></small></div>}
+          <div className="model-section-heading"><div><h2>Connect a model provider</h2><p>Choose the provider and connection flow first. Mode B autonomous runs use explicit API keys, Cloud IAM/ADC, or OAuth PKCE/Device Flow; human-driven Mode A ACP agents stay isolated below.</p></div><div className="model-badge-group"><span className="mode-badge mode-badge-b" title={MODE_B_BADGE_META.summary}><Icon name="shield" size={12} />{MODE_B_BADGE_META.shortLabel} · Autonomous</span><span className="model-security-badge"><Icon name="shield" size={12} />Host boundary</span></div></div>
+          <label className="model-key-field"><span>Provider</span><select aria-label="Provider" value={selectedProviderKind} onChange={(event) => { setSelectedProviderKind(event.target.value); setCustomProviderEndpoint(""); setSelectedAuthFlowMode("api_key"); setOauthClientIdDraft(""); setConnectionNotice(null); }} disabled={connectionBusy !== null}><option value="">Choose a provider…</option>{providerChoices.map((provider) => <option key={provider.provider_kind} value={provider.provider_kind}>{provider.provider_label}</option>)}</select></label>
+          {selectedProvider && <div className="provider-selection-card" role="status"><div><strong>{selectedProvider.provider_label}</strong><span>Selected by you</span></div><small>Destination: <strong>{selectedProviderDestination}</strong></small></div>}
+          {selectedProvider && <ProviderAuthFlowsPanel
+            provider={selectedProvider}
+            selectedMode={selectedAuthFlowMode}
+            onSelectMode={(nextMode) => { setSelectedAuthFlowMode(nextMode); setConnectionNotice(null); }}
+            oauthClientId={oauthClientIdDraft}
+            onOauthClientIdChange={setOauthClientIdDraft}
+            onPrepareNonKeyFlow={(flow) => {
+              const target = flow.authorization_endpoint ?? flow.device_authorization_endpoint ?? flow.env_var_hint ?? selectedProvider.endpoint ?? "local loopback";
+              setConnectionNotice(`${flow.label} ready (${target}). Connect via explicit session token or run the official CLI/IAM setup on host.`);
+            }}
+            onJumpToAcp={() => {
+              document.getElementById("aegis-acp-agents")?.scrollIntoView?.({ behavior: "auto", block: "start" });
+            }}
+          />}
           {selectedProvider?.requires_endpoint && <label className="model-key-field"><span>Compatible provider endpoint</span><input aria-label="Custom provider endpoint" aria-required value={customProviderEndpoint} onChange={(event) => { setCustomProviderEndpoint(event.target.value); setConnectionNotice(null); }} placeholder="https://…" inputMode="url" disabled={connectionBusy !== null} /></label>}
           {selectedProvider && <ProviderContextDisclosure
             active
@@ -4655,11 +4707,14 @@ export default function App() {
             placement="setup"
             providerLabel={selectedProvider.provider_label}
           />}
-          <label className="model-key-field"><span>API key</span><input aria-label="API key" type="password" value={apiKeyDraft} onChange={(event) => { setApiKeyDraft(event.target.value); setConnectionNotice(null); }} placeholder="Paste API key" autoComplete="new-password" spellCheck={false} disabled={connectionBusy !== null} /></label>
-          <div className="model-onboarding-actions"><button className="settings-primary" type="button" onClick={() => void connectApiKey()} disabled={!apiKeyDraft.trim() || !workspace || !selectedProvider || Boolean(selectedProvider.requires_endpoint && !customProviderEndpoint.trim()) || connectionBusy !== null}><Icon name="plug" size={14} state={connectionBusy === "connect" ? "loading" : "idle"} />{connectionBusy === "connect" ? "Connecting…" : "Connect & discover models"}</button></div>
-          <p className="model-secret-note"><Icon name="shield" size={12} />When you connect, the key is sent to the destination shown above for model discovery and provider requests. It stays in local session memory and is not saved to the project database or application logs.</p>
+          {(!selectedProvider || selectedAuthFlowMode === "api_key") && <>
+            <label className="model-key-field"><span>API key</span><input aria-label="API key" type="password" value={apiKeyDraft} onChange={(event) => { setApiKeyDraft(event.target.value); setConnectionNotice(null); }} placeholder="Paste API key" autoComplete="new-password" spellCheck={false} disabled={connectionBusy !== null} /></label>
+            <div className="model-onboarding-actions"><button className="settings-primary" type="button" onClick={() => void connectApiKey()} disabled={!apiKeyDraft.trim() || !workspace || !selectedProvider || Boolean(selectedProvider.requires_endpoint && !customProviderEndpoint.trim()) || connectionBusy !== null}><Icon name="plug" size={14} state={connectionBusy === "connect" ? "loading" : "idle"} />{connectionBusy === "connect" ? "Connecting…" : "Connect & discover models"}</button></div>
+            <p className="model-secret-note"><Icon name="shield" size={12} />When you connect, the key is sent to the destination shown above for model discovery and provider requests. It stays in local session memory and is not saved to the project database or application logs.</p>
+          </>}
           {connectionNotice && <div className="model-connection-notice" role="status">{connectionNotice}</div>}
         </section>
+        <AcpAgentsSection backendAgents={acpAgents} />
         <section className="model-section"><h2>Defaults</h2><div className="model-default-row"><div><strong>Default model</strong><span>{activeModelVerified ? conversation?.conversation.model_id : "No model selected"}</span></div>{!activeModelVerified && <button className="settings-secondary" type="button" onClick={() => { setSettingsSection("Models"); setConnectionNotice(connectionSaved ? "Choose a verified model for this conversation." : "Paste an API key to load the provider model catalog."); }}><Icon name="sliders" size={14} />Configure provider</button>}</div><p className="model-section-note">The selected model must come from the authenticated provider catalog. Manual model IDs are disabled so the UI cannot advertise an unverified model.</p></section>
         <section className="model-section">
           <div className="model-section-heading"><h2>Connected providers {connectedProviders.length > 0 && <span>{connectedProviders.length}</span>}</h2></div>

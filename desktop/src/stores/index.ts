@@ -1,5 +1,5 @@
-import { subscribeDesktopEvents, type DesktopPushEvent } from "../protocol";
-import { appShellStore, noteSidecarRestarted, useAppShellStore } from "./appShellStore";
+import { subscribeDesktopEvents, type DesktopEventReplayErrorContext, type DesktopPushEvent } from "../protocol";
+import { appShellStore, notePushReplayError, noteSidecarRestarted, useAppShellStore } from "./appShellStore";
 import {
   applyConversationPushEvent,
   conversationStore,
@@ -32,19 +32,33 @@ export function bindDesktopPushEvents(options?: {
   onTerminalRun?: (conversationId: string, runId: string | null, status: string) => void;
   onSwarmDelta?: (event: DesktopPushEvent) => void;
   onEvent?: (event: DesktopPushEvent) => void;
+  onReplayError?: (error: Error, context: DesktopEventReplayErrorContext) => void;
 }): () => void {
-  appShellStore.setState((prev) => ({ ...prev, pushConnected: true }));
-  const unsub = subscribeDesktopEvents((event) => {
-    if (event.event === "sidecar/restarted") {
-      noteSidecarRestarted();
-    }
-    applyConversationPushEvent(event, options?.onTerminalRun);
-    if (event.event === "team/board_delta") {
-      applySwarmPushEvent(event);
-      options?.onSwarmDelta?.(event);
-    }
-    options?.onEvent?.(event);
-  });
+  appShellStore.setState((prev) => ({ ...prev, pushConnected: true, pushReplayError: null }));
+  const unsub = subscribeDesktopEvents(
+    (event) => {
+      notePushReplayError(null);
+      if (event.event === "sidecar/restarted") {
+        noteSidecarRestarted();
+      }
+      applyConversationPushEvent(event, options?.onTerminalRun);
+      if (event.event === "team/board_delta") {
+        applySwarmPushEvent(event);
+        options?.onSwarmDelta?.(event);
+      }
+      options?.onEvent?.(event);
+    },
+    {
+      onReplayError: (error, context) => {
+        notePushReplayError(
+          context.willRetry
+            ? `Event replay retrying (attempt ${context.attempt}): ${error.message}`
+            : `Event replay failed: ${error.message}`,
+        );
+        options?.onReplayError?.(error, context);
+      },
+    },
+  );
   return () => {
     unsub();
     appShellStore.setState((prev) => ({ ...prev, pushConnected: false }));

@@ -597,8 +597,15 @@ fn main() {
             pick_and_import_extension_pack,
             pick_and_import_extension_archive
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AEGIS desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building AEGIS desktop")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(client) = app_handle.try_state::<Arc<AsyncSidecarClient>>() {
+                    client.shutdown();
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -1723,5 +1730,154 @@ fn main() {
         client.shutdown();
         assert!(!sock_path.exists(), "shutdown must remove UDS socket");
         assert!(!priv_dir.exists(), "shutdown must remove UDS private dir");
+    }
+
+    #[test]
+    fn async_sidecar_client_drop_breaks_arc_cycle_and_evicts_timed_out_requests() {
+        use crate::sidecar::PROTOCOL_VERSION as SIDECAR_PV;
+        use std::sync::Arc;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("aegis-sidecar-lifecycle-{unique}"));
+        let _cleanup = TempDirectory(base.clone());
+        fs::create_dir_all(&base).expect("test dir creatable");
+
+        let shutdown_marker = base.join("sidecar_exited.marker");
+        let mock_src = base.join("mock_timeout_sidecar.rs");
+        let mock_exe = base.join(if cfg!(windows) {
+            "mock_timeout_sidecar.exe"
+        } else {
+            "mock_timeout_sidecar"
+        });
+        let code = r#"
+use std::io::{self, BufRead, Write};
+fn main() {
+    let mut out = io::stdout();
+    let _ = writeln!(out, "{{\"schema\":\"aegis-desktop-ready-v1\",\"protocol_version\":1,\"capabilities\":{{}}}}");
+    let _ = out.flush();
+    let marker = std::env::var("AEGIS_TEST_EXIT_MARKER").unwrap_or_default();
+    let stdin = io::stdin();
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break; };
+        if line.contains("\"slow.hang\"") {
+            continue;
+        }
+        let req_id = line
+            .split("\"request_id\":\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("r");
+        let reply = format!(
+            "{{\"schema\":\"aegis-desktop-response-v1\",\"protocol_version\":1,\"request_id\":\"{req_id}\",\"status\":\"ok\",\"result\":{{\"ok\":true}}}}"
+        );
+        let _ = writeln!(out, "{reply}");
+        let _ = out.flush();
+        if line.contains("\"service.shutdown\"") {
+            break;
+        }
+    }
+    if !marker.is_empty() {
+        let _ = std::fs::write(&marker, b"exited");
+    }
+}
+"#;
+        fs::write(&mock_src, code).expect("write mock sidecar src");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compiled = std::process::Command::new(rustc)
+            .arg(&mock_src)
+            .arg("-o")
+            .arg(&mock_exe)
+            .output()
+            .expect("rustc must compile mock sidecar");
+        assert!(
+            compiled.status.success(),
+            "mock sidecar compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+
+        let exe_for_client = mock_exe;
+        let marker_for_client = shutdown_marker.clone();
+        let client = AsyncSidecarClient::start_with_command(
+            move || {
+                let mut cmd = std::process::Command::new(&exe_for_client);
+                cmd.env("AEGIS_TEST_EXIT_MARKER", &marker_for_client);
+                Ok(cmd)
+            },
+            None,
+        )
+        .expect("AsyncSidecarClient must start cleanly");
+
+        // S3B-05: Background threads hold Weak<AsyncSidecarClient>, never strong Arc cycles.
+        assert_eq!(
+            Arc::strong_count(&client),
+            1,
+            "background threads must not hold strong Arc<AsyncSidecarClient> references"
+        );
+
+        // S3B-14: Bounded timeout evicts stale pending-request map entry and allows reuse.
+        let hang_frame = serde_json::json!({
+            "schema": "aegis-desktop-command-v1",
+            "protocol_version": SIDECAR_PV,
+            "request_id": "req-timeout-1",
+            "command": "slow.hang",
+            "payload": {}
+        })
+        .to_string();
+        let started = Instant::now();
+        let timeout_err = tauri::async_runtime::block_on(
+            client.request_with_timeout(&hang_frame, Duration::from_millis(80)),
+        )
+        .expect_err("stalled sidecar request must time out");
+        assert!(
+            timeout_err.contains("timed out"),
+            "unexpected timeout error: {timeout_err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded request timeout must resolve promptly"
+        );
+        assert_eq!(
+            client.pending_request_count(),
+            0,
+            "timed-out request_id must be evicted from pending map"
+        );
+
+        // Reusing the same request_id must succeed after eviction (not rejected as duplicate).
+        let ok_frame = serde_json::json!({
+            "schema": "aegis-desktop-command-v1",
+            "protocol_version": SIDECAR_PV,
+            "request_id": "req-timeout-1",
+            "command": "workspace.snapshot",
+            "payload": {}
+        })
+        .to_string();
+        let ok_reply = tauri::async_runtime::block_on(
+            client.request_with_timeout(&ok_frame, Duration::from_secs(2)),
+        )
+        .expect("subsequent request after timeout eviction must succeed");
+        let parsed: Value = serde_json::from_str(&ok_reply).expect("valid JSON reply");
+        assert_eq!(parsed.get("status").and_then(Value::as_str), Some("ok"));
+        assert_eq!(client.pending_request_count(), 0);
+
+        // Dropping the only external Arc<AsyncSidecarClient> without calling shutdown()
+        // must invoke Drop::drop() -> shutdown() and terminate the sidecar child.
+        let weak = Arc::downgrade(&client);
+        drop(client);
+        assert!(
+            weak.upgrade().is_none(),
+            "Arc<AsyncSidecarClient> must drop cleanly with zero strong reference cycles"
+        );
+
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_deadline && !shutdown_marker.exists() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            shutdown_marker.exists(),
+            "dropping AsyncSidecarClient must shut down the sidecar process deterministically"
+        );
     }
 }

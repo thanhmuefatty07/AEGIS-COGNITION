@@ -9,11 +9,18 @@ import type {
   MemoryFileRelationUnlinkRequest,
   MemoryRecord,
   PromptCacheUsage,
+  RateLimitTelemetry,
+  CacheEconomicsTelemetry,
   SourceSnapshot,
   WorkspaceChangesResult,
   WorkspaceDiffResult,
   WorkspaceFileResult,
 } from "../protocol";
+import {
+  deriveSessionTelemetry,
+  formatCountdownSeconds,
+  formatUsdSavings,
+} from "../cockpit_control_plane";
 import type { WorkspaceGraph } from "../workspace_graph";
 import VirtualizedTimeline from "../VirtualizedTimeline";
 import { taskStateLabel } from "../task_state.js";
@@ -63,6 +70,8 @@ export type WorkPanelViewProps = {
   selectedTaskState: string;
   activityItems: ActivityTimelineItem[];
   lastPromptCacheUsage: PromptCacheUsage | null;
+  lastCacheEconomics?: CacheEconomicsTelemetry | null;
+  lastRateLimit?: RateLimitTelemetry | null;
   nativeWindowAvailable: boolean;
   shortPath: (value: string | null | undefined, length?: number) => string;
   onSetWorkTab: (tab: WorkTab) => void;
@@ -121,6 +130,8 @@ export function WorkPanelView(props: WorkPanelViewProps) {
     selectedTaskState,
     activityItems,
     lastPromptCacheUsage,
+    lastCacheEconomics = null,
+    lastRateLimit = null,
     nativeWindowAvailable,
     shortPath,
     onSetWorkTab,
@@ -146,6 +157,13 @@ export function WorkPanelView(props: WorkPanelViewProps) {
 
   const selected = sourceSnapshot?.files.find((file) => file.relative_path === selectedFile);
   const selectedDiff = selectedChangeDiff;
+  const telemetry = deriveSessionTelemetry({
+    usage: lastPromptCacheUsage,
+    cacheEconomics: lastCacheEconomics ?? conversationInspection?.context.cache_economics ?? null,
+    rateLimit: lastRateLimit ?? conversationInspection?.context.rate_limit ?? null,
+    contextTokens: conversationInspection?.context.token_count ?? null,
+    contextBudget: conversationInspection?.context.token_budget ?? null,
+  });
   const cacheUsageSummary = lastPromptCacheUsage
     ? `${lastPromptCacheUsage.cache_status} (${lastPromptCacheUsage.cached_read_tokens.toLocaleString()} read, ${lastPromptCacheUsage.cache_write_tokens.toLocaleString()} written, ${lastPromptCacheUsage.provider_input_tokens.toLocaleString()} provider input)`
     : null;
@@ -665,6 +683,31 @@ export function WorkPanelView(props: WorkPanelViewProps) {
                     <div className="context-detail">
                       <span>Last response cache</span>
                       <code>{cacheUsageSummary}</code>
+                    </div>
+                  )}
+                  {telemetry.cacheHitRatio !== null && (
+                    <div className="context-detail">
+                      <span>Cache hit ratio &amp; savings</span>
+                      <code>
+                        {Math.round(telemetry.cacheHitRatio * 100)}% hit
+                        {telemetry.estimatedSavingsUsd !== null
+                          ? ` · ${formatUsdSavings(telemetry.estimatedSavingsUsd)} saved`
+                          : ""}
+                      </code>
+                    </div>
+                  )}
+                  {telemetry.rateLimitSource === "response_headers" && (
+                    <div className="context-detail">
+                      <span>API rate limit</span>
+                      <code>
+                        {telemetry.rateLimitStatus}
+                        {telemetry.remainingRequests !== null
+                          ? ` · ${telemetry.remainingRequests} req left`
+                          : ""}
+                        {telemetry.resetCountdownSeconds !== null
+                          ? ` · resets ${formatCountdownSeconds(telemetry.resetCountdownSeconds)}`
+                          : ""}
+                      </code>
                     </div>
                   )}
                   <p className="context-redaction">
