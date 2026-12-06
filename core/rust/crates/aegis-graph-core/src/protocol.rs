@@ -1,22 +1,120 @@
-//! Silent Agent-Only L0/L1/L2 Protocol: `@sym:` skeletons, hash-verified span hydration, and `@surf:*` surface routing.
+//! Silent Agent-Only L0/L1/L2 Protocol: `@sym:` skeletons, `@sec:` section slices,
+//! hash-verified span hydration, and `@surf:*` surface routing.
 
 use crate::analytics::ppr::{BlastRadiusResult, compute_blast_radius};
 use crate::analytics::retrieval::hybrid_retrieve;
-use crate::model::{HydratedSpan, RelKind, SymKind, surface_tags, sym_flags};
+use crate::model::{HydratedSpan, RelKind, SectionSlice, SymKind, surface_tags, sym_flags};
 use crate::security::{ContainmentError, read_contained_file};
 use crate::store::bitemporal::BiTemporalReflectStore;
 use crate::store::overlay::{GraphSnapshot, SymRecord};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::NumBuffer;
 use std::path::Path;
 
-/// Conservative provider-neutral token estimator matching `ContextCompiler._estimate_tokens`.
+/// Maximum character count returned by [`query_section`].
+pub const MAX_SECTION_CHARS: usize = 8_000;
+/// Default calibrated token cap for [`render_l2_blast_radius`].
+pub const DEFAULT_L2_BLAST_TOKEN_BUDGET: usize = 384;
+
+#[inline]
+pub const fn estimate_tokens_for_bytes(byte_len: usize) -> usize {
+    // Calibrated ~1.2x BPE factor over naive `len/4` (`(len * 3).div_ceil(10)`).
+    byte_len.saturating_mul(3).div_ceil(10)
+}
+
+/// BPE-calibrated provider-neutral token estimator (~1.2x factor over naive `bytes/4`).
 pub fn estimate_tokens(text: &str) -> usize {
-    text.len().div_ceil(4)
+    estimate_tokens_for_bytes(text.len())
+}
+
+#[inline]
+fn push_u32(out: &mut String, n: u32) {
+    let mut buf = NumBuffer::new();
+    out.push_str(n.format_into(&mut buf));
+}
+
+#[inline]
+fn push_usize(out: &mut String, n: usize) {
+    let mut buf = NumBuffer::new();
+    out.push_str(n.format_into(&mut buf));
+}
+
+#[inline]
+fn push_sym_handle(out: &mut String, sym_id: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("@sym:");
+    if sym_id <= 0xFFFF {
+        let b = [
+            HEX[((sym_id >> 12) & 0xF) as usize],
+            HEX[((sym_id >> 8) & 0xF) as usize],
+            HEX[((sym_id >> 4) & 0xF) as usize],
+            HEX[(sym_id & 0xF) as usize],
+        ];
+        // SAFETY: `HEX` contains strictly ASCII bytes.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&b) });
+    } else {
+        let mut nibbles = [0u8; 8];
+        let mut v = sym_id;
+        let mut len = 0usize;
+        while v > 0 {
+            nibbles[7 - len] = HEX[(v & 0xF) as usize];
+            v >>= 4;
+            len += 1;
+        }
+        let start = (8 - len).min(4);
+        for d in &mut nibbles[start..8 - len] {
+            *d = b'0';
+        }
+        // SAFETY: `nibbles[start..]` contains strictly ASCII hex bytes.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&nibbles[start..]) });
+    }
+}
+
+#[inline]
+fn push_blake3_hex(out: &mut String, hash: &[u8; 32]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &byte in hash {
+        let pair = [HEX[(byte >> 4) as usize], HEX[(byte & 0xF) as usize]];
+        // SAFETY: `HEX` contains strictly ASCII bytes.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&pair) });
+    }
 }
 
 /// Format a canonical compact `@sym:` handle.
 pub fn format_sym_handle(sym_id: u32) -> String {
-    format!("@sym:{sym_id:04x}")
+    let mut out = String::with_capacity(13);
+    push_sym_handle(&mut out, sym_id);
+    out
+}
+
+/// Format a lowercase GitHub-style slug for a Markdown heading title.
+pub fn format_section_slug(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut last_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Format a canonical `@sec:<rel_path>#<slug>` handle.
+pub fn format_sec_handle(rel_path: &str, title: &str) -> String {
+    let slug = format_section_slug(title);
+    let mut out = String::with_capacity(6 + rel_path.len() + slug.len());
+    out.push_str("@sec:");
+    out.push_str(rel_path);
+    out.push('#');
+    out.push_str(&slug);
+    out
 }
 
 /// Parse `@sym:<hex>`, `@s<hex>`, or decimal `sym_id`.
@@ -92,44 +190,84 @@ pub fn render_l0_skeleton(
             return idx;
         }
         let idx = file_header_parts.len();
-        let path = snapshot
-            .file(fid)
-            .map(|f| f.rel_path)
-            .unwrap_or_else(|| format!("file_{fid}"));
+        let path = snapshot.file(fid).map(|f| f.rel_path).unwrap_or_else(|| {
+            let mut s = String::with_capacity(16);
+            s.push_str("file_");
+            push_u32(&mut s, fid);
+            s
+        });
         file_aliases.insert(fid, idx);
-        file_header_parts.push(format!("f{idx}={path}"));
+        let mut entry = String::with_capacity(path.len() + 8);
+        entry.push('f');
+        push_usize(&mut entry, idx);
+        entry.push('=');
+        entry.push_str(&path);
+        file_header_parts.push(entry);
         idx
     };
 
     let mut lines: Vec<String> = Vec::new();
+    let mut line = String::with_capacity(160);
     for &sid in &ordered_sids {
         let Some(sym) = snapshot.sym(sid) else {
             continue;
         };
         let f_idx = register_file(sym.file_id);
         let seam_tags = collect_seam_badges(snapshot, &sym);
-        let kind_tag = if seam_tags.is_empty() {
-            sym.kind.label().to_owned()
-        } else {
-            format!("{}[{}]", sym.kind.label(), seam_tags.join(","))
-        };
 
-        let mut callers = Vec::new();
+        line.clear();
+        push_sym_handle(&mut line, sid);
+        line.push(' ');
+        line.push_str(sym.kind.label());
+        if !seam_tags.is_empty() {
+            line.push('[');
+            for (i, tag) in seam_tags.iter().enumerate() {
+                if i > 0 {
+                    line.push(',');
+                }
+                line.push_str(tag);
+            }
+            line.push(']');
+        }
+        line.push(' ');
+        line.push_str(&sym.signature);
+        line.push_str(" @f");
+        push_usize(&mut line, f_idx);
+        line.push_str(":L");
+        push_u32(&mut line, sym.start_line);
+        line.push('-');
+        push_u32(&mut line, sym.end_line);
+
+        let mut caller_count = 0usize;
         for (src, meta) in snapshot.rev_edges(sid) {
             let rel = meta.rel_kind();
             if rel == RelKind::Calls || rel.is_seam() {
-                callers.push(format!("{}{}", format_sym_handle(src), rel.short_tag()));
-                if callers.len() >= 5 {
+                if caller_count == 0 {
+                    line.push_str(" | <");
+                } else {
+                    line.push(',');
+                }
+                push_sym_handle(&mut line, src);
+                line.push_str(rel.short_tag());
+                caller_count += 1;
+                if caller_count >= 5 {
                     break;
                 }
             }
         }
-        let mut callees = Vec::new();
+        let mut callee_count = 0usize;
         for (dst, meta) in snapshot.fwd_edges(sid) {
             let rel = meta.rel_kind();
             if rel == RelKind::Calls || rel.is_seam() {
-                callees.push(format!("{}{}", format_sym_handle(dst), rel.short_tag()));
-                if callees.len() >= 5 {
+                if callee_count == 0 {
+                    line.push_str(" | >");
+                } else {
+                    line.push(',');
+                }
+                push_sym_handle(&mut line, dst);
+                line.push_str(rel.short_tag());
+                callee_count += 1;
+                if callee_count >= 5 {
                     break;
                 }
             }
@@ -151,51 +289,55 @@ pub fn render_l0_skeleton(
             }
         }
 
-        let mut line = format!(
-            "{} {} {} @f{}:L{}-{}",
-            format_sym_handle(sid),
-            kind_tag,
-            sym.signature,
-            f_idx,
-            sym.start_line,
-            sym.end_line
-        );
-        if !callers.is_empty() {
-            line.push_str(&format!(" | <{}", callers.join(",")));
-        }
-        if !callees.is_empty() {
-            line.push_str(&format!(" | >{}", callees.join(",")));
-        }
         if !tests_by_file.is_empty() {
-            let tparts: Vec<String> = tests_by_file
-                .into_iter()
-                .take(3)
-                .map(|(tf, mut lns)| {
-                    lns.sort_unstable();
-                    lns.dedup();
-                    let lstr: Vec<String> =
-                        lns.into_iter().take(4).map(|l| l.to_string()).collect();
-                    format!("f{tf}:L{}", lstr.join("/"))
-                })
-                .collect();
-            line.push_str(&format!(" | T:{}", tparts.join(",")));
+            line.push_str(" | T:");
+            for (t_idx, (tf, mut lns)) in tests_by_file.into_iter().take(3).enumerate() {
+                if t_idx > 0 {
+                    line.push(',');
+                }
+                lns.sort_unstable();
+                lns.dedup();
+                line.push('f');
+                push_usize(&mut line, tf);
+                line.push_str(":L");
+                for (li, &ln) in lns.iter().take(4).enumerate() {
+                    if li > 0 {
+                        line.push('/');
+                    }
+                    push_u32(&mut line, ln);
+                }
+            }
         }
         let surfs = surface_tags(sym.flags, &[]);
         if !surfs.is_empty() {
-            line.push_str(&format!(" | {}", surfs.join(",")));
+            line.push_str(" | ");
+            for (i, s) in surfs.iter().enumerate() {
+                if i > 0 {
+                    line.push(',');
+                }
+                line.push_str(s);
+            }
         }
-        lines.push(line);
+        lines.push(line.clone());
     }
 
-    // Greedily pack file table + skeleton lines inside `budget`
-    let header = format!("F {}", file_header_parts.join(" "));
+    // Greedily pack file table + skeleton lines inside calibrated BPE `budget`
+    let mut header = String::with_capacity(file_header_parts.len() * 24 + 4);
+    header.push_str("F ");
+    for (i, part) in file_header_parts.iter().enumerate() {
+        if i > 0 {
+            header.push(' ');
+        }
+        header.push_str(part);
+    }
+
     let mut selected = Vec::new();
     let mut cur_bytes = header.len();
-    for line in lines {
-        let trial_bytes = cur_bytes + 1 + line.len();
-        if trial_bytes.div_ceil(4) <= budget || selected.is_empty() {
+    for l in lines {
+        let trial_bytes = cur_bytes + 1 + l.len();
+        if estimate_tokens_for_bytes(trial_bytes) <= budget || selected.is_empty() {
             cur_bytes = trial_bytes;
-            selected.push(line);
+            selected.push(l);
         } else {
             break;
         }
@@ -305,9 +447,7 @@ pub fn hydrate_handles(
         }
         remaining = remaining.saturating_sub(snippet.len());
         let mut hex_hash = String::with_capacity(64);
-        for b in hash {
-            hex_hash.push_str(&format!("{b:02x}"));
-        }
+        push_blake3_hex(&mut hex_hash, hash);
         out.push(HydratedSpan {
             sym_handle: format_sym_handle(sid),
             sym_id: sid,
@@ -326,13 +466,189 @@ pub fn hydrate_handles(
     Ok(out)
 }
 
-/// L2: Render silent compact blast-radius report with touched seams, `@surf:*` tags, and test commands.
+/// L1b: Bounded (`<= 8000` chars), line-numbered, hash-verified Markdown section slice (`@sec:`).
+pub fn query_section(
+    workspace_root: &Path,
+    snapshot: &GraphSnapshot,
+    target: &str,
+    max_chars: usize,
+) -> Result<Option<SectionSlice>, ContainmentError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some(sym) = resolve_section_symbol(snapshot, trimmed) else {
+        return Ok(None);
+    };
+    let Some(file_rec) = snapshot.file(sym.file_id) else {
+        return Ok(None);
+    };
+    let contained = read_contained_file(workspace_root, &file_rec.rel_path, 4 * 1024 * 1024)?;
+    if contained.blake3_hash != file_rec.blake3_hash {
+        return Err(ContainmentError::UnsupportedContent);
+    }
+    let raw_text =
+        String::from_utf8(contained.bytes).map_err(|_| ContainmentError::UnsupportedContent)?;
+    let lines: Vec<&str> = raw_text.lines().collect();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+
+    let max_lines = lines.len();
+    let s_line = sym.start_line.max(1).min(max_lines as u32);
+    let e_line = sym.end_line.max(s_line).min(max_lines as u32);
+    let start_idx = (s_line as usize).saturating_sub(1);
+    let end_idx = (e_line as usize).min(max_lines);
+
+    let char_cap = max_chars.clamp(1, MAX_SECTION_CHARS);
+    let mut rendered = String::with_capacity(char_cap.min(2048));
+    let mut chars_used = 0usize;
+    let mut truncated = false;
+
+    for (offset, &raw_line) in lines[start_idx..end_idx].iter().enumerate() {
+        let line_no = s_line + offset as u32;
+        let mut prefix = String::with_capacity(12);
+        prefix.push('L');
+        push_u32(&mut prefix, line_no);
+        prefix.push_str(": ");
+
+        let prefix_chars = prefix.chars().count();
+        let need_nl = usize::from(!rendered.is_empty());
+        if chars_used + need_nl + prefix_chars >= char_cap {
+            truncated = true;
+            break;
+        }
+        if need_nl > 0 {
+            rendered.push('\n');
+            chars_used += 1;
+        }
+        rendered.push_str(&prefix);
+        chars_used += prefix_chars;
+
+        for ch in raw_line.chars() {
+            // Strip terminal control escapes while keeping tab (`\t`).
+            if ch.is_control() && ch != '\t' {
+                continue;
+            }
+            if chars_used >= char_cap {
+                truncated = true;
+                break;
+            }
+            rendered.push(ch);
+            chars_used += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    let mut hex_hash = String::with_capacity(64);
+    push_blake3_hex(&mut hex_hash, &file_rec.blake3_hash);
+    Ok(Some(SectionSlice {
+        section_handle: format_sec_handle(&file_rec.rel_path, &sym.short_name),
+        sym_id: sym.sym_id,
+        title: sym.short_name,
+        relative_path: file_rec.rel_path,
+        start_line: s_line,
+        end_line: e_line,
+        file_blake3: hex_hash,
+        text: rendered,
+        truncated,
+    }))
+}
+
+fn resolve_section_symbol(snapshot: &GraphSnapshot, target: &str) -> Option<SymRecord> {
+    if let Some(sid) = parse_sym_handle(target)
+        && let Some(sv) = snapshot.sym(sid)
+        && sv.kind == SymKind::Section
+    {
+        return Some(sv);
+    }
+
+    let clean = target.strip_prefix("@sec:").unwrap_or(target).trim();
+    let mut sections: Vec<(SymRecord, String)> = Vec::new();
+    snapshot.for_each_live_sym(|s| {
+        if s.kind == SymKind::Section
+            && let Some(sym) = snapshot.sym(s.sym_id)
+        {
+            let path = snapshot
+                .file(sym.file_id)
+                .map(|f| f.rel_path)
+                .unwrap_or_default();
+            sections.push((sym, path));
+        }
+    });
+    if sections.is_empty() {
+        return None;
+    }
+
+    let path_matches = |rel_path: &str, wanted: &str| -> bool {
+        let w = wanted.trim().trim_start_matches("./").replace('\\', "/");
+        rel_path == w || rel_path.ends_with(&format!("/{w}"))
+    };
+
+    if let Some((path_part, anchor)) = clean.split_once('#').or_else(|| clean.split_once("::")) {
+        let anchor_slug = format_section_slug(anchor);
+        if let Some((sym, _)) = sections.iter().find(|(s, p)| {
+            path_matches(p, path_part)
+                && (s.short_name.eq_ignore_ascii_case(anchor.trim())
+                    || format_section_slug(&s.short_name) == anchor_slug)
+        }) {
+            return Some(sym.clone());
+        }
+    }
+
+    let wanted_slug = format_section_slug(clean);
+    if let Some((sym, _)) = sections.iter().find(|(s, _)| {
+        s.short_name.eq_ignore_ascii_case(clean)
+            || (!wanted_slug.is_empty() && format_section_slug(&s.short_name) == wanted_slug)
+    }) {
+        return Some(sym.clone());
+    }
+
+    // Fallback: hybrid_retrieve filtered to SymKind::Section
+    for hit in hybrid_retrieve(snapshot, clean, 16, None, 0) {
+        if let Some(sym) = snapshot.sym(hit.sym_id)
+            && sym.kind == SymKind::Section
+        {
+            return Some(sym);
+        }
+    }
+
+    let lower = clean.to_ascii_lowercase();
+    sections
+        .into_iter()
+        .find(|(s, _)| s.short_name.to_ascii_lowercase().contains(&lower))
+        .map(|(s, _)| s)
+}
+
+/// L2: Render silent compact blast-radius report within [`DEFAULT_L2_BLAST_TOKEN_BUDGET`].
 pub fn render_l2_blast_radius(
     snapshot: &GraphSnapshot,
     changed_paths: &[String],
     max_hops: u8,
     include_seams: bool,
     include_tests: bool,
+) -> (BlastRadiusResult, String) {
+    render_l2_blast_radius_with_budget(
+        snapshot,
+        changed_paths,
+        max_hops,
+        include_seams,
+        include_tests,
+        DEFAULT_L2_BLAST_TOKEN_BUDGET,
+    )
+}
+
+/// L2: Render silent compact blast-radius report strictly capped within `token_budget`
+/// calibrated to BPE (~1.2x), eliminating multi-thousand-token blast dumps.
+pub fn render_l2_blast_radius_with_budget(
+    snapshot: &GraphSnapshot,
+    changed_paths: &[String],
+    max_hops: u8,
+    include_seams: bool,
+    include_tests: bool,
+    token_budget: usize,
 ) -> (BlastRadiusResult, String) {
     let blast = compute_blast_radius(
         snapshot,
@@ -341,9 +657,24 @@ pub fn render_l2_blast_radius(
         include_seams,
         include_tests,
     );
-    let mut lines = Vec::new();
-    lines.push(format!("CHANGED {}", blast.changed_files.join(",")));
+    let budget = token_budget.max(48);
 
+    // Pre-build candidate lines per section so seams & test commands get guaranteed budget share.
+    let mut changed_line = String::from("CHANGED ");
+    for (i, p) in blast.changed_files.iter().take(6).enumerate() {
+        if i > 0 {
+            changed_line.push(',');
+        }
+        changed_line.push_str(p);
+    }
+    if blast.changed_files.len() > 6 {
+        changed_line.push_str(" (+");
+        push_usize(&mut changed_line, blast.changed_files.len() - 6);
+        changed_line.push(')');
+    }
+
+    let mut impact_lines = Vec::new();
+    let mut line = String::with_capacity(160);
     for imp in blast.impacted_syms.iter().take(48) {
         if let Some(sv) = snapshot.sym(imp.sym_id) {
             if sv.kind == SymKind::File && imp.hop > 0 {
@@ -354,26 +685,36 @@ pub fn render_l2_blast_radius(
                 .map(|f| f.rel_path)
                 .unwrap_or_default();
             let surfs = surface_tags(sv.flags, &[]);
-            let surf_part = if surfs.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", surfs.join(","))
-            };
-            lines.push(format!(
-                "IMPACT h{} {} {} {} @ {}:L{}-{}{}",
-                imp.hop,
-                format_sym_handle(imp.sym_id),
-                sv.kind.label(),
-                sv.qualname,
-                path,
-                sv.start_line,
-                sv.end_line,
-                surf_part
-            ));
+            line.clear();
+            line.push_str("IMPACT h");
+            push_u32(&mut line, u32::from(imp.hop));
+            line.push(' ');
+            push_sym_handle(&mut line, imp.sym_id);
+            line.push(' ');
+            line.push_str(sv.kind.label());
+            line.push(' ');
+            line.push_str(&sv.qualname);
+            line.push_str(" @ ");
+            line.push_str(&path);
+            line.push_str(":L");
+            push_u32(&mut line, sv.start_line);
+            line.push('-');
+            push_u32(&mut line, sv.end_line);
+            if !surfs.is_empty() {
+                line.push(' ');
+                for (i, s) in surfs.iter().enumerate() {
+                    if i > 0 {
+                        line.push(',');
+                    }
+                    line.push_str(s);
+                }
+            }
+            impact_lines.push(line.clone());
         }
     }
 
-    for seam in &blast.touched_seams {
+    let mut seam_lines = Vec::with_capacity(blast.touched_seams.len().min(16));
+    for seam in blast.touched_seams.iter().take(16) {
         let src_name = snapshot
             .sym(seam.src_sym_id)
             .map(|s| s.qualname)
@@ -382,21 +723,107 @@ pub fn render_l2_blast_radius(
             .sym(seam.dst_sym_id)
             .map(|s| s.qualname)
             .unwrap_or_default();
-        lines.push(format!(
-            "SEAM [{}] {} {} -> {} {}",
-            seam.rel_kind.seam_name().unwrap_or("seam"),
-            format_sym_handle(seam.src_sym_id),
-            src_name,
-            format_sym_handle(seam.dst_sym_id),
-            dst_name
-        ));
+        line.clear();
+        line.push_str("SEAM [");
+        line.push_str(seam.rel_kind.seam_name().unwrap_or("seam"));
+        line.push_str("] ");
+        push_sym_handle(&mut line, seam.src_sym_id);
+        line.push(' ');
+        line.push_str(&src_name);
+        line.push_str(" -> ");
+        push_sym_handle(&mut line, seam.dst_sym_id);
+        line.push(' ');
+        line.push_str(&dst_name);
+        seam_lines.push(line.clone());
     }
 
-    for cmd in &blast.affected_test_commands {
-        lines.push(format!("RUN {cmd}"));
+    let mut cmd_lines = Vec::with_capacity(blast.affected_test_commands.len().min(16));
+    for cmd in blast.affected_test_commands.iter().take(16) {
+        line.clear();
+        line.push_str("RUN ");
+        line.push_str(cmd);
+        cmd_lines.push(line.clone());
     }
 
-    let rendered = lines.join("\n");
+    let mut selected_lines = vec![changed_line];
+    let mut cur_bytes = selected_lines[0].len();
+
+    // Reserve token headroom for seams and test commands so high-impact symbols never starve them.
+    let seam_reserve = if seam_lines.is_empty() {
+        0
+    } else {
+        (budget / 5).max(32)
+    };
+    let cmd_reserve = if cmd_lines.is_empty() {
+        0
+    } else {
+        (budget / 5).max(32)
+    };
+    let impact_cap = budget.saturating_sub(seam_reserve + cmd_reserve);
+
+    let mut shown_impacts = 0usize;
+    for l in &impact_lines {
+        let trial = cur_bytes + 1 + l.len();
+        if estimate_tokens_for_bytes(trial) <= impact_cap || shown_impacts == 0 {
+            if estimate_tokens_for_bytes(trial) > budget && shown_impacts > 0 {
+                break;
+            }
+            cur_bytes = trial;
+            selected_lines.push(l.clone());
+            shown_impacts += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut shown_seams = 0usize;
+    let seam_cap = budget.saturating_sub(cmd_reserve);
+    for l in &seam_lines {
+        let trial = cur_bytes + 1 + l.len();
+        if estimate_tokens_for_bytes(trial) <= seam_cap
+            || (shown_seams == 0 && estimate_tokens_for_bytes(trial) <= budget)
+        {
+            cur_bytes = trial;
+            selected_lines.push(l.clone());
+            shown_seams += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut shown_cmds = 0usize;
+    for l in &cmd_lines {
+        let trial = cur_bytes + 1 + l.len();
+        if estimate_tokens_for_bytes(trial) <= budget {
+            cur_bytes = trial;
+            selected_lines.push(l.clone());
+            shown_cmds += 1;
+        } else {
+            break;
+        }
+    }
+
+    let omitted_impacts = blast.impacted_syms.len().saturating_sub(shown_impacts);
+    let omitted_seams = blast.touched_seams.len().saturating_sub(shown_seams);
+    let omitted_cmds = blast
+        .affected_test_commands
+        .len()
+        .saturating_sub(shown_cmds);
+    if omitted_impacts > 0 || omitted_seams > 0 || omitted_cmds > 0 {
+        line.clear();
+        line.push_str("... (+");
+        push_usize(&mut line, omitted_impacts);
+        line.push_str(" impacts, +");
+        push_usize(&mut line, omitted_seams);
+        line.push_str(" seams, +");
+        push_usize(&mut line, omitted_cmds);
+        line.push_str(" tests)");
+        if estimate_tokens_for_bytes(cur_bytes + 1 + line.len()) <= budget {
+            selected_lines.push(line);
+        }
+    }
+
+    let rendered = selected_lines.join("\n");
     (blast, rendered)
 }
 

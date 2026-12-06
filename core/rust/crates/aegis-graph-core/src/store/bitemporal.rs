@@ -102,6 +102,17 @@ impl BiTemporalReflectStore {
         changed
     }
 
+    /// Atomically remap all stored reflect records after CSR compaction renumbers `sym_id`s,
+    /// dropping any tombstoned symbols absent from `old_to_new`.
+    pub fn remap_sym_ids(&mut self, old_to_new: &BTreeMap<u32, u32>) {
+        let prev = std::mem::take(&mut self.records);
+        for (old_sid, rec) in prev {
+            if let Some(&new_sid) = old_to_new.get(&old_sid) {
+                self.records.insert(new_sid, rec);
+            }
+        }
+    }
+
     pub fn evaluate(
         &self,
         sym_id: u32,

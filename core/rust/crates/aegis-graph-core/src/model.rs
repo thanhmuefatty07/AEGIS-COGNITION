@@ -145,6 +145,7 @@ pub enum SymKind {
     Table = 11,
     Const = 12,
     Memory = 13,
+    Section = 14,
 }
 
 impl SymKind {
@@ -167,6 +168,8 @@ impl SymKind {
             10 => Self::Endpoint,
             11 => Self::Table,
             12 => Self::Const,
+            13 => Self::Memory,
+            14 => Self::Section,
             _ => Self::Memory,
         }
     }
@@ -187,6 +190,36 @@ impl SymKind {
             Self::Table => "table",
             Self::Const => "const",
             Self::Memory => "mem",
+            Self::Section => "sec",
+        }
+    }
+}
+
+/// Derive canonical short symbol name from `(kind, qualname)` without splitting Markdown titles
+/// or `env:` / manifest prefixes on `.` or `:`.
+#[inline]
+pub fn derive_short_name(kind: SymKind, qualname: &str) -> &str {
+    match kind {
+        SymKind::Section => qualname
+            .split_once('#')
+            .map_or(qualname, |(_, title)| title),
+        SymKind::File => qualname.rsplit('/').next().unwrap_or(qualname),
+        _ => {
+            let after_ns = qualname.rsplit("::").next().unwrap_or(qualname);
+            if let Some(rest) = after_ns
+                .strip_prefix("cargo:")
+                .or_else(|| after_ns.strip_prefix("pypi:"))
+                .or_else(|| after_ns.strip_prefix("npm:"))
+            {
+                rest
+            } else {
+                let tail = after_ns.rsplit('.').next().unwrap_or(after_ns);
+                if tail.starts_with("env:") {
+                    tail
+                } else {
+                    tail.rsplit(':').next().unwrap_or(tail)
+                }
+            }
         }
     }
 }
@@ -212,6 +245,9 @@ pub enum RelKind {
     DynamicCovered = 14,
     References = 15,
     RelatedMemory = 16,
+    DependsOn = 17,
+    RequiresEnv = 18,
+    DispatchesTo = 19,
 }
 
 impl RelKind {
@@ -237,6 +273,10 @@ impl RelKind {
             13 => Self::TestedBy,
             14 => Self::DynamicCovered,
             15 => Self::References,
+            16 => Self::RelatedMemory,
+            17 => Self::DependsOn,
+            18 => Self::RequiresEnv,
+            19 => Self::DispatchesTo,
             _ => Self::RelatedMemory,
         }
     }
@@ -273,6 +313,9 @@ impl RelKind {
             Self::DynamicCovered => ":D",
             Self::References => "ref",
             Self::RelatedMemory => "mem",
+            Self::DependsOn => "dep",
+            Self::RequiresEnv => "env",
+            Self::DispatchesTo => "disp",
         }
     }
 
@@ -299,8 +342,13 @@ impl RelKind {
             | Self::FfiSeam
             | Self::SqlSeam => 1.0,
             Self::Calls | Self::Implements | Self::Inherits | Self::HasMethod => 0.95,
-            Self::Imports | Self::Defines | Self::References => 0.85,
+            Self::Imports
+            | Self::Defines
+            | Self::References
+            | Self::DependsOn
+            | Self::DispatchesTo => 0.85,
             Self::TestedBy | Self::DynamicCovered => 0.80,
+            Self::RequiresEnv => 0.75,
             Self::RelatedMemory => 0.70,
         }
     }
@@ -560,6 +608,14 @@ pub enum SeamRole {
     Consumer,
 }
 
+/// Non-call identifier reference discovered inside a symbol body (used for rare-symbol fallback).
+#[derive(Clone, Debug)]
+pub struct ExtractedLiteralRef {
+    pub caller_local_idx: usize,
+    pub ident: String,
+    pub line: u32,
+}
+
 /// Complete extraction record for one file.
 #[derive(Clone, Debug)]
 pub struct ExtractedFile {
@@ -574,6 +630,7 @@ pub struct ExtractedFile {
     pub local_aliases: Vec<ExtractedLocalAlias>,
     pub calls: Vec<ExtractedCallSite>,
     pub seams: Vec<ExtractedSeamMarker>,
+    pub literal_refs: Vec<ExtractedLiteralRef>,
 }
 
 /// Resolved edge between two graph symbols.
@@ -590,6 +647,20 @@ pub struct HydratedSpan {
     pub sym_handle: String,
     pub sym_id: u32,
     pub qualname: String,
+    pub relative_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub file_blake3: String,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Bounded, line-numbered Markdown section slice (`<= 8000` chars) hydrated under containment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SectionSlice {
+    pub section_handle: String,
+    pub sym_id: u32,
+    pub title: String,
     pub relative_path: String,
     pub start_line: u32,
     pub end_line: u32,

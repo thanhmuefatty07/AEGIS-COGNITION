@@ -2,8 +2,8 @@
 
 use crate::model::{
     ExtractedCallSite, ExtractedExport, ExtractedFile, ExtractedImport, ExtractedImportBinding,
-    ExtractedLocalAlias, ExtractedSeamMarker, ExtractedSymbol, ImportBindingKind, Lang,
-    SeamMarkerKind, SeamRole, SymKind, sym_flags,
+    ExtractedLiteralRef, ExtractedLocalAlias, ExtractedSeamMarker, ExtractedSymbol,
+    ImportBindingKind, Lang, SeamMarkerKind, SeamRole, SymKind, sym_flags,
 };
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -165,6 +165,7 @@ impl<'a> ParseCtx<'a> {
                 local_aliases: Vec::new(),
                 calls: Vec::new(),
                 seams: Vec::new(),
+                literal_refs: Vec::new(),
             },
             scope_stack: vec![0],
             class_stack: Vec::new(),
@@ -283,6 +284,61 @@ impl<'a> ParseCtx<'a> {
     fn add_surface_flag(&mut self, sym_idx: usize, flag: u16) {
         if let Some(sym) = self.file.symbols.get_mut(sym_idx) {
             sym.flags |= flag;
+        }
+    }
+
+    fn push_literal_ref(&mut self, ident: &str, line: u32) {
+        let clean = ident.trim();
+        if clean.len() < 5
+            || matches!(
+                clean,
+                "self"
+                    | "Self"
+                    | "this"
+                    | "true"
+                    | "false"
+                    | "None"
+                    | "Some"
+                    | "super"
+                    | "crate"
+                    | "async"
+                    | "await"
+                    | "return"
+            )
+        {
+            return;
+        }
+        let caller_local_idx = self.current_scope();
+        if caller_local_idx == 0 {
+            return;
+        }
+        self.file.literal_refs.push(ExtractedLiteralRef {
+            caller_local_idx,
+            ident: clean.to_owned(),
+            line,
+        });
+    }
+
+    fn collect_arg_literal_refs(
+        &mut self,
+        container: Node<'_>,
+        line: u32,
+        member_kind: &str,
+        member_field: &str,
+    ) {
+        let mut collected: Vec<String> = Vec::new();
+        let mut cursor = container.walk();
+        for arg in container.named_children(&mut cursor) {
+            if arg.kind() == "identifier" {
+                collected.push(self.text(arg).to_owned());
+            } else if arg.kind() == member_kind
+                && let Some(prop) = self.field_text(arg, member_field)
+            {
+                collected.push(prop.to_owned());
+            }
+        }
+        for ident in collected {
+            self.push_literal_ref(&ident, line);
         }
     }
 
@@ -518,6 +574,9 @@ fn walk_python(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
                                 }
                                 _ => {}
                             }
+                        }
+                        if let Some(args) = node.child_by_field_name("arguments") {
+                            ctx.collect_arg_literal_refs(args, line, "attribute", "attribute");
                         }
                     }
                     _ => {}
@@ -869,6 +928,26 @@ fn walk_rust(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_pymethods: bool) {
                         }
                         continue;
                     }
+                    "function_signature_item" => {
+                        let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
+                        if !name.is_empty() {
+                            let params = ctx.field_text(node, "parameters").unwrap_or("()");
+                            let ret = ctx
+                                .field_text(node, "return_type")
+                                .map(|r| format!(" {r}"))
+                                .unwrap_or_default();
+                            ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                SymKind::Method,
+                                format!("fn {name}{params}{ret}"),
+                                ctx.current_class(),
+                                sym_flags::PUBLIC,
+                                Vec::new(),
+                            );
+                        }
+                        continue;
+                    }
                     "struct_item" | "enum_item" | "trait_item" | "mod_item" | "type_item" => {
                         let name = ctx.field_text(node, "name").unwrap_or("").to_owned();
                         if !name.is_empty() {
@@ -895,6 +974,12 @@ fn walk_rust(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_pymethods: bool) {
                             {
                                 ctx.scope_stack.push(sym_idx);
                                 stack.push(WalkAction::PopScope);
+                                stack.push(WalkAction::Visit(body, false));
+                            } else if kind == "trait_item"
+                                && let Some(body) = node.child_by_field_name("body")
+                            {
+                                ctx.class_stack.push(sym_idx);
+                                stack.push(WalkAction::PopClass);
                                 stack.push(WalkAction::Visit(body, false));
                             }
                         }
@@ -996,6 +1081,9 @@ fn walk_rust(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_pymethods: bool) {
                                 _ => {}
                             }
                         }
+                        if let Some(args) = node.child_by_field_name("arguments") {
+                            ctx.collect_arg_literal_refs(args, line, "scoped_identifier", "name");
+                        }
                     }
                     "method_call_expression" => {
                         let line = node.start_position().row as u32 + 1;
@@ -1003,10 +1091,13 @@ fn walk_rust(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_pymethods: bool) {
                         let recv = ctx.field_text(node, "value").map(str::to_owned);
                         let is_self = recv.as_deref() == Some("self");
                         ctx.push_call(name, recv, line, is_self);
+                        if let Some(args) = node.child_by_field_name("arguments") {
+                            ctx.collect_arg_literal_refs(args, line, "scoped_identifier", "name");
+                        }
                     }
                     "macro_invocation" => {
                         let line = node.start_position().row as u32 + 1;
-                        let mac = ctx.field_text(node, "macro").unwrap_or("");
+                        let mac = ctx.field_text(node, "macro").unwrap_or("").to_owned();
                         if mac == "wrap_pyfunction" {
                             let raw = ctx.text(node);
                             if let Some(inner) = raw.split('(').nth(1) {
@@ -1025,6 +1116,16 @@ fn walk_rust(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_pymethods: bool) {
                                     SeamRole::Provider,
                                     line,
                                 );
+                            }
+                        } else {
+                            let toks: Vec<String> = ctx
+                                .text(node)
+                                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .filter(|tok| *tok != mac)
+                                .map(str::to_owned)
+                                .collect();
+                            for tok in toks {
+                                ctx.push_literal_ref(&tok, line);
                             }
                         }
                     }
@@ -1274,6 +1375,32 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_exported: bool) {
                                     is_namespace: false,
                                 });
                             }
+                            if kind == "interface_declaration"
+                                && let Some(body) = node.child_by_field_name("body")
+                            {
+                                ctx.class_stack.push(sym_idx);
+                                stack.push(JsWalkAction::PopClass);
+                                stack.push(JsWalkAction::Visit(body, false));
+                            }
+                        }
+                        continue;
+                    }
+                    "method_signature" => {
+                        let name = ctx
+                            .field_text(node, "name")
+                            .map(unquote_str)
+                            .unwrap_or_default();
+                        if !name.is_empty() {
+                            let params = ctx.field_text(node, "parameters").unwrap_or("()");
+                            ctx.push_symbol(
+                                node,
+                                name.clone(),
+                                SymKind::Method,
+                                format!("{name}{params}"),
+                                ctx.current_class(),
+                                sym_flags::PUBLIC,
+                                Vec::new(),
+                            );
                         }
                         continue;
                     }
@@ -1385,6 +1512,14 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_exported: bool) {
                                 _ => {}
                             }
                         }
+                        if let Some(args) = node.child_by_field_name("arguments") {
+                            ctx.collect_arg_literal_refs(
+                                args,
+                                line,
+                                "member_expression",
+                                "property",
+                            );
+                        }
                     }
                     "call_expression" => {
                         let line = node.start_position().row as u32 + 1;
@@ -1483,6 +1618,18 @@ fn walk_js_ts(ctx: &mut ParseCtx<'_>, root: Node<'_>, initial_exported: bool) {
                                 _ => {}
                             }
                         }
+                        if let Some(args) = node.child_by_field_name("arguments") {
+                            ctx.collect_arg_literal_refs(
+                                args,
+                                line,
+                                "member_expression",
+                                "property",
+                            );
+                        }
+                    }
+                    "jsx_expression" => {
+                        let line = node.start_position().row as u32 + 1;
+                        ctx.collect_arg_literal_refs(node, line, "member_expression", "property");
                     }
                     _ => {}
                 }
@@ -3325,13 +3472,15 @@ fn walk_bash(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
 
 fn walk_json(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
     let fname = ctx.file.rel_path.rsplit('/').next().unwrap_or("");
-    if !matches!(
+    let is_mcp_file = matches!(
         fname,
-        "package.json" | "tauri.conf.json" | "mcp.json" | "Cargo.json"
-    ) && !fname.contains("mcp")
-    {
+        "mcp.json" | ".mcp.json" | "claude_desktop_config.json" | "mcp_servers.json"
+    ) || fname.contains("mcp");
+    let is_package_json = fname == "package.json";
+    if !is_package_json && !is_mcp_file && !matches!(fname, "tauri.conf.json" | "Cargo.json") {
         return;
     }
+
     let mut stack: Vec<Node<'_>> = Vec::with_capacity(64);
     stack.push(root);
     let mut steps = 0usize;
@@ -3341,17 +3490,101 @@ fn walk_json(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
             break;
         }
         if node.kind() == "pair" {
+            let line = node.start_position().row as u32 + 1;
             let key = ctx
                 .field_text(node, "key")
                 .map(unquote_str)
                 .unwrap_or_default();
-            if matches!(key.as_str(), "scripts" | "mcpServers" | "dependencies") {
+
+            if is_package_json
+                && key == "name"
+                && !ctx
+                    .file
+                    .symbols
+                    .iter()
+                    .any(|s| s.qualname.starts_with("npm:"))
+            {
+                if let Some(val) = node.child_by_field_name("value")
+                    && val.kind() == "string"
+                {
+                    let pkg = unquote_str(ctx.text(val));
+                    if !pkg.is_empty() {
+                        let idx = ctx.file.symbols.len();
+                        let ast_hash = xxh3_64_with_seed(pkg.as_bytes(), 0xAE61_4901);
+                        ctx.file.symbols.push(ExtractedSymbol {
+                            local_idx: idx,
+                            parent_local_idx: None,
+                            name: pkg.clone(),
+                            qualname: format!("npm:{pkg}"),
+                            signature: format!("npm {pkg}"),
+                            start_line: line,
+                            end_line: line,
+                            kind: SymKind::Module,
+                            lang: ctx.file.lang,
+                            flags: sym_flags::PUBLIC,
+                            ast_hash,
+                            base_names: Vec::new(),
+                            surface_hints: Vec::new(),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            if is_mcp_file && matches!(key.as_str(), "mcpServers" | "servers") {
+                if let Some(val) = node.child_by_field_name("value") {
+                    let mut cursor = val.walk();
+                    for child in val.named_children(&mut cursor) {
+                        if child.kind() == "pair"
+                            && let Some(key_node) = child.child_by_field_name("key")
+                        {
+                            let server_name = unquote_str(ctx.text(key_node));
+                            if server_name.is_empty() {
+                                continue;
+                            }
+                            // Hash only the server key node to never touch nested secret env values.
+                            let server_idx = ctx.push_symbol(
+                                key_node,
+                                server_name.clone(),
+                                SymKind::Endpoint,
+                                format!("mcpServers.{server_name}"),
+                                None,
+                                sym_flags::MCP_TOOL,
+                                Vec::new(),
+                            );
+                            if let Some(srv_obj) = child.child_by_field_name("value") {
+                                extract_mcp_server_entry(ctx, srv_obj, server_idx);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if matches!(
+                key.as_str(),
+                "scripts"
+                    | "mcpServers"
+                    | "dependencies"
+                    | "devDependencies"
+                    | "peerDependencies"
+                    | "optionalDependencies"
+            ) {
+                let is_npm_dep = is_package_json
+                    && matches!(
+                        key.as_str(),
+                        "dependencies"
+                            | "devDependencies"
+                            | "peerDependencies"
+                            | "optionalDependencies"
+                    );
                 if let Some(val) = node.child_by_field_name("value") {
                     let mut cursor = val.walk();
                     for child in val.named_children(&mut cursor) {
                         if child.kind() == "pair"
                             && let Some(subk) = ctx.field_text(child, "key").map(unquote_str)
                         {
+                            let child_line = child.start_position().row as u32 + 1;
                             ctx.push_symbol(
                                 child,
                                 subk.clone(),
@@ -3361,6 +3594,14 @@ fn walk_json(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
                                 0,
                                 Vec::new(),
                             );
+                            if is_npm_dep && !subk.is_empty() {
+                                ctx.file.imports.push(ExtractedImport {
+                                    raw_module: format!("npm:{subk}"),
+                                    imported_names: Vec::new(),
+                                    bindings: Vec::new(),
+                                    line: child_line,
+                                });
+                            }
                         }
                     }
                 }
@@ -3376,11 +3617,96 @@ fn walk_json(ctx: &mut ParseCtx<'_>, root: Node<'_>) {
     }
 }
 
+fn extract_mcp_server_entry(ctx: &mut ParseCtx<'_>, srv_obj: Node<'_>, server_idx: usize) {
+    let mut cursor = srv_obj.walk();
+    for field_pair in srv_obj.named_children(&mut cursor) {
+        if field_pair.kind() != "pair" {
+            continue;
+        }
+        let Some(fkey) = ctx.field_text(field_pair, "key").map(unquote_str) else {
+            continue;
+        };
+        let line = field_pair.start_position().row as u32 + 1;
+        match fkey.as_str() {
+            "command" => {
+                if let Some(val) = field_pair.child_by_field_name("value")
+                    && val.kind() == "string"
+                {
+                    let cmd = unquote_str(ctx.text(val));
+                    if !cmd.is_empty() {
+                        ctx.file.imports.push(ExtractedImport {
+                            raw_module: format!("mcp_cmd:{cmd}"),
+                            imported_names: Vec::new(),
+                            bindings: Vec::new(),
+                            line,
+                        });
+                    }
+                }
+            }
+            "args" => {
+                if let Some(arr) = field_pair.child_by_field_name("value") {
+                    let mut ac = arr.walk();
+                    for item in arr.named_children(&mut ac) {
+                        if item.kind() == "string" {
+                            let arg = unquote_str(ctx.text(item));
+                            if !arg.is_empty() && !arg.starts_with('-') && !arg.contains('=') {
+                                ctx.file.imports.push(ExtractedImport {
+                                    raw_module: format!("mcp_arg:{arg}"),
+                                    imported_names: vec![arg],
+                                    bindings: Vec::new(),
+                                    line,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "env" => {
+                // SECURITY: extract ONLY env variable key names; NEVER read, hash, or store values.
+                if let Some(env_obj) = field_pair.child_by_field_name("value") {
+                    let mut ec = env_obj.walk();
+                    for env_pair in env_obj.named_children(&mut ec) {
+                        if env_pair.kind() == "pair"
+                            && let Some(env_key_node) = env_pair.child_by_field_name("key")
+                        {
+                            let env_key = unquote_str(ctx.text(env_key_node));
+                            if !env_key.is_empty() {
+                                ctx.push_symbol(
+                                    env_key_node,
+                                    format!("env:{env_key}"),
+                                    SymKind::Const,
+                                    format!("env {env_key}"),
+                                    Some(server_idx),
+                                    0,
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Structural Fallback Extractor (SQL, Proto, YAML, TOML, Markdown, Kotlin/Swift/Dart/Zig/Lua)
 // ---------------------------------------------------------------------------
 
 fn extract_structural_fallback(ctx: &mut ParseCtx<'_>) {
+    match ctx.file.lang {
+        Lang::Markdown => {
+            extract_markdown(ctx);
+            return;
+        }
+        Lang::Toml => {
+            extract_toml_manifest(ctx);
+            return;
+        }
+        _ => {}
+    }
+
     let text = ctx.source;
     let lang = ctx.file.lang;
     for (idx, raw_line) in text.lines().enumerate() {
@@ -3396,18 +3722,481 @@ fn extract_structural_fallback(ctx: &mut ParseCtx<'_>) {
         match lang {
             Lang::Sql => extract_sql_line(ctx, line, line_no),
             Lang::Proto => extract_proto_line(ctx, line, line_no),
-            Lang::Markdown => {
-                if let Some(heading) = line.strip_prefix("# ") {
-                    ctx.push_line_sym(heading.trim().to_owned(), SymKind::Module, line_no);
-                }
-            }
-            Lang::Toml | Lang::Yaml => {
+            Lang::Yaml => {
                 if line.starts_with('[') && line.ends_with(']') {
                     let sec = line.trim_matches(|c| c == '[' || c == ']').to_owned();
                     ctx.push_line_sym(sec, SymKind::Module, line_no);
                 }
             }
             _ => extract_generic_code_line(ctx, line, line_no),
+        }
+    }
+}
+
+fn md_fence_open(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &trimmed[count..];
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn md_fence_closes(line: &str, open: (char, usize)) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let count = trimmed.chars().take_while(|&c| c == open.0).count();
+    count >= open.1 && trimmed[count..].trim().is_empty()
+}
+
+fn parse_atx_heading(line: &str) -> Option<(u32, String)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let after = &trimmed[level..];
+    if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+        return None;
+    }
+    let mut title = after.trim();
+    // Strip optional CommonMark ATX closing `#` sequence preceded by whitespace
+    let without_hashes = title.trim_end_matches('#');
+    if without_hashes.len() < title.len()
+        && (without_hashes.is_empty()
+            || without_hashes.ends_with(' ')
+            || without_hashes.ends_with('\t'))
+    {
+        title = without_hashes.trim();
+    }
+    if title.is_empty() {
+        return None;
+    }
+    Some((level as u32, title.to_owned()))
+}
+
+fn extract_markdown(ctx: &mut ParseCtx<'_>) {
+    let lines: Vec<&str> = ctx.source.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+
+    // Detect YAML frontmatter (`---` at line 1 until closing `---` or `...`).
+    let mut body_start = 0usize;
+    if lines[0].trim() == "---" {
+        for (idx, l) in lines.iter().enumerate().skip(1) {
+            let t = l.trim();
+            if t == "---" || t == "..." {
+                body_start = idx + 1;
+                break;
+            }
+        }
+    }
+
+    let mut fence: Option<(char, usize)> = None;
+    let mut open_stack: Vec<(u32, usize)> = Vec::new();
+    let mut current_sec_idx = 0usize;
+    let total_lines = ctx.file.line_count.max(lines.len() as u32);
+
+    for (idx, &raw_line) in lines.iter().enumerate() {
+        let line_no = (idx + 1) as u32;
+        if let Some(active) = fence {
+            if md_fence_closes(raw_line, active) {
+                fence = None;
+                continue;
+            }
+            if idx >= body_start {
+                extract_markdown_refs(ctx, raw_line, line_no, current_sec_idx);
+            }
+            continue;
+        }
+        if let Some(opened) = md_fence_open(raw_line) {
+            fence = Some(opened);
+            continue;
+        }
+        if idx < body_start {
+            continue;
+        }
+
+        if let Some((level, title)) = parse_atx_heading(raw_line) {
+            while let Some(&(prev_lvl, prev_idx)) = open_stack.last() {
+                if prev_lvl >= level {
+                    open_stack.pop();
+                    let start = ctx.file.symbols[prev_idx].start_line;
+                    ctx.file.symbols[prev_idx].end_line = line_no.saturating_sub(1).max(start);
+                } else {
+                    break;
+                }
+            }
+            let parent_idx = open_stack.last().map(|&(_, p)| p);
+            let sym_idx = ctx.file.symbols.len();
+            let ast_hash =
+                xxh3_64_with_seed(title.as_bytes(), u64::from(line_no) ^ u64::from(level));
+            let sig = format!("{} {title}", "#".repeat(level as usize));
+            ctx.file.symbols.push(ExtractedSymbol {
+                local_idx: sym_idx,
+                parent_local_idx: parent_idx,
+                name: title.clone(),
+                qualname: format!("{}#{title}", ctx.file.rel_path),
+                signature: compact_sig(&sig),
+                start_line: line_no,
+                end_line: total_lines,
+                kind: SymKind::Section,
+                lang: Lang::Markdown,
+                flags: sym_flags::PUBLIC,
+                ast_hash,
+                base_names: Vec::new(),
+                surface_hints: Vec::new(),
+            });
+            open_stack.push((level, sym_idx));
+            current_sec_idx = sym_idx;
+        }
+
+        extract_markdown_refs(ctx, raw_line, line_no, current_sec_idx);
+    }
+}
+
+fn is_ident_token(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn looks_like_code_path(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    s.contains('/')
+        || [
+            ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".c", ".h",
+            ".cc", ".cpp", ".hpp", ".java", ".cs", ".rb", ".php", ".sql", ".proto", ".toml",
+            ".json",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn extract_markdown_refs(ctx: &mut ParseCtx<'_>, line: &str, line_no: u32, sec_idx: usize) {
+    let mut seen_line_refs: BTreeSet<(Option<String>, String)> = BTreeSet::new();
+    let mut push_ref = |path_hint: Option<String>, sym_name: String| {
+        if sym_name.is_empty() && path_hint.is_none() {
+            return;
+        }
+        if seen_line_refs.insert((path_hint.clone(), sym_name.clone())) {
+            ctx.file.calls.push(ExtractedCallSite {
+                caller_local_idx: sec_idx,
+                callee_name: sym_name,
+                receiver_hint: path_hint,
+                line: line_no,
+                is_self_or_this: false,
+            });
+        }
+    };
+
+    // 1. Markdown links `[label](target)`
+    let mut rest = line;
+    while let Some(open) = rest.find("](") {
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find(')') {
+            let target = after[..close].trim();
+            if !target.starts_with("http://")
+                && !target.starts_with("https://")
+                && !target.starts_with("mailto:")
+                && !target.starts_with('#')
+            {
+                let (path_part, anchor) = target.split_once('#').unwrap_or((target, ""));
+                let clean_path = path_part.trim().trim_start_matches("./");
+                if looks_like_code_path(clean_path) {
+                    let sym = if !anchor.is_empty() && is_ident_token(anchor) {
+                        anchor.to_owned()
+                    } else {
+                        String::new()
+                    };
+                    push_ref(Some(clean_path.to_owned()), sym);
+                }
+            }
+            rest = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+
+    // 2. Backtick inline code `` `...` ``
+    let mut bt = line;
+    while let Some(s) = bt.find('`') {
+        let after = &bt[s + 1..];
+        if let Some(e) = after.find('`') {
+            let span = after[..e].trim();
+            if !span.is_empty() && span.len() <= 160 && !span.contains(' ') {
+                if let Some((left, right)) = span.rsplit_once("::") {
+                    let sym = right.trim_end_matches("()");
+                    if looks_like_code_path(left) && is_ident_token(sym) {
+                        push_ref(Some(left.to_owned()), sym.to_owned());
+                    } else if is_ident_token(sym) && sym.len() >= 3 {
+                        push_ref(None, sym.to_owned());
+                    }
+                } else if let Some((left, right)) = span.split_once('#') {
+                    let sym = right.trim_end_matches("()");
+                    if looks_like_code_path(left) && is_ident_token(sym) {
+                        push_ref(Some(left.to_owned()), sym.to_owned());
+                    }
+                } else {
+                    let clean = span.trim_end_matches("()");
+                    if is_ident_token(clean) && clean.len() >= 3 {
+                        push_ref(None, clean.to_owned());
+                    }
+                }
+            }
+            bt = &after[e + 1..];
+        } else {
+            break;
+        }
+    }
+
+    // 3. `path::Symbol` & bare `callable()` tokens in line text
+    for raw_tok in line.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '`' | '<' | '>' | '[' | ']')
+    }) {
+        let tok = raw_tok.trim_matches(|c: char| matches!(c, '(' | ')' | '.' | ':'));
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((left, right)) = tok.rsplit_once("::") {
+            let sym = right.split('(').next().unwrap_or("");
+            if looks_like_code_path(left) && is_ident_token(sym) {
+                push_ref(Some(left.to_owned()), sym.to_owned());
+                continue;
+            }
+        }
+        if let Some((left, _)) = raw_tok.split_once('(') {
+            let clean = left.rsplit(['.', ':']).next().unwrap_or(left).trim();
+            if is_ident_token(clean) && clean.len() >= 3 {
+                push_ref(None, clean.to_owned());
+            }
+        }
+    }
+}
+
+fn extract_toml_manifest(ctx: &mut ParseCtx<'_>) {
+    let fname = ctx.file.rel_path.rsplit('/').next().unwrap_or("");
+    let is_cargo = fname == "Cargo.toml";
+    let is_pyproject = fname == "pyproject.toml";
+
+    let mut cur_section = String::new();
+    let mut in_pyproject_deps_array = false;
+
+    for (idx, raw_line) in ctx.source.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        // Strip inline TOML `#` comments outside quotes simply
+        let no_comment = strip_toml_comment(raw_line);
+        let line = no_comment.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line.starts_with('[') && line.ends_with(']') {
+            in_pyproject_deps_array = false;
+            cur_section = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_owned();
+            if !cur_section.is_empty() {
+                ctx.push_line_sym(cur_section.clone(), SymKind::Module, line_no);
+            }
+            continue;
+        }
+
+        if is_cargo {
+            if cur_section == "package"
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim() == "name"
+            {
+                let pkg = unquote_str(v.trim());
+                if !pkg.is_empty() {
+                    let sym_idx = ctx.file.symbols.len();
+                    let ast_hash = xxh3_64_with_seed(pkg.as_bytes(), u64::from(line_no));
+                    ctx.file.symbols.push(ExtractedSymbol {
+                        local_idx: sym_idx,
+                        parent_local_idx: None,
+                        name: pkg.clone(),
+                        qualname: format!("cargo:{pkg}"),
+                        signature: format!("crate {pkg}"),
+                        start_line: line_no,
+                        end_line: line_no,
+                        kind: SymKind::Module,
+                        lang: Lang::Toml,
+                        flags: sym_flags::PUBLIC,
+                        ast_hash,
+                        base_names: Vec::new(),
+                        surface_hints: Vec::new(),
+                    });
+                }
+            } else if is_cargo_dep_section(&cur_section)
+                && let Some((k, rhs)) = line.split_once('=')
+            {
+                let dep_key = unquote_str(k.trim());
+                if !dep_key.is_empty() {
+                    let real_pkg =
+                        extract_toml_inline_str(rhs, "package").unwrap_or_else(|| dep_key.clone());
+                    let path_opt = extract_toml_inline_str(rhs, "path");
+                    ctx.push_line_sym(format!("dep:{dep_key}"), SymKind::Const, line_no);
+                    ctx.file.imports.push(ExtractedImport {
+                        raw_module: format!("cargo:{real_pkg}"),
+                        imported_names: path_opt.into_iter().collect(),
+                        bindings: Vec::new(),
+                        line: line_no,
+                    });
+                }
+            }
+        } else if is_pyproject {
+            if (cur_section == "project" || cur_section == "tool.poetry")
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim() == "name"
+            {
+                let pkg = unquote_str(v.trim());
+                if !pkg.is_empty() {
+                    let sym_idx = ctx.file.symbols.len();
+                    let ast_hash = xxh3_64_with_seed(pkg.as_bytes(), u64::from(line_no));
+                    ctx.file.symbols.push(ExtractedSymbol {
+                        local_idx: sym_idx,
+                        parent_local_idx: None,
+                        name: pkg.clone(),
+                        qualname: format!("pypi:{pkg}"),
+                        signature: format!("pkg {pkg}"),
+                        start_line: line_no,
+                        end_line: line_no,
+                        kind: SymKind::Module,
+                        lang: Lang::Toml,
+                        flags: sym_flags::PUBLIC,
+                        ast_hash,
+                        base_names: Vec::new(),
+                        surface_hints: Vec::new(),
+                    });
+                }
+            }
+            if cur_section == "project"
+                && let Some((k, rhs)) = line.split_once('=')
+                && k.trim() == "dependencies"
+            {
+                let trimmed_rhs = rhs.trim();
+                if trimmed_rhs.starts_with('[') {
+                    extract_pep508_items(ctx, trimmed_rhs, line_no);
+                    in_pyproject_deps_array = !trimmed_rhs.ends_with(']');
+                }
+                continue;
+            }
+            if in_pyproject_deps_array {
+                extract_pep508_items(ctx, line, line_no);
+                if line.contains(']') {
+                    in_pyproject_deps_array = false;
+                }
+                continue;
+            }
+            if cur_section == "tool.poetry.dependencies"
+                && let Some((k, _)) = line.split_once('=')
+            {
+                let pkg = unquote_str(k.trim());
+                if !pkg.is_empty() && pkg != "python" {
+                    ctx.file.imports.push(ExtractedImport {
+                        raw_module: format!("pypi:{}", pkg.to_ascii_lowercase().replace('_', "-")),
+                        imported_names: Vec::new(),
+                        bindings: Vec::new(),
+                        line: line_no,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_dq => escaped = true,
+            '"' if !in_sq => in_dq = !in_dq,
+            '\'' if !in_dq => in_sq = !in_sq,
+            '#' if !in_sq && !in_dq => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn is_cargo_dep_section(sec: &str) -> bool {
+    matches!(
+        sec,
+        "dependencies" | "dev-dependencies" | "build-dependencies" | "workspace.dependencies"
+    ) || (sec.starts_with("target.")
+        && (sec.ends_with(".dependencies")
+            || sec.ends_with(".dev-dependencies")
+            || sec.ends_with(".build-dependencies")))
+}
+
+fn extract_toml_inline_str(rhs: &str, field: &str) -> Option<String> {
+    let mut search = rhs;
+    while let Some(pos) = search.find(field) {
+        let before_ok = pos == 0
+            || !search.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && search.as_bytes()[pos - 1] != b'_';
+        let after = &search[pos + field.len()..];
+        let trimmed = after.trim_start();
+        if before_ok && let Some(val_part) = trimmed.strip_prefix('=') {
+            let v = val_part.trim_start();
+            if let Some(q) = v.chars().next().filter(|&c| c == '"' || c == '\'')
+                && let Some(end) = v[1..].find(q)
+            {
+                return Some(v[1..1 + end].to_owned());
+            }
+        }
+        search = after;
+    }
+    None
+}
+
+fn extract_pep508_items(ctx: &mut ParseCtx<'_>, text: &str, line_no: u32) {
+    for part in text.split(',') {
+        let clean = part
+            .trim()
+            .trim_matches(|c| c == '[' || c == ']' || c == '"' || c == '\'');
+        if clean.is_empty() {
+            continue;
+        }
+        let pkg = clean
+            .split(['>', '<', '=', '~', '!', '[', ';', '@', ' '])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !pkg.is_empty() {
+            ctx.file.imports.push(ExtractedImport {
+                raw_module: format!("pypi:{}", pkg.to_ascii_lowercase().replace('_', "-")),
+                imported_names: Vec::new(),
+                bindings: Vec::new(),
+                line: line_no,
+            });
         }
     }
 }

@@ -218,7 +218,11 @@ pub fn compute_blast_radius(
                     rel_kind: rel,
                 });
             }
-            if include_tests && matches!(rel, RelKind::TestedBy | RelKind::DynamicCovered) {
+            if include_tests
+                && matches!(rel, RelKind::TestedBy | RelKind::DynamicCovered)
+                && let Some(sv) = snapshot.sym(src)
+                && (sv.kind == SymKind::Test || (sv.flags & sym_flags::IS_TEST) != 0)
+            {
                 tests.insert(src);
             }
         });

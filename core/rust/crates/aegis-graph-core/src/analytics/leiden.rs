@@ -1,6 +1,7 @@
 //! Deterministic Leiden-refined modularity clustering + Jaccard community stabilization.
 
-use crate::model::SymKind;
+use crate::model::{ResolvedEdge, SymKind};
+use crate::store::format::SymBuildRecord;
 use crate::store::overlay::GraphSnapshot;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -15,13 +16,220 @@ pub struct CommunitySummary {
     pub conductance: f64,
 }
 
-/// Detect deterministic Leiden communities over non-file symbols in `snapshot`.
-pub fn detect_communities(
+/// Flat CSR adjacency representation avoiding `N` per-vertex heap `Vec` allocations.
+struct FlatAdj {
+    ranges: Vec<(usize, usize)>,
+    edges: Vec<(usize, f64)>,
+}
+
+impl FlatAdj {
+    #[inline]
+    fn neighbors(&self, u: usize) -> &[(usize, f64)] {
+        let (s, e) = self.ranges[u];
+        &self.edges[s..e]
+    }
+}
+
+/// Reusable scratch buffers eliminating per-community `BTreeSet` / `BTreeMap` / `VecDeque`
+/// heap allocations across Leiden refinement, cohesion/conductance, and bisection.
+struct LeidenScratch {
+    member_stamp: Vec<u32>,
+    visit_stamp: Vec<u32>,
+    dist_stamp: Vec<u32>,
+    dist_val: Vec<usize>,
+    side_stamp: Vec<u32>,
+    bfs_q: VecDeque<usize>,
+    gen_id: u32,
+}
+
+impl LeidenScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            member_stamp: vec![0; n],
+            visit_stamp: vec![0; n],
+            dist_stamp: vec![0; n],
+            dist_val: vec![0; n],
+            side_stamp: vec![0; n],
+            bfs_q: VecDeque::with_capacity(64),
+            gen_id: 0,
+        }
+    }
+
+    #[inline]
+    fn next_stamp(&mut self) -> u32 {
+        self.gen_id = self.gen_id.wrapping_add(1);
+        if self.gen_id == 0 {
+            self.member_stamp.fill(0);
+            self.visit_stamp.fill(0);
+            self.dist_stamp.fill(0);
+            self.side_stamp.fill(0);
+            self.gen_id = 1;
+        }
+        self.gen_id
+    }
+}
+
+fn build_flat_adj_from_snapshot(
     snapshot: &GraphSnapshot,
+    syms: &[u32],
+    sid_to_idx: &[u32],
+) -> FlatAdj {
+    let n = syms.len();
+    let mut counts = vec![0usize; n];
+    for (u_idx, &u_sid) in syms.iter().enumerate() {
+        snapshot.for_each_fwd_edge(u_sid, |v_sid, _| {
+            let v_slot = *sid_to_idx.get(v_sid as usize).unwrap_or(&u32::MAX);
+            if v_slot != u32::MAX {
+                let v_idx = v_slot as usize;
+                if u_idx != v_idx {
+                    counts[u_idx] += 1;
+                    counts[v_idx] += 1;
+                }
+            }
+        });
+    }
+
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut total = 0usize;
+    for &c in &counts {
+        offsets.push(total);
+        total += c;
+    }
+    offsets.push(total);
+
+    let mut cursor = offsets[..n].to_vec();
+    let mut edges = vec![(0usize, 0.0f64); total];
+    for (u_idx, &u_sid) in syms.iter().enumerate() {
+        snapshot.for_each_fwd_edge(u_sid, |v_sid, meta| {
+            let v_slot = *sid_to_idx.get(v_sid as usize).unwrap_or(&u32::MAX);
+            if v_slot != u32::MAX {
+                let v_idx = v_slot as usize;
+                if u_idx != v_idx {
+                    let w = f64::from(meta.effective_weight());
+                    let ui = cursor[u_idx];
+                    cursor[u_idx] += 1;
+                    edges[ui] = (v_idx, w);
+                    let vi = cursor[v_idx];
+                    cursor[v_idx] += 1;
+                    edges[vi] = (u_idx, w);
+                }
+            }
+        });
+    }
+
+    let ranges = coalesce_flat_adj(n, &offsets, &mut edges);
+    FlatAdj { ranges, edges }
+}
+
+fn build_flat_adj_from_edges(n: usize, edges_in: &[ResolvedEdge], sid_to_idx: &[u32]) -> FlatAdj {
+    let mut counts = vec![0usize; n];
+    for e in edges_in {
+        let u_slot = *sid_to_idx.get(e.src_sym_id as usize).unwrap_or(&u32::MAX);
+        let v_slot = *sid_to_idx.get(e.dst_sym_id as usize).unwrap_or(&u32::MAX);
+        if u_slot != u32::MAX && v_slot != u32::MAX && u_slot != v_slot {
+            counts[u_slot as usize] += 1;
+            counts[v_slot as usize] += 1;
+        }
+    }
+
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut total = 0usize;
+    for &c in &counts {
+        offsets.push(total);
+        total += c;
+    }
+    offsets.push(total);
+
+    let mut cursor = offsets[..n].to_vec();
+    let mut edges = vec![(0usize, 0.0f64); total];
+    for e in edges_in {
+        let u_slot = *sid_to_idx.get(e.src_sym_id as usize).unwrap_or(&u32::MAX);
+        let v_slot = *sid_to_idx.get(e.dst_sym_id as usize).unwrap_or(&u32::MAX);
+        if u_slot != u32::MAX && v_slot != u32::MAX && u_slot != v_slot {
+            let u_idx = u_slot as usize;
+            let v_idx = v_slot as usize;
+            let w = f64::from(e.meta.effective_weight());
+            let ui = cursor[u_idx];
+            cursor[u_idx] += 1;
+            edges[ui] = (v_idx, w);
+            let vi = cursor[v_idx];
+            cursor[v_idx] += 1;
+            edges[vi] = (u_idx, w);
+        }
+    }
+
+    let ranges = coalesce_flat_adj(n, &offsets, &mut edges);
+    FlatAdj { ranges, edges }
+}
+
+fn coalesce_flat_adj(
+    n: usize,
+    offsets: &[usize],
+    edges: &mut [(usize, f64)],
+) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity(n);
+    for u in 0..n {
+        let start = offsets[u];
+        let end = offsets[u + 1];
+        let slice = &mut edges[start..end];
+        if slice.len() > 1 {
+            slice.sort_unstable_by_key(|&(v, _)| v);
+            let mut write = 0usize;
+            for read in 1..slice.len() {
+                if slice[read].0 == slice[write].0 {
+                    slice[write].1 += slice[read].1;
+                } else {
+                    write += 1;
+                    slice[write] = slice[read];
+                }
+            }
+            ranges.push((start, start + write + 1));
+        } else {
+            ranges.push((start, end));
+        }
+    }
+    ranges
+}
+
+/// Detect deterministic Leiden communities directly from pre-CSR `SymBuildRecord`s and edges
+/// so `GraphEngine::build()` persists real non-zero `community_id`s inside `.aegis/graph.csr`.
+pub fn detect_communities_from_build(
+    syms_build: &[SymBuildRecord],
+    edges: &[ResolvedEdge],
     max_community_size: usize,
     previous_communities: Option<&BTreeMap<u32, u32>>,
 ) -> (BTreeMap<u32, u32>, Vec<CommunitySummary>) {
-    let max_cap = max_community_size.max(2);
+    let cap = syms_build.len();
+    let mut syms: Vec<u32> = Vec::with_capacity(cap);
+    let mut sid_to_idx: Vec<u32> = vec![u32::MAX; cap];
+    for (sid, s) in syms_build.iter().enumerate() {
+        if s.kind != SymKind::File {
+            sid_to_idx[sid] = syms.len() as u32;
+            syms.push(sid as u32);
+        }
+    }
+    if syms.is_empty() {
+        return (BTreeMap::new(), Vec::new());
+    }
+    let adj = build_flat_adj_from_edges(syms.len(), edges, &sid_to_idx);
+    detect_communities_core(
+        &syms,
+        &sid_to_idx,
+        &adj,
+        max_community_size,
+        previous_communities,
+    )
+}
+
+/// Reconstruct `CommunitySummary` values for communities already persisted in CSR without
+/// re-running the 12-pass Leiden optimization.
+pub fn summarize_persisted_communities(
+    snapshot: &GraphSnapshot,
+    sym_to_comm: &BTreeMap<u32, u32>,
+) -> Vec<CommunitySummary> {
+    if sym_to_comm.is_empty() {
+        return Vec::new();
+    }
     let cap = snapshot.total_sym_capacity() as usize;
     let mut syms: Vec<u32> = Vec::with_capacity(cap);
     let mut sid_to_idx: Vec<u32> = vec![u32::MAX; cap];
@@ -33,47 +241,61 @@ pub fn detect_communities(
             syms.push(sid);
         }
     }
-    let n = syms.len();
-    if n == 0 {
+    if syms.is_empty() {
+        return Vec::new();
+    }
+    let adj = build_flat_adj_from_snapshot(snapshot, &syms, &sid_to_idx);
+    let mut scratch = LeidenScratch::new(syms.len());
+    let mut by_comm: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (&sid, &cid) in sym_to_comm {
+        if snapshot.is_sym_alive(sid) {
+            by_comm.entry(cid).or_default().push(sid);
+        }
+    }
+    build_summaries(by_comm, &sid_to_idx, &adj, &mut scratch)
+}
+
+/// Detect deterministic Leiden communities over non-file symbols in `snapshot`.
+pub fn detect_communities(
+    snapshot: &GraphSnapshot,
+    max_community_size: usize,
+    previous_communities: Option<&BTreeMap<u32, u32>>,
+) -> (BTreeMap<u32, u32>, Vec<CommunitySummary>) {
+    let cap = snapshot.total_sym_capacity() as usize;
+    let mut syms: Vec<u32> = Vec::with_capacity(cap);
+    let mut sid_to_idx: Vec<u32> = vec![u32::MAX; cap];
+    for sid in 0..cap as u32 {
+        if let Some(kind) = snapshot.sym_kind(sid)
+            && kind != SymKind::File
+        {
+            sid_to_idx[sid as usize] = syms.len() as u32;
+            syms.push(sid);
+        }
+    }
+    if syms.is_empty() {
         return (BTreeMap::new(), Vec::new());
     }
+    let adj = build_flat_adj_from_snapshot(snapshot, &syms, &sid_to_idx);
+    detect_communities_core(
+        &syms,
+        &sid_to_idx,
+        &adj,
+        max_community_size,
+        previous_communities,
+    )
+}
 
-    let mut adj_raw: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    for (u_idx, &u_sid) in syms.iter().enumerate() {
-        snapshot.for_each_fwd_edge(u_sid, |v_sid, meta| {
-            let v_slot = *sid_to_idx.get(v_sid as usize).unwrap_or(&u32::MAX);
-            if v_slot != u32::MAX {
-                let v_idx = v_slot as usize;
-                if u_idx != v_idx {
-                    let w = f64::from(meta.effective_weight());
-                    adj_raw[u_idx].push((v_idx, w));
-                    adj_raw[v_idx].push((u_idx, w));
-                }
-            }
-        });
-    }
-    let adj: Vec<Vec<(usize, f64)>> = adj_raw
-        .into_iter()
-        .map(|mut list| {
-            if list.len() > 1 {
-                list.sort_unstable_by_key(|&(v, _)| v);
-                let mut write = 0usize;
-                for read in 1..list.len() {
-                    if list[read].0 == list[write].0 {
-                        list[write].1 += list[read].1;
-                    } else {
-                        write += 1;
-                        list[write] = list[read];
-                    }
-                }
-                list.truncate(write + 1);
-            }
-            list
-        })
-        .collect();
-    let degrees: Vec<f64> = adj
-        .iter()
-        .map(|nbrs| nbrs.iter().map(|(_, w)| *w).sum())
+fn detect_communities_core(
+    syms: &[u32],
+    sid_to_idx: &[u32],
+    adj: &FlatAdj,
+    max_community_size: usize,
+    previous_communities: Option<&BTreeMap<u32, u32>>,
+) -> (BTreeMap<u32, u32>, Vec<CommunitySummary>) {
+    let max_cap = max_community_size.max(2);
+    let n = syms.len();
+    let degrees: Vec<f64> = (0..n)
+        .map(|u| adj.neighbors(u).iter().map(|(_, w)| *w).sum())
         .collect();
     let two_m: f64 = degrees.iter().sum::<f64>().max(1e-9);
 
@@ -100,7 +322,7 @@ pub fn detect_communities(
                 cur_stamp = 1;
             }
             touched_comms.clear();
-            for &(v, w) in &adj[u] {
+            for &(v, w) in adj.neighbors(u) {
                 let cv = comm[v];
                 if comm_stamp[cv] != cur_stamp {
                     comm_stamp[cv] = cur_stamp;
@@ -139,7 +361,9 @@ pub fn detect_communities(
         }
     }
 
-    // Connected-subgraph refinement
+    let mut scratch = LeidenScratch::new(n);
+
+    // Connected-subgraph refinement using reusable stamp arrays (zero per-community BTreeSet)
     let mut next_cid = n;
     let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (u, &c) in comm.iter().enumerate() {
@@ -149,12 +373,16 @@ pub fn detect_communities(
         if members.len() <= 1 {
             continue;
         }
-        let mset: BTreeSet<usize> = members.iter().copied().collect();
-        let mut visited: BTreeSet<usize> = BTreeSet::new();
+        let m_stamp = scratch.next_stamp();
+        for &m in members {
+            scratch.member_stamp[m] = m_stamp;
+        }
+        let v_stamp = scratch.next_stamp();
         for (comp_i, &seed) in members.iter().enumerate() {
-            if !visited.insert(seed) {
+            if scratch.visit_stamp[seed] == v_stamp {
                 continue;
             }
+            scratch.visit_stamp[seed] = v_stamp;
             let cid = if comp_i == 0 {
                 comm[seed]
             } else {
@@ -162,12 +390,14 @@ pub fn detect_communities(
                 next_cid += 1;
                 fresh
             };
-            let mut q = VecDeque::from([seed]);
-            while let Some(curr) = q.pop_front() {
+            scratch.bfs_q.clear();
+            scratch.bfs_q.push_back(seed);
+            while let Some(curr) = scratch.bfs_q.pop_front() {
                 comm[curr] = cid;
-                for &(nbr, _) in &adj[curr] {
-                    if mset.contains(&nbr) && visited.insert(nbr) {
-                        q.push_back(nbr);
+                for &(nbr, _) in adj.neighbors(curr) {
+                    if scratch.member_stamp[nbr] == m_stamp && scratch.visit_stamp[nbr] != v_stamp {
+                        scratch.visit_stamp[nbr] = v_stamp;
+                        scratch.bfs_q.push_back(nbr);
                     }
                 }
             }
@@ -185,9 +415,9 @@ pub fn detect_communities(
     let mut final_parts: Vec<Vec<usize>> = Vec::new();
     while let Some(mut part) = queue.pop_front() {
         part.sort_unstable();
-        let coh = cohesion(&part, &adj);
+        let coh = cohesion(&part, adj, &mut scratch);
         if part.len() > max_cap || (part.len() >= 6 && coh < MIN_COMMUNITY_COHESION) {
-            let (l, r) = bisect(&part, &adj);
+            let (l, r) = bisect(&part, adj, &mut scratch);
             if !l.is_empty() && !r.is_empty() {
                 queue.push_back(l);
                 queue.push_back(r);
@@ -210,44 +440,57 @@ pub fn detect_communities(
     };
 
     let mut sym_to_comm = BTreeMap::new();
-    let mut summaries = Vec::with_capacity(stabilized.len());
-    for (cid, mut members) in stabilized {
-        members.sort_unstable();
-        for &sid in &members {
+    for (&cid, members) in &stabilized {
+        for &sid in members {
             sym_to_comm.insert(sid, cid);
         }
-        let idxs: Vec<usize> = members
-            .iter()
-            .filter_map(|&sid| {
-                let slot = *sid_to_idx.get(sid as usize)?;
-                if slot == u32::MAX {
-                    None
-                } else {
-                    Some(slot as usize)
-                }
-            })
-            .collect();
-        summaries.push(CommunitySummary {
-            community_id: cid,
-            sym_ids: members,
-            internal_cohesion: cohesion(&idxs, &adj),
-            conductance: conductance(&idxs, &adj),
-        });
     }
-    summaries.sort_by_key(|s| s.community_id);
+    let summaries = build_summaries(stabilized, sid_to_idx, adj, &mut scratch);
     (sym_to_comm, summaries)
 }
 
-fn cohesion(members: &[usize], adj: &[Vec<(usize, f64)>]) -> f64 {
+fn build_summaries(
+    stabilized: BTreeMap<u32, Vec<u32>>,
+    sid_to_idx: &[u32],
+    adj: &FlatAdj,
+    scratch: &mut LeidenScratch,
+) -> Vec<CommunitySummary> {
+    let mut summaries = Vec::with_capacity(stabilized.len());
+    let mut idxs = Vec::new();
+    for (cid, mut members) in stabilized {
+        members.sort_unstable();
+        idxs.clear();
+        for &sid in &members {
+            if let Some(&slot) = sid_to_idx.get(sid as usize)
+                && slot != u32::MAX
+            {
+                idxs.push(slot as usize);
+            }
+        }
+        summaries.push(CommunitySummary {
+            community_id: cid,
+            sym_ids: members,
+            internal_cohesion: cohesion(&idxs, adj, scratch),
+            conductance: conductance(&idxs, adj, scratch),
+        });
+    }
+    summaries.sort_by_key(|s| s.community_id);
+    summaries
+}
+
+fn cohesion(members: &[usize], adj: &FlatAdj, scratch: &mut LeidenScratch) -> f64 {
     let k = members.len();
     if k <= 1 {
         return 1.0;
     }
-    let set: BTreeSet<usize> = members.iter().copied().collect();
+    let stamp = scratch.next_stamp();
+    for &u in members {
+        scratch.member_stamp[u] = stamp;
+    }
     let mut edges = 0usize;
     for &u in members {
-        for &(v, w) in &adj[u] {
-            if v > u && w > 0.0 && set.contains(&v) {
+        for &(v, w) in adj.neighbors(u) {
+            if v > u && w > 0.0 && scratch.member_stamp[v] == stamp {
                 edges += 1;
             }
         }
@@ -255,16 +498,19 @@ fn cohesion(members: &[usize], adj: &[Vec<(usize, f64)>]) -> f64 {
     edges as f64 / (k * (k - 1) / 2) as f64
 }
 
-fn conductance(members: &[usize], adj: &[Vec<(usize, f64)>]) -> f64 {
+fn conductance(members: &[usize], adj: &FlatAdj, scratch: &mut LeidenScratch) -> f64 {
     if members.is_empty() {
         return 0.0;
     }
-    let set: BTreeSet<usize> = members.iter().copied().collect();
+    let stamp = scratch.next_stamp();
+    for &u in members {
+        scratch.member_stamp[u] = stamp;
+    }
     let (mut cut, mut vol) = (0.0, 0.0);
     for &u in members {
-        for &(v, w) in &adj[u] {
+        for &(v, w) in adj.neighbors(u) {
             vol += w;
-            if !set.contains(&v) {
+            if scratch.member_stamp[v] != stamp {
                 cut += w;
             }
         }
@@ -276,54 +522,82 @@ fn conductance(members: &[usize], adj: &[Vec<(usize, f64)>]) -> f64 {
     }
 }
 
-fn bisect(members: &[usize], adj: &[Vec<(usize, f64)>]) -> (Vec<usize>, Vec<usize>) {
+fn bisect(
+    members: &[usize],
+    adj: &FlatAdj,
+    scratch: &mut LeidenScratch,
+) -> (Vec<usize>, Vec<usize>) {
     if members.len() < 2 {
         return (members.to_vec(), Vec::new());
     }
-    let set: BTreeSet<usize> = members.iter().copied().collect();
+    let m_stamp = scratch.next_stamp();
+    for &u in members {
+        scratch.member_stamp[u] = m_stamp;
+    }
+    let d_stamp = scratch.next_stamp();
     let seed_a = members[0];
-    let mut dist: BTreeMap<usize, usize> = BTreeMap::from([(seed_a, 0)]);
-    let mut q = VecDeque::from([seed_a]);
-    while let Some(u) = q.pop_front() {
-        let du = dist[&u];
-        for &(v, _) in &adj[u] {
-            if set.contains(&v) && !dist.contains_key(&v) {
-                dist.insert(v, du + 1);
-                q.push_back(v);
+    scratch.dist_stamp[seed_a] = d_stamp;
+    scratch.dist_val[seed_a] = 0;
+    scratch.bfs_q.clear();
+    scratch.bfs_q.push_back(seed_a);
+    while let Some(u) = scratch.bfs_q.pop_front() {
+        let du = scratch.dist_val[u];
+        for &(v, _) in adj.neighbors(u) {
+            if scratch.member_stamp[v] == m_stamp && scratch.dist_stamp[v] != d_stamp {
+                scratch.dist_stamp[v] = d_stamp;
+                scratch.dist_val[v] = du + 1;
+                scratch.bfs_q.push_back(v);
             }
         }
     }
     let seed_b = *members
         .iter()
-        .max_by_key(|&&u| (dist.get(&u).copied().unwrap_or(usize::MAX), u))
+        .max_by_key(|&&u| {
+            let d = if scratch.dist_stamp[u] == d_stamp {
+                scratch.dist_val[u]
+            } else {
+                usize::MAX
+            };
+            (d, u)
+        })
         .unwrap_or(&members[members.len() - 1]);
     if seed_a == seed_b {
         let mid = members.len() / 2;
         return (members[..mid].to_vec(), members[mid..].to_vec());
     }
-    let mut a = BTreeSet::from([seed_a]);
-    let mut b = BTreeSet::from([seed_b]);
+
+    let a_stamp = scratch.next_stamp();
+    let b_stamp = scratch.next_stamp();
+    scratch.side_stamp[seed_a] = a_stamp;
+    scratch.side_stamp[seed_b] = b_stamp;
+    let mut a = Vec::with_capacity(members.len() / 2 + 1);
+    let mut b = Vec::with_capacity(members.len() / 2 + 1);
+    a.push(seed_a);
+    b.push(seed_b);
+
     for &u in members {
         if u == seed_a || u == seed_b {
             continue;
         }
-        let wa: f64 = adj[u]
-            .iter()
-            .filter(|(v, _)| a.contains(v))
-            .map(|(_, w)| *w)
-            .sum();
-        let wb: f64 = adj[u]
-            .iter()
-            .filter(|(v, _)| b.contains(v))
-            .map(|(_, w)| *w)
-            .sum();
+        let mut wa = 0.0f64;
+        let mut wb = 0.0f64;
+        for &(v, w) in adj.neighbors(u) {
+            let side = scratch.side_stamp[v];
+            if side == a_stamp {
+                wa += w;
+            } else if side == b_stamp {
+                wb += w;
+            }
+        }
         if wa > wb || ((wa - wb).abs() <= 1e-12 && a.len() <= b.len()) {
-            a.insert(u);
+            scratch.side_stamp[u] = a_stamp;
+            a.push(u);
         } else {
-            b.insert(u);
+            scratch.side_stamp[u] = b_stamp;
+            b.push(u);
         }
     }
-    (a.into_iter().collect(), b.into_iter().collect())
+    (a, b)
 }
 
 fn remap_jaccard(

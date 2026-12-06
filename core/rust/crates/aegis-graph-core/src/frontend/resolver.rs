@@ -166,7 +166,7 @@ pub fn resolve_intra_language(
         }
     };
 
-    // 1. Defines, HasMethod, Imports
+    // 1. Defines, HasMethod / RequiresEnv, Imports
     for (file_idx, file) in files.iter().enumerate() {
         let file_gid = file_sym_offsets[file_idx];
         for sym in &file.symbols {
@@ -177,13 +177,12 @@ pub fn resolve_intra_language(
             push_edge(file_gid, gid, RelKind::Defines, Provenance::Extracted, 1.0);
             if let Some(p_local) = sym.parent_local_idx {
                 let parent_gid = file_sym_offsets[file_idx] + p_local as u32;
-                push_edge(
-                    parent_gid,
-                    gid,
-                    RelKind::HasMethod,
-                    Provenance::Extracted,
-                    1.0,
-                );
+                let rel = if sym.kind == SymKind::Const && sym.name.starts_with("env:") {
+                    RelKind::RequiresEnv
+                } else {
+                    RelKind::HasMethod
+                };
+                push_edge(parent_gid, gid, rel, Provenance::Extracted, 1.0);
             }
         }
         for &imp_file_idx in &import_graph.file_imports[file_idx] {
@@ -200,6 +199,7 @@ pub fn resolve_intra_language(
 
     // 2. Inherits & Implements (scoped to language family, import-binding & re-export aware)
     let mut inherited_parents: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut implemented_traits: Vec<(u32, u32)> = Vec::new();
     for rec in &records {
         for base in &rec.sym.base_names {
             let short = base.rsplit(['.', ':', '/']).next().unwrap_or(base);
@@ -222,18 +222,64 @@ pub fn resolve_intra_language(
                 });
             if let Some(target_gid) = target_opt {
                 let target_rec = &records[target_gid as usize];
-                let rel = if target_rec.sym.kind == SymKind::Trait
-                    || target_rec.sym.kind == SymKind::Interface
-                {
+                let is_trait_or_iface = target_rec.sym.kind == SymKind::Trait
+                    || target_rec.sym.kind == SymKind::Interface;
+                let rel = if is_trait_or_iface {
                     RelKind::Implements
                 } else {
                     RelKind::Inherits
                 };
                 push_edge(rec.gid, target_gid, rel, Provenance::Extracted, 0.95);
+                if is_trait_or_iface {
+                    implemented_traits.push((rec.gid, target_gid));
+                }
                 inherited_parents
                     .entry(rec.gid)
                     .or_default()
                     .push(target_gid);
+            }
+        }
+    }
+
+    // 2b. Interface/Trait method -> concrete implementation `DispatchesTo` edges
+    for (impl_gid, trait_gid) in implemented_traits {
+        let impl_file_idx = records[impl_gid as usize].file_idx;
+        let base = file_sym_offsets[impl_file_idx];
+        // Find methods belonging to `trait_gid`
+        let trait_file_idx = records[trait_gid as usize].file_idx;
+        let trait_base = file_sym_offsets[trait_file_idx];
+        for tsym in &files[trait_file_idx].symbols {
+            if tsym.parent_local_idx.map(|p| trait_base + p as u32) == Some(trait_gid)
+                && matches!(tsym.kind, SymKind::Method | SymKind::Fn)
+            {
+                let tmethod_gid = trait_base + tsym.local_idx as u32;
+                if let Some(impl_methods) = by_parent_name.get(&(impl_gid, tsym.name.as_str())) {
+                    for &imethod_gid in impl_methods {
+                        push_edge(
+                            tmethod_gid,
+                            imethod_gid,
+                            RelKind::DispatchesTo,
+                            Provenance::Inferred,
+                            0.85,
+                        );
+                    }
+                } else {
+                    // Fallback: match same-named method in `impl_file_idx` whose parent is `impl_gid`
+                    for isym in &files[impl_file_idx].symbols {
+                        if isym.name == tsym.name
+                            && isym.parent_local_idx.map(|p| base + p as u32) == Some(impl_gid)
+                        {
+                            let imethod_gid = base + isym.local_idx as u32;
+                            push_edge(
+                                tmethod_gid,
+                                imethod_gid,
+                                RelKind::DispatchesTo,
+                                Provenance::Inferred,
+                                0.85,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -427,10 +473,314 @@ pub fn resolve_intra_language(
         }
     }
 
+    // 3b. Rare-symbol literal caller fallback (catches callbacks, macro args, trait-object calls)
+    for (file_idx, file) in files.iter().enumerate() {
+        let base_gid = file_sym_offsets[file_idx];
+        let family = file.lang.family();
+        for lit in &file.literal_refs {
+            if is_builtin_noise(&lit.ident) || lit.ident.len() < 5 {
+                continue;
+            }
+            if let Some(cands) = by_family_name.get(&(family, lit.ident.as_str()))
+                && cands.len() == 1
+            {
+                let caller_gid = base_gid + lit.caller_local_idx as u32;
+                let dst = cands[0];
+                if caller_gid != dst {
+                    push_edge(caller_gid, dst, RelKind::Calls, Provenance::Inferred, 0.68);
+                }
+            }
+        }
+    }
+
+    // 4. Workspace Manifest Dependencies (`Cargo.toml`, `pyproject.toml`, `package.json`, MCP args)
+    let mut file_imports_out = import_graph.file_imports;
+    let mut rev_sets_out: Vec<BTreeSet<usize>> = import_graph
+        .reverse_importers
+        .into_iter()
+        .map(|v| v.into_iter().collect())
+        .collect();
+    resolve_manifest_and_mcp_edges(
+        files,
+        file_sym_offsets,
+        &mut file_imports_out,
+        &mut rev_sets_out,
+        &mut push_edge,
+    );
+
+    // 5. Markdown doc -> code `References` edges (`path::Symbol` & bare callable)
+    resolve_markdown_reference_edges(files, file_sym_offsets, &mut push_edge);
+
+    let reverse_importers_out = rev_sets_out
+        .into_iter()
+        .map(|s| s.into_iter().collect())
+        .collect();
+
     ResolutionOutput {
         edges,
-        file_imports: import_graph.file_imports,
-        reverse_importers: import_graph.reverse_importers,
+        file_imports: file_imports_out,
+        reverse_importers: reverse_importers_out,
+    }
+}
+
+fn resolve_manifest_and_mcp_edges(
+    files: &[ExtractedFile],
+    file_sym_offsets: &[u32],
+    file_imports: &mut [Vec<usize>],
+    rev_sets: &mut [BTreeSet<usize>],
+    push_edge: &mut impl FnMut(u32, u32, RelKind, Provenance, f32),
+) {
+    let mut cargo_crates: BTreeMap<String, (usize, u32)> = BTreeMap::new();
+    let mut cargo_by_dir: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pypi_pkgs: BTreeMap<String, (usize, u32)> = BTreeMap::new();
+    let mut npm_pkgs: BTreeMap<String, (usize, u32)> = BTreeMap::new();
+    let mut by_rel_path: BTreeMap<&str, usize> = BTreeMap::new();
+
+    for (fidx, f) in files.iter().enumerate() {
+        by_rel_path.insert(f.rel_path.as_str(), fidx);
+        let base_gid = file_sym_offsets[fidx];
+        let fname = f.rel_path.rsplit('/').next().unwrap_or("");
+        if fname == "Cargo.toml" {
+            let dir = f.rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            cargo_by_dir.insert(dir.to_owned(), fidx);
+        }
+        for sym in &f.symbols {
+            let gid = base_gid + sym.local_idx as u32;
+            if let Some(c) = sym.qualname.strip_prefix("cargo:") {
+                cargo_crates.insert(c.to_owned(), (fidx, gid));
+            } else if let Some(p) = sym.qualname.strip_prefix("pypi:") {
+                pypi_pkgs.insert(p.to_ascii_lowercase().replace('_', "-"), (fidx, gid));
+            } else if let Some(n) = sym.qualname.strip_prefix("npm:") {
+                npm_pkgs.insert(n.to_owned(), (fidx, gid));
+            }
+        }
+    }
+
+    let mut link_file_dep = |src_fidx: usize, dst_fidx: usize| {
+        if src_fidx != dst_fidx {
+            if !file_imports[src_fidx].contains(&dst_fidx) {
+                file_imports[src_fidx].push(dst_fidx);
+            }
+            rev_sets[dst_fidx].insert(src_fidx);
+        }
+    };
+
+    // Connect each Cargo.toml to its crate root `.rs` files (`src/lib.rs`, `src/main.rs`)
+    for (dir, &cargo_fidx) in &cargo_by_dir {
+        let cargo_gid = file_sym_offsets[cargo_fidx];
+        for entry_rel in ["src/lib.rs", "src/main.rs"] {
+            let full = if dir.is_empty() {
+                entry_rel.to_owned()
+            } else {
+                format!("{dir}/{entry_rel}")
+            };
+            if let Some(&rs_fidx) = by_rel_path.get(full.as_str()) {
+                let rs_gid = file_sym_offsets[rs_fidx];
+                push_edge(
+                    cargo_gid,
+                    rs_gid,
+                    RelKind::Imports,
+                    Provenance::Extracted,
+                    0.90,
+                );
+                link_file_dep(cargo_fidx, rs_fidx);
+            }
+        }
+    }
+
+    for (fidx, f) in files.iter().enumerate() {
+        let file_gid = file_sym_offsets[fidx];
+        let src_dir = f.rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        for imp in &f.imports {
+            if let Some(crate_name) = imp.raw_module.strip_prefix("cargo:") {
+                if let Some(&(dst_fidx, dst_gid)) = cargo_crates.get(crate_name)
+                    && dst_fidx != fidx
+                {
+                    push_edge(
+                        file_gid,
+                        dst_gid,
+                        RelKind::DependsOn,
+                        Provenance::Extracted,
+                        0.95,
+                    );
+                    link_file_dep(fidx, dst_fidx);
+                }
+                if let Some(rel_path) = imp.imported_names.first()
+                    && let Some(joined) = join_rel(src_dir, rel_path)
+                    && let Some(&dst_fidx) = cargo_by_dir.get(&joined)
+                    && dst_fidx != fidx
+                {
+                    let dst_gid = file_sym_offsets[dst_fidx];
+                    push_edge(
+                        file_gid,
+                        dst_gid,
+                        RelKind::DependsOn,
+                        Provenance::Extracted,
+                        0.95,
+                    );
+                    link_file_dep(fidx, dst_fidx);
+                }
+            } else if let Some(pkg) = imp.raw_module.strip_prefix("pypi:") {
+                if let Some(&(dst_fidx, dst_gid)) = pypi_pkgs.get(pkg)
+                    && dst_fidx != fidx
+                {
+                    push_edge(
+                        file_gid,
+                        dst_gid,
+                        RelKind::DependsOn,
+                        Provenance::Extracted,
+                        0.95,
+                    );
+                    link_file_dep(fidx, dst_fidx);
+                }
+            } else if let Some(pkg) = imp.raw_module.strip_prefix("npm:") {
+                if let Some(&(dst_fidx, dst_gid)) = npm_pkgs.get(pkg)
+                    && dst_fidx != fidx
+                {
+                    push_edge(
+                        file_gid,
+                        dst_gid,
+                        RelKind::DependsOn,
+                        Provenance::Extracted,
+                        0.95,
+                    );
+                    link_file_dep(fidx, dst_fidx);
+                }
+            } else if let Some(arg_path) = imp.raw_module.strip_prefix("mcp_arg:") {
+                let clean = arg_path.trim_start_matches("./").replace('\\', "/");
+                let target_fidx = by_rel_path.get(clean.as_str()).copied().or_else(|| {
+                    let suffix = format!("/{clean}");
+                    by_rel_path
+                        .iter()
+                        .find(|(p, _)| p.ends_with(&suffix))
+                        .map(|(_, &idx)| idx)
+                });
+                if let Some(dst_fidx) = target_fidx
+                    && dst_fidx != fidx
+                {
+                    let dst_gid = file_sym_offsets[dst_fidx];
+                    push_edge(
+                        file_gid,
+                        dst_gid,
+                        RelKind::References,
+                        Provenance::Extracted,
+                        0.90,
+                    );
+                    link_file_dep(fidx, dst_fidx);
+                }
+            }
+        }
+    }
+}
+
+fn resolve_markdown_reference_edges(
+    files: &[ExtractedFile],
+    file_sym_offsets: &[u32],
+    push_edge: &mut impl FnMut(u32, u32, RelKind, Provenance, f32),
+) {
+    let has_md = files.iter().any(|f| f.lang == crate::model::Lang::Markdown);
+    if !has_md {
+        return;
+    }
+
+    let mut code_by_name: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    let mut code_by_file_name: BTreeMap<(usize, &str), Vec<u32>> = BTreeMap::new();
+    let mut code_files: Vec<(usize, &str)> = Vec::new();
+
+    for (fidx, f) in files.iter().enumerate() {
+        if f.lang == crate::model::Lang::Markdown {
+            continue;
+        }
+        code_files.push((fidx, f.rel_path.as_str()));
+        let base_gid = file_sym_offsets[fidx];
+        for sym in &f.symbols {
+            if sym.kind == SymKind::File || sym.kind == SymKind::Section {
+                continue;
+            }
+            let gid = base_gid + sym.local_idx as u32;
+            code_by_name.entry(sym.name.as_str()).or_default().push(gid);
+            code_by_file_name
+                .entry((fidx, sym.name.as_str()))
+                .or_default()
+                .push(gid);
+        }
+    }
+
+    for (fidx, f) in files.iter().enumerate() {
+        if f.lang != crate::model::Lang::Markdown {
+            continue;
+        }
+        let base_gid = file_sym_offsets[fidx];
+        for call in &f.calls {
+            let src_gid = base_gid + call.caller_local_idx as u32;
+            if let Some(ref path_hint) = call.receiver_hint {
+                let norm_hint = path_hint.trim_start_matches("./").replace('\\', "/");
+                let suffix = format!("/{norm_hint}");
+                let matched_file = code_files
+                    .iter()
+                    .find(|(_, p)| *p == norm_hint || p.ends_with(&suffix))
+                    .map(|&(idx, _)| idx);
+                if let Some(tf) = matched_file {
+                    if call.callee_name.is_empty() {
+                        push_edge(
+                            src_gid,
+                            file_sym_offsets[tf],
+                            RelKind::References,
+                            Provenance::Extracted,
+                            0.95,
+                        );
+                    } else if let Some(targets) =
+                        code_by_file_name.get(&(tf, call.callee_name.as_str()))
+                    {
+                        for &dst in targets.iter().take(4) {
+                            push_edge(
+                                src_gid,
+                                dst,
+                                RelKind::References,
+                                Provenance::Extracted,
+                                1.0,
+                            );
+                        }
+                    } else {
+                        // Link at least to the referenced file if symbol name didn't match directly
+                        push_edge(
+                            src_gid,
+                            file_sym_offsets[tf],
+                            RelKind::References,
+                            Provenance::Inferred,
+                            0.85,
+                        );
+                    }
+                    continue;
+                }
+            }
+
+            if !call.callee_name.is_empty()
+                && !is_builtin_noise(&call.callee_name)
+                && call.callee_name.len() >= 3
+                && let Some(cands) = code_by_name.get(call.callee_name.as_str())
+            {
+                if cands.len() == 1 {
+                    push_edge(
+                        src_gid,
+                        cands[0],
+                        RelKind::References,
+                        Provenance::Inferred,
+                        0.95,
+                    );
+                } else if cands.len() <= 3 {
+                    for &dst in cands {
+                        push_edge(
+                            src_gid,
+                            dst,
+                            RelKind::References,
+                            Provenance::Inferred,
+                            0.80,
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

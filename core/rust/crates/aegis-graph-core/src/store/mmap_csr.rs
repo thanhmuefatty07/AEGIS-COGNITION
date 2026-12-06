@@ -1,12 +1,14 @@
 //! Zero-copy `memmap2` reader over 64B-aligned `.aegis/graph.csr` snapshots.
 
-use crate::model::{Lang, PackedEdgeMeta, SymKind};
+use crate::model::{Lang, PackedEdgeMeta, SymKind, derive_short_name};
 use crate::store::format::{
     FILE_ENTRY_BYTES, GraphHeader, HEADER_BYTES, IDENT_BUCKET_BYTES, SYM_ENTRY_BYTES,
     TRAILER_BLAKE3_BYTES, ident_hash, read_u16, read_u32, read_u64,
 };
 use memmap2::Mmap;
+use std::alloc::Layout;
 use std::fs::File;
+use std::hint::cold_path;
 use std::path::Path;
 use thiserror::Error;
 
@@ -139,17 +141,26 @@ impl MmapCsr {
 
     fn validate_and_wrap(backing: CsrBacking) -> Result<Self, CsrError> {
         let bytes = backing.as_slice();
-        if bytes.len() < HEADER_BYTES + TRAILER_BLAKE3_BYTES {
+        let raw_ptr: *const [u8] = bytes as *const [u8];
+        // SAFETY: `raw_ptr` is derived from a valid live `&[u8]` slice; `for_value_raw`
+        // inspects slice pointer metadata only.
+        let layout = unsafe { Layout::for_value_raw(raw_ptr) };
+        if layout.size() < HEADER_BYTES + TRAILER_BLAKE3_BYTES {
+            cold_path();
             return Err(CsrError::CorruptImage);
         }
         let body_len = bytes.len() - TRAILER_BLAKE3_BYTES;
         let expected_hash = &bytes[body_len..];
         let actual_hash = blake3::hash(&bytes[..body_len]);
         if actual_hash.as_bytes() != expected_hash {
+            cold_path();
             return Err(CsrError::ChecksumMismatch);
         }
 
-        let header = GraphHeader::from_bytes(bytes).ok_or(CsrError::CorruptImage)?;
+        let header = GraphHeader::from_bytes(bytes).ok_or_else(|| {
+            cold_path();
+            CsrError::CorruptImage
+        })?;
         validate_section_bounds(&header, bytes, body_len)?;
         Ok(Self { backing, header })
     }
@@ -401,7 +412,7 @@ impl MmapCsr {
                 for chunk in item_slice.as_chunks::<4>().0 {
                     let sid = u32::from_le_bytes(*chunk);
                     if let Some(sv) = self.sym(sid) {
-                        let short = sv.qualname.rsplit(['.', ':']).next().unwrap_or(sv.qualname);
+                        let short = derive_short_name(sv.kind, sv.qualname);
                         if short.eq_ignore_ascii_case(&lower) {
                             matched.push(sid);
                         }
@@ -430,17 +441,29 @@ fn validate_section_bounds(h: &GraphHeader, bytes: &[u8], body_len: usize) -> Re
     let check_range =
         |off: u64, count: usize, elem_size: usize| -> Result<(usize, usize), CsrError> {
             if off < HEADER_BYTES as u64 || !off.is_multiple_of(64) {
+                cold_path();
                 return Err(CsrError::CorruptImage);
             }
-            let start = usize::try_from(off).map_err(|_| CsrError::CorruptImage)?;
-            let byte_len = count.checked_mul(elem_size).ok_or(CsrError::CorruptImage)?;
-            let end = start.checked_add(byte_len).ok_or(CsrError::CorruptImage)?;
+            let start = usize::try_from(off).map_err(|_| {
+                cold_path();
+                CsrError::CorruptImage
+            })?;
+            let byte_len = count.checked_mul(elem_size).ok_or_else(|| {
+                cold_path();
+                CsrError::CorruptImage
+            })?;
+            let end = start.checked_add(byte_len).ok_or_else(|| {
+                cold_path();
+                CsrError::CorruptImage
+            })?;
             if end > body_len {
+                cold_path();
                 return Err(CsrError::CorruptImage);
             }
             Ok((start, end))
         };
     if h.sym_count == u32::MAX {
+        cold_path();
         return Err(CsrError::CorruptImage);
     }
     let n_syms = h.sym_count as usize;
@@ -513,7 +536,8 @@ fn validate_section_bounds(h: &GraphHeader, bytes: &[u8], body_len: usize) -> Re
         .ok_or(CsrError::CorruptImage)?;
     for entry in syms_slice.as_chunks::<SYM_ENTRY_BYTES>().0 {
         let file_id = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
-        if h.file_count > 0 && file_id >= h.file_count {
+        if file_id >= h.file_count {
+            cold_path();
             return Err(CsrError::CorruptImage);
         }
         let qoff = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]) as usize;
@@ -624,6 +648,30 @@ mod tests {
         resign_csr(&mut bad_off);
         assert!(matches!(
             MmapCsr::from_vec(bad_off),
+            Err(CsrError::CorruptImage)
+        ));
+    }
+
+    #[test]
+    fn rejects_nonzero_sym_file_id_when_file_count_is_zero() {
+        // S3A-GC-06: file_count == 0 must not bypass `file_id >= h.file_count` check
+        let syms = vec![SymBuildRecord {
+            file_id: 42,
+            parent_sym_id: u32::MAX,
+            short_name: "orphan".to_owned(),
+            qualname: "orphan".to_owned(),
+            signature: "fn orphan()".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            kind: SymKind::Fn,
+            lang: Lang::Rust,
+            flags: 0,
+            community_id: 0,
+            ast_hash: 1,
+        }];
+        let crafted = build_csr_bytes(1, [2u8; 32], &[], &syms, &[]);
+        assert!(matches!(
+            MmapCsr::from_vec(crafted),
             Err(CsrError::CorruptImage)
         ));
     }

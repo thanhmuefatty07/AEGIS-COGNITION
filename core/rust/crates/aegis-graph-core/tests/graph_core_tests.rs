@@ -998,3 +998,563 @@ export function targetHelper(v) {
         .join()
         .expect("1 MiB stack thread panicked or overflowed");
 }
+
+#[test]
+fn s3a_gc_01_persists_communities_and_restores_cold_open_merkle_and_scip_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "a.py",
+        r#"
+def compute_score(x: int) -> int:
+    return x * 2
+"#,
+    );
+    write_file(
+        root,
+        "b.py",
+        r#"
+from a import compute_score
+
+def use_score(v: int) -> int:
+    return compute_score(v) + 1
+"#,
+    );
+
+    let initial_merkle = {
+        let engine = GraphEngine::build(root, true).unwrap();
+        assert!(engine.status().community_count > 0);
+        let snap = engine.snapshot();
+        let sym_a = snap.lookup_ident("compute_score")[0];
+        assert_ne!(snap.sym(sym_a).unwrap().community_id, 0);
+        engine.status().merkle_root
+    };
+
+    // Verify persisted `.aegis/graph.1.csr` directly contains non-zero community_ids
+    let csr = MmapCsr::open_mmap(&root.join(".aegis/graph.1.csr")).unwrap();
+    let mut non_zero_comms = 0usize;
+    for sid in 0..csr.header().sym_count {
+        let sv = csr.sym(sid).unwrap();
+        if sv.kind != SymKind::File && sv.community_id != 0 {
+            non_zero_comms += 1;
+        }
+    }
+    assert!(
+        non_zero_comms >= 2,
+        "persisted CSR must store non-zero community_id values"
+    );
+    drop(csr);
+
+    // Cold reopen via `open_or_build()`
+    let reopened = GraphEngine::open_or_build(root).unwrap();
+    assert_eq!(reopened.status().merkle_root, initial_merkle);
+    assert!(reopened.status().community_count > 0);
+
+    // 1. Dynamic coverage ingestion on cold-reopened engine must NOT be a 0-edge no-op
+    let cov_json = serde_json::json!({
+        "files": {
+            "a.py": { "executed_lines": [2, 3] }
+        }
+    });
+    let cov_rep = reopened.ingest_coverage_bytes(cov_json.to_string().as_bytes());
+    assert_eq!(cov_rep.files_matched, 1);
+    assert!(cov_rep.symbols_covered >= 1);
+
+    // 2. SCIP ingestion on cold-reopened engine must NOT be a 0-edge no-op
+    let scip_index = ScipIndex {
+        documents: vec![
+            ScipDocument {
+                relative_path: "a.py".to_owned(),
+                language: "python".to_owned(),
+                occurrences: vec![ScipOccurrence {
+                    range: vec![1, 4, 1, 17],
+                    symbol: "scip-python py a compute_score().".to_owned(),
+                    symbol_roles: 1,
+                }],
+                symbols: vec![],
+            },
+            ScipDocument {
+                relative_path: "b.py".to_owned(),
+                language: "python".to_owned(),
+                occurrences: vec![
+                    ScipOccurrence {
+                        range: vec![3, 4, 3, 13],
+                        symbol: "scip-python py b use_score().".to_owned(),
+                        symbol_roles: 1,
+                    },
+                    ScipOccurrence {
+                        range: vec![4, 11, 4, 24],
+                        symbol: "scip-python py a compute_score().".to_owned(),
+                        symbol_roles: 0,
+                    },
+                ],
+                symbols: vec![],
+            },
+        ],
+        external_symbols: vec![],
+    };
+    let scip_rep = reopened
+        .ingest_scip_bytes(&encode_scip_index(&scip_index))
+        .unwrap();
+    assert_eq!(scip_rep.definitions_matched, 2);
+    assert!(scip_rep.compiler_proven_edges_added >= 1);
+
+    // 3. Edit `a.py` only -> `new_merkle` MUST hash ALL live files (`a.py` + `b.py`)
+    // and lazily hydrate + re-resolve clean reverse importer `b.py`!
+    write_file(
+        root,
+        "a.py",
+        r#"
+def compute_score(x: int, factor: int = 3) -> int:
+    return x * factor
+"#,
+    );
+    let inc = reopened.apply_dirty_paths(&["a.py"]).unwrap();
+    assert_eq!(inc.files_reparsed, 1);
+    assert!(
+        inc.reverse_importers_reresolved >= 1,
+        "clean reverse importer b.py must be re-resolved on cold-opened engine"
+    );
+
+    let full_rebuild = GraphEngine::build(root, false).unwrap();
+    assert_eq!(
+        reopened.status().merkle_root,
+        full_rebuild.status().merkle_root,
+        "incremental merkle_root on cold-opened engine must include clean CSR files"
+    );
+}
+
+#[test]
+fn s3a_gc_02_and_03_compact_remaps_reflect_and_uses_real_system_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write_file(root, "a.py", "def doomed_fn():\n    return 1\n");
+    write_file(root, "b.py", "def surviving_fn():\n    return 2\n");
+
+    let engine = GraphEngine::build(root, true).unwrap();
+    let sym_b_old = engine.snapshot().lookup_ident("surviving_fn")[0];
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // Delete `a.py` so `sym_id`s shift during compaction
+    fs::remove_file(root.join("a.py")).unwrap();
+    engine.apply_dirty_paths(&["a.py"]).unwrap();
+
+    // Mark surviving symbol as Deprecated twice
+    engine.record_reflect(sym_b_old, false, now_ms);
+    let v_before = engine.record_reflect(sym_b_old, false, now_ms + 1);
+    assert_eq!(
+        v_before.disposition,
+        aegis_graph_core::store::bitemporal::ReflectDisposition::Deprecated
+    );
+
+    // S3A-GC-02: compact must remap BiTemporalReflectStore to post-compaction sym_id
+    engine.compact(true).unwrap();
+    let sym_b_new = engine.snapshot().lookup_ident("surviving_fn")[0];
+    assert_ne!(sym_b_new, sym_b_old, "expected sym_id shift after deletion");
+    let v_after = engine.reflect_verdict(sym_b_new, now_ms + 2);
+    assert_eq!(
+        v_after.disposition,
+        aegis_graph_core::store::bitemporal::ReflectDisposition::Deprecated
+    );
+
+    // S3A-GC-03: `retrieve()` uses real SystemTime::now(), decaying old reflect boosts
+    write_file(root, "c.py", "def ancient_corroborated():\n    return 42\n");
+    let eng2 = GraphEngine::build(root, false).unwrap();
+    let sid_c = eng2.snapshot().lookup_ident("ancient_corroborated")[0];
+    let day_ms = 86_400_000u64;
+    let t_ancient = now_ms.saturating_sub(180 * day_ms);
+    eng2.record_reflect(sid_c, true, t_ancient);
+    eng2.record_reflect(sid_c, true, t_ancient + 1);
+
+    let fresh_hits = eng2.retrieve_at("ancient_corroborated", 1, t_ancient + 2);
+    let decayed_hits = eng2.retrieve("ancient_corroborated", 1);
+    assert!(
+        decayed_hits[0].fused_score < fresh_hits[0].fused_score,
+        "expected 180-day decay at real SystemTime::now(): fresh={}, decayed={}",
+        fresh_hits[0].fused_score,
+        decayed_hits[0].fused_score
+    );
+}
+
+#[test]
+fn s3a_gc_04_and_05_ppr_test_guard_and_incremental_import_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "prod.py",
+        r#"
+def production_worker(x: int) -> int:
+    return x + 10
+"#,
+    );
+    write_file(
+        root,
+        "test_prod.py",
+        r#"
+from prod import production_worker
+
+def test_worker_smoke():
+    assert production_worker(1) == 11
+"#,
+    );
+    write_file(
+        root,
+        "caller.py",
+        r#"
+def orphan_caller() -> int:
+    return 0
+"#,
+    );
+
+    let engine = GraphEngine::build(root, false).unwrap();
+    let snap = engine.snapshot();
+    let prod_sid = snap.lookup_ident("production_worker")[0];
+
+    // S3A-GC-04: Blasting test_prod.py must NEVER classify production_worker as an affected test sym
+    let (blast, _) = engine.blast_radius(&["test_prod.py".to_owned()], 2, false, true);
+    assert!(!blast.affected_test_syms.contains(&prod_sid));
+    assert!(
+        blast
+            .affected_test_commands
+            .iter()
+            .all(|cmd| !cmd.contains("production_worker"))
+    );
+
+    // S3A-GC-05: Edit `caller.py` to import `prod.py`, then edit `prod.py` -> `caller.py` must be re-resolved
+    write_file(
+        root,
+        "caller.py",
+        r#"
+from prod import production_worker
+
+def orphan_caller() -> int:
+    return production_worker(5)
+"#,
+    );
+    engine.apply_dirty_paths(&["caller.py"]).unwrap();
+
+    write_file(
+        root,
+        "prod.py",
+        r#"
+def production_worker(x: int, y: int = 1) -> int:
+    return x + y + 10
+"#,
+    );
+    let inc2 = engine.apply_dirty_paths(&["prod.py"]).unwrap();
+    assert!(
+        inc2.reverse_importers_reresolved >= 1,
+        "newly added import in caller.py must enter reverse_importers"
+    );
+}
+
+#[test]
+fn stream2_markdown_sections_doc_refs_and_bounded_query_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "src/auth.rs",
+        r#"
+pub fn verify_token_sig(raw: &str) -> bool {
+    !raw.is_empty()
+}
+
+pub fn compute_digest_v2(data: &[u8]) -> u64 {
+    data.len() as u64
+}
+"#,
+    );
+
+    let big_body = "Detail line for architecture stress test.\n".repeat(400);
+    write_file(
+        root,
+        "docs/guide.md",
+        &format!(
+            r#"---
+title: Guide
+# ignored_frontmatter_heading
+---
+
+# Architecture Overview
+
+Intro text.
+
+## Token Verification
+
+Calls `src/auth.rs::verify_token_sig` and `compute_digest_v2()`.
+
+```python
+# NOT a markdown heading inside code fence
+def fake_fence_heading():
+    pass
+```
+
+~~~bash
+# ALSO not a heading inside tilde fence
+echo hi
+~~~
+
+### Deep Subsection
+
+Sub details.
+
+## Oversized Section
+
+{big_body}
+"#
+        ),
+    );
+
+    let engine = GraphEngine::build(root, false).unwrap();
+    let snap = engine.snapshot();
+
+    let sections: Vec<_> = snap
+        .live_syms()
+        .into_iter()
+        .filter(|s| s.kind == SymKind::Section)
+        .collect();
+    let titles: Vec<&str> = sections.iter().map(|s| s.short_name.as_str()).collect();
+    assert!(titles.contains(&"Architecture Overview"));
+    assert!(titles.contains(&"Token Verification"));
+    assert!(titles.contains(&"Deep Subsection"));
+    assert!(titles.contains(&"Oversized Section"));
+    assert!(!titles.iter().any(|t| t.contains("ignored_frontmatter")));
+    assert!(!titles.iter().any(|t| t.contains("NOT a markdown heading")));
+    assert!(!titles.iter().any(|t| t.contains("ALSO not a heading")));
+
+    // Doc -> Code `References` edges
+    let tok_sec = sections
+        .iter()
+        .find(|s| s.short_name == "Token Verification")
+        .unwrap();
+    let verify_id = snap.lookup_ident("verify_token_sig")[0];
+    let digest_id = snap.lookup_ident("compute_digest_v2")[0];
+    assert!(
+        snap.fwd_edges(tok_sec.sym_id)
+            .iter()
+            .any(|&(dst, m)| dst == verify_id && m.rel_kind() == RelKind::References)
+    );
+    assert!(
+        snap.fwd_edges(tok_sec.sym_id)
+            .iter()
+            .any(|&(dst, m)| dst == digest_id && m.rel_kind() == RelKind::References)
+    );
+
+    // Bounded line-numbered `query_section` (`<= 8000` chars)
+    let slice = engine
+        .query_section("@sec:docs/guide.md#token-verification", 8000)
+        .unwrap()
+        .expect("section found");
+    assert!(!slice.truncated);
+    assert!(slice.text.contains("L10: ## Token Verification"));
+    assert!(slice.text.contains("Deep Subsection"));
+
+    let big_slice = engine
+        .query_section("@sec:docs/guide.md#oversized-section", 8000)
+        .unwrap()
+        .expect("oversized section found");
+    assert!(big_slice.truncated);
+    assert!(big_slice.text.chars().count() <= 8000);
+}
+
+#[test]
+fn stream2_manifests_safe_mcp_dispatches_to_literal_fallback_and_budgeted_l2() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Workspace Cargo.toml + subcrate Cargo.toml
+    write_file(
+        root,
+        "Cargo.toml",
+        r#"
+[package]
+name = "root-app"
+
+[dependencies]
+sub-engine = { path = "crates/sub-engine" }
+"#,
+    );
+    write_file(
+        root,
+        "crates/sub-engine/Cargo.toml",
+        r#"
+[package]
+name = "sub-engine"
+"#,
+    );
+    write_file(
+        root,
+        "crates/sub-engine/src/lib.rs",
+        r#"
+pub trait TaskRunner {
+    fn execute_job(&self) -> usize;
+}
+
+pub struct FastRunner;
+
+impl TaskRunner for FastRunner {
+    fn execute_job(&self) -> usize {
+        7
+    }
+}
+
+pub fn rare_unique_callback(v: usize) -> usize {
+    v + 1
+}
+
+pub fn apply_callback(items: Vec<usize>) -> Vec<usize> {
+    items.into_iter().map(rare_unique_callback).collect()
+}
+"#,
+    );
+
+    // Python pyproject.toml dependency
+    write_file(
+        root,
+        "py_app/pyproject.toml",
+        r#"
+[project]
+name = "py-app"
+dependencies = ["py-core>=1.0"]
+"#,
+    );
+    write_file(
+        root,
+        "py_core/pyproject.toml",
+        r#"
+[project]
+name = "py-core"
+"#,
+    );
+
+    // JS package.json dependency
+    write_file(
+        root,
+        "web/package.json",
+        r#"{"name": "web-app", "dependencies": {"ui-kit": "^1.0.0"}}"#,
+    );
+    write_file(root, "ui_kit/package.json", r#"{"name": "ui-kit"}"#);
+
+    // Safe MCP config with secret value that MUST NOT appear anywhere in graph/CSR
+    let dummy_secret = "sk-super-secret-do-not-leak-99999";
+    write_file(
+        root,
+        ".mcp.json",
+        &format!(
+            r#"{{
+  "mcpServers": {{
+    "aegis_mcp": {{
+      "command": "uv",
+      "args": ["run", "py_app/server.py"],
+      "env": {{
+        "AEGIS_API_KEY": "{dummy_secret}"
+      }}
+    }}
+  }}
+}}"#
+        ),
+    );
+    write_file(root, "py_app/server.py", "def serve():\n    return True\n");
+
+    let engine = GraphEngine::build(root, true).unwrap();
+    let snap = engine.snapshot();
+
+    // 1. Manifest `DependsOn` edges
+    let fid_by_path = |p: &str| snap.overlay.file_by_path[p];
+    let root_cargo_fid = fid_by_path("Cargo.toml");
+    let sub_cargo_fid = fid_by_path("crates/sub-engine/Cargo.toml");
+    let root_cargo_file_sym = snap.overlay.syms_by_file[&root_cargo_fid][0];
+    let sub_cargo_syms = &snap.overlay.syms_by_file[&sub_cargo_fid];
+    assert!(
+        snap.fwd_edges(root_cargo_file_sym).iter().any(|&(dst, m)| {
+            m.rel_kind() == RelKind::DependsOn && sub_cargo_syms.contains(&dst)
+        })
+    );
+
+    let py_app_fid = fid_by_path("py_app/pyproject.toml");
+    let py_core_fid = fid_by_path("py_core/pyproject.toml");
+    let py_app_file_sym = snap.overlay.syms_by_file[&py_app_fid][0];
+    let py_core_syms = &snap.overlay.syms_by_file[&py_core_fid];
+    assert!(
+        snap.fwd_edges(py_app_file_sym)
+            .iter()
+            .any(|&(dst, m)| { m.rel_kind() == RelKind::DependsOn && py_core_syms.contains(&dst) })
+    );
+
+    let web_fid = fid_by_path("web/package.json");
+    let uikit_fid = fid_by_path("ui_kit/package.json");
+    let web_file_sym = snap.overlay.syms_by_file[&web_fid][0];
+    let uikit_syms = &snap.overlay.syms_by_file[&uikit_fid];
+    assert!(
+        snap.fwd_edges(web_file_sym)
+            .iter()
+            .any(|&(dst, m)| { m.rel_kind() == RelKind::DependsOn && uikit_syms.contains(&dst) })
+    );
+
+    // 2. Safe MCP `RequiresEnv` (key name ONLY, zero secret values in symbols or CSR bytes)
+    let mcp_srv_id = snap.lookup_ident("aegis_mcp")[0];
+    assert!(snap.fwd_edges(mcp_srv_id).iter().any(|&(dst, m)| {
+        m.rel_kind() == RelKind::RequiresEnv
+            && snap
+                .sym(dst)
+                .is_some_and(|s| s.short_name == "env:AEGIS_API_KEY")
+    }));
+    for s in snap.live_syms() {
+        assert!(!s.short_name.contains(dummy_secret));
+        assert!(!s.qualname.contains(dummy_secret));
+        assert!(!s.signature.contains(dummy_secret));
+    }
+    let csr_raw = fs::read(root.join(".aegis/graph.1.csr")).unwrap();
+    assert!(
+        !csr_raw
+            .windows(dummy_secret.len())
+            .any(|w| w == dummy_secret.as_bytes()),
+        "secret value from .mcp.json must NEVER be persisted in CSR"
+    );
+
+    // 3. `RelKind::DispatchesTo`: Trait method -> concrete impl method
+    let exec_ids = snap.lookup_ident("execute_job");
+    assert_eq!(exec_ids.len(), 2);
+    assert!(exec_ids.iter().any(|&src| {
+        snap.fwd_edges(src)
+            .iter()
+            .any(|&(dst, m)| m.rel_kind() == RelKind::DispatchesTo && exec_ids.contains(&dst))
+    }));
+
+    // 4. Rare-symbol literal caller fallback: `apply_callback` -> `rare_unique_callback`
+    let apply_id = snap.lookup_ident("apply_callback")[0];
+    let rare_cb_id = snap.lookup_ident("rare_unique_callback")[0];
+    assert!(
+        snap.fwd_edges(apply_id)
+            .iter()
+            .any(|&(dst, m)| dst == rare_cb_id && m.rel_kind() == RelKind::Calls)
+    );
+
+    // 5. Calibrated `estimate_tokens` (~1.2x BPE) and strictly capped L2 blast radius
+    let sample = "0123456789".repeat(10); // 100 bytes -> ~30 calibrated tokens
+    assert_eq!(estimate_tokens(&sample), 30);
+
+    let (_, l2_capped) = engine.blast_radius_with_budget(
+        &["crates/sub-engine/src/lib.rs".to_owned()],
+        3,
+        true,
+        true,
+        96,
+    );
+    assert!(
+        estimate_tokens(&l2_capped) <= 96,
+        "L2 blast output exceeded calibrated token budget: {} > 96\n{}",
+        estimate_tokens(&l2_capped),
+        l2_capped
+    );
+}
