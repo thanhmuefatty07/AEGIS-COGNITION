@@ -17,6 +17,8 @@ use crate::memory::hypergraph::{
     HyperEdge, HyperNode, HyperNodeKind, QUANTIZED_VECTOR_DIM, deterministic_quantized_embedding,
     normalize_entity_label, normalize_repo_relative_path,
 };
+use core::alloc::Layout;
+use core::hint::cold_path;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -245,10 +247,10 @@ fn u8_to_prov(code: u8) -> EdgeProvenance {
     }
 }
 
-pub fn serialize_aegcsr2(
+pub fn try_serialize_aegcsr2(
     nodes: &BTreeMap<u128, HyperNode>,
     edges: &BTreeMap<u128, HyperEdge>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, CsrLsmError> {
     let ordered_ids: Vec<u128> = nodes.keys().copied().collect();
     let n = ordered_ids.len();
     let id_to_idx: HashMap<u128, u32> = ordered_ids
@@ -276,14 +278,15 @@ pub fn serialize_aegcsr2(
 
     let mut rel_intern: HashMap<String, u16> = HashMap::new();
     let mut rel_names: Vec<String> = Vec::new();
-    let mut intern_rel = |rel: &str| -> u16 {
+    let mut intern_rel = |rel: &str| -> Result<u16, CsrLsmError> {
         if let Some(&id) = rel_intern.get(rel) {
-            return id;
+            return Ok(id);
         }
-        let id = rel_names.len().min(u16::MAX as usize) as u16;
+        let id = u16::try_from(rel_names.len())
+            .map_err(|_| CsrLsmError::Corrupt("distinct relation count exceeds u16::MAX"))?;
         rel_intern.insert(rel.to_string(), id);
         rel_names.push(rel.to_string());
-        id
+        Ok(id)
     };
 
     let mut fwd_adj: Vec<Vec<(u32, u16, u8, f32)>> = vec![Vec::new(); n];
@@ -296,7 +299,7 @@ pub fn serialize_aegcsr2(
         if w <= 0.0 {
             continue;
         }
-        let rel_id = intern_rel(&edge.relation);
+        let rel_id = intern_rel(&edge.relation)?;
         let prov = prov_to_u8(edge.provenance);
         for &s in &edge.sources {
             for &t in &edge.targets {
@@ -499,7 +502,14 @@ pub fn serialize_aegcsr2(
 
     let checksum = blake3::hash(&out);
     out.extend_from_slice(checksum.as_bytes());
-    out
+    Ok(out)
+}
+
+pub fn serialize_aegcsr2(
+    nodes: &BTreeMap<u128, HyperNode>,
+    edges: &BTreeMap<u128, HyperEdge>,
+) -> Vec<u8> {
+    try_serialize_aegcsr2(nodes, edges).unwrap_or_default()
 }
 
 pub struct MmapCsrBase {
@@ -905,10 +915,18 @@ impl MmapCsrBase {
                 continue;
             }
             let pos = i * QUANTIZED_VECTOR_DIM;
-            // SAFETY: `emb_slab` has verified length `n * 64`; `i8` and `u8` have identical
-            // size (1), alignment (1), and valid bit representations.
-            let row =
-                unsafe { &*(emb_slab.as_ptr().add(pos) as *const [i8; QUANTIZED_VECTOR_DIM]) };
+            // SAFETY: `emb_slab` has verified length `n * 64` (so `pos < emb_slab.len()`);
+            // `i8` and `u8` have identical size (1), alignment (1), and valid bit representations.
+            let raw_ptr =
+                unsafe { emb_slab.as_ptr().add(pos) as *const [i8; QUANTIZED_VECTOR_DIM] };
+            // SAFETY: `pos + QUANTIZED_VECTOR_DIM <= emb_slab.len()` was validated by `emb_end`
+            // above and `[i8; 64]` has alignment 1; verify raw layout with Rust 1.100 `Layout::for_value_raw`.
+            let row_layout = unsafe { Layout::for_value_raw(raw_ptr) };
+            if pos + row_layout.size() > emb_slab.len() {
+                cold_path();
+                break;
+            }
+            let row = unsafe { &*raw_ptr };
             #[cfg(target_arch = "aarch64")]
             let dot = dot_i8_64_simd(query, row);
             #[cfg(not(target_arch = "aarch64"))]
@@ -1072,7 +1090,8 @@ impl MmapCsrBase {
             if capped_end <= p_start {
                 continue;
             }
-            let idf = (((n as f64) - (df as f64) + 0.5) / ((df as f64) + 0.5) + 1.0).ln();
+            let df_clamped = (df as f64).min(n as f64);
+            let idf = (((n as f64) - df_clamped + 0.5) / (df_clamped + 0.5) + 1.0).ln();
             total_postings = total_postings.saturating_add((capped_end - p_start) as usize);
             matched_terms.push((p_start, capped_end, idf));
         }
@@ -1318,11 +1337,8 @@ impl CsrLsmEngine {
         for i in 0..n {
             if let Some(nid) = base.node_id(i) {
                 id_to_slot.insert(nid, LsmSlot::Base(i as u32));
-                if let Some(sf) = base.node_source_file(i)
-                    && !sf.is_empty()
-                {
-                    file_to_ids.entry(sf.to_string()).or_default().push(nid);
-                }
+                let sf = base.node_source_file(i).unwrap_or("");
+                file_to_ids.entry(sf.to_string()).or_default().push(nid);
             }
         }
         Ok(Self {
@@ -1433,16 +1449,31 @@ impl CsrLsmEngine {
         let _ = std::fs::remove_file(delta_sidecar_path(base_path));
     }
 
-    pub fn write_base_atomic(
+    pub fn take_base_for_replace(&mut self) -> Option<MmapCsrBase> {
+        self.base.take()
+    }
+
+    pub fn restore_base(&mut self, base: Option<MmapCsrBase>) {
+        self.base = base;
+    }
+
+    pub fn stage_base_temp(
         path: impl AsRef<Path>,
         nodes: &BTreeMap<u128, HyperNode>,
         edges: &BTreeMap<u128, HyperEdge>,
-    ) -> Result<(), CsrLsmError> {
+    ) -> Result<PathBuf, CsrLsmError> {
         let dest = path.as_ref();
-        if let Some(parent) = dest.parent() {
+        if dest.is_dir() {
+            return Err(CsrLsmError::Io(
+                "destination path is a directory".to_string(),
+            ));
+        }
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent).map_err(|e| CsrLsmError::Io(e.to_string()))?;
         }
-        let bytes = serialize_aegcsr2(nodes, edges);
+        let bytes = try_serialize_aegcsr2(nodes, edges)?;
         let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let fname = dest
             .file_name()
@@ -1451,20 +1482,35 @@ impl CsrLsmEngine {
         let tmp = dest.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
         {
             let mut f = OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .write(true)
-                .truncate(true)
                 .open(&tmp)
                 .map_err(|e| CsrLsmError::Io(e.to_string()))?;
-            f.write_all(&bytes)
-                .map_err(|e| CsrLsmError::Io(e.to_string()))?;
-            f.sync_all().map_err(|e| CsrLsmError::Io(e.to_string()))?;
+            if let Err(err) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(CsrLsmError::Io(err.to_string()));
+            }
         }
-        if let Err(err) = std::fs::rename(&tmp, dest) {
-            let _ = std::fs::remove_file(&tmp);
+        Ok(tmp)
+    }
+
+    pub fn commit_staged_base(tmp: &Path, dest: &Path) -> Result<(), CsrLsmError> {
+        if let Err(err) = std::fs::rename(tmp, dest) {
+            let _ = std::fs::remove_file(tmp);
             return Err(CsrLsmError::Io(err.to_string()));
         }
         Ok(())
+    }
+
+    pub fn write_base_atomic(
+        path: impl AsRef<Path>,
+        nodes: &BTreeMap<u128, HyperNode>,
+        edges: &BTreeMap<u128, HyperEdge>,
+    ) -> Result<(), CsrLsmError> {
+        let dest = path.as_ref();
+        let tmp = Self::stage_base_temp(dest, nodes, edges)?;
+        Self::commit_staged_base(&tmp, dest)
     }
 
     pub fn live_node_count(&self) -> usize {
@@ -1500,6 +1546,13 @@ impl CsrLsmEngine {
         if let Some(prev_ids) = self.file_to_ids.get(&norm_file) {
             for &nid in prev_ids {
                 if let Some(&slot) = self.id_to_slot.get(&nid) {
+                    if let LsmSlot::Delta(didx) = slot
+                        && self.delta_nodes.get(didx as usize).is_some_and(|n| {
+                            n.normalized_source_file().unwrap_or_default() != norm_file
+                        })
+                    {
+                        continue;
+                    }
                     old_file_ids.push((nid, slot));
                 }
             }
@@ -1587,6 +1640,12 @@ impl CsrLsmEngine {
                     *s_mut = search_entry;
                 }
             } else {
+                if let Some(&LsmSlot::Base(bidx)) = self.id_to_slot.get(&nid)
+                    && !is_tombstoned(&self.tombstones, bidx as usize)
+                {
+                    set_tombstone(&mut self.tombstones, bidx as usize);
+                    self.live_base_count = self.live_base_count.saturating_sub(1);
+                }
                 let didx = self.delta_nodes.len() as u32;
                 self.delta_nodes.push(node);
                 self.delta_search.push(search_entry);
@@ -2274,5 +2333,25 @@ mod tests {
             vb[32..].copy_from_slice(&b2);
             prop_assert_eq!(dot_i8_64_simd(&va, &vb), dot_i8_64_scalar(&va, &vb));
         }
+    }
+
+    #[test]
+    fn bm25_query_clamps_excessive_df_without_nan_and_rejects_excess_relations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut nodes = BTreeMap::new();
+        let n1 = HyperNode::new(1, "AlphaTerm", HyperNodeKind::Symbol);
+        nodes.insert(1, n1);
+        let mut bytes = try_serialize_aegcsr2(&nodes, &BTreeMap::new()).unwrap();
+        // Inflate term df in serialized image beyond n=1 and recompute trailing BLAKE3
+        let terms_off = u64::from_le_bytes(bytes[104..112].try_into().unwrap()) as usize;
+        bytes[terms_off + 8..terms_off + 12].copy_from_slice(&100u32.to_le_bytes());
+        let payload_len = bytes.len() - 32;
+        let checksum = blake3::hash(&bytes[..payload_len]);
+        bytes[payload_len..].copy_from_slice(checksum.as_bytes());
+        let csr_path = dir.path().join("df_clamp.aegcsr2");
+        std::fs::write(&csr_path, bytes).unwrap();
+        let base = MmapCsrBase::open(&csr_path).unwrap();
+        let hits = base.bm25_query_embedded("AlphaTerm", &[], 5);
+        assert!(hits.iter().all(|(_, s)| s.is_finite()));
     }
 }

@@ -41,6 +41,42 @@ const DEFAULT_IGNORED_DIRS: &[&str] = &[
     "artifacts",
 ];
 
+fn read_source_file_nofollow(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_dir_reparse(&meta) || !meta.is_file() {
+        return None;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if is_symlink_or_dir_reparse(&opened_meta) || !opened_meta.is_file() {
+        return None;
+    }
+    if opened_meta.len() > MAX_SOURCE_FILE_BYTES {
+        return None;
+    }
+    use std::io::Read as _;
+    let mut buf = Vec::with_capacity(opened_meta.len().min(MAX_SOURCE_FILE_BYTES) as usize);
+    let mut limited = file.take(MAX_SOURCE_FILE_BYTES + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if (buf.len() as u64) > MAX_SOURCE_FILE_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileManifestEntry {
     pub relative_path: String,
@@ -1362,7 +1398,7 @@ pub fn extract_workspace_incremental_with_paths(
                 continue;
             }
 
-            let Ok(bytes) = fs::read(&path) else {
+            let Some(bytes) = read_source_file_nofollow(&path) else {
                 if next_manifest.remove(&rel_str).is_some() {
                     removed_files.push(rel_str);
                 }
@@ -1475,7 +1511,7 @@ pub fn extract_workspace_incremental_with_paths(
                 continue;
             }
 
-            let Ok(bytes) = fs::read(&path) else {
+            let Some(bytes) = read_source_file_nofollow(&path) else {
                 continue;
             };
             let blake3_hex = blake3::hash(&bytes).to_hex().to_string();

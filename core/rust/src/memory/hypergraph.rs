@@ -3101,6 +3101,22 @@ pub type SyncWorkspaceOutcome = (
 );
 
 impl StatefulHypergraphEngine {
+    pub fn try_new(csr_path: Option<PathBuf>) -> Result<Self, CsrLsmError> {
+        let csr_lsm = match csr_path.as_deref().filter(|p| p.is_file()) {
+            Some(p) => CsrLsmEngine::open_base_with_delta(p)?,
+            None => CsrLsmEngine::new(),
+        };
+        Ok(Self {
+            graph: MemoryHypergraph::new(),
+            csr_lsm,
+            file_manifest: BTreeMap::new(),
+            csr_path,
+            db_repo: None,
+            dirty_communities: false,
+            revision: 0,
+        })
+    }
+
     pub fn new(csr_path: Option<PathBuf>) -> Self {
         let csr_lsm = csr_path
             .as_deref()
@@ -3173,33 +3189,33 @@ impl StatefulHypergraphEngine {
     ) -> Result<(usize, usize), &'static str> {
         let mut touched_files: HashSet<String> = HashSet::new();
         for &nid in remove_node_ids {
-            if let Some(sf) = self
+            let sf = self
                 .graph
                 .get_node(nid)
                 .and_then(HyperNode::normalized_source_file)
-            {
-                touched_files.insert(sf);
-            }
+                .unwrap_or_default();
+            touched_files.insert(sf);
             self.graph.remove_node(nid);
         }
         for &eid in remove_edge_ids {
             if let Some(edge) = self.graph.get_hyperedge(eid) {
                 for &src in &edge.sources {
-                    if let Some(sf) = self
+                    let sf = self
                         .graph
                         .get_node(src)
                         .and_then(HyperNode::normalized_source_file)
-                    {
-                        touched_files.insert(sf);
-                    }
+                        .unwrap_or_default();
+                    touched_files.insert(sf);
                 }
             }
             self.graph.remove_hyperedge(eid);
         }
         for node in &nodes {
-            if let Some(sf) = node.normalized_source_file() {
-                touched_files.insert(sf);
+            // Track both the node's previous source file (if moved/cleared) and its new source file.
+            if let Some(existing) = self.graph.get_node(node.node_id) {
+                touched_files.insert(existing.normalized_source_file().unwrap_or_default());
             }
+            touched_files.insert(node.normalized_source_file().unwrap_or_default());
         }
         let n_added = nodes.len();
         let e_added = edges.len();
@@ -3227,9 +3243,16 @@ impl StatefulHypergraphEngine {
         } else {
             self.dirty_communities = true;
         }
-        // Propagate incremental per-file updates to LSM overlay
+        // Propagate incremental per-file (and fileless `""`) updates to LSM overlay
         for file in touched_files {
-            let f_nodes: Vec<HyperNode> = if let Some(ids) = self.graph.node_ids_for_file(&file) {
+            let f_nodes: Vec<HyperNode> = if file.is_empty() {
+                self.graph
+                    .nodes()
+                    .values()
+                    .filter(|n| n.normalized_source_file().is_none())
+                    .cloned()
+                    .collect()
+            } else if let Some(ids) = self.graph.node_ids_for_file(&file) {
                 ids.iter()
                     .filter_map(|id| self.graph.get_node(*id).cloned())
                     .collect()
@@ -3381,16 +3404,29 @@ impl StatefulHypergraphEngine {
     }
 
     pub fn compact_csr_to(&mut self, path: &Path) -> Result<(), CsrLsmError> {
-        // Release existing Mmap handle BEFORE atomic replacement so Windows never fails with
-        // ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED when replacing an open mapped file.
-        self.csr_lsm = CsrLsmEngine::new();
+        let staged_tmp =
+            CsrLsmEngine::stage_base_temp(path, self.graph.nodes(), self.graph.hyperedges())?;
+        // Release existing Mmap handle only after temp staging succeeds, preserving
+        // delta overlay state if rename fails (e.g. directory or permissions error).
+        let prev_base = self.csr_lsm.take_base_for_replace();
+        if let Err(err) = CsrLsmEngine::commit_staged_base(&staged_tmp, path) {
+            self.csr_lsm.restore_base(prev_base);
+            return Err(err);
+        }
+        match CsrLsmEngine::open_base(path) {
+            Ok(next_engine) => {
+                self.csr_lsm = next_engine;
+            }
+            Err(err) => {
+                self.csr_lsm.restore_base(prev_base);
+                return Err(err);
+            }
+        }
         CsrLsmEngine::remove_delta_sidecar(path);
-        CsrLsmEngine::write_base_atomic(path, self.graph.nodes(), self.graph.hyperedges())?;
-        self.csr_lsm = CsrLsmEngine::open_base(path)?;
         self.csr_path = Some(path.to_path_buf());
         if !self.file_manifest.is_empty() {
             let digest = self.manifest_digest();
-            let _ = self.csr_lsm.save_delta_sidecar(path, digest);
+            self.csr_lsm.save_delta_sidecar(path, digest)?;
         }
         Ok(())
     }
@@ -4058,18 +4094,23 @@ pub fn remap_communities_to_previous(
         assigned_curr.insert(curr_id, prev_id);
     }
 
-    let mut next_fresh_id = prev_sets.keys().copied().max().unwrap_or(0) + 1;
+    let mut next_fresh_id = prev_sets
+        .keys()
+        .copied()
+        .max()
+        .and_then(|m| m.checked_add(1))
+        .unwrap_or(1);
     let mut remapped: BTreeMap<u32, Vec<u128>> = BTreeMap::new();
     for (&curr_id, members) in current_communities {
         let target_id = if let Some(&pid) = assigned_curr.get(&curr_id) {
             pid
         } else {
             while used_prev.contains(&next_fresh_id) {
-                next_fresh_id += 1;
+                next_fresh_id = next_fresh_id.checked_add(1).unwrap_or(1);
             }
             let id = next_fresh_id;
             used_prev.insert(id);
-            next_fresh_id += 1;
+            next_fresh_id = next_fresh_id.checked_add(1).unwrap_or(1);
             id
         };
         remapped.insert(target_id, members.clone());
@@ -4628,5 +4669,57 @@ mod tests {
         let removed_ids = restored.remove_nodes_for_file("pkg/client.py");
         assert!(restored.has_indexes());
         assert!(!removed_ids.is_empty());
+    }
+
+    #[test]
+    fn compact_csr_to_preserves_lsm_state_when_write_fails() {
+        let mut engine = StatefulHypergraphEngine::new(None);
+        let mut node = HyperNode::new(1, "SurvivingNode", HyperNodeKind::Symbol);
+        node.source_file = Some("src/a.rs".to_string());
+        engine
+            .upsert_delta(vec![node], Vec::new(), false, false)
+            .unwrap();
+        let before_live = engine.csr_lsm.live_node_count();
+        assert_eq!(before_live, 1);
+        let bad_path = std::env::temp_dir();
+        assert!(engine.compact_csr_to(&bad_path).is_err());
+        assert_eq!(engine.csr_lsm.live_node_count(), before_live);
+    }
+
+    #[test]
+    fn upsert_delta_tracks_moved_and_fileless_nodes_in_csr_lsm() {
+        let mut engine = StatefulHypergraphEngine::new(None);
+        let mut moved = HyperNode::new(1, "MovedSym", HyperNodeKind::Symbol);
+        moved.source_file = Some("a.rs".to_string());
+        let fileless = HyperNode::new(2, "ConceptMemory", HyperNodeKind::Concept);
+        engine
+            .upsert_delta(vec![moved, fileless], Vec::new(), false, false)
+            .unwrap();
+        assert_eq!(engine.csr_lsm.live_node_count(), 2);
+
+        let mut moved_to_b = HyperNode::new(1, "MovedSym", HyperNodeKind::Symbol);
+        moved_to_b.source_file = Some("b.rs".to_string());
+        engine
+            .upsert_delta(vec![moved_to_b], Vec::new(), false, false)
+            .unwrap();
+
+        // Removing a.rs must not drop node 1 now residing in b.rs
+        let mut dummy_a = HyperNode::new(3, "TempA", HyperNodeKind::Symbol);
+        dummy_a.source_file = Some("a.rs".to_string());
+        engine
+            .upsert_delta(vec![dummy_a], Vec::new(), false, false)
+            .unwrap();
+        engine
+            .upsert_delta_with_removals(Vec::new(), Vec::new(), &[3], &[], false, false)
+            .unwrap();
+        assert_eq!(engine.csr_lsm.live_node_count(), 2);
+    }
+
+    #[test]
+    fn remap_communities_handles_u32_max_without_overflow() {
+        let prev = BTreeMap::from([(1u128, u32::MAX)]);
+        let curr = BTreeMap::from([(1u32, vec![2u128])]);
+        let remapped = remap_communities_to_previous(&prev, &curr);
+        assert_eq!(remapped.len(), 1);
     }
 }

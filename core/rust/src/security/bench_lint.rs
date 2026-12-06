@@ -1035,31 +1035,80 @@ impl<'ast> Visit<'ast> for RustBenchVisitor<'_> {
         visit::visit_item_const(self, node);
     }
 
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        let saved_consts = self.consts.clone();
+        let saved_quick = self.quick_vars.clone();
+        visit::visit_block(self, node);
+        self.consts = saved_consts;
+        self.quick_vars = saved_quick;
+    }
+
     fn visit_local(&mut self, node: &'ast Local) {
+        fn collect_pat_idents(pat: &Pat, out: &mut Vec<String>) {
+            match pat {
+                Pat::Ident(pi) => out.push(pi.ident.to_string()),
+                Pat::Type(pt) => collect_pat_idents(&pt.pat, out),
+                Pat::Reference(pr) => collect_pat_idents(&pr.pat, out),
+                Pat::Tuple(pt) => {
+                    for elem in &pt.elems {
+                        collect_pat_idents(elem, out);
+                    }
+                }
+                Pat::Struct(ps) => {
+                    for field in &ps.fields {
+                        collect_pat_idents(&field.pat, out);
+                    }
+                }
+                Pat::TupleStruct(pts) => {
+                    for elem in &pts.elems {
+                        collect_pat_idents(elem, out);
+                    }
+                }
+                Pat::Slice(ps) => {
+                    for elem in &ps.elems {
+                        collect_pat_idents(elem, out);
+                    }
+                }
+                Pat::Or(po) => {
+                    for case in &po.cases {
+                        collect_pat_idents(case, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         if matches!(node.pat, Pat::Wild(_)) {
             self.emit(
                 "RUST_DISCARDED_RESULT",
                 "let _",
                 "Benchmark uses `let _ =` discarding a fallible Result or value; handle or check explicitly.",
             );
-        } else if let Some(init) = &node.init {
-            let ident_opt = match &node.pat {
-                Pat::Ident(pi) => Some(pi.ident.to_string()),
-                Pat::Type(pt) => match &*pt.pat {
-                    Pat::Ident(pi) => Some(pi.ident.to_string()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(ident) = ident_opt {
-                let outcomes =
-                    collect_non_quick_i64_values(&init.expr, &self.consts, &self.quick_vars, 0);
+        } else {
+            let mut bound_idents = Vec::new();
+            collect_pat_idents(&node.pat, &mut bound_idents);
+
+            let evaluated = node.init.as_ref().map(|init| {
+                (
+                    collect_non_quick_i64_values(&init.expr, &self.consts, &self.quick_vars, 0),
+                    classify_quick_guard(&init.expr, &self.quick_vars, 0),
+                )
+            });
+
+            // Clear any shadowed bindings before applying the new initializer's facts.
+            for ident in &bound_idents {
+                self.consts.remove(ident);
+                self.quick_vars.remove(ident);
+            }
+
+            if bound_idents.len() == 1
+                && let Some((outcomes, pol)) = evaluated
+            {
+                let ident = bound_idents.into_iter().next().unwrap_or_default();
                 if let Some(&min_val) = outcomes.values.iter().min() {
                     self.consts.insert(ident.clone(), min_val);
                 }
-                if classify_quick_guard(&init.expr, &self.quick_vars, 0)
-                    == QuickGuardPolarity::Positive
-                {
+                if pol == QuickGuardPolarity::Positive {
                     self.quick_vars.insert(ident);
                 }
             }
@@ -1586,5 +1635,27 @@ pub fn threshold_ok(x: i64, limit: i64) -> bool {
             f4b.iter().any(|f| f.rule_id == "RUST_SHADOWED_BLACK_BOX"),
             "aliased use black_box shadow must be flagged: {f4b:?}"
         );
+    }
+
+    #[test]
+    fn syn_linter_catches_shadowed_quick_var_and_const_bypass() {
+        let src = r#"
+            fn bench_shadow_bypass(c: &mut Criterion) {
+                let mut g = c.benchmark_group("s");
+                let q = std::env::var("AEGIS_BENCH_QUICK").is_ok();
+                let q = true;
+                if q { g.sample_size(10); }
+                let n = 200;
+                let n = std::hint::black_box(10);
+                g.sample_size(n);
+                g.bench_function("f", |b| b.iter(|| std::hint::black_box(1)));
+            }
+        "#;
+        let rules: HashSet<_> = lint_rust_bench_source_ast(src, "benches/s.rs")
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect();
+        assert!(rules.contains("RUST_SMALL_SAMPLE_SIZE"));
+        assert!(rules.contains("RUST_UNPROVEN_SAMPLE_SIZE"));
     }
 }

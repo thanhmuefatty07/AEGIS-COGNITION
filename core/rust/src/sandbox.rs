@@ -755,21 +755,24 @@ impl QuickJsInvocation {
     }
 
     pub fn is_valid(&self) -> bool {
-        is_wasm_binary(&self.wasm_module)
+        self.wasm_module.len() <= 16 * 1024 * 1024
+            && is_wasm_binary(&self.wasm_module)
             && self.fuel_limit > 0
             && crate::physical::blake3_digest(&self.wasm_module) == self.wrapper_blake3
             && crate::physical::blake3_digest(&self.abi_packet) == self.invocation_blake3
             && self.abi_header().is_ok_and(|header| {
                 header.version == QUICKJS_INVOCATION_ABI_VERSION
-                    && header.header_bytes as usize == QUICKJS_INVOCATION_ABI_HEADER_BYTES
+                    && usize::try_from(header.header_bytes).ok()
+                        == Some(QUICKJS_INVOCATION_ABI_HEADER_BYTES)
                     && header.fuel_limit == self.fuel_limit
                     && header.wrapper_blake3 == self.wrapper_blake3
                     && header.script_blake3 == self.script_blake3
-                    && header.script_bytes as usize
-                        == self
-                            .abi_packet
-                            .len()
-                            .saturating_sub(QUICKJS_INVOCATION_ABI_HEADER_BYTES)
+                    && usize::try_from(header.script_bytes).ok()
+                        == Some(
+                            self.abi_packet
+                                .len()
+                                .saturating_sub(QUICKJS_INVOCATION_ABI_HEADER_BYTES),
+                        )
             })
     }
 }
@@ -783,18 +786,22 @@ pub fn decode_quickjs_invocation_header(packet: &[u8]) -> Result<QuickJsAbiHeade
     }
     let version = quickjs_read_u64_le(packet, 8)?;
     let header_bytes = quickjs_read_u64_le(packet, 16)?;
+    let header_bytes_usize =
+        usize::try_from(header_bytes).map_err(|_| TrapReason::InvariantViolation)?;
     if version != QUICKJS_INVOCATION_ABI_VERSION
-        || header_bytes as usize != QUICKJS_INVOCATION_ABI_HEADER_BYTES
+        || header_bytes_usize != QUICKJS_INVOCATION_ABI_HEADER_BYTES
     {
         return Err(TrapReason::InvariantViolation);
     }
     let fuel_limit = quickjs_read_u64_le(packet, 24)?;
     let script_bytes = quickjs_read_u64_le(packet, 32)?;
+    let script_bytes_usize =
+        usize::try_from(script_bytes).map_err(|_| TrapReason::InvariantViolation)?;
     let expected_len = QUICKJS_INVOCATION_ABI_HEADER_BYTES
-        .checked_add(script_bytes as usize)
+        .checked_add(script_bytes_usize)
         .ok_or(TrapReason::InvariantViolation)?;
     if fuel_limit == 0
-        || script_bytes as usize > QUICKJS_INVOCATION_MAX_SCRIPT_BYTES
+        || script_bytes_usize > QUICKJS_INVOCATION_MAX_SCRIPT_BYTES
         || expected_len != packet.len()
     {
         return Err(TrapReason::InvariantViolation);
@@ -1273,5 +1280,19 @@ mod tests {
         assert_eq!(sandbox.cached_module_count_for_tests(), before_mod);
         assert_eq!(sandbox.cached_wasm_pre_count_for_tests(), before_pre);
         assert_eq!(sandbox.cached_quickjs_bridge_pre_count(), before_qjs);
+    }
+
+    #[test]
+    fn quickjs_invocation_rejects_oversized_wasm_module() {
+        let oversized = vec![0u8; 16 * 1024 * 1024 + 1];
+        let inv = QuickJsInvocation {
+            wasm_module: oversized,
+            abi_packet: Vec::new(),
+            fuel_limit: 1_000,
+            wrapper_blake3: [0; 32],
+            script_blake3: [0; 32],
+            invocation_blake3: [0; 32],
+        };
+        assert!(!inv.is_valid());
     }
 }

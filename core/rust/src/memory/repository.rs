@@ -1543,8 +1543,8 @@ impl MemoryRepository {
                     .map_err(|_| MemoryRepositoryError::InvalidInput("corrupt node_id"))?;
                 let kind_str: String = row.get(3)?;
                 let kind: crate::memory::hypergraph::HyperNodeKind =
-                    serde_json::from_str(&format!("\"{kind_str}\""))
-                        .unwrap_or(crate::memory::hypergraph::HyperNodeKind::Concept);
+                    serde_json::from_value(serde_json::Value::String(kind_str))
+                        .map_err(|_| MemoryRepositoryError::Conflict("corrupt hypernode kind"))?;
                 let emb_raw: Option<Vec<u8>> = row.get(11)?;
                 let node = crate::memory::hypergraph::HyperNode {
                     node_id,
@@ -1561,7 +1561,9 @@ impl MemoryRepository {
                     quantized_embedding: emb_raw
                         .map(|bytes| bytes.into_iter().map(|b| b as i8).collect()),
                 };
-                let _ = graph.upsert_node(node);
+                graph
+                    .upsert_node(node)
+                    .map_err(MemoryRepositoryError::Conflict)?;
             }
         }
         {
@@ -1576,14 +1578,15 @@ impl MemoryRepository {
                 let hyperedge_id: u128 = eid_str
                     .parse()
                     .map_err(|_| MemoryRepositoryError::InvalidInput("corrupt hyperedge_id"))?;
-                let sources: Vec<u128> =
-                    serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default();
-                let targets: Vec<u128> =
-                    serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
+                let sources: Vec<u128> = serde_json::from_str(&row.get::<_, String>(2)?)
+                    .map_err(|_| MemoryRepositoryError::Conflict("corrupt hyperedge sources"))?;
+                let targets: Vec<u128> = serde_json::from_str(&row.get::<_, String>(3)?)
+                    .map_err(|_| MemoryRepositoryError::Conflict("corrupt hyperedge targets"))?;
                 let prov_str: String = row.get(4)?;
                 let provenance: crate::memory::frame::EdgeProvenance =
-                    serde_json::from_str(&format!("\"{prov_str}\""))
-                        .unwrap_or(crate::memory::frame::EdgeProvenance::Extracted);
+                    serde_json::from_value(serde_json::Value::String(prov_str)).map_err(|_| {
+                        MemoryRepositoryError::Conflict("corrupt hyperedge provenance")
+                    })?;
                 let edge = crate::memory::hypergraph::HyperEdge {
                     hyperedge_id,
                     relation: row.get(1)?,
@@ -1598,7 +1601,9 @@ impl MemoryRepository {
                     source_location: None,
                     source_revision: None,
                 };
-                let _ = graph.upsert_hyperedge(edge);
+                graph
+                    .upsert_hyperedge(edge)
+                    .map_err(MemoryRepositoryError::Conflict)?;
             }
         }
         let mut manifest = std::collections::BTreeMap::new();
@@ -1741,15 +1746,6 @@ impl MemoryRepository {
             )?;
         }
         Ok(())
-    }
-
-    fn is_index_dirty(&self, memory_id: u128) -> Result<bool, MemoryRepositoryError> {
-        let count: i64 = self.connection.query_row(
-            "SELECT COUNT(*) FROM memory_index_dirty WHERE memory_id = ?1",
-            params![memory_id.to_string()],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
     }
 
     fn rebuild_pending_indexes(&mut self) -> Result<(), MemoryRepositoryError> {
@@ -2175,7 +2171,6 @@ impl MemoryRepository {
         request_id: u128,
         provenance: Option<&MemoryNudgeProvenance>,
     ) -> Result<MemoryCaptureOutcome, MemoryRepositoryError> {
-        self.require_access(subject_id, owner_id, scope_kind, true, observed_at_ms)?;
         if memory_id == 0 || request_id == 0 {
             return Err(MemoryRepositoryError::InvalidInput("ids must be non-zero"));
         }
@@ -2201,8 +2196,18 @@ impl MemoryRepository {
 
         let content_hash = hash_content(memory_id, owner_id, scope_kind, content);
         let request_hash = hash_request(request_id, memory_id, owner_id, scope_kind, content);
-        if let Some(existing) = self
+        let transaction = self
             .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_access_from(
+            &transaction,
+            subject_id,
+            owner_id,
+            scope_kind,
+            true,
+            observed_at_ms,
+        )?;
+        if let Some(existing) = transaction
             .query_row(
                 "SELECT request_hash, content_hash, memory_kind FROM memory_records WHERE request_id = ?1",
                 params![request_id.to_string()],
@@ -2222,15 +2227,21 @@ impl MemoryRepository {
                 .1
                 .try_into()
                 .map_err(|_| MemoryRepositoryError::Conflict("invalid stored content hash"))?;
+            let index_pending = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_index_dirty WHERE memory_id = ?1",
+                    params![memory_id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )?
+                > 0;
             return Ok(MemoryCaptureOutcome {
                 content_hash: existing_hash,
                 created: false,
-                index_pending: self.is_index_dirty(memory_id)?,
+                index_pending,
             });
         }
 
-        if let Some(lifecycle) = self
-            .connection
+        if let Some(lifecycle) = transaction
             .query_row(
                 "SELECT lifecycle FROM memory_records WHERE memory_id = ?1",
                 params![memory_id.to_string()],
@@ -2245,8 +2256,6 @@ impl MemoryRepository {
             }
             return Err(MemoryRepositoryError::Conflict("memory id already exists"));
         }
-
-        let transaction = self.connection.transaction()?;
         transaction.execute(
             "INSERT INTO memory_records
                 (memory_id, owner_id, scope_kind, memory_kind, content_hash, content, lifecycle,
@@ -2433,7 +2442,6 @@ impl MemoryRepository {
         request_id: u128,
         observed_at_ms: u64,
     ) -> Result<u64, MemoryRepositoryError> {
-        self.require_access(subject_id, owner_id, scope_kind, true, observed_at_ms)?;
         if memory_id == 0 || request_id == 0 || observed_at_ms == 0 {
             return Err(MemoryRepositoryError::InvalidInput(
                 "ids and time must be non-zero",
@@ -2486,8 +2494,18 @@ impl MemoryRepository {
             scope_kind,
             &request_material,
         );
-        if let Some(existing) = self
+        let transaction = self
             .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_access_from(
+            &transaction,
+            subject_id,
+            owner_id,
+            scope_kind,
+            true,
+            observed_at_ms,
+        )?;
+        if let Some(existing) = transaction
             .query_row(
                 "SELECT request_hash, revision FROM memory_events WHERE request_id = ?1",
                 params![request_id.to_string()],
@@ -2500,8 +2518,6 @@ impl MemoryRepository {
             }
             return parse_u64(existing.1);
         }
-
-        let transaction = self.connection.transaction()?;
         let current: Option<(String, i64, Option<Vec<u8>>)> = transaction
             .query_row(
                 "SELECT lifecycle, revision, content_hash FROM memory_records
@@ -3257,7 +3273,6 @@ impl MemoryRepository {
         request_id: u128,
         observed_at_ms: u64,
     ) -> Result<u64, MemoryRepositoryError> {
-        self.require_access(subject_id, owner_id, scope_kind, true, observed_at_ms)?;
         if memory_id == 0 || request_id == 0 || observed_at_ms == 0 {
             return Err(MemoryRepositoryError::InvalidInput(
                 "ids and time must be non-zero",
@@ -3275,8 +3290,18 @@ impl MemoryRepository {
             ));
         }
         let request_hash = hash_request(request_id, memory_id, owner_id, scope_kind, content);
-        if let Some(existing) = self
+        let transaction = self
             .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_access_from(
+            &transaction,
+            subject_id,
+            owner_id,
+            scope_kind,
+            true,
+            observed_at_ms,
+        )?;
+        if let Some(existing) = transaction
             .query_row(
                 "SELECT request_hash, revision FROM memory_events WHERE request_id = ?1",
                 params![request_id.to_string()],
@@ -3289,8 +3314,6 @@ impl MemoryRepository {
             }
             return parse_u64(existing.1);
         }
-
-        let transaction = self.connection.transaction()?;
         let current: Option<(String, i64)> = transaction
             .query_row(
                 "SELECT lifecycle, revision FROM memory_records
@@ -3513,7 +3536,6 @@ impl MemoryRepository {
         restore_candidate: bool,
         expected_revision: Option<u64>,
     ) -> Result<bool, MemoryRepositoryError> {
-        self.require_access(subject_id, owner_id, scope_kind, true, observed_at_ms)?;
         if memory_id == 0 || request_id == 0 || observed_at_ms == 0 {
             return Err(MemoryRepositoryError::InvalidInput(
                 "ids and time must be non-zero",
@@ -3533,8 +3555,18 @@ impl MemoryRepository {
             scope_kind,
             &format!("{event_type}:{next_lifecycle}"),
         );
-        if let Some(existing) = self
+        let transaction = self
             .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_access_from(
+            &transaction,
+            subject_id,
+            owner_id,
+            scope_kind,
+            true,
+            observed_at_ms,
+        )?;
+        if let Some(existing) = transaction
             .query_row(
                 "SELECT request_hash FROM memory_events WHERE request_id = ?1",
                 params![request_id.to_string()],
@@ -3547,8 +3579,6 @@ impl MemoryRepository {
             }
             return Ok(false);
         }
-
-        let transaction = self.connection.transaction()?;
         let current: Option<MemoryStateRow> = transaction
             .query_row(
                 "SELECT lifecycle, revision, content_hash, content FROM memory_records
@@ -6158,6 +6188,53 @@ mod tests {
                 current_time_ms(),
             ),
             Err(MemoryRepositoryError::PermissionDenied)
+        ));
+    }
+
+    #[test]
+    fn load_hypergraph_state_fails_closed_on_corrupt_provenance() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("corrupt_hg.db");
+        let mut repo = MemoryRepository::open(&db_path).unwrap();
+        let mut graph = crate::memory::hypergraph::MemoryHypergraph::new();
+        graph
+            .upsert_node(crate::memory::hypergraph::HyperNode::new(
+                1,
+                "A",
+                crate::memory::hypergraph::HyperNodeKind::Concept,
+            ))
+            .unwrap();
+        graph
+            .upsert_node(crate::memory::hypergraph::HyperNode::new(
+                2,
+                "B",
+                crate::memory::hypergraph::HyperNodeKind::Concept,
+            ))
+            .unwrap();
+        graph
+            .upsert_hyperedge(crate::memory::hypergraph::HyperEdge {
+                hyperedge_id: 10,
+                relation: "rel".to_string(),
+                sources: vec![1],
+                targets: vec![2],
+                provenance: crate::memory::frame::EdgeProvenance::Inferred,
+                confidence: 0.7,
+                weight: 0.8,
+                valid_from_ms: 1,
+                invalidated_at_ms: None,
+                code_fingerprint: None,
+                source_location: None,
+                source_revision: None,
+            })
+            .unwrap();
+        repo.save_hypergraph_state(&graph, &std::collections::BTreeMap::new())
+            .unwrap();
+        repo.connection
+            .execute("UPDATE hypergraph_edges SET provenance = 'CORRUPT'", [])
+            .unwrap();
+        assert!(matches!(
+            repo.load_hypergraph_state(),
+            Err(MemoryRepositoryError::Conflict(_))
         ));
     }
 }

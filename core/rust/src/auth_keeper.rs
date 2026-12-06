@@ -1474,6 +1474,7 @@ pub fn classify_refresh_response(
         .and_then(|m| m.get("expires_in"))
         .and_then(|v| v.as_f64())
         .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|v| v.clamp(1.0, 365.0 * 86_400.0))
         .unwrap_or(3600.0);
 
     RefreshResponseDecision::Refreshed {
@@ -1508,7 +1509,11 @@ fn validate_device_verification_uri(uri: &str, field: &str) -> Result<String, Au
             format!("{field} must be a single-line HTTPS URL without control characters"),
         ));
     }
-    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+    if trimmed.len() <= 8
+        || !trimmed
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
         return Err(AuthKeeperError::new(
             "invalid_verification_uri",
             format!("{field} must use strict https:// scheme"),
@@ -1620,8 +1625,8 @@ pub fn validate_device_auth_prompt(
             })
             .unwrap_or(default_val)
     };
-    let expires_in = json_i64("expires_in", 600).max(30) as u64;
-    let interval = json_i64("interval", 5).max(1) as u64;
+    let expires_in = json_i64("expires_in", 600).clamp(30, 86_400) as u64;
+    let interval = json_i64("interval", 5).clamp(1, 300) as u64;
 
     Ok(DeviceAuthorizationPrompt {
         device_code,
@@ -2548,5 +2553,45 @@ mod tests {
         assert_eq!(run_sh(&script_gen4, payload_gen4), 43);
         // Existing gen 5 payload MUST remain intact
         assert_eq!(std::fs::read(&dest_file).unwrap(), payload_gen5);
+    }
+
+    #[test]
+    fn device_auth_prompt_rejects_multibyte_utf8_uri_without_panicking() {
+        let body =
+            "{\"device_code\":\"dc1\",\"user_code\":\"ABCD\",\"verification_uri\":\"aéééé\"}"
+                .as_bytes();
+        let err = validate_device_auth_prompt(200, body).expect_err("must reject non-https URI");
+        assert_eq!(err.code, "invalid_verification_uri");
+    }
+
+    #[test]
+    fn refresh_response_clamps_extreme_expires_in_and_device_interval() {
+        let decision = classify_refresh_response(
+            200,
+            None,
+            br#"{"access_token":"tok","expires_in":1.7976931348623157e308}"#,
+            1_700_000_000.0,
+            900.0,
+            3600.0,
+            1,
+            "rt",
+        );
+        match decision {
+            RefreshResponseDecision::Refreshed { expires_at, .. } => {
+                assert!(expires_at.is_finite());
+            }
+            other => panic!("expected Refreshed, got {other:?}"),
+        }
+        let body = serde_json::json!({
+            "device_code": "dc1",
+            "user_code": "ABCD",
+            "verification_uri": "https://auth.example.com/device",
+            "interval": 999999,
+            "expires_in": 9999999
+        })
+        .to_string();
+        let prompt = validate_device_auth_prompt(200, body.as_bytes()).unwrap();
+        assert_eq!(prompt.interval, 300);
+        assert_eq!(prompt.expires_in, 86_400);
     }
 }

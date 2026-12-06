@@ -52,15 +52,20 @@ impl PyMmapBridgeWriter {
             ));
         }
         let readonly = payload.readonly();
-        // SAFETY: PyBuffer validated a one-byte C-contiguous export above;
-        // we copy into `owned` while holding the GIL so a read-only memoryview
-        // over a mutable bytearray cannot be mutated concurrently across py.detach().
-        let owned =
-            unsafe { std::slice::from_raw_parts(payload_ptr.cast::<u8>(), payload_len) }.to_vec();
         let result = if readonly {
+            // SAFETY: PyBuffer validated a one-byte C-contiguous export above;
+            // we copy into `owned` while holding the GIL so a read-only memoryview
+            // over a mutable bytearray cannot be mutated concurrently across py.detach().
+            let owned =
+                unsafe { std::slice::from_raw_parts(payload_ptr.cast::<u8>(), payload_len) }
+                    .to_vec();
             py.detach(|| writer.write(&owned))
         } else {
-            writer.write(&owned)
+            // SAFETY: GIL is held across this synchronous write over a non-readonly
+            // C-contiguous Python buffer, so no intermediate copy is needed.
+            let slice =
+                unsafe { std::slice::from_raw_parts(payload_ptr.cast::<u8>(), payload_len) };
+            writer.write(slice)
         };
         result.map_err(pyo3::exceptions::PyValueError::new_err)
     }

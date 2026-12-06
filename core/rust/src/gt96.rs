@@ -1010,8 +1010,10 @@ impl BudgetLedger {
     }
 
     pub fn snapshot_valid(&self) -> bool {
-        self.remaining()
-            .checked_add(self.exploration_spent)
+        self.exploration_remaining
+            .checked_add(self.finalization_remaining)
+            .and_then(|value| value.checked_add(self.recovery_remaining))
+            .and_then(|remaining| remaining.checked_add(self.exploration_spent))
             .is_ok_and(|committed| committed.fits_within(self.total))
     }
 

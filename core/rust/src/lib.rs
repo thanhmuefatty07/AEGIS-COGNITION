@@ -52,6 +52,7 @@ pub mod orchestrator;
 pub mod physical;
 pub mod placement;
 pub mod policy;
+pub mod protocol;
 pub mod replay;
 pub mod resource;
 pub mod resource_platform;

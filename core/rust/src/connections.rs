@@ -4,7 +4,7 @@
 //! Credential values belong to a platform secret-store adapter and never cross
 //! this persistence boundary.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -42,6 +42,84 @@ pub enum ConnectionRepositoryError {
 impl From<rusqlite::Error> for ConnectionRepositoryError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionProtocolDiscriminator {
+    Acp,
+    Utcp,
+    Mcp,
+    LlmHttp,
+    BeyondInternet,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DualModeAuthPolicy {
+    ModeAInteractiveOnly,
+    ModeBAutonomousAllowed,
+}
+
+impl DualModeAuthPolicy {
+    pub fn classify(auth_mode: &str, protocol: &str) -> Self {
+        let auth_norm = auth_mode.trim().to_ascii_lowercase();
+        let proto_is_acp = classify_connection_protocol(protocol)
+            .is_ok_and(|kind| kind == ConnectionProtocolDiscriminator::Acp);
+        if proto_is_acp
+            || matches!(
+                auth_norm.as_str(),
+                "cli_delegated" | "oauth_personal" | "oauth-personal" | "consumer_oauth"
+            )
+        {
+            Self::ModeAInteractiveOnly
+        } else {
+            Self::ModeBAutonomousAllowed
+        }
+    }
+}
+
+pub fn classify_connection_protocol(
+    protocol: &str,
+) -> Result<ConnectionProtocolDiscriminator, ConnectionRepositoryError> {
+    let trimmed = protocol.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PROTOCOL_BYTES
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+    {
+        return Err(ConnectionRepositoryError::InvalidInput("invalid protocol"));
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "acp" | "acp-v1" | "acp-v2" | "acp-stdio" => Ok(ConnectionProtocolDiscriminator::Acp),
+        "utcp" | "utcp-v1" | "utcp-http" | "utcp-cli" | "utcp-text" | "utcp-mcp" => {
+            Ok(ConnectionProtocolDiscriminator::Utcp)
+        }
+        "mcp" | "mcp-stdio" | "mcp-http" => Ok(ConnectionProtocolDiscriminator::Mcp),
+        "chat-completions"
+        | "openai-responses"
+        | "xai-responses"
+        | "anthropic-messages"
+        | "gemini-generate-content"
+        | "responses"
+        | "messages"
+        | "ollama" => Ok(ConnectionProtocolDiscriminator::LlmHttp),
+        "aegis-aip2-bin"
+        | "aegis-aip2-noise-xx"
+        | "ax25-clear"
+        | "soapy-ipc"
+        | "at-pdu"
+        | "dtn"
+        | "lora"
+        | "rfcomm"
+        | "ble"
+        | "rns"
+        | "sms"
+        | "serial"
+        | "sdr"
+        | "sbd"
+        | "coap+nbiot" => Ok(ConnectionProtocolDiscriminator::BeyondInternet),
+        _ => Err(ConnectionRepositoryError::InvalidInput("invalid protocol")),
     }
 }
 
@@ -855,87 +933,15 @@ impl ConnectionRepository {
         operation: &str,
         now_ms: u64,
     ) -> Result<bool, ConnectionRepositoryError> {
-        if workspace_id.trim().is_empty()
-            || owner_id.trim().is_empty()
-            || connection_id.trim().is_empty()
-            || data_class.trim().is_empty()
-            || operation.trim().is_empty()
-            || now_ms == 0
-        {
-            return Err(ConnectionRepositoryError::InvalidInput(
-                "invalid egress check",
-            ));
-        }
-        let allowed: Option<EgressCheckRow> = self
-            .connection
-            .query_row(
-                "SELECT g.connection_revision, c.revision, g.expires_at_ms,
-                        g.revoked_at_ms, c.enabled, c.endpoint
-                 FROM connection_egress_grants g
-                 JOIN provider_connections c ON c.connection_id = g.connection_id
-                 WHERE g.workspace_id = ?1 AND g.owner_id = ?2 AND g.connection_id = ?3 AND g.data_class = ?4 AND g.operation = ?5",
-                params![workspace_id, owner_id, connection_id, data_class, operation],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((
-            grant_connection_revision,
-            current_connection_revision,
-            expires_at_ms,
-            revoked_at_ms,
-            enabled,
-            endpoint,
-        )) = allowed
-        else {
-            return Ok(false);
-        };
-        let not_expired = expires_at_ms.is_none_or(|expires| {
-            u64::try_from(expires)
-                .ok()
-                .is_some_and(|value| value > now_ms)
-        });
-        if enabled != 1
-            || revoked_at_ms.is_some()
-            || grant_connection_revision != current_connection_revision
-            || !not_expired
-        {
-            return Ok(false);
-        }
-        if let Some((scheme, _)) = endpoint.split_once("://") {
-            if is_beyond_internet_scheme(scheme) {
-                let Some(policy) = self.get_transport_link_policy(connection_id)? else {
-                    return Ok(false);
-                };
-                if i64::try_from(policy.connection_revision).ok()
-                    != Some(current_connection_revision)
-                {
-                    return Ok(false);
-                }
-                if policy.pairing_mode == PairingMode::PairingXx
-                    && !policy.pairing_expires_at_ms.is_some_and(|exp| exp > now_ms)
-                {
-                    return Ok(false);
-                }
-                if !policy.allowed_wire_classes.iter().any(|c| c == data_class) {
-                    return Ok(false);
-                }
-                if is_part97_amateur(&policy.regulatory_domain, policy.band_freq_khz)
-                    && is_encrypted_wire_class(data_class)
-                {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
+        egress_allowed_on_conn(
+            &self.connection,
+            workspace_id,
+            owner_id,
+            connection_id,
+            data_class,
+            operation,
+            now_ms,
+        )
     }
 
     pub fn update_connection_pool_meta(
@@ -1047,7 +1053,9 @@ impl ConnectionRepository {
                 "invalid token generation update",
             ));
         }
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current: Option<i64> = tx
             .query_row(
                 "SELECT token_generation FROM provider_connections WHERE connection_id = ?1",
@@ -1231,7 +1239,9 @@ impl ConnectionRepository {
                 "continuation checkpoint exceeds 8 MiB per-checkpoint cap",
             ));
         }
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let conn_info: Option<(i64, i64, String)> = tx
             .query_row(
                 "SELECT enabled, token_generation, pool_group
@@ -1333,7 +1343,7 @@ impl ConnectionRepository {
         let pinned = self
             .connection
             .query_row(
-                "SELECT enabled, health_state, cooldown_until_ms, expires_at_ms, token_generation
+                "SELECT enabled, health_state, cooldown_until_ms, expires_at_ms, token_generation, auth_mode, protocol
                  FROM provider_connections
                  WHERE connection_id = ?1",
                 params![pinned_conn_id],
@@ -1344,11 +1354,25 @@ impl ConnectionRepository {
                         r.get::<_, Option<i64>>(2)?,
                         r.get::<_, Option<i64>>(3)?,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((enabled, health_state, cooldown_until, expires_at, current_gen_raw)) = pinned {
+        let mut pinned_mode_a_only = false;
+        if let Some((
+            enabled,
+            health_state,
+            cooldown_until,
+            expires_at,
+            current_gen_raw,
+            auth_mode,
+            protocol,
+        )) = pinned
+        {
+            pinned_mode_a_only = DualModeAuthPolicy::classify(&auth_mode, &protocol)
+                == DualModeAuthPolicy::ModeAInteractiveOnly;
             let current_gen = parse_u64(current_gen_raw)?;
             let cooling =
                 cooldown_until.is_some_and(|c| u64::try_from(c).ok().is_some_and(|v| v > now_ms));
@@ -1364,6 +1388,12 @@ impl ConnectionRepository {
                     token_generation: current_gen,
                 });
             }
+        }
+        if pinned_mode_a_only {
+            return Ok(SessionAffinityResolution::AccountBindingUnavailable {
+                status_code: 409,
+                reason: "Mode A interactive consumer session cannot auto-failover across pool accounts",
+            });
         }
         if cp_bytes == 0 {
             return Ok(SessionAffinityResolution::AccountBindingUnavailable {
@@ -1423,7 +1453,9 @@ impl ConnectionRepository {
                 "PAIRING_XX applies only to beyond-internet endpoints",
             ));
         }
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current: Option<i64> = tx
             .query_row(
                 "SELECT revision FROM provider_connections WHERE connection_id = ?1",
@@ -1486,10 +1518,11 @@ impl ConnectionRepository {
                 "pinned_endpoint pubkey does not match peer_static_pubkey_hex",
             ));
         }
-        let existing_policy = self
-            .get_transport_link_policy(connection_id)?
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_policy = get_transport_link_policy_on_conn(&tx, connection_id)?
             .ok_or(ConnectionRepositoryError::NotFound)?;
-        let tx = self.connection.transaction()?;
         let current_rev: Option<i64> = tx
             .query_row(
                 "SELECT revision FROM provider_connections WHERE connection_id = ?1",
@@ -1555,7 +1588,9 @@ impl ConnectionRepository {
         &mut self,
         input: TransportLinkPolicyInput,
     ) -> Result<TransportLinkPolicyRecord, ConnectionRepositoryError> {
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let conn_row: Option<(String, i64)> = tx
             .query_row(
                 "SELECT endpoint, revision FROM provider_connections WHERE connection_id = ?1",
@@ -1641,11 +1676,19 @@ impl ConnectionRepository {
                 "invalid transport TX request",
             ));
         }
-        let conn = self
-            .get_connection(&req.connection_id)?
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let conn = tx
+            .query_row(
+                "SELECT connection_id, provider_kind, endpoint, protocol, secret_ref, enabled, revision, updated_at_ms
+                 FROM provider_connections WHERE connection_id = ?1",
+                params![&req.connection_id],
+                row_to_connection,
+            )
+            .optional()?
             .ok_or(ConnectionRepositoryError::NotFound)?;
-        let policy = self
-            .get_transport_link_policy(&req.connection_id)?
+        let policy = get_transport_link_policy_on_conn(&tx, &req.connection_id)?
             .ok_or(ConnectionRepositoryError::PermissionDenied)?;
 
         if conn.revision != req.expected_connection_revision {
@@ -1684,7 +1727,8 @@ impl ConnectionRepository {
         {
             return Err(ConnectionRepositoryError::PermissionDenied);
         }
-        if !self.egress_allowed(
+        if !egress_allowed_on_conn(
+            &tx,
             &req.workspace_id,
             &req.owner_id,
             &req.connection_id,
@@ -1768,8 +1812,6 @@ impl ConnectionRepository {
             req.tx_power_dbm,
             req.airtime_ms,
         )?;
-
-        let tx = self.connection.transaction()?;
         let remaining_airtime = if let Some(cap_ms) = budget_cap_ms {
             let cutoff_ms = req.now_ms.saturating_sub(window_ms);
             let used_ms_i64: i64 = tx.query_row(
@@ -1959,9 +2001,7 @@ fn validate_connection_with_pairing(
             "invalid provider_kind",
         ));
     }
-    if protocol.trim().is_empty() || protocol.len() > MAX_PROTOCOL_BYTES {
-        return Err(ConnectionRepositoryError::InvalidInput("invalid protocol"));
-    }
+    let _ = classify_connection_protocol(protocol)?;
     validate_endpoint_with_pairing(endpoint, allow_pairing_xx)?;
     if let Some(secret_ref) = secret_ref {
         let valid_os_keyring_reference = secret_ref
@@ -2047,6 +2087,11 @@ pub fn validate_endpoint_with_pairing(
         ));
     }
     if matches!(scheme, "http" | "https") {
+        if endpoint.contains('\\') || authority.contains('\\') {
+            return Err(ConnectionRepositoryError::InvalidInput(
+                "endpoint scheme or authority is not allowed",
+            ));
+        }
         let host = authority.split('/').next().unwrap_or_default();
         if host.is_empty() {
             return Err(ConnectionRepositoryError::InvalidInput(
@@ -2158,16 +2203,146 @@ pub fn validate_endpoint_with_pairing(
     Ok(())
 }
 
+fn get_transport_link_policy_on_conn(
+    conn: &Connection,
+    connection_id: &str,
+) -> Result<Option<TransportLinkPolicyRecord>, ConnectionRepositoryError> {
+    conn.query_row(
+        "SELECT connection_id, connection_revision, transport_class, peer_static_pubkey_hex,
+                pairing_mode, pairing_expires_at_ms, regulatory_domain, mtu_bytes,
+                max_tx_power_dbm, duty_cycle_ppm, dwell_time_ms_cap, tariff_cap_minor_units,
+                allowed_wire_classes_json, band_freq_khz, tier2_declaration_id,
+                allow_unencrypted_amateur, coax_interlock_confirmed, updated_at_ms
+         FROM transport_link_policies WHERE connection_id = ?1",
+        params![connection_id],
+        row_to_transport_policy,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn egress_allowed_on_conn(
+    conn: &Connection,
+    workspace_id: &str,
+    owner_id: &str,
+    connection_id: &str,
+    data_class: &str,
+    operation: &str,
+    now_ms: u64,
+) -> Result<bool, ConnectionRepositoryError> {
+    if workspace_id.trim().is_empty()
+        || owner_id.trim().is_empty()
+        || connection_id.trim().is_empty()
+        || data_class.trim().is_empty()
+        || operation.trim().is_empty()
+        || now_ms == 0
+    {
+        return Err(ConnectionRepositoryError::InvalidInput(
+            "invalid egress check",
+        ));
+    }
+    let allowed: Option<EgressCheckRow> = conn
+        .query_row(
+            "SELECT g.connection_revision, c.revision, g.expires_at_ms,
+                    g.revoked_at_ms, c.enabled, c.endpoint
+             FROM connection_egress_grants g
+             JOIN provider_connections c ON c.connection_id = g.connection_id
+             WHERE g.workspace_id = ?1 AND g.owner_id = ?2 AND g.connection_id = ?3 AND g.data_class = ?4 AND g.operation = ?5",
+            params![workspace_id, owner_id, connection_id, data_class, operation],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        grant_connection_revision,
+        current_connection_revision,
+        expires_at_ms,
+        revoked_at_ms,
+        enabled,
+        endpoint,
+    )) = allowed
+    else {
+        return Ok(false);
+    };
+    let not_expired = expires_at_ms.is_none_or(|expires| {
+        u64::try_from(expires)
+            .ok()
+            .is_some_and(|value| value > now_ms)
+    });
+    if enabled != 1
+        || revoked_at_ms.is_some()
+        || grant_connection_revision != current_connection_revision
+        || !not_expired
+    {
+        return Ok(false);
+    }
+    if let Some((scheme, _)) = endpoint.split_once("://")
+        && is_beyond_internet_scheme(scheme)
+    {
+        let Some(policy) = get_transport_link_policy_on_conn(conn, connection_id)? else {
+            return Ok(false);
+        };
+        if i64::try_from(policy.connection_revision).ok() != Some(current_connection_revision) {
+            return Ok(false);
+        }
+        if policy.pairing_mode == PairingMode::PairingXx
+            && !policy.pairing_expires_at_ms.is_some_and(|exp| exp > now_ms)
+        {
+            return Ok(false);
+        }
+        if !policy.allowed_wire_classes.iter().any(|c| c == data_class) {
+            return Ok(false);
+        }
+        if is_part97_amateur(&policy.regulatory_domain, policy.band_freq_khz)
+            && is_encrypted_wire_class(data_class)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn is_loopback_host(authority: &str) -> bool {
-    let host = authority
-        .strip_prefix('[')
-        .and_then(|value| value.split_once(']').map(|(host, _)| host))
-        .unwrap_or_else(|| authority.split(':').next().unwrap_or(authority));
+    if authority.contains('\\') {
+        return false;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((host, rest)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || !port_str.parse::<u16>().is_ok_and(|p| p > 0) {
+                return false;
+            }
+        }
+        return host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port_str) = port_opt
+        && (port_str.is_empty() || !port_str.parse::<u16>().is_ok_and(|p| p > 0))
+    {
+        return false;
+    }
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<IpAddr>()
-            .map(|address| address.is_loopback())
-            .unwrap_or(false)
+            .is_ok_and(|address| address.is_loopback())
 }
 
 fn validate_model(
@@ -4700,5 +4875,92 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_bracketed_loopback_with_trailing_host_or_bad_port() {
+        assert!(validate_endpoint("http://[::1].attacker.example:8080/v1").is_err());
+        assert!(validate_endpoint("http://[localhost].attacker.example/v1").is_err());
+        assert!(validate_endpoint("http://[::1]:notaport/v1").is_err());
+        assert!(validate_endpoint("https://example.com\\@evil.com/v1").is_err());
+        assert!(validate_endpoint("http://[::1]:8080/v1").is_ok());
+    }
+
+    #[test]
+    fn acp_utcp_protocol_discriminator_and_mode_a_blocks_failover() {
+        assert_eq!(
+            classify_connection_protocol("acp-v2").unwrap(),
+            ConnectionProtocolDiscriminator::Acp
+        );
+        assert_eq!(
+            classify_connection_protocol("utcp-v1").unwrap(),
+            ConnectionProtocolDiscriminator::Utcp
+        );
+        assert!(classify_connection_protocol("unknown-proto").is_err());
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("mode_a.db");
+        let mut repo = ConnectionRepository::open(&db_path).unwrap();
+        let t0 = 1_750_000_000_000u64;
+
+        repo.upsert_connection(
+            "acp-primary",
+            "antigravity",
+            "http://127.0.0.1:9001",
+            "acp",
+            None,
+            true,
+            None,
+            t0,
+        )
+        .unwrap();
+        repo.upsert_connection(
+            "acp-backup",
+            "antigravity",
+            "http://127.0.0.1:9002",
+            "acp",
+            None,
+            true,
+            None,
+            t0,
+        )
+        .unwrap();
+        repo.update_connection_pool_meta(
+            "acp-primary",
+            "cli_delegated",
+            "acp-pool",
+            10,
+            "cooldown",
+            None,
+            t0 + 1,
+        )
+        .unwrap();
+        repo.update_connection_pool_meta(
+            "acp-backup",
+            "cli_delegated",
+            "acp-pool",
+            20,
+            "active",
+            None,
+            t0 + 2,
+        )
+        .unwrap();
+        repo.bind_session_affinity(
+            "sess-acp",
+            "acp-pool",
+            "acp-primary",
+            Some(b"checkpoint"),
+            t0 + 3,
+        )
+        .unwrap();
+
+        let res = repo.resolve_session_affinity("sess-acp", t0 + 4).unwrap();
+        assert!(matches!(
+            res,
+            SessionAffinityResolution::AccountBindingUnavailable {
+                status_code: 409,
+                ..
+            }
+        ));
     }
 }

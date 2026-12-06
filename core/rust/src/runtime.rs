@@ -242,12 +242,80 @@ impl AuthoritativeRuntime {
         if task.status != TaskStatus::Pending {
             return Err(RuntimeError::InvalidTransition(task.status));
         }
+        if self.ledger.task(task.task_id).is_some() {
+            return Err(RuntimeError::Task(TaskLedgerError::DuplicateTask(
+                task.task_id,
+            )));
+        }
+        if !TaskStatus::Pending.can_transition_to(TaskStatus::Ready)
+            || !TaskStatus::Ready.can_transition_to(TaskStatus::Admitted)
+            || !TaskStatus::Admitted.can_transition_to(TaskStatus::Running)
+        {
+            return Err(RuntimeError::InvalidTransition(task.status));
+        }
         constrain_request_to_task_deadline(&mut request, task.hard_deadline_ms);
-        self.ledger.insert_task(task).map_err(RuntimeError::Task)?;
-        self.ledger
-            .transition_status(request.task_id, TaskStatus::Ready)
-            .map_err(RuntimeError::Task)?;
-        self.admit_existing(request, now_ms, AttemptKind::Initial)
+        if let Err(reason) = self.admission.check_feasibility(&request, now_ms) {
+            return Ok(RuntimeAdmission::Rejected { reason });
+        }
+        let lane = lane_for_work_kind(request.work_kind);
+        if !self.lanes.try_acquire(lane) {
+            self.admission
+                .can_enqueue(&request)
+                .map_err(RuntimeError::Resource)?;
+            let task_id = task.task_id;
+            self.ledger.insert_task(task).map_err(RuntimeError::Task)?;
+            self.ledger
+                .transition_status(task_id, TaskStatus::Ready)
+                .map_err(RuntimeError::Task)?;
+            let position = self
+                .admission
+                .enqueue(request, now_ms)
+                .map_err(RuntimeError::Resource)?;
+            return Ok(RuntimeAdmission::Queued {
+                position,
+                reason: "execution lane at bounded capacity".to_string(),
+            });
+        }
+
+        let decision = self.admission.admit(request.clone(), now_ms);
+        match decision {
+            AdmissionDecision::Admitted(lease) => {
+                let task_id = task.task_id;
+                let inserted = self
+                    .ledger
+                    .insert_task(task)
+                    .and_then(|_| self.ledger.transition_status(task_id, TaskStatus::Ready))
+                    .and_then(|_| self.ledger.transition_status(task_id, TaskStatus::Admitted))
+                    .and_then(|_| self.ledger.transition_status(task_id, TaskStatus::Running));
+                if let Err(error) = inserted {
+                    let _ = self.admission.release(lease.lease_id);
+                    let _ = self.lanes.release(lane);
+                    return Err(RuntimeError::Task(error));
+                }
+                Ok(RuntimeAdmission::Admitted(ResourceLeaseToken::from_lease(
+                    &lease,
+                )))
+            }
+            AdmissionDecision::Queued { position, reason } => {
+                let _ = self.lanes.release(lane);
+                let task_id = task.task_id;
+                if let Err(error) = self
+                    .ledger
+                    .insert_task(task)
+                    .and_then(|_| self.ledger.transition_status(task_id, TaskStatus::Ready))
+                {
+                    let _ = self
+                        .admission
+                        .remove_queued(request.task_id, request.attempt_id);
+                    return Err(RuntimeError::Task(error));
+                }
+                Ok(RuntimeAdmission::Queued { position, reason })
+            }
+            AdmissionDecision::Rejected { reason } => {
+                let _ = self.lanes.release(lane);
+                Ok(RuntimeAdmission::Rejected { reason })
+            }
+        }
     }
 
     /// Start or re-enter one retry attempt identified by its task and attempt IDs.
@@ -358,6 +426,9 @@ impl AuthoritativeRuntime {
                     .validate_retry_start(request.task_id, request.attempt_id, now_ms)
                     .map_err(RuntimeError::Task)?;
             }
+        }
+        if let Err(reason) = self.admission.check_feasibility(&request, now_ms) {
+            return Ok(RuntimeAdmission::Rejected { reason });
         }
         if !self.lanes.try_acquire(lane) {
             let position = self
@@ -1957,5 +2028,41 @@ mod tests {
         runtime
             .configure_cooperative(CooperativeRuntimeMode::Shadow, &capabilities, &[])
             .unwrap();
+    }
+
+    #[test]
+    fn rejected_submit_does_not_orphan_task_in_ledger() {
+        let mut rt = single_slot_runtime(0);
+        let mut impossible = request(1, 1);
+        impossible.host_memory.bytes = u64::MAX;
+        let res = rt
+            .submit(TaskCard::new(1, vec![], 0, None, None), impossible, 1)
+            .unwrap();
+        assert!(matches!(res, RuntimeAdmission::Rejected { .. }));
+        assert!(rt.ledger.task(1).is_none());
+        assert!(matches!(
+            rt.submit(TaskCard::new(1, vec![], 0, None, None), request(1, 1), 2)
+                .unwrap(),
+            RuntimeAdmission::Admitted(_)
+        ));
+    }
+
+    #[test]
+    fn accelerator_request_without_accelerator_is_rejected_not_queued() {
+        let mut profile = crate::resource::HardwareProfile::probe();
+        profile.accelerators.clear();
+        let mut rt = AuthoritativeRuntime::new(60_000, &profile);
+        let req = ResourceRequest::minimal(1, WorkKind::Accelerator);
+        let res = rt
+            .submit(TaskCard::new(1, vec![], 0, None, None), req, 1)
+            .unwrap();
+        assert!(matches!(
+            res,
+            RuntimeAdmission::Rejected {
+                reason: ResourceError::CapabilityDenied(_)
+            }
+        ));
+        assert_eq!(rt.admission.queued(), 0);
+        assert!(rt.ledger.task(1).is_none());
     }
 }
