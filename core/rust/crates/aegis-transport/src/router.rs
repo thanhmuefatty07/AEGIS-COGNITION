@@ -49,6 +49,11 @@ impl TransportRouter {
         now_ms: u64,
     ) -> Result<RouteOutcome, TransportError> {
         peer.validate_pinning()?;
+        if peer.uri.starts_with("http://") || peer.uri.starts_with("https://") {
+            return Err(TransportError::InvalidEndpoint(
+                "http/https schemes are not permitted on transport router".to_string(),
+            ));
+        }
         if partition_state == ClusterPartitionState::WriterPartitioned
             && side_effect.pauses_on_partition()
         {
@@ -103,21 +108,49 @@ impl TransportRouter {
         adapter_idx: usize,
         now_ms: u64,
     ) -> Result<usize, TransportError> {
+        peer.validate_pinning()?;
+        if peer.uri.starts_with("http://") || peer.uri.starts_with("https://") {
+            return Err(TransportError::InvalidEndpoint(
+                "http/https schemes are not permitted on transport router".to_string(),
+            ));
+        }
         let adapter = self
             .adapters
             .get(adapter_idx)
             .ok_or_else(|| TransportError::Unavailable("missing adapter index".to_string()))?;
+        let caps = adapter.capabilities();
+        if caps.rx_only {
+            return Err(TransportError::InvalidEndpoint(
+                "cannot flush DTN queue over rx-only adapter".to_string(),
+            ));
+        }
+        if peer.encrypted && !caps.encryption_allowed {
+            return Err(TransportError::RegulatoryBlocked(
+                "adapter regulatory profile forbids encrypted frames".to_string(),
+            ));
+        }
         let mut sent = 0usize;
         while let Some((bundle, side_effect)) = self.dtn_store.pop_next_with_class(now_ms)? {
-            let cbor = bundle.encode_cbor()?;
+            let cbor = match bundle.encode_cbor() {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.dtn_store.enqueue(
+                        &bundle,
+                        side_effect,
+                        ClusterPartitionState::WriterReachable,
+                        now_ms,
+                    )?;
+                    return Err(err);
+                }
+            };
             if let Err(err) = adapter.send_frame(peer, &cbor, now_ms).await {
                 // Re-enqueue preserving the bundle's original side_effect_class
-                let _ = self.dtn_store.enqueue(
+                self.dtn_store.enqueue(
                     &bundle,
                     side_effect,
                     ClusterPartitionState::WriterReachable,
                     now_ms,
-                );
+                )?;
                 return Err(err);
             }
             sent += 1;

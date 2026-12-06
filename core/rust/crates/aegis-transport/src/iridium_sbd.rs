@@ -174,7 +174,7 @@ impl TransportAdapter for IridiumSbdAdapter {
         now_ms: u64,
     ) -> TransportFuture<'a, SendReceipt> {
         Box::pin(async move {
-            peer.validate_pinning()?;
+            peer.validate_pinning_for_schemes(&["sbd", "dtn"])?;
             let (_cmd, binary_with_cksum) = build_sbdwb_command(frame)?;
             self.governor.admit_and_charge(
                 &self.policy,

@@ -1219,3 +1219,116 @@ fn differential_oracle_gsm7_and_codec_edge_cases() {
         assert_eq!(rec.encode_vec(), Err(WireError::InvalidField));
     }
 }
+
+#[test]
+fn uvarint_rejects_overflow_10th_byte_and_non_canonical_trailing_zeros() {
+    let base = CompactTaskFrame {
+        aip_kind: AipKind::TaskClaim,
+        status: TaskStatus::InProgress,
+        run_short_id: short_id_u32("run-01"),
+        sender_short_id: short_id_u16("coord"),
+        recipient_short_id: short_id_u16("worker"),
+        task_id: 1,
+        delta_seq: 0,
+        goal_revision: 1,
+        goal_round: 1,
+        handles: HVec::new(),
+        resource_hashes: HVec::new(),
+        metric_deltas: HVec::new(),
+    };
+    let mut valid_wire = [0u8; 64];
+    let n = base.encode(&mut valid_wire).unwrap();
+    // Bytes 0..9 are tag(1) + run_short_id(4) + sender(2) + recipient(2) = 9 bytes;
+    // task_id varint starts at index 9 (1 byte for task_id=1), followed by delta_seq(1), goal_rev(1), goal_round(1), counts(3).
+    let tail = &valid_wire[10..n];
+
+    // S3A-CR-03 (a): 10th byte with part > 1 (0x7F -> overflows u64) must fail closed.
+    let mut overflow_wire = Vec::new();
+    overflow_wire.extend_from_slice(&valid_wire[..9]);
+    overflow_wire.extend_from_slice(&[0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7F]);
+    overflow_wire.extend_from_slice(tail);
+    assert_eq!(
+        CompactTaskFrame::decode(&overflow_wire),
+        Err(WireError::InvalidField)
+    );
+
+    // S3A-CR-03 (b): non-canonical trailing zero byte `[0x81, 0x00]` must fail closed.
+    let mut non_canon_wire = Vec::new();
+    non_canon_wire.extend_from_slice(&valid_wire[..9]);
+    non_canon_wire.extend_from_slice(&[0x81, 0x00]);
+    non_canon_wire.extend_from_slice(tail);
+    assert_eq!(
+        CompactTaskFrame::decode(&non_canon_wire),
+        Err(WireError::InvalidField)
+    );
+
+    // Canonical u64::MAX (`0xFF` x 9 + `0x01`) and 16384 (`[0x80, 0x80, 0x01]`) must still decode cleanly.
+    let mut max_task = base.clone();
+    max_task.task_id = u64::MAX;
+    let mut max_buf = [0u8; 64];
+    let max_n = max_task.encode(&mut max_buf).unwrap();
+    assert_eq!(
+        CompactTaskFrame::decode(&max_buf[..max_n]).unwrap(),
+        max_task
+    );
+
+    let mut pow2_task = base;
+    pow2_task.task_id = 16_384;
+    let mut pow2_buf = [0u8; 64];
+    let pow2_n = pow2_task.encode(&mut pow2_buf).unwrap();
+    assert_eq!(
+        CompactTaskFrame::decode(&pow2_buf[..pow2_n]).unwrap(),
+        pow2_task
+    );
+}
+
+#[test]
+fn rs_erasure_aligns_k_max_64_across_encode_and_reconstruct() {
+    // S3A-CR-15: k = 65 must be rejected by both encode and reconstruct (even with 0 erasures).
+    let data_65 = vec![vec![0xAAu8; 8]; 65];
+    let data_refs_65: Vec<&[u8]> = data_65.iter().map(Vec::as_slice).collect();
+    let mut par_65 = vec![vec![0u8; 8]; 2];
+    let mut par_refs_65: Vec<&mut [u8]> = par_65.iter_mut().map(Vec::as_mut_slice).collect();
+    assert_eq!(
+        rs_erasure_encode_shards(&data_refs_65, &mut par_refs_65),
+        Err(WireError::InvalidFecParameters)
+    );
+
+    let shards_65: Vec<Option<&[u8]>> = (0..67)
+        .map(|i| {
+            Some(if i < 65 {
+                data_65[i].as_slice()
+            } else {
+                par_65[i - 65].as_slice()
+            })
+        })
+        .collect();
+    let mut out_65 = vec![vec![0u8; 8]; 65];
+    let mut out_refs_65: Vec<&mut [u8]> = out_65.iter_mut().map(Vec::as_mut_slice).collect();
+    assert_eq!(
+        rs_erasure_reconstruct_shards(65, 2, &shards_65, &mut out_refs_65),
+        Err(WireError::InvalidFecParameters)
+    );
+
+    // k = 64 succeeds end-to-end with erasure recovery.
+    let data_64: Vec<Vec<u8>> = (0..64u8)
+        .map(|i| vec![i.wrapping_mul(3).wrapping_add(1); 8])
+        .collect();
+    let data_refs_64: Vec<&[u8]> = data_64.iter().map(Vec::as_slice).collect();
+    let mut par_64 = vec![vec![0u8; 8]; 2];
+    {
+        let mut par_refs_64: Vec<&mut [u8]> = par_64.iter_mut().map(Vec::as_mut_slice).collect();
+        rs_erasure_encode_shards(&data_refs_64, &mut par_refs_64).unwrap();
+    }
+    let mut recv_64: Vec<Option<&[u8]>> = data_refs_64.iter().copied().map(Some).collect();
+    recv_64[0] = None;
+    recv_64[63] = None;
+    recv_64.push(Some(par_64[0].as_slice()));
+    recv_64.push(Some(par_64[1].as_slice()));
+    let mut out_64 = vec![vec![0u8; 8]; 64];
+    {
+        let mut out_refs_64: Vec<&mut [u8]> = out_64.iter_mut().map(Vec::as_mut_slice).collect();
+        rs_erasure_reconstruct_shards(64, 2, &recv_64, &mut out_refs_64).unwrap();
+    }
+    assert_eq!(out_64, data_64);
+}

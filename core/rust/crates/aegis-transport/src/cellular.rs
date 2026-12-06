@@ -238,7 +238,7 @@ impl TransportAdapter for CellularSmsAdapter {
         now_ms: u64,
     ) -> TransportFuture<'a, SendReceipt> {
         Box::pin(async move {
-            peer.validate_pinning()?;
+            peer.validate_pinning_for_schemes(&["sms"])?;
             let e164 = peer
                 .uri
                 .strip_prefix("sms://")
@@ -405,7 +405,7 @@ impl TransportAdapter for NbIotUdpAdapter {
         now_ms: u64,
     ) -> TransportFuture<'a, SendReceipt> {
         Box::pin(async move {
-            peer.validate_pinning()?;
+            peer.validate_pinning_for_schemes(&["coap+nbiot", "nbiot", "dtn"])?;
             if frame.len() > self.caps.mtu_bytes {
                 return Err(TransportError::MtuExceeded {
                     len: frame.len(),

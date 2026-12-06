@@ -123,15 +123,16 @@ impl KissDecoder {
                 self.escape_next = false;
             } else if b == KISS_FESC {
                 self.escape_next = true;
+                continue;
             } else {
                 self.buf.push(b);
-                if self.buf.len() > 2048 {
-                    self.in_frame = false;
-                    self.buf.clear();
-                    return Err(TransportError::InvalidFrame(
-                        "KISS frame exceeds 2048 B bound".to_string(),
-                    ));
-                }
+            }
+            if self.buf.len() > 2048 {
+                self.in_frame = false;
+                self.buf.clear();
+                return Err(TransportError::InvalidFrame(
+                    "KISS frame exceeds 2048 B bound".to_string(),
+                ));
             }
         }
         Ok(frames)
@@ -209,6 +210,7 @@ pub struct RNodeSerialAdapter {
     bw_hz: u32,
     sf: u8,
     decoder: Mutex<KissDecoder>,
+    pending_frames: Mutex<VecDeque<ReceivedFrame>>,
 }
 
 impl RNodeSerialAdapter {
@@ -251,6 +253,7 @@ impl RNodeSerialAdapter {
             bw_hz,
             sf,
             decoder: Mutex::new(KissDecoder::default()),
+            pending_frames: Mutex::new(VecDeque::new()),
         })
     }
 }
@@ -278,7 +281,7 @@ impl TransportAdapter for RNodeSerialAdapter {
         now_ms: u64,
     ) -> TransportFuture<'a, SendReceipt> {
         Box::pin(async move {
-            peer.validate_pinning()?;
+            peer.validate_pinning_for_schemes(&["lora", "rns", "dtn"])?;
             if frame.len() > self.caps.mtu_bytes {
                 return Err(TransportError::MtuExceeded {
                     len: frame.len(),
@@ -286,7 +289,12 @@ impl TransportAdapter for RNodeSerialAdapter {
                 });
             }
             let sf = peer.sf.unwrap_or(self.sf);
-            let bw_hz = peer.bw_khz.map_or(self.bw_hz, |k| k * 1000);
+            let bw_hz = match peer.bw_khz {
+                Some(k) => k
+                    .checked_mul(1000)
+                    .ok_or_else(|| TransportError::InvalidEndpoint("bw_khz overflow".into()))?,
+                None => self.bw_hz,
+            };
             let freq_khz = peer.freq_khz.unwrap_or(self.freq_hz / 1000);
             let tx_power = peer.tx_power_dbm.unwrap_or(self.policy.max_tx_power_dbm);
             let toa_us = lora_time_on_air_us(sf, bw_hz, frame.len())
@@ -318,32 +326,43 @@ impl TransportAdapter for RNodeSerialAdapter {
 
     fn recv_frame(&self, timeout_ms: u64) -> TransportFuture<'_, Option<ReceivedFrame>> {
         Box::pin(async move {
-            let mut buf = [0u8; 512];
+            if let Some(frame) = self.pending_frames.lock().await.pop_front() {
+                return Ok(Some(frame));
+            }
             let dur = tokio::time::Duration::from_millis(timeout_ms.max(1));
-            let read_res = tokio::time::timeout(dur, self.port.read(&mut buf)).await;
-            let Ok(Ok(n)) = read_res else {
-                return Ok(None);
-            };
-            if n == 0 {
-                return Ok(None);
-            }
-            let frames = self.decoder.lock().await.push_bytes(&buf[..n])?;
-            for f in frames {
-                if f.command == RNODE_CMD_DATA {
-                    return Ok(Some(ReceivedFrame {
-                        peer_id: "rnode-serial".to_string(),
-                        payload: f.payload,
-                        telemetry: LinkTelemetry {
-                            rssi_dbm: None,
-                            snr_db: None,
-                            lqi: None,
-                            freq_hz: Some(u64::from(self.freq_hz)),
-                            timestamp_ms: 1,
-                        },
-                    }));
+            let fut = async {
+                let mut buf = [0u8; 512];
+                loop {
+                    let n = self.port.read(&mut buf).await?;
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    let frames = self.decoder.lock().await.push_bytes(&buf[..n])?;
+                    let mut pending = self.pending_frames.lock().await;
+                    for f in frames {
+                        if f.command == RNODE_CMD_DATA {
+                            pending.push_back(ReceivedFrame {
+                                peer_id: "rnode-serial".to_string(),
+                                payload: f.payload,
+                                telemetry: LinkTelemetry {
+                                    rssi_dbm: None,
+                                    snr_db: None,
+                                    lqi: None,
+                                    freq_hz: Some(u64::from(self.freq_hz)),
+                                    timestamp_ms: 1,
+                                },
+                            });
+                        }
+                    }
+                    if let Some(first) = pending.pop_front() {
+                        return Ok(Some(first));
+                    }
                 }
+            };
+            match tokio::time::timeout(dur, fut).await {
+                Ok(res) => res,
+                Err(_) => Ok(None),
             }
-            Ok(None)
         })
     }
 }
@@ -382,6 +401,7 @@ pub struct VirtualKissLoraAdapter {
     local_rx: VirtualKissBus,
     remote_tx: VirtualKissBus,
     decoder: Mutex<KissDecoder>,
+    pending_frames: Mutex<VecDeque<ReceivedFrame>>,
 }
 
 impl VirtualKissLoraAdapter {
@@ -420,6 +440,7 @@ impl VirtualKissLoraAdapter {
             local_rx,
             remote_tx,
             decoder: Mutex::new(KissDecoder::default()),
+            pending_frames: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -447,7 +468,7 @@ impl TransportAdapter for VirtualKissLoraAdapter {
         now_ms: u64,
     ) -> TransportFuture<'a, SendReceipt> {
         Box::pin(async move {
-            peer.validate_pinning()?;
+            peer.validate_pinning_for_schemes(&["lora", "rns", "dtn"])?;
             if frame.len() > self.caps.mtu_bytes {
                 return Err(TransportError::MtuExceeded {
                     len: frame.len(),
@@ -455,7 +476,12 @@ impl TransportAdapter for VirtualKissLoraAdapter {
                 });
             }
             let sf = peer.sf.unwrap_or(self.sf);
-            let bw_hz = peer.bw_khz.map_or(self.bw_hz, |k| k * 1000);
+            let bw_hz = match peer.bw_khz {
+                Some(k) => k
+                    .checked_mul(1000)
+                    .ok_or_else(|| TransportError::InvalidEndpoint("bw_khz overflow".into()))?,
+                None => self.bw_hz,
+            };
             let freq_khz = peer.freq_khz.unwrap_or(self.freq_hz / 1000);
             let tx_power = peer.tx_power_dbm.unwrap_or(self.policy.max_tx_power_dbm);
             let toa_us = lora_time_on_air_us(sf, bw_hz, frame.len())
@@ -495,16 +521,20 @@ impl TransportAdapter for VirtualKissLoraAdapter {
 
     fn recv_frame(&self, timeout_ms: u64) -> TransportFuture<'_, Option<ReceivedFrame>> {
         Box::pin(async move {
+            if let Some(frame) = self.pending_frames.lock().await.pop_front() {
+                return Ok(Some(frame));
+            }
             let dur = tokio::time::Duration::from_millis(timeout_ms.max(1));
             let fut = async {
                 loop {
                     let item = self.local_rx.wire_bytes.lock().await.pop_front();
                     if let Some((peer_id, kiss_bytes, rssi, snr, freq_hz)) = item {
                         let frames = self.decoder.lock().await.push_bytes(&kiss_bytes)?;
+                        let mut pending = self.pending_frames.lock().await;
                         for f in frames {
                             if f.command == RNODE_CMD_DATA {
-                                return Ok(Some(ReceivedFrame {
-                                    peer_id,
+                                pending.push_back(ReceivedFrame {
+                                    peer_id: peer_id.clone(),
                                     payload: f.payload,
                                     telemetry: LinkTelemetry {
                                         rssi_dbm: Some(rssi),
@@ -513,8 +543,11 @@ impl TransportAdapter for VirtualKissLoraAdapter {
                                         freq_hz: Some(freq_hz),
                                         timestamp_ms: 1,
                                     },
-                                }));
+                                });
                             }
+                        }
+                        if let Some(first) = pending.pop_front() {
+                            return Ok(Some(first));
                         }
                         continue;
                     }
@@ -526,5 +559,56 @@ impl TransportAdapter for VirtualKissLoraAdapter {
                 Err(_) => Ok(None),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn virtual_kiss_recv_preserves_coalesced_frames() {
+        let (k_a, k_b) = virtual_kiss_pair();
+        let gov = Arc::new(PersistedTransportGovernor::open_in_memory().unwrap());
+        let adapter = VirtualKissLoraAdapter::new(
+            "lora-coalesced",
+            255,
+            921_400_000,
+            125_000,
+            9,
+            gov,
+            GovernorPolicy {
+                connection_id: "lora-coalesced".to_string(),
+                transport_class: "lora".to_string(),
+                regulatory_profile: RegulatoryProfile::VnMicAs923_2,
+                max_tx_power_dbm: 14,
+                duty_cycle_ppm: 100_000,
+                dwell_time_ms_cap: 0,
+                tariff_cap_minor_units: None,
+                tier2_declaration_id: None,
+                coax_interlock_confirmed: false,
+            },
+            k_a.clone(),
+            k_b,
+        );
+        let mut coalesced = KissFrame::data(b"kiss-one".to_vec()).encode();
+        coalesced.extend_from_slice(&KissFrame::data(b"kiss-two".to_vec()).encode());
+        k_a.wire_bytes.lock().await.push_back((
+            "peer-1".to_string(),
+            coalesced,
+            -80,
+            8.0,
+            921_400_000,
+        ));
+        k_a.notify.notify_one();
+
+        let f1 = adapter.recv_frame(100).await.unwrap().expect("first frame");
+        let f2 = adapter
+            .recv_frame(100)
+            .await
+            .unwrap()
+            .expect("second coalesced frame");
+        assert_eq!(f1.payload, b"kiss-one");
+        assert_eq!(f2.payload, b"kiss-two");
     }
 }

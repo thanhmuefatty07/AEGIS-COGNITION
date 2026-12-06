@@ -14,6 +14,7 @@ pub const RNS_DEST_HASH_LEN: usize = 16;
 pub const RNS_HEADER_TYPE_1_OVERHEAD: usize = 19;
 pub const RNS_HEADER_TYPE_2_OVERHEAD: usize = 35;
 pub const RNS_MAX_HOPS: u8 = 128;
+pub const RNS_MAX_ROUTES: usize = 1024;
 
 /// Computes the 16-byte self-certifying Reticulum destination hash from X25519 + Ed25519 public keys.
 pub fn reticulum_destination_hash(
@@ -208,7 +209,10 @@ pub struct RouteEntry {
 pub struct ReticulumRouter {
     local_transport_id: [u8; RNS_DEST_HASH_LEN],
     routes: HashMap<[u8; RNS_DEST_HASH_LEN], RouteEntry>,
+    route_order: VecDeque<[u8; RNS_DEST_HASH_LEN]>,
+    max_routes: usize,
     seen_hashes: VecDeque<[u8; 32]>,
+    seen_announces: VecDeque<[u8; 32]>,
     max_seen: usize,
 }
 
@@ -217,9 +221,33 @@ impl ReticulumRouter {
         Self {
             local_transport_id,
             routes: HashMap::new(),
+            route_order: VecDeque::new(),
+            max_routes: RNS_MAX_ROUTES,
             seen_hashes: VecDeque::with_capacity(1024),
+            seen_announces: VecDeque::with_capacity(1024),
             max_seen: 1024,
         }
+    }
+
+    pub fn with_max_routes(mut self, max_routes: usize) -> Self {
+        self.max_routes = max_routes.max(1);
+        self
+    }
+
+    pub fn route_count(&self) -> usize {
+        self.routes.len()
+    }
+
+    fn announce_dedup_hash(announce: &ReticulumAnnounce) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(announce.destination_hash);
+        hasher.update(announce.enc_pub);
+        hasher.update(announce.sig_pub);
+        hasher.update(announce.random_hash);
+        let digest = hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
     }
 
     pub fn ingest_announce(
@@ -235,12 +263,34 @@ impl ReticulumRouter {
                 "Reticulum announce hop ceiling reached".to_string(),
             ));
         }
+        let announce_hash = Self::announce_dedup_hash(announce);
+        if self.seen_announces.contains(&announce_hash) {
+            return Ok(());
+        }
+        if self.seen_announces.len() >= self.max_seen {
+            self.seen_announces.pop_front();
+        }
+        self.seen_announces.push_back(announce_hash);
+
         let next_hops = hops + 1;
-        let should_update = match self.routes.get(&announce.destination_hash) {
-            Some(existing) => next_hops <= existing.hop_count,
+        let existing_hop_count = self
+            .routes
+            .get(&announce.destination_hash)
+            .map(|e| e.hop_count);
+        let should_update = match existing_hop_count {
+            Some(existing_hops) => next_hops < existing_hops,
             None => true,
         };
         if should_update {
+            if existing_hop_count.is_none() {
+                while self.routes.len() >= self.max_routes {
+                    let Some(oldest) = self.route_order.pop_front() else {
+                        break;
+                    };
+                    self.routes.remove(&oldest);
+                }
+                self.route_order.push_back(announce.destination_hash);
+            }
             self.routes.insert(
                 announce.destination_hash,
                 RouteEntry {

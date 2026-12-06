@@ -201,6 +201,12 @@ impl EvidenceStore {
                     if !binding.verify() {
                         return Err(EvidenceError::InvalidBinding);
                     }
+                    if let Some(existing) = store.bindings.get(&binding.evidence_ref_hash)
+                        && (existing.artifact_hash != binding.artifact_hash
+                            || existing.ast_signature_hash != binding.ast_signature_hash)
+                    {
+                        return Err(EvidenceError::InvalidBinding);
+                    }
                     store.bindings.insert(binding.evidence_ref_hash, binding);
                 }
                 WAL_TAG_AUDIT => {
@@ -230,20 +236,47 @@ impl EvidenceStore {
         }
         let mut encoded = Vec::from(&WAL_MAGIC[..]);
         for binding in self.bindings.values() {
-            append_wal_frame(&mut encoded, WAL_TAG_BINDING, &encode_binding(binding));
+            append_wal_frame(&mut encoded, WAL_TAG_BINDING, &encode_binding(binding))?;
         }
         for record in &self.audit {
-            append_wal_frame(&mut encoded, WAL_TAG_AUDIT, &encode_audit_record(record)?);
+            append_wal_frame(&mut encoded, WAL_TAG_AUDIT, &encode_audit_record(record)?)?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(path)
-            .map_err(|err| EvidenceError::Io(err.to_string()))?;
-        file.write_all(&encoded)
-            .and_then(|()| file.sync_all())
-            .map_err(|err| EvidenceError::Io(err.to_string()))
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("evidence.wal");
+        let tmp_name = format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|err| EvidenceError::Io(err.to_string()))?;
+            if let Err(err) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(EvidenceError::Io(err.to_string()));
+            }
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(EvidenceError::Io(err.to_string()));
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 
     pub fn sealed_digest(&self) -> [u8; 32] {
@@ -265,16 +298,22 @@ impl EvidenceStore {
             return Err(EvidenceError::InvalidBinding);
         }
         let evidence_ref_hash = binding.evidence_ref_hash;
+        if let Some(existing) = self.bindings.get(&evidence_ref_hash)
+            && (existing.artifact_hash != binding.artifact_hash
+                || existing.ast_signature_hash != binding.ast_signature_hash)
+        {
+            return Err(EvidenceError::InvalidBinding);
+        }
         let next_audit =
             self.next_audit_record(evidence_ref_hash, "bind", EvidenceLifecycleState::Bound);
         if let Some(wal_path) = &self.wal_path {
             let mut batch = Vec::new();
-            append_wal_frame(&mut batch, WAL_TAG_BINDING, &encode_binding(&binding));
+            append_wal_frame(&mut batch, WAL_TAG_BINDING, &encode_binding(&binding))?;
             append_wal_frame(
                 &mut batch,
                 WAL_TAG_AUDIT,
                 &encode_audit_record(&next_audit)?,
-            );
+            )?;
             append_bytes_to_wal(wal_path, &batch)?;
         }
         self.bindings.insert(evidence_ref_hash, binding);
@@ -299,7 +338,7 @@ impl EvidenceStore {
                 &mut batch,
                 WAL_TAG_AUDIT,
                 &encode_audit_record(&next_audit)?,
-            );
+            )?;
             append_bytes_to_wal(wal_path, &batch)?;
         }
         self.audit.push(next_audit);
@@ -347,20 +386,26 @@ impl EvidenceStore {
     }
 }
 
-fn wal_frame_mac(tag: u8, payload: &[u8]) -> [u8; 32] {
+fn wal_frame_mac(tag: u8, payload: &[u8]) -> Result<[u8; 32], EvidenceError> {
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| EvidenceError::CorruptWal("wal frame payload exceeds u32::MAX".to_string()))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"aegis-evidence-wal-frame-v1");
     hasher.update(&[tag]);
-    hasher.update(&(payload.len() as u32).to_le_bytes());
+    hasher.update(&payload_len.to_le_bytes());
     hasher.update(payload);
-    *hasher.finalize().as_bytes()
+    Ok(*hasher.finalize().as_bytes())
 }
 
-fn append_wal_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+fn append_wal_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) -> Result<(), EvidenceError> {
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| EvidenceError::CorruptWal("wal frame payload exceeds u32::MAX".to_string()))?;
+    let mac = wal_frame_mac(tag, payload)?;
     out.push(tag);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
     out.extend_from_slice(payload);
-    out.extend_from_slice(&wal_frame_mac(tag, payload));
+    out.extend_from_slice(&mac);
+    Ok(())
 }
 
 fn append_bytes_to_wal(wal_path: &Path, batch: &[u8]) -> Result<(), EvidenceError> {
@@ -394,7 +439,7 @@ fn decode_wal_frame(bytes: &[u8]) -> Result<(u8, &[u8], usize), EvidenceError> {
     }
     let payload = &bytes[5..payload_end];
     let stored_mac = &bytes[payload_end..total_len];
-    if wal_frame_mac(tag, payload).as_slice() != stored_mac {
+    if wal_frame_mac(tag, payload)?.as_slice() != stored_mac {
         return Err(EvidenceError::CorruptWal("frame mac mismatch".to_string()));
     }
     Ok((tag, payload, total_len))
@@ -567,6 +612,29 @@ mod tests {
             EvidenceStore::verify_wal_file(&wal_path),
             Err(EvidenceError::CorruptWal(_))
         ));
+        let _ = fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn bind_rejects_conflicting_overwrite_and_persist_to_wal_is_atomic() {
+        let wal_path = temp_wal_path("atomic_conflict");
+        let _ = fs::remove_file(&wal_path);
+        let ref_h = hash("ref-1");
+        let b1 = EvidenceBinding::new(ref_h, hash("art-1"), hash("ast-1"), 10).unwrap();
+        let b2_conflict = EvidenceBinding::new(ref_h, hash("art-2"), hash("ast-1"), 11).unwrap();
+
+        let mut store = EvidenceStore::open_or_create(&wal_path).unwrap();
+        store.bind(b1.clone()).unwrap();
+        assert!(matches!(
+            store.bind(b2_conflict),
+            Err(EvidenceError::InvalidBinding)
+        ));
+        assert_eq!(store.get(ref_h).unwrap(), b1);
+
+        // Persisting WAL must overwrite atomically without leaving temp files behind.
+        store.persist_to_wal(&wal_path).unwrap();
+        let reloaded = EvidenceStore::verify_wal_file(&wal_path).unwrap();
+        assert_eq!(reloaded.sealed_digest(), store.sealed_digest());
         let _ = fs::remove_file(&wal_path);
     }
 }

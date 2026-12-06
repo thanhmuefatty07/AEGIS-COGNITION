@@ -876,7 +876,7 @@ pub fn rs_decode_in_place(
 }
 
 /// Generates `parity_shards` systematic GF(256) MDS erasure parity shards from `data_shards`
-/// (`k = data_shards.len()`, `m = parity_shards.len()`, `k + m <= 255`, equal shard length).
+/// (`k = data_shards.len()`, `m = parity_shards.len()`, `1 <= k <= 64`, `k + m <= 255`, equal shard length).
 ///
 /// Uses a Cauchy matrix `C[r][c] = 1 / ((k + r) ^ c)` over GF(2^8), which is guaranteed
 /// invertible for every `k x k` submatrix when `k + m <= 255`.
@@ -886,7 +886,7 @@ pub fn rs_erasure_encode_shards(
 ) -> Result<(), WireError> {
     let k = data_shards.len();
     let m = parity_shards.len();
-    if k == 0 || m == 0 || k + m > 255 {
+    if k == 0 || k > 64 || m == 0 || k + m > 255 {
         return Err(err_invalid_fec_params());
     }
     let shard_len = data_shards[0].len();
@@ -922,7 +922,8 @@ pub fn rs_erasure_reconstruct_shards(
     shards: &[Option<&[u8]>],
     out_data: &mut [&mut [u8]],
 ) -> Result<(), WireError> {
-    if k == 0 || m == 0 || k + m > 255 || shards.len() != k + m || out_data.len() != k {
+    // Max k supported on stack without alloc: 64 shards (16 KiB+ payload at 255B/shard).
+    if k == 0 || k > 64 || m == 0 || k + m > 255 || shards.len() != k + m || out_data.len() != k {
         return Err(err_invalid_fec_params());
     }
     let shard_len = out_data[0].len();
@@ -958,10 +959,6 @@ pub fn rs_erasure_reconstruct_shards(
 
     // Build k x k encoding matrix M where row i corresponds to shard index `avail[i]`,
     // and invert M in place via Gauss-Jordan over GF(2^8) using fixed stack buffers.
-    // Max k supported on stack without alloc: 64 shards (16 KiB+ payload at 255B/shard).
-    if k > 64 {
-        return Err(err_invalid_fec_params());
-    }
     let backend = detect_gf_simd_backend();
     let mut mat = [[0u8; 64]; 64];
     let mut inv = [[0u8; 64]; 64];

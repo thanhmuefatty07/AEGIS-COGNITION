@@ -1328,6 +1328,12 @@ fn read_uvarint(input: &[u8], cursor: &mut usize) -> Result<u64, WireError> {
     for _ in 0..10 {
         let byte = read_u8(input, cursor)?;
         let part = u64::from(byte & 0x7F);
+        if shift == 63 && part > 1 {
+            return Err(WireError::InvalidField);
+        }
+        if (byte & 0x80) == 0 && shift > 0 && part == 0 {
+            return Err(WireError::InvalidField);
+        }
         acc |= part.checked_shl(shift).ok_or(WireError::InvalidField)?;
         if (byte & 0x80) == 0 {
             return Ok(acc);

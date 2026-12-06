@@ -18,12 +18,14 @@ ciborium = "0.2.2"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 rusqlite = { version = "0.42", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 serial2-tokio = "0.1.26"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 zeroize = "1.8"
+
+[target.'cfg(unix)'.dependencies]
+serde_json = "1.0"
 
 [dev-dependencies]
 heapless = { version = "0.9", default-features = false }

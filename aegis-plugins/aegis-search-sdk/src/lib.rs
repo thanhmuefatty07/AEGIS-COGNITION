@@ -15,6 +15,8 @@ pub enum SearchError {
     Http(String),
     #[error("pipeline step failed: {0}")]
     Pipeline(String),
+    #[error("serialization failed: {0}")]
+    Serde(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -230,10 +232,95 @@ impl Default for SearchClient {
     }
 }
 
+const MAX_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FETCH_REDIRECTS: usize = 5;
+
+fn is_disallowed_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] & 0xFE) == 18)
+        || o[0] >= 240
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ipv4(v4);
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return is_disallowed_ipv4(v4);
+            }
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xFE00) == 0xFC00 // ULA fc00::/7
+                || (s[0] & 0xFFC0) == 0xFE80 // Link-local fe80::/10
+        }
+    }
+}
+
+async fn validate_and_resolve_fetch_url(
+    url: &Url,
+) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, SearchError> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(SearchError::InvalidUrl);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(SearchError::InvalidUrl);
+    }
+    let port = url.port_or_known_default().ok_or(SearchError::InvalidUrl)?;
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if is_disallowed_ipv4(v4) {
+                return Err(SearchError::InvalidUrl);
+            }
+            Ok(None)
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if is_disallowed_ip(std::net::IpAddr::V6(v6)) {
+                return Err(SearchError::InvalidUrl);
+            }
+            Ok(None)
+        }
+        Some(url::Host::Domain(domain)) => {
+            if domain.is_empty()
+                || domain.eq_ignore_ascii_case("localhost")
+                || domain.to_ascii_lowercase().ends_with(".localhost")
+            {
+                return Err(SearchError::InvalidUrl);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|_| SearchError::InvalidUrl)?
+                .collect();
+            if addrs.is_empty() || addrs.iter().any(|addr| is_disallowed_ip(addr.ip())) {
+                return Err(SearchError::InvalidUrl);
+            }
+            Ok(Some((domain.to_string(), addrs)))
+        }
+        None => Err(SearchError::InvalidUrl),
+    }
+}
+
 impl SearchClient {
     pub fn new() -> Self {
         Self {
             http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .pool_max_idle_per_host(32)
                 .build()
                 .expect("reqwest client config is static"),
@@ -270,17 +357,68 @@ impl SearchClient {
         url: &str,
         extract_mode: ExtractMode,
     ) -> Result<SearchCandidate, SearchError> {
-        let parsed = Url::parse(url).map_err(|_| SearchError::InvalidUrl)?;
-        let response = self
-            .http
-            .get(parsed)
-            .send()
+        let mut current = Url::parse(url).map_err(|_| SearchError::InvalidUrl)?;
+        let mut redirects = 0usize;
+        let mut response = loop {
+            let pinned = validate_and_resolve_fetch_url(&current).await?;
+            let resp = if let Some((domain, addrs)) = pinned {
+                let pinned_client = reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(30))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve_to_addrs(&domain, &addrs)
+                    .build()
+                    .map_err(|error| SearchError::Http(error.to_string()))?;
+                pinned_client
+                    .get(current.clone())
+                    .send()
+                    .await
+                    .map_err(|error| SearchError::Http(error.to_string()))?
+            } else {
+                self.http
+                    .get(current.clone())
+                    .send()
+                    .await
+                    .map_err(|error| SearchError::Http(error.to_string()))?
+            };
+
+            if resp.status().is_redirection() {
+                redirects += 1;
+                if redirects > MAX_FETCH_REDIRECTS {
+                    return Err(SearchError::Http("too many redirects".to_string()));
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or(SearchError::InvalidUrl)?;
+                current = current.join(loc).map_err(|_| SearchError::InvalidUrl)?;
+                continue;
+            }
+            break resp;
+        };
+
+        if let Some(content_len) = response.content_length()
+            && content_len > MAX_FETCH_BODY_BYTES as u64
+        {
+            return Err(SearchError::Http(format!(
+                "response body length {content_len} exceeds {MAX_FETCH_BODY_BYTES} byte cap"
+            )));
+        }
+        let mut raw_body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|error| SearchError::Http(error.to_string()))?;
-        let body = response
-            .text()
-            .await
-            .map_err(|error| SearchError::Http(error.to_string()))?;
+            .map_err(|error| SearchError::Http(error.to_string()))?
+        {
+            if raw_body.len().saturating_add(chunk.len()) > MAX_FETCH_BODY_BYTES {
+                return Err(SearchError::Http(format!(
+                    "response body exceeded {MAX_FETCH_BODY_BYTES} byte cap"
+                )));
+            }
+            raw_body.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&raw_body).into_owned();
         let extracted = match extract_mode {
             ExtractMode::Text => strip_html_tags(&body),
             ExtractMode::Html => body,
@@ -556,9 +694,10 @@ fn strip_html_tags(html: &str) -> String {
     out
 }
 
-pub fn candidate_hash(candidate: &SearchCandidate) -> [u8; 32] {
-    let payload = serde_json::to_vec(candidate).unwrap_or_default();
-    *blake3::hash(&payload).as_bytes()
+pub fn candidate_hash(candidate: &SearchCandidate) -> Result<[u8; 32], SearchError> {
+    let payload =
+        serde_json::to_vec(candidate).map_err(|err| SearchError::Serde(err.to_string()))?;
+    Ok(*blake3::hash(&payload).as_bytes())
 }
 
 pub type SharedSearchClient = Arc<SearchClient>;
@@ -619,5 +758,38 @@ mod tests {
             artifact_hash,
             ast_signature_hash
         ));
+    }
+
+    #[tokio::test]
+    async fn fetch_url_blocks_non_http_schemes_and_ssrf_ips_and_candidate_hash_returns_result() {
+        let client = SearchClient::new();
+        for blocked in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://127.0.0.1:80/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.1/admin",
+            "http://172.16.0.5/metrics",
+            "http://[::1]:8080/local",
+            "http://[fd00::1]/ula",
+            "http://[fe80::1]/link-local",
+            "http://localhost/local",
+            "http://[::ffff:127.0.0.1]/mapped",
+        ] {
+            assert!(
+                matches!(
+                    client.fetch_url(blocked, ExtractMode::Text).await,
+                    Err(SearchError::InvalidUrl)
+                ),
+                "fetch_url must reject SSRF/scheme URL: {blocked}"
+            );
+        }
+
+        let cand = SearchCandidate::new("c1", "Title", "Body", 500_000);
+        let h1 = candidate_hash(&cand).unwrap();
+        let h2 = candidate_hash(&cand).unwrap();
+        assert_eq!(h1, h2);
+        assert!(h1.iter().any(|&b| b != 0));
     }
 }

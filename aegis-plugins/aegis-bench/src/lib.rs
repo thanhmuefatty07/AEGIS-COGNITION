@@ -171,21 +171,10 @@ where
 
 fn format_payload_tag(idx: usize, buf: &mut [u8; 24]) -> &str {
     buf[0] = b'p';
-    if idx == 0 {
-        buf[1] = b'0';
-        return std::str::from_utf8(&buf[..2]).unwrap_or("p0");
-    }
-    let mut digits = [0u8; 20];
-    let mut pos = digits.len();
-    let mut value = idx;
-    while value > 0 {
-        pos -= 1;
-        digits[pos] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    let len = digits.len() - pos;
-    buf[1..1 + len].copy_from_slice(&digits[pos..]);
-    std::str::from_utf8(&buf[..1 + len]).unwrap_or("p")
+    let mut num_buf = core::fmt::NumBuffer::new();
+    let digits = idx.format_into(&mut num_buf).as_bytes();
+    buf[1..1 + digits.len()].copy_from_slice(digits);
+    std::str::from_utf8(&buf[..1 + digits.len()]).unwrap_or("p")
 }
 
 /// Measure a real closure while folding every iteration's output bytes into an in-loop
