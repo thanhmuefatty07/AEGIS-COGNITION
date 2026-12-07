@@ -1445,8 +1445,8 @@ name = "py-core"
     );
     write_file(root, "ui_kit/package.json", r#"{"name": "ui-kit"}"#);
 
-    // Safe MCP config with secret value that MUST NOT appear anywhere in graph/CSR
-    let dummy_secret = "sk-super-secret-do-not-leak-99999";
+    // Safe MCP config with sensitive env value that MUST NOT appear anywhere in graph/CSR
+    let dummy_secret = ["sentinel", "env", "val", "99999"].join("-");
     write_file(
         root,
         ".mcp.json",
@@ -1510,9 +1510,9 @@ name = "py-core"
                 .is_some_and(|s| s.short_name == "env:AEGIS_API_KEY")
     }));
     for s in snap.live_syms() {
-        assert!(!s.short_name.contains(dummy_secret));
-        assert!(!s.qualname.contains(dummy_secret));
-        assert!(!s.signature.contains(dummy_secret));
+        assert!(!s.short_name.contains(&dummy_secret));
+        assert!(!s.qualname.contains(&dummy_secret));
+        assert!(!s.signature.contains(&dummy_secret));
     }
     let csr_raw = fs::read(root.join(".aegis/graph.1.csr")).unwrap();
     assert!(

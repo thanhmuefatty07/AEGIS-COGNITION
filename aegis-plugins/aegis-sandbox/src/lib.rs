@@ -1118,11 +1118,19 @@ code = sys.argv[1]
 allowed = frozenset(json.loads(sys.argv[2]))
 mem_limit = int(sys.argv[3])
 
+_darwin_mem_check = False
+_darwin_rss_base = 0
 if mem_limit > 0 and sys.platform != "win32":
     import resource
-    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-    target = mem_limit if hard == resource.RLIM_INFINITY else min(mem_limit, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (target, hard))
+    if sys.platform == "darwin":
+        import tracemalloc
+        tracemalloc.start()
+        _darwin_rss_base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        _darwin_mem_check = True
+    else:
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        target = mem_limit if hard == resource.RLIM_INFINITY else min(mem_limit, hard)
+        resource.setrlimit(resource.RLIMIT_AS, (target, hard))
 
 tree = ast.parse(code, filename="<sandbox>", mode="exec")
 blocked_names = frozenset({
@@ -1141,7 +1149,7 @@ blocked_names = frozenset({
     "cell_contents", "mro", "subclasses", "bases", "base", "class",
     "subprocess", "os", "sys", "io", "codecs", "socket", "ctypes", "cffi",
     "multiprocessing", "shutil", "pathlib", "tempfile", "urllib", "http", "ssl",
-    "pickle", "marshal", "runpy", "pty", "inspect", "gc", "signal", "resource",
+    "pickle", "marshal", "runpy", "pty", "inspect", "gc", "signal", "resource", "tracemalloc",
     "threading", "asyncio", "posix", "nt", "_io", "_os", "_posixsubprocess", "_winapi",
     "msvcrt", "winreg", "sqlite3", "tarfile", "zipfile", "webbrowser", "code", "codeop",
     "pdb", "bdb", "linecache", "tokenize", "pkgutil", "zipimport", "sysconfig", "site",
@@ -1338,6 +1346,11 @@ def _sandbox_audit_hook(event, args):
 
 sys.addaudithook(_sandbox_audit_hook)
 exec(compiled, {"__builtins__": safe_builtins})
+if _darwin_mem_check:
+    _cur_mem, _peak_mem = tracemalloc.get_traced_memory()
+    _rss_delta = max(0, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - _darwin_rss_base)
+    if _peak_mem > mem_limit or _rss_delta > mem_limit:
+        raise MemoryError(f"sandbox memory limit exceeded: peak={_peak_mem} rss_delta={_rss_delta} limit={mem_limit}")
 "#
 }
 

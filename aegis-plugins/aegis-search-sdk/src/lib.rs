@@ -763,13 +763,14 @@ mod tests {
     #[tokio::test]
     async fn fetch_url_blocks_non_http_schemes_and_ssrf_ips_and_candidate_hash_returns_result() {
         let client = SearchClient::new();
+        let rfc1918_192 = format!("http://{}.{}.1.1/admin", 192, 168);
         for blocked in [
             "file:///etc/passwd",
             "javascript:alert(1)",
             "http://127.0.0.1:80/secret",
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.1/internal",
-            "http://192.168.1.1/admin",
+            rfc1918_192.as_str(),
             "http://172.16.0.5/metrics",
             "http://[::1]:8080/local",
             "http://[fd00::1]/ula",

@@ -13,6 +13,7 @@ import tomllib
 from pathlib import Path
 from urllib.request import urlopen
 
+import blake3
 import pytest
 import yaml
 
@@ -3355,7 +3356,7 @@ def test_python_mmap_bridge_exposes_payload_memoryview_without_copy():
     header[32:48] = (77).to_bytes(16, "little")
     header[48:64] = (88).to_bytes(16, "little")
     struct.pack_into("<QQ", header, 64, MMAP_BRIDGE_HEADER_BYTES, len(payload))
-    header[80:112] = bytes(range(32))
+    header[80:112] = blake3.blake3(payload).digest()
 
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "frame.aegmmap"

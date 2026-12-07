@@ -1,5 +1,5 @@
 {
-  "artifact_hash": "36c3f762681bd535a4e38026e3b9ece4e6f0c5c70feb528e314896c29cc49239",
+  "artifact_hash": "a8ab394e156b99f2707db9727f99c0d4f9ea234f32ba4281315c90caefa1599c",
   "layer_hierarchy": [
     "L0_core_rust",
     "L1_ffi_bridge",
@@ -1318,6 +1318,21 @@
       "performance_budget": "Deterministic execution; zero unbounded allocation on hot path"
     },
     {
+      "canonical_owner": "core/rust/src/protocol.rs",
+      "capability_id": "CAP-RS-PROTOCOL",
+      "consumers": [
+        "core/rust/src/ffi/protocol.rs",
+        "aegis_cognition/mcp_server.py"
+      ],
+      "domain": "Type-State ACP v1/v2 Framer, UTCP v1.0.1 Validator, Cache-First Prefix Planner & Dual-Mode ToS Compliance Policy Gate",
+      "layer": "L0_core_rust",
+      "module": "protocol",
+      "owning_tests": [
+        "core/rust/src/tests.rs"
+      ],
+      "performance_budget": "Deterministic execution; zero unbounded allocation on hot path"
+    },
+    {
       "canonical_owner": "core/rust/src/replay.rs",
       "capability_id": "CAP-RS-REPLAY",
       "consumers": [
@@ -1550,7 +1565,7 @@
     "duplicate_canonical_owner_count": 0,
     "python_owner_module_count": 20,
     "python_public_export_count": 268,
-    "rust_public_module_count": 52,
+    "rust_public_module_count": 53,
     "surface_capability_count": 4,
     "unmapped_export_count": 0,
     "workspace_plugin_crate_count": 6

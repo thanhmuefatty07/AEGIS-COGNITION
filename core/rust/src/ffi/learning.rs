@@ -2297,11 +2297,64 @@ pub fn aegis_hypergraph_analyze_json(py: Python<'_>, payload_json: String) -> Py
     })
 }
 
-fn graph_core_query_json_inner(
-    workspace_root: &str,
-    query: &str,
-    top_k: usize,
-) -> Result<(bool, String), (bool, String)> {
+const MAX_CACHED_GRAPH_CORE_ENGINES: usize = 8;
+
+type GraphCoreEngineLru = (
+    std::collections::VecDeque<std::path::PathBuf>,
+    std::collections::HashMap<std::path::PathBuf, std::sync::Arc<aegis_graph_core::GraphEngine>>,
+);
+
+static GRAPH_CORE_ENGINES: std::sync::OnceLock<parking_lot::Mutex<GraphCoreEngineLru>> =
+    std::sync::OnceLock::new();
+
+fn get_or_open_graph_core_engine(
+    root_path: &std::path::Path,
+) -> Result<std::sync::Arc<aegis_graph_core::GraphEngine>, (bool, String)> {
+    let canon = std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+    let cache = GRAPH_CORE_ENGINES.get_or_init(|| {
+        parking_lot::Mutex::new((
+            std::collections::VecDeque::new(),
+            std::collections::HashMap::new(),
+        ))
+    });
+    if canon.join(".aegis").is_dir() {
+        let engine = aegis_graph_core::GraphEngine::open_or_build(&canon)
+            .map_err(|err| (false, format!("graph-core open_or_build failed: {err}")))?;
+        let mut guard = cache.lock();
+        if !guard.1.contains_key(&canon) {
+            if guard.0.len() >= MAX_CACHED_GRAPH_CORE_ENGINES
+                && let Some(evicted) = guard.0.pop_front()
+            {
+                guard.1.remove(&evicted);
+            }
+            guard.0.push_back(canon.clone());
+        }
+        guard.1.insert(canon, std::sync::Arc::clone(&engine));
+        return Ok(engine);
+    }
+    {
+        let guard = cache.lock();
+        if let Some(existing) = guard.1.get(&canon) {
+            return Ok(std::sync::Arc::clone(existing));
+        }
+    }
+    let built = aegis_graph_core::GraphEngine::build(&canon, false)
+        .map_err(|err| (false, format!("graph-core build failed: {err}")))?;
+    let mut guard = cache.lock();
+    if let Some(existing) = guard.1.get(&canon) {
+        return Ok(std::sync::Arc::clone(existing));
+    }
+    if guard.0.len() >= MAX_CACHED_GRAPH_CORE_ENGINES
+        && let Some(evicted) = guard.0.pop_front()
+    {
+        guard.1.remove(&evicted);
+    }
+    guard.0.push_back(canon.clone());
+    guard.1.insert(canon, std::sync::Arc::clone(&built));
+    Ok(built)
+}
+
+fn validate_graph_core_workspace(workspace_root: &str) -> Result<&std::path::Path, (bool, String)> {
     let trimmed_root = workspace_root.trim();
     if trimmed_root.is_empty() || trimmed_root.contains('\0') {
         return Err((
@@ -2309,13 +2362,20 @@ fn graph_core_query_json_inner(
             "workspace_root must be a valid non-empty path".to_owned(),
         ));
     }
+    Ok(std::path::Path::new(trimmed_root))
+}
+
+fn graph_core_query_json_inner(
+    workspace_root: &str,
+    query: &str,
+    top_k: usize,
+) -> Result<(bool, String), (bool, String)> {
+    let root_path = validate_graph_core_workspace(workspace_root)?;
     if query.trim().is_empty() || query.len() > 4_096 {
         return Err((true, "query must be bounded non-empty text".to_owned()));
     }
     let bounded_k = top_k.clamp(1, 256);
-    let root_path = std::path::Path::new(trimmed_root);
-    let engine = aegis_graph_core::GraphEngine::build(root_path, false)
-        .map_err(|err| (false, format!("graph-core build failed: {err}")))?;
+    let engine = get_or_open_graph_core_engine(root_path)?;
     let status = engine.status();
     let snap = engine.snapshot();
     let hits = engine.retrieve(query, bounded_k);
@@ -2378,6 +2438,165 @@ pub fn aegis_graph_core_query_json(
                 Err((false, msg)) => Err(pyo3::exceptions::PyRuntimeError::new_err(msg)),
             },
         )?
+    })
+}
+
+fn graph_core_section_json_inner(
+    workspace_root: &str,
+    target: &str,
+    max_chars: usize,
+) -> Result<(bool, String), (bool, String)> {
+    let root_path = validate_graph_core_workspace(workspace_root)?;
+    let trimmed_target = target.trim();
+    if trimmed_target.is_empty() || trimmed_target.len() > 2_048 {
+        return Err((
+            true,
+            "target must be bounded non-empty section query".to_owned(),
+        ));
+    }
+    let bounded_chars = max_chars.clamp(128, aegis_graph_core::protocol::MAX_SECTION_CHARS);
+    let engine = get_or_open_graph_core_engine(root_path)?;
+    let slice = engine
+        .query_section(trimmed_target, bounded_chars)
+        .map_err(|err| (false, format!("graph-core section lookup failed: {err}")))?;
+    let out = match slice {
+        Some(sec) => serde_json::json!({
+            "schema": "aegis-graph-core-section-v1",
+            "found": true,
+            "section": sec,
+        }),
+        None => serde_json::json!({
+            "schema": "aegis-graph-core-section-v1",
+            "found": false,
+            "section": serde_json::Value::Null,
+        }),
+    };
+    serde_json::to_string(&out)
+        .map(|s| (true, s))
+        .map_err(|err| {
+            (
+                false,
+                format!("graph-core section JSON serialization failed: {err}"),
+            )
+        })
+}
+
+#[pyfunction]
+#[pyo3(signature = (workspace_root, target, max_chars=8_000))]
+pub fn aegis_graph_core_section_json(
+    py: Python<'_>,
+    workspace_root: String,
+    target: String,
+    max_chars: usize,
+) -> PyResult<String> {
+    py.detach(move || {
+        py_safe(
+            move || match graph_core_section_json_inner(&workspace_root, &target, max_chars) {
+                Ok((_, payload)) => Ok(payload),
+                Err((true, msg)) => Err(pyo3::exceptions::PyValueError::new_err(msg)),
+                Err((false, msg)) => Err(pyo3::exceptions::PyRuntimeError::new_err(msg)),
+            },
+        )?
+    })
+}
+
+fn graph_core_blast_radius_json_inner(
+    workspace_root: &str,
+    changed_paths: &[String],
+    max_hops: u8,
+    include_seams: bool,
+    include_tests: bool,
+    token_budget: usize,
+) -> Result<(bool, String), (bool, String)> {
+    let root_path = validate_graph_core_workspace(workspace_root)?;
+    if changed_paths.is_empty() || changed_paths.len() > 256 {
+        return Err((
+            true,
+            "changed_paths must contain 1..=256 relative paths".to_owned(),
+        ));
+    }
+    let bounded_hops = max_hops.clamp(1, 6);
+    let bounded_budget = token_budget.clamp(64, 16_384);
+    let engine = get_or_open_graph_core_engine(root_path)?;
+    let (res, rendered) = engine.blast_radius_with_budget(
+        changed_paths,
+        bounded_hops,
+        include_seams,
+        include_tests,
+        bounded_budget,
+    );
+    let impacted: Vec<serde_json::Value> = res
+        .impacted_syms
+        .iter()
+        .take(128)
+        .map(|s| {
+            serde_json::json!({
+                "sym_id": s.sym_id,
+                "hop": s.hop,
+                "impact_score": s.impact_score,
+                "via_rel": format!("{:?}", s.via_rel),
+            })
+        })
+        .collect();
+    let touched_seams: Vec<serde_json::Value> = res
+        .touched_seams
+        .iter()
+        .take(64)
+        .map(|ts| {
+            serde_json::json!({
+                "src_sym_id": ts.src_sym_id,
+                "dst_sym_id": ts.dst_sym_id,
+                "rel_kind": format!("{:?}", ts.rel_kind),
+            })
+        })
+        .collect();
+    let out = serde_json::json!({
+        "schema": "aegis-graph-core-blast-v1",
+        "changed_files": res.changed_files,
+        "impacted_count": res.impacted_syms.len(),
+        "impacted_syms": impacted,
+        "touched_seams": touched_seams,
+        "affected_test_syms": res.affected_test_syms,
+        "affected_test_commands": res.affected_test_commands,
+        "rendered": rendered,
+        "estimated_tokens": aegis_graph_core::protocol::estimate_tokens(&rendered),
+    });
+    serde_json::to_string(&out)
+        .map(|s| (true, s))
+        .map_err(|err| {
+            (
+                false,
+                format!("graph-core blast JSON serialization failed: {err}"),
+            )
+        })
+}
+
+#[pyfunction]
+#[pyo3(signature = (workspace_root, changed_paths, max_hops=2, include_seams=true, include_tests=true, token_budget=384))]
+pub fn aegis_graph_core_blast_radius_json(
+    py: Python<'_>,
+    workspace_root: String,
+    changed_paths: Vec<String>,
+    max_hops: u8,
+    include_seams: bool,
+    include_tests: bool,
+    token_budget: usize,
+) -> PyResult<String> {
+    py.detach(move || {
+        py_safe(move || {
+            match graph_core_blast_radius_json_inner(
+                &workspace_root,
+                &changed_paths,
+                max_hops,
+                include_seams,
+                include_tests,
+                token_budget,
+            ) {
+                Ok((_, payload)) => Ok(payload),
+                Err((true, msg)) => Err(pyo3::exceptions::PyValueError::new_err(msg)),
+                Err((false, msg)) => Err(pyo3::exceptions::PyRuntimeError::new_err(msg)),
+            }
+        })?
     })
 }
 
@@ -2490,7 +2709,11 @@ pub fn aegis_hypergraph_open(
                     if engine.csr_lsm.live_node_count() != engine.graph.node_count()
                         || manifest_stale
                     {
-                        let _ = engine.compact_csr_to(&path);
+                        engine.compact_csr_to(&path).map_err(|e| {
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "compact csr failed: {e}"
+                            ))
+                        })?;
                     }
                 }
             }

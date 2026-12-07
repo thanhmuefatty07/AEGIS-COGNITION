@@ -651,10 +651,12 @@ fn reject_symlink_path(path: &Path) -> Result<(), AuthKeeperError> {
 
 const MAX_AUTH_STATE_FILE_BYTES: u64 = 1024 * 1024;
 
-fn read_regular_file_nofollow(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+fn read_regular_file_nofollow_result(path: &Path) -> Result<Vec<u8>, bool> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Err(false);
+    };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return None;
+        return Err(false);
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -669,30 +671,40 @@ fn read_regular_file_nofollow(path: &Path) -> Option<Vec<u8>> {
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(path).ok()?;
-    let opened_meta = file.metadata().ok()?;
+    let Ok(file) = opts.open(path) else {
+        return Err(false);
+    };
+    let Ok(opened_meta) = file.metadata() else {
+        return Err(false);
+    };
     if !opened_meta.is_file() || opened_meta.file_type().is_symlink() {
-        return None;
+        return Err(false);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         if (opened_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return None;
+            return Err(false);
         }
     }
     if opened_meta.len() > MAX_AUTH_STATE_FILE_BYTES {
-        return None;
+        return Err(true);
     }
     use std::io::Read as _;
     let mut buf = Vec::with_capacity(opened_meta.len().min(MAX_AUTH_STATE_FILE_BYTES) as usize);
     let mut limited = file.take(MAX_AUTH_STATE_FILE_BYTES + 1);
-    limited.read_to_end(&mut buf).ok()?;
-    if (buf.len() as u64) > MAX_AUTH_STATE_FILE_BYTES {
-        return None;
+    if limited.read_to_end(&mut buf).is_err() {
+        return Err(false);
     }
-    Some(buf)
+    if (buf.len() as u64) > MAX_AUTH_STATE_FILE_BYTES {
+        return Err(true);
+    }
+    Ok(buf)
+}
+
+fn read_regular_file_nofollow(path: &Path) -> Option<Vec<u8>> {
+    read_regular_file_nofollow_result(path).ok()
 }
 
 /// Portable cross-process exclusive advisory file lock (`flock` on Unix, `LockFileEx` on Windows).
@@ -982,27 +994,28 @@ pub fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
     std::fs::rename(path, &candidate).ok().map(|()| candidate)
 }
 
-fn try_read_json_object(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let bytes = read_regular_file_nofollow(path)?;
-    let raw = std::str::from_utf8(&bytes).ok()?;
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+fn try_read_json_object(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>, bool> {
+    let bytes = read_regular_file_nofollow_result(path)?;
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return Err(true);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Err(true);
+    };
     match val {
-        serde_json::Value::Object(map) => Some(map),
-        _ => None,
+        serde_json::Value::Object(map) => Ok(map),
+        _ => Err(true),
     }
 }
 
-/// Read a private JSON object safely; on corruption, quarantine the corrupt primary file
-/// and automatically recover from a verified `.bak` snapshot when present (never following symlinks).
+/// Read a private JSON object safely; on verified corruption, quarantine the corrupt primary file
+/// and automatically recover from a verified `.bak` snapshot when present (never following symlinks
+/// and never quarantining on transient I/O / permission errors).
 pub fn read_private_json_or_quarantine(path: &Path) -> serde_json::Map<String, serde_json::Value> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return serde_json::Map::new();
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return serde_json::Map::new();
-    }
-    if let Some(map) = try_read_json_object(path) {
-        return map;
+    match try_read_json_object(path) {
+        Ok(map) => return map,
+        Err(false) => return serde_json::Map::new(),
+        Err(true) => {}
     }
 
     let _ = quarantine_corrupt_file(path);
@@ -1011,14 +1024,19 @@ pub fn read_private_json_or_quarantine(path: &Path) -> serde_json::Map<String, s
         && !bak_meta.file_type().is_symlink()
         && bak_meta.file_type().is_file()
     {
-        if let Some(recovered) = try_read_json_object(&bak_path) {
-            let val = serde_json::Value::Object(recovered.clone());
-            if let Ok(encoded) = serde_json::to_vec(&canonicalize_json(&val)) {
-                let _ = write_bytes_private_atomic(path, &encoded);
+        match try_read_json_object(&bak_path) {
+            Ok(recovered) => {
+                let val = serde_json::Value::Object(recovered.clone());
+                if let Ok(encoded) = serde_json::to_vec(&canonicalize_json(&val)) {
+                    let _ = write_bytes_private_atomic(path, &encoded);
+                }
+                return recovered;
             }
-            return recovered;
+            Err(true) => {
+                let _ = quarantine_corrupt_file(&bak_path);
+            }
+            Err(false) => {}
         }
-        let _ = quarantine_corrupt_file(&bak_path);
     }
     serde_json::Map::new()
 }

@@ -853,6 +853,7 @@ def test_s3b_10_11_12_oauth_keeper_cache_model_norm_and_cli(tmp_path: Path, monk
     # S3B-10: transient OSError must NOT quarantine private JSON; ValueError DOES quarantine
     locked_file = tmp_path / "oauth.json"
     locked_file.write_text('{"ok": true}', encoding="utf-8")
+    monkeypatch.setattr("core.python.aegis.oauth_keeper._load_native_nerve", lambda: None)
     monkeypatch.setattr(Path, "read_text", lambda _self, **_kwargs: (_ for _ in ()).throw(PermissionError("locked")))
     with pytest.raises(PermissionError):
         read_private_json_or_quarantine(locked_file)

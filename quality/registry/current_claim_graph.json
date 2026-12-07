@@ -1138,8 +1138,8 @@
     "future_obligations": 20,
     "invariants": 46,
     "mapped_surfaces": 24,
-    "surfaces": 335,
-    "unmapped_surfaces": 311,
+    "surfaces": 338,
+    "unmapped_surfaces": 314,
     "unmapped_verifications": 35,
     "unresolved_code_references": 0,
     "verifications": 92
@@ -4401,13 +4401,13 @@
     "all_surfaces_mapped": false,
     "critical_high_risk_mapped": false,
     "criticality_known": false,
-    "unmapped_surface_count": 311
+    "unmapped_surface_count": 314
   },
   "mode": "SHADOW",
   "phase": "PHASE_1_CLAIM_EVIDENCE_GRAPH",
   "schema": "aese-shadow-claim-evidence-graph-v1",
-  "source_head": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
-  "source_tree_sha256": "28477b56d65165b6d75874b3961177a1c36ddcbc623b9ede279442a8fae8a757",
+  "source_head": "242f8f97dfd07593f9a8f117ec0c93c8a540188d",
+  "source_tree_sha256": "3ee130549e909138436b24846edf118549d7d62d3cae61b00deddd95717d6d4e",
   "status": "SHADOW_GRAPH_PARTIAL_MAPPING_SELECTION_DISABLED",
   "surfaces": [
     {
@@ -5653,6 +5653,19 @@
       "kind": "PYTHON_TEST",
       "mapping_status": "NOT_MAPPED",
       "path": "tests/test_challenger_m8_4_fail_closed.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-PYTHON_TEST-55AA0BB038762FDA",
+      "kind": "PYTHON_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "tests/test_p2_l2_acp_token_remediations.py",
       "release_critical": "UNKNOWN",
       "release_criticality": "UNKNOWN",
       "risk": "UNKNOWN",
@@ -7215,6 +7228,19 @@
     },
     {
       "claim_refs": [],
+      "id": "AESE-RUST_UNIT_TEST-45C762786B2EF79E",
+      "kind": "RUST_UNIT_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "core/rust/src/protocol.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
       "id": "AESE-RUST_UNIT_TEST-46ED997DC22D6598",
       "kind": "RUST_UNIT_TEST",
       "mapping_status": "NOT_MAPPED",
@@ -7423,6 +7449,19 @@
       "security_criticality": "UNKNOWN",
       "target": null,
       "unknown_dependency_policy": null
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-RUST_UNIT_TEST-789B3FF0884F7AE8",
+      "kind": "RUST_UNIT_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "core/rust/src/memory/frame.rs",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
     },
     {
       "claim_refs": [],
@@ -9729,6 +9768,6 @@
       "source_id": "AESE-011"
     }
   ],
-  "worktree_epoch": "6b41536c31593f9a5a8eb015bd92d498f4f1aada286ba8d1ecf73a4164967726",
+  "worktree_epoch": "db5fdd09dc39082feef18d29c2cb287effe125f54e3a09881acbf3eea9218eb7",
   "worktree_status": "DIRTY"
 }

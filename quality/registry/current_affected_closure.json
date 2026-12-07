@@ -15,9 +15,11 @@
     "core/rust/src/licensing.rs",
     "core/rust/src/memory/ast_extract.rs",
     "core/rust/src/memory/csr_lsm.rs",
+    "core/rust/src/memory/frame.rs",
     "core/rust/src/memory/hypergraph.rs",
     "core/rust/src/physical.rs",
     "core/rust/src/placement.rs",
+    "core/rust/src/protocol.rs",
     "core/rust/src/replay.rs",
     "core/rust/src/resource.rs",
     "core/rust/src/resource_platform.rs",
@@ -26,7 +28,7 @@
     "core/rust/src/security/bench_lint.rs",
     "core/rust/src/telemetry.rs"
   ],
-  "artifact_hash": "3299c1b91a01da6118cd533b96c33e519980751066febf6fd6a0e9b29f71ffb6",
+  "artifact_hash": "5387c1ca211b0106cee74e88d2702d089d25eb49e3c410673672d3dfdde2c26a",
   "changed_paths": [
     "core/rust/src/gt96.rs"
   ],
@@ -60,6 +62,7 @@
     "core/rust/src/physical.rs",
     "core/rust/src/placement.rs",
     "core/rust/src/policy.rs",
+    "core/rust/src/protocol.rs",
     "core/rust/src/replay.rs",
     "core/rust/src/resource.rs",
     "core/rust/src/resource_platform.rs",
@@ -388,6 +391,7 @@
     "core/rust/src/ffi/lab.rs",
     "core/rust/src/ffi/learning.rs",
     "core/rust/src/ffi/mmap.rs",
+    "core/rust/src/ffi/protocol.rs",
     "core/rust/src/ffi/runtime.rs",
     "core/rust/src/ffi/security.rs",
     "core/rust/src/ffi/source_watcher.rs",
@@ -427,6 +431,7 @@
     "core/rust/src/physical.rs",
     "core/rust/src/placement.rs",
     "core/rust/src/policy.rs",
+    "core/rust/src/protocol.rs",
     "core/rust/src/replay.rs",
     "core/rust/src/resource.rs",
     "core/rust/src/resource_platform.rs",
@@ -459,6 +464,7 @@
     "desktop/packaging/sidecar_entry.py",
     "desktop/src-tauri/src/main.rs",
     "desktop/src-tauri/src/sidecar.rs",
+    "desktop/src/cockpit_control_plane.ts",
     "desktop/src/event_bus.ts",
     "desktop/src/mcp_registry_selection.js",
     "desktop/src/preview_backend.ts",
@@ -468,6 +474,7 @@
     "desktop/src/task_state.js",
     "desktop/src/workspace_graph.ts",
     "desktop/test/e2e/ambiguous-tool-call-review.spec.ts",
+    "desktop/test/e2e/cockpit-acp-ui.spec.ts",
     "desktop/test/e2e/combinatorial-workbench-stress.spec.ts",
     "desktop/test/e2e/mcp-oauth-settings.spec.ts",
     "desktop/test/e2e/workbench.spec.ts",
@@ -687,6 +694,7 @@
     "tests/test_oauth_keeper_and_chaos.py",
     "tests/test_operator_api_healthcheck.py",
     "tests/test_orchestration_v2.py",
+    "tests/test_p2_l2_acp_token_remediations.py",
     "tests/test_placement_accelerator_metadata.py",
     "tests/test_platform_secret_store.py",
     "tests/test_platform_suite_scope.py",
@@ -738,9 +746,9 @@
   "phase": "PHASE_3_DETERMINISTIC_AFFECTED_CLOSURE",
   "plan_widened": false,
   "provenance": {
-    "claim_graph_source_tree_sha256": "28477b56d65165b6d75874b3961177a1c36ddcbc623b9ede279442a8fae8a757",
+    "claim_graph_source_tree_sha256": "3ee130549e909138436b24846edf118549d7d62d3cae61b00deddd95717d6d4e",
     "claim_scope": "LOCAL_CHECKOUT_ONLY",
-    "edge_digest": "82c44ab1fbde1d8c9ac6dfcefa9e3a38308b76a07865fc6e6893734e32ff4134",
+    "edge_digest": "0588c260396529d29a8ab44099577fcd06ba49611c5b60ac0bfbf6b73a48f309",
     "environment": {
       "executable": "python.exe",
       "implementation": "CPython",
@@ -750,14 +758,14 @@
       "release": "11"
     },
     "evidence_class": "PLANNING_ONLY",
-    "inventory_source_tree_sha256": "89d8c8aeec654de341891c5a269f3f88743c5a8ae7c87bfb3dd60efad3e5c989",
-    "mapping_artifact_hash": "f54c30864ed7cee3348f6c58dd3bf587724e58af08584ef3601b1ab41ee1b9f0",
-    "origin_main_sha": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
+    "inventory_source_tree_sha256": "66280c3c48f629836143d34c06322230bf5890a963a15b9b61d51e08c83e87f8",
+    "mapping_artifact_hash": "fbeedab2b806d08ecf0a97724ad055a5f0a35661cf33c7d66384bddb4d7bfe1c",
+    "origin_main_sha": "5876c4c8b340706d7b1c7f520e4c67f8bd794068",
     "promotion": "DISABLED_IN_SHADOW",
-    "source_sha": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
+    "source_sha": "242f8f97dfd07593f9a8f117ec0c93c8a540188d",
     "validator": "scripts/aese_affected_closure.py"
   },
-  "reproducible_hash": "76cd01b024f9404ba62f4d5b2335b8e3df561f37f7f3f5b021190a6f602c1b41",
+  "reproducible_hash": "17eeb673a0fbd90136698a42d0d4a14e1ce5bad7d7c3f5ef5edcc4ed0f03c292",
   "schema": "aese-affected-closure-v1",
   "shadow_selection": {
     "authority": "RETAINED_LEGACY_AUTHORITY",
@@ -769,6 +777,7 @@
       "AESE-RUST_UNIT_TEST-25A082632F2A02C7",
       "AESE-RUST_UNIT_TEST-2F35DA4F8F9E62DD",
       "AESE-RUST_UNIT_TEST-382B75CCEC122E20",
+      "AESE-RUST_UNIT_TEST-45C762786B2EF79E",
       "AESE-RUST_UNIT_TEST-46ED997DC22D6598",
       "AESE-RUST_UNIT_TEST-55E0A1E324F5D479",
       "AESE-RUST_UNIT_TEST-638BA20175E8C244",
@@ -777,6 +786,7 @@
       "AESE-RUST_UNIT_TEST-6E0A9FEABAA1955E",
       "AESE-RUST_UNIT_TEST-706B6EC4F030313E",
       "AESE-RUST_UNIT_TEST-7142417A253B65D2",
+      "AESE-RUST_UNIT_TEST-789B3FF0884F7AE8",
       "AESE-RUST_UNIT_TEST-7A210A22178C603B",
       "AESE-RUST_UNIT_TEST-816051930BE8E9AF",
       "AESE-RUST_UNIT_TEST-81DB768D65B2B390",
@@ -792,8 +802,8 @@
     ],
     "would_skip_item_ids": []
   },
-  "source_head": "902c0d584e8ddf01e545a9a3b416dd6eaaef6cec",
-  "source_tree_sha256": "28477b56d65165b6d75874b3961177a1c36ddcbc623b9ede279442a8fae8a757",
+  "source_head": "242f8f97dfd07593f9a8f117ec0c93c8a540188d",
+  "source_tree_sha256": "3ee130549e909138436b24846edf118549d7d62d3cae61b00deddd95717d6d4e",
   "status": "AFFECTED_CLOSURE_PLAN_ONLY_SELECTION_DISABLED",
   "traversed_edges": [
     {
@@ -1058,6 +1068,12 @@
       "evidence": "serde::Serialize",
       "from": "core/rust/src/descriptor.rs",
       "to": "core/rust/src/policy.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/descriptor.rs",
+      "to": "core/rust/src/protocol.rs",
       "type": "SCHEMA"
     },
     {
@@ -1465,6 +1481,12 @@
     {
       "evidence": "serde::Serialize",
       "from": "core/rust/src/ipc.rs",
+      "to": "core/rust/src/protocol.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/ipc.rs",
       "to": "core/rust/src/replay.rs",
       "type": "SCHEMA"
     },
@@ -1813,6 +1835,12 @@
     {
       "evidence": "serde::Serialize",
       "from": "core/rust/src/message.rs",
+      "to": "core/rust/src/protocol.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/message.rs",
       "to": "core/rust/src/replay.rs",
       "type": "SCHEMA"
     },
@@ -1915,6 +1943,30 @@
     {
       "evidence": "serde::",
       "from": "core/rust/src/policy.rs",
+      "to": "core/rust/src/schema.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/protocol.rs",
+      "to": "core/rust/src/descriptor.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/protocol.rs",
+      "to": "core/rust/src/ipc.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/protocol.rs",
+      "to": "core/rust/src/message.rs",
+      "type": "SERIALIZATION"
+    },
+    {
+      "evidence": "serde::",
+      "from": "core/rust/src/protocol.rs",
       "to": "core/rust/src/schema.rs",
       "type": "SERIALIZATION"
     },
@@ -2149,6 +2201,12 @@
     {
       "evidence": "serde::Serialize",
       "from": "core/rust/src/schema.rs",
+      "to": "core/rust/src/protocol.rs",
+      "type": "SCHEMA"
+    },
+    {
+      "evidence": "serde::Serialize",
+      "from": "core/rust/src/schema.rs",
       "to": "core/rust/src/replay.rs",
       "type": "SCHEMA"
     },
@@ -2354,6 +2412,7 @@
     "AESE-PYTHON_TEST-51A1BDDF0653E1AF",
     "AESE-PYTHON_TEST-51B94584AEE83CAF",
     "AESE-PYTHON_TEST-531B06B9FD4D7938",
+    "AESE-PYTHON_TEST-55AA0BB038762FDA",
     "AESE-PYTHON_TEST-571353885FCC838D",
     "AESE-PYTHON_TEST-57FA9729BC56A64D",
     "AESE-PYTHON_TEST-589D5E29704C338E",
@@ -2466,6 +2525,7 @@
     "AESE-RUST_UNIT_TEST-3B120961AFD938BA",
     "AESE-RUST_UNIT_TEST-3C61A4E79AB2D720",
     "AESE-RUST_UNIT_TEST-4126FC7BB01CB145",
+    "AESE-RUST_UNIT_TEST-45C762786B2EF79E",
     "AESE-RUST_UNIT_TEST-46ED997DC22D6598",
     "AESE-RUST_UNIT_TEST-4FCC4984AF6D2C34",
     "AESE-RUST_UNIT_TEST-50D10AB392A44353",
@@ -2476,6 +2536,7 @@
     "AESE-RUST_UNIT_TEST-678298D9C8FD4466",
     "AESE-RUST_UNIT_TEST-6896058315F9E5A4",
     "AESE-RUST_UNIT_TEST-6FA3A82FCA1D2735",
+    "AESE-RUST_UNIT_TEST-789B3FF0884F7AE8",
     "AESE-RUST_UNIT_TEST-7A210A22178C603B",
     "AESE-RUST_UNIT_TEST-8135C64C8D1E687D",
     "AESE-RUST_UNIT_TEST-816051930BE8E9AF",
@@ -2644,6 +2705,7 @@
     "core/rust/src/memory/ast_extract.rs",
     "core/rust/src/memory/csr_lsm.rs",
     "core/rust/src/memory/fold.rs",
+    "core/rust/src/memory/frame.rs",
     "core/rust/src/memory/hypergraph.rs",
     "core/rust/src/memory/nudge.rs",
     "core/rust/src/memory/pool.rs",
@@ -2654,6 +2716,7 @@
     "core/rust/src/mvcc.rs",
     "core/rust/src/physical.rs",
     "core/rust/src/placement.rs",
+    "core/rust/src/protocol.rs",
     "core/rust/src/resource_platform.rs",
     "core/rust/src/sandbox.rs",
     "core/rust/src/schema.rs",
@@ -2836,6 +2899,7 @@
     "tests/test_oauth_keeper_and_chaos.py",
     "tests/test_operator_api_healthcheck.py",
     "tests/test_orchestration_v2.py",
+    "tests/test_p2_l2_acp_token_remediations.py",
     "tests/test_placement_accelerator_metadata.py",
     "tests/test_platform_secret_store.py",
     "tests/test_platform_suite_scope.py",
