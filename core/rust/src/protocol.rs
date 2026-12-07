@@ -1684,16 +1684,15 @@ mod tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    static ABORT_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-    fn record_abort(_cleanup: ActiveSessionCleanup) {
-        ABORT_HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
-    }
-
     #[test]
     fn acp_typestate_lifecycle_dismisses_drop_guard_on_clean_close() {
-        let before = ABORT_HOOK_CALLS.load(Ordering::SeqCst);
-        let mut s0 = Session::new("sess-1", Some(record_abort));
+        static CLEAN_CLOSE_ABORT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn record_clean_abort(_cleanup: ActiveSessionCleanup) {
+            CLEAN_CLOSE_ABORT_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let before = CLEAN_CLOSE_ABORT_CALLS.load(Ordering::SeqCst);
+        let mut s0 = Session::new("sess-1", Some(record_clean_abort));
         let (id_init, id_str) = s0.allocate_request_id();
         assert_eq!(id_init, 1);
         assert_eq!(id_str, "1");
@@ -1746,14 +1745,19 @@ mod tests {
         )
         .unwrap();
         let (_closed, _) = s2.close(&close_req).unwrap();
-        assert_eq!(ABORT_HOOK_CALLS.load(Ordering::SeqCst), before);
+        assert_eq!(CLEAN_CLOSE_ABORT_CALLS.load(Ordering::SeqCst), before);
     }
 
     #[test]
     fn acp_active_session_drop_invokes_drop_guard_and_infallible_close_skips_it() {
-        let before = ABORT_HOOK_CALLS.load(Ordering::SeqCst);
+        static DROP_TEST_ABORT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn record_drop_abort(_cleanup: ActiveSessionCleanup) {
+            DROP_TEST_ABORT_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let before = DROP_TEST_ABORT_CALLS.load(Ordering::SeqCst);
         {
-            let s0 = Session::new("sess-abort", Some(record_abort));
+            let s0 = Session::new("sess-abort", Some(record_drop_abort));
             let (s1, _) = s0
                 .initialize(
                     r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2}}"#,
@@ -1764,9 +1768,9 @@ mod tests {
                 .unwrap();
             // dropped without close -> DropGuard fires
         }
-        assert_eq!(ABORT_HOOK_CALLS.load(Ordering::SeqCst), before + 1);
+        assert_eq!(DROP_TEST_ABORT_CALLS.load(Ordering::SeqCst), before + 1);
 
-        let s0 = Session::new("sess-clean", Some(record_abort));
+        let s0 = Session::new("sess-clean", Some(record_drop_abort));
         let (s1, _) = s0
             .initialize(
                 r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#,
@@ -1776,7 +1780,7 @@ mod tests {
             .open_session(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}"#)
             .unwrap();
         let Ok(_closed) = s2.close_infallible();
-        assert_eq!(ABORT_HOOK_CALLS.load(Ordering::SeqCst), before + 1);
+        assert_eq!(DROP_TEST_ABORT_CALLS.load(Ordering::SeqCst), before + 1);
     }
 
     #[test]

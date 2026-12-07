@@ -12866,9 +12866,9 @@
     "workflow_jobs": 28
   },
   "scope_policy": "tracked_files_only; native runners remain authoritative",
-  "source_head": "242f8f97dfd07593f9a8f117ec0c93c8a540188d",
-  "source_tree_sha256": "66280c3c48f629836143d34c06322230bf5890a963a15b9b61d51e08c83e87f8",
+  "source_head": "97ba4956f0f4c0b998624d3a8bd86c2540f91bac",
+  "source_tree_sha256": "573e6c2f58d4f1a833c8765c929a0f9064bb2b33bc14bab7c4fa532106af02d5",
   "status": "INVENTORY_COMPLETE_DISPOSITIONS_RETAINED_MAPPING_PENDING",
-  "worktree_epoch": "18631d8393bed71864cd4f7252254844e1b486bbda7ba5af7a2cbfc122c57044",
+  "worktree_epoch": "cb7fd7e3bd5a5f2cb1dd641540109ab391cf4bc24fe44bda69899be74ec0428b",
   "worktree_status": "DIRTY"
 }
