@@ -1468,7 +1468,7 @@ mod windows {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_NO_MORE_FILES, GetLastError,
         HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_FAILED,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1866,15 +1866,7 @@ mod windows {
             if accounting.ActiveProcesses != 0 {
                 return Ok(false);
             }
-            if accounting.TotalProcesses == 0 {
-                return Ok(true);
-            }
-            match unsafe { WaitForSingleObject(handle, 0) } {
-                WAIT_OBJECT_0 => Ok(true),
-                WAIT_TIMEOUT => Ok(false),
-                WAIT_FAILED => Err(last_error("WaitForSingleObject(job)")),
-                _ => Ok(false),
-            }
+            Ok(true)
         }
     }
 
@@ -2880,6 +2872,8 @@ mod windows {
             let mut exited = false;
             let mut cleanup_started: Option<Instant> = None;
 
+            let mut loop_err: Option<ResourceError> = None;
+
             loop {
                 if !exited {
                     let wait = unsafe { WaitForSingleObject(proc_guard.0, 0) };
@@ -2888,9 +2882,34 @@ mod windows {
                     }
                 }
                 let progressed_out =
-                    drain_win32_pipe(&mut stdout_pipe, &mut stdout, &mut total_bytes)?;
+                    match drain_win32_pipe(&mut stdout_pipe, &mut stdout, &mut total_bytes) {
+                        Ok(progressed) => progressed,
+                        Err(err) => {
+                            loop_err = Some(err);
+                            break;
+                        }
+                    };
                 let progressed_err =
-                    drain_win32_pipe(&mut stderr_pipe, &mut stderr, &mut total_bytes)?;
+                    match drain_win32_pipe(&mut stderr_pipe, &mut stderr, &mut total_bytes) {
+                        Ok(progressed) => progressed,
+                        Err(err) => {
+                            loop_err = Some(err);
+                            break;
+                        }
+                    };
+
+                if !exited && lease.is_cancelled() {
+                    loop_err = Some(ResourceError::ResourceUnavailable(
+                        "untrusted process lease was cancelled".to_string(),
+                    ));
+                    break;
+                }
+                if !exited {
+                    if let Err(err) = ensure_native_lease_budget(lease) {
+                        loop_err = Some(err);
+                        break;
+                    }
+                }
 
                 if cleanup_started.is_none() && !exited && started.elapsed() >= timeout {
                     timed_out = true;
@@ -2913,6 +2932,17 @@ mod windows {
                 } else {
                     std::thread::sleep(Duration::from_millis(2));
                 }
+            }
+
+            if let Some(err) = loop_err {
+                if !exited {
+                    let _ = self.terminate(lease);
+                    unsafe {
+                        TerminateProcess(proc_guard.0, 1);
+                        WaitForSingleObject(proc_guard.0, 2_000);
+                    }
+                }
+                return Err(err);
             }
 
             let mut raw_exit: u32 = 1;
@@ -3753,6 +3783,66 @@ mod windows {
                 "closing the released scope must terminate its assigned process"
             );
             assert!(controller.jobs.lock().is_empty());
+        }
+
+        #[test]
+        fn windows_scope_is_empty_after_normal_exit() {
+            let lease = native_lease(101);
+            let controller = WindowsJobObjectController::new().expect("controller");
+            controller.create_scope(&lease).expect("scope");
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/D", "/C", "exit", "0"]);
+            let mut child = controller.spawn_in_scope(&lease, cmd).expect("spawn");
+            assert!(child.wait().expect("wait").success());
+            // `CREATE_NO_WINDOW` attaches a transient `conhost.exe` to the Job that
+            // takes a few milliseconds to tear down after `cmd.exe` exits.
+            let mut empty = false;
+            for _ in 0..50 {
+                if controller.scope_is_empty(&lease).expect("scope_is_empty") {
+                    empty = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                empty,
+                "scope_is_empty must return true after normal process exit without terminate()"
+            );
+            controller.release_scope(&lease).expect("release");
+        }
+
+        #[test]
+        fn spawn_confined_terminates_child_when_output_cap_exceeded() {
+            let lease = native_lease(102);
+            let controller = WindowsJobObjectController::new().expect("controller");
+            controller.create_scope(&lease).expect("scope");
+            let system_root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+            let ps = system_root.join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+            let err = controller
+                .spawn_confined_in_scope(
+                    &lease,
+                    ps.as_os_str(),
+                    &[
+                        std::ffi::OsStr::new("-NoProfile"),
+                        std::ffi::OsStr::new("-Command"),
+                        std::ffi::OsStr::new(
+                            "$chunk = 'A' * 65536; for ($i = 0; $i -lt 200; $i++) { [Console]::Out.Write($chunk) }; Start-Sleep -Seconds 30",
+                        ),
+                    ],
+                    None,
+                    None,
+                    None,
+                    std::time::Duration::from_secs(10),
+                )
+                .unwrap_err();
+            assert_eq!(err, ResourceError::ResourceExhausted);
+            assert!(
+                controller.scope_is_empty(&lease).expect("scope_is_empty"),
+                "exceeding pipe cap must terminate live child immediately"
+            );
+            controller.release_scope(&lease).expect("release");
         }
 
         #[test]

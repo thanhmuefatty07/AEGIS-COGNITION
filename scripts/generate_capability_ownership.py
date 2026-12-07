@@ -451,6 +451,11 @@ RUST_MODULE_DOMAINS: dict[str, tuple[str, str, list[str]]] = {
         "L0_core_rust",
         ["core/rust/src/resource.rs", "core/rust/src/governance.rs"],
     ),
+    "protocol": (
+        "Type-State ACP v1/v2 Framer, UTCP v1.0.1 Validator, Cache-First Prefix Planner & Dual-Mode ToS Compliance Policy Gate",
+        "L0_core_rust",
+        ["core/rust/src/ffi/protocol.rs", "aegis_cognition/mcp_server.py"],
+    ),
     "replay": (
         "Cryptographic Replay Ledger, Endurance & Chaos Verification",
         "L0_core_rust",

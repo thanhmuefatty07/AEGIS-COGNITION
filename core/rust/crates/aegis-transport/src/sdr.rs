@@ -176,7 +176,7 @@ impl TransportAdapter for SoapySdrAdapter {
         now_ms: u64,
     ) -> TransportFuture<'a, SendReceipt> {
         Box::pin(async move {
-            peer.validate_pinning()?;
+            peer.validate_pinning_for_schemes(&["sdr", "dtn"])?;
             if self.caps.rx_only || !peer.uri.contains("/attenuated-tx/") {
                 return Err(TransportError::SdrTxInterlockDenied(
                     "SDR TX denied: RX-only default requires LAB_COAX_ONLY + coax_interlock_confirmed + /attenuated-tx/ URI",

@@ -93,11 +93,11 @@ extern "C" int32_t aegis_cuda_csr_ppr_20iters(
     float alpha,
     float* out_scores
 ) {
-    if (num_nodes == 0 || row_offsets == nullptr || dangling_mask == nullptr ||
-        seed_mass == nullptr || out_scores == nullptr) {
+    if (num_nodes == 0u || num_nodes == UINT32_MAX || row_offsets == nullptr ||
+        dangling_mask == nullptr || seed_mass == nullptr || out_scores == nullptr) {
         return -10;
     }
-    if (nnz > 0 && (col_indices == nullptr || norm_weights == nullptr)) {
+    if (nnz > 0u && (col_indices == nullptr || norm_weights == nullptr)) {
         return -11;
     }
 
@@ -106,21 +106,27 @@ extern "C" int32_t aegis_cuda_csr_ppr_20iters(
         return -2;
     }
 
-    uint32_t dangle_blocks = (num_nodes + AEGIS_CUDA_BLOCK_SIZE - 1u) / AEGIS_CUDA_BLOCK_SIZE;
-    if (dangle_blocks == 0u) {
-        dangle_blocks = 1u;
+    uint64_t dangle_blocks_u64 = ((uint64_t)num_nodes + (uint64_t)AEGIS_CUDA_BLOCK_SIZE - 1ull) /
+        (uint64_t)AEGIS_CUDA_BLOCK_SIZE;
+    if (dangle_blocks_u64 == 0ull) {
+        dangle_blocks_u64 = 1ull;
     }
-    uint32_t warp_blocks = (num_nodes + 15u) / 16u;
-    if (warp_blocks == 0u) {
-        warp_blocks = 1u;
+    uint64_t warp_blocks_u64 = ((uint64_t)num_nodes + 15ull) / 16ull;
+    if (warp_blocks_u64 == 0ull) {
+        warp_blocks_u64 = 1ull;
     }
+    if (dangle_blocks_u64 > (uint64_t)UINT32_MAX || warp_blocks_u64 > (uint64_t)UINT32_MAX) {
+        return -12;
+    }
+    uint32_t dangle_blocks = (uint32_t)dangle_blocks_u64;
+    uint32_t warp_blocks = (uint32_t)warp_blocks_u64;
 
-    size_t row_off_bytes = (size_t)(num_nodes + 1u) * sizeof(uint32_t);
-    size_t edge_idx_bytes = (size_t)(nnz > 0 ? nnz : 1u) * sizeof(uint32_t);
-    size_t edge_w_bytes = (size_t)(nnz > 0 ? nnz : 1u) * sizeof(float);
+    size_t row_off_bytes = ((size_t)num_nodes + 1u) * sizeof(uint32_t);
+    size_t edge_idx_bytes = (size_t)(nnz > 0u ? (uint64_t)nnz : 1ull) * sizeof(uint32_t);
+    size_t edge_w_bytes = (size_t)(nnz > 0u ? (uint64_t)nnz : 1ull) * sizeof(float);
     size_t node_f32_bytes = (size_t)num_nodes * sizeof(float);
     size_t node_u8_bytes = (size_t)num_nodes * sizeof(uint8_t);
-    size_t partial_bytes = (size_t)dangle_blocks * sizeof(float);
+    size_t partial_bytes = (size_t)dangle_blocks_u64 * sizeof(float);
 
     uint32_t *d_row_off = nullptr, *d_col_idx = nullptr;
     float *d_weights = nullptr, *d_seed = nullptr, *d_partial = nullptr;

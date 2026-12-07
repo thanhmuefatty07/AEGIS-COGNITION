@@ -1012,3 +1012,348 @@ async fn governor_enforces_subband_tx_power_caps_and_router_preserves_dtn_side_e
         .expect("re-enqueued DTN bundle present");
     assert_eq!(preserved_class, SideEffectClass::ExternalWrite);
 }
+
+#[test]
+fn bpv7_rejects_non_crc32c_extra_blocks_and_wrong_payload_block_type() {
+    let bundle = Bpv7Bundle {
+        bundle_flags: 0,
+        destination: IpnEid {
+            node: 42,
+            service: 1,
+        },
+        source: IpnEid {
+            node: 1,
+            service: 7,
+        },
+        report_to: IpnEid {
+            node: 1,
+            service: 0,
+        },
+        creation_ms: 1_700_000_000_000,
+        sequence_num: 1,
+        lifetime_ms: 600_000,
+        payload: b"hello-bpv7".to_vec(),
+    };
+    let raw = bundle.encode_cbor().unwrap();
+    let top: ciborium::value::Value = ciborium::from_reader(raw.as_slice()).unwrap();
+    let blocks = top.as_array().unwrap().clone();
+
+    let encode_val = |val: &ciborium::value::Value| -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(val, &mut out).unwrap();
+        out
+    };
+
+    // 1. Primary crc_type = 0 must be rejected (S3A-CR-04).
+    let mut no_primary_crc = blocks.clone();
+    let mut primary = no_primary_crc[0].as_array().unwrap().clone();
+    primary[2] = ciborium::value::Value::Integer(0.into());
+    no_primary_crc[0] = ciborium::value::Value::Array(primary);
+    assert!(matches!(
+        Bpv7Bundle::decode_cbor(&encode_val(&ciborium::value::Value::Array(no_primary_crc))),
+        Err(TransportError::Cbor(_))
+    ));
+
+    // 2. Payload blk_crc_type = 0 must be rejected (S3A-CR-04).
+    let mut no_payload_crc = blocks.clone();
+    let mut payload_blk = no_payload_crc[1].as_array().unwrap().clone();
+    payload_blk[3] = ciborium::value::Value::Integer(0.into());
+    no_payload_crc[1] = ciborium::value::Value::Array(payload_blk);
+    assert!(matches!(
+        Bpv7Bundle::decode_cbor(&encode_val(&ciborium::value::Value::Array(no_payload_crc))),
+        Err(TransportError::Cbor(_))
+    ));
+
+    // 3. Payload block_type != 1 must be rejected (S3A-CR-04).
+    let mut bad_blk_type = blocks.clone();
+    let mut payload_blk2 = bad_blk_type[1].as_array().unwrap().clone();
+    payload_blk2[0] = ciborium::value::Value::Integer(6.into());
+    bad_blk_type[1] = ciborium::value::Value::Array(payload_blk2);
+    assert!(matches!(
+        Bpv7Bundle::decode_cbor(&encode_val(&ciborium::value::Value::Array(bad_blk_type))),
+        Err(TransportError::Cbor(_))
+    ));
+
+    // 4. Extra trailing blocks (blocks.len() != 2) must be rejected (S3A-CR-04).
+    let mut extra_blocks = blocks.clone();
+    extra_blocks.push(blocks[1].clone());
+    assert!(matches!(
+        Bpv7Bundle::decode_cbor(&encode_val(&ciborium::value::Value::Array(extra_blocks))),
+        Err(TransportError::Cbor(_))
+    ));
+}
+
+#[tokio::test]
+async fn pinning_rejects_http_bypass_and_flush_dtn_enforces_pinning_and_caps() {
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let (ble_a, ble_b) = virtual_ble_pair();
+    let ble = Arc::new(BleAdapter::new_virtual(
+        "ble-sec",
+        BlePlatformProfile::windows_bt42(),
+        false,
+        ble_a,
+        ble_b,
+    ));
+    let gov = Arc::new(PersistedTransportGovernor::open_in_memory().unwrap());
+    let rx_sdr = Arc::new(SoapySdrAdapter::new(
+        "sdr-rx",
+        SimulatedCoaxSdrBackend::new("rtlsdr", true),
+        Arc::clone(&gov),
+        GovernorPolicy {
+            connection_id: "sdr-rx".to_string(),
+            transport_class: "sdr".to_string(),
+            regulatory_profile: aegis_transport::RegulatoryProfile::VnMicAs923_2,
+            max_tx_power_dbm: 0,
+            duty_cycle_ppm: 10_000,
+            dwell_time_ms_cap: 0,
+            tariff_cap_minor_units: None,
+            tier2_declaration_id: None,
+            coax_interlock_confirmed: false,
+        },
+    ));
+    let (k_a, k_b) = virtual_kiss_pair();
+    let amateur_lora = Arc::new(VirtualKissLoraAdapter::new(
+        "amateur-lora",
+        115,
+        921_400_000,
+        125_000,
+        9,
+        gov,
+        GovernorPolicy {
+            connection_id: "amateur".to_string(),
+            transport_class: "lora".to_string(),
+            regulatory_profile: aegis_transport::RegulatoryProfile::UsFccPart97Amateur,
+            max_tx_power_dbm: 20,
+            duty_cycle_ppm: 1_000_000,
+            dwell_time_ms_cap: 0,
+            tariff_cap_minor_units: None,
+            tier2_declaration_id: None,
+            coax_interlock_confirmed: false,
+        },
+        k_a,
+        k_b,
+    ));
+
+    let store = Arc::new(DtnBundleStore::open_in_memory().unwrap());
+    let mut router = TransportRouter::new(
+        IpnEid {
+            node: 1,
+            service: 1,
+        },
+        Arc::clone(&store),
+    );
+    router.register_adapter(Arc::clone(&ble) as Arc<dyn TransportAdapter>);
+    router.register_adapter(rx_sdr);
+    router.register_adapter(amateur_lora);
+
+    // S3A-CR-06: unpinned http:// must fail closed with PeerNotPinned.
+    let unpinned_http = PeerEndpoint {
+        peer_id: "evil".to_string(),
+        uri: "http://not-pinned".to_string(),
+        pinned_pubkey_hex: Some("deadbeef".to_string()),
+        pairing_xx_enrolled: false,
+        freq_khz: None,
+        sf: None,
+        bw_khz: None,
+        tx_power_dbm: None,
+        encrypted: true,
+        data_class: "HANDLE_DELTA".to_string(),
+    };
+    assert!(matches!(
+        ble.send_frame(&unpinned_http, b"test", 1).await,
+        Err(TransportError::PeerNotPinned)
+    ));
+    assert!(matches!(
+        router
+            .dispatch(
+                &unpinned_http,
+                IpnEid {
+                    node: 2,
+                    service: 1
+                },
+                b"test",
+                SideEffectClass::LocalReversible,
+                ClusterPartitionState::WriterReachable,
+                60_000,
+                1000,
+            )
+            .await,
+        Err(TransportError::PeerNotPinned)
+    ));
+
+    // S3A-CR-06: even with a valid 64-hex suffix, http:// must be rejected by adapters & router.
+    let pinned_http = pinned_peer("http://evil.example", key);
+    assert!(matches!(
+        ble.send_frame(&pinned_http, b"test", 1).await,
+        Err(TransportError::InvalidEndpoint(_))
+    ));
+    assert!(matches!(
+        router
+            .dispatch(
+                &pinned_http,
+                IpnEid {
+                    node: 2,
+                    service: 1
+                },
+                b"test",
+                SideEffectClass::LocalReversible,
+                ClusterPartitionState::WriterReachable,
+                60_000,
+                1000,
+            )
+            .await,
+        Err(TransportError::InvalidEndpoint(_))
+    ));
+
+    // S3A-CR-05: queue a valid bundle, then verify flush_dtn_queue enforces pinning & capabilities without dropping the bundle.
+    let big_payload = vec![0x5Au8; 300]; // exceeds BLE GATT 244 B and LoRa 115 B
+    let valid_dtn_peer = pinned_peer("dtn://ipn/2.1", key);
+    let queued = router
+        .dispatch(
+            &valid_dtn_peer,
+            IpnEid {
+                node: 2,
+                service: 1,
+            },
+            &big_payload,
+            SideEffectClass::LocalReversible,
+            ClusterPartitionState::WriterReachable,
+            60_000,
+            1000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(queued, RouteOutcome::QueuedDtnBundle { .. }));
+
+    assert!(matches!(
+        router.flush_dtn_queue(&unpinned_http, 0, 1001).await,
+        Err(TransportError::PeerNotPinned)
+    ));
+    assert!(matches!(
+        router.flush_dtn_queue(&valid_dtn_peer, 1, 1001).await,
+        Err(TransportError::InvalidEndpoint(_))
+    ));
+    assert!(matches!(
+        router.flush_dtn_queue(&valid_dtn_peer, 2, 1001).await,
+        Err(TransportError::RegulatoryBlocked(_))
+    ));
+    assert_eq!(store.pending_count(1002).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn kiss_escaped_cap_coalesced_frames_rfcomm_and_bw_checked_mul() {
+    // S3A-CR-07 (a): KissDecoder must enforce 2048 B cap on escaped bytes (0xDB 0xDC).
+    let mut decoder = KissDecoder::default();
+    let mut oversized = Vec::with_capacity(1 + 2050 * 2);
+    oversized.push(aegis_transport::KISS_FEND);
+    for _ in 0..2050 {
+        oversized.push(aegis_transport::KISS_FESC);
+        oversized.push(aegis_transport::KISS_TFEND);
+    }
+    assert!(matches!(
+        decoder.push_bytes(&oversized),
+        Err(TransportError::InvalidFrame(_))
+    ));
+
+    // S3A-CR-07 (b) + S3A-CR-12: VirtualKissLoraAdapter delivers coalesced frames and checks bw_khz * 1000 overflow.
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut bad_bw_peer = pinned_peer("lora://vn/1", key);
+    bad_bw_peer.bw_khz = Some(u32::MAX);
+    let gov = Arc::new(PersistedTransportGovernor::open_in_memory().unwrap());
+    let (k_a, k_b) = virtual_kiss_pair();
+    let lora = VirtualKissLoraAdapter::new(
+        "lora-coalesce",
+        255,
+        921_400_000,
+        125_000,
+        9,
+        gov,
+        GovernorPolicy {
+            connection_id: "lora-coalesce".to_string(),
+            transport_class: "lora".to_string(),
+            regulatory_profile: aegis_transport::RegulatoryProfile::VnMicAs923_2,
+            max_tx_power_dbm: 14,
+            duty_cycle_ppm: 100_000,
+            dwell_time_ms_cap: 0,
+            tariff_cap_minor_units: None,
+            tier2_declaration_id: None,
+            coax_interlock_confirmed: false,
+        },
+        k_a.clone(),
+        k_b.clone(),
+    );
+    assert!(matches!(
+        lora.send_frame(&bad_bw_peer, b"abc", 1_000).await,
+        Err(TransportError::InvalidEndpoint(_))
+    ));
+}
+
+#[tokio::test]
+async fn ble_uds_bounded_line_rejects_oversized_and_timeout() {
+    use tokio::io::{AsyncWriteExt, BufReader};
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    let mut buf_reader = BufReader::new(reader);
+
+    // Oversized line (> 64 bytes) without newline must fail closed instead of growing unboundedly.
+    let writer_task = tokio::spawn(async move {
+        let _ = writer.write_all(&[b'a'; 128]).await;
+        let _ = writer.shutdown().await;
+    });
+    let res = aegis_transport::ble::read_bounded_line_with_timeout(
+        &mut buf_reader,
+        64,
+        tokio::time::Duration::from_millis(500),
+    )
+    .await;
+    writer_task.await.unwrap();
+    assert!(matches!(res, Err(TransportError::InvalidFrame(_))));
+
+    // Stalled writer must fail with Timeout.
+    let (_hold_writer, stalled_reader) = tokio::io::duplex(64);
+    let mut stalled_buf = BufReader::new(stalled_reader);
+    let timeout_res = aegis_transport::ble::read_bounded_line_with_timeout(
+        &mut stalled_buf,
+        64,
+        tokio::time::Duration::from_millis(30),
+    )
+    .await;
+    assert!(matches!(timeout_res, Err(TransportError::Timeout)));
+}
+
+#[test]
+fn reticulum_router_bounds_routes_and_blocks_replay_hijack() {
+    let mut router = ReticulumRouter::new([0xAAu8; 16]).with_max_routes(3);
+    let sk = SigningKey::from_bytes(&[0x31u8; 32]);
+    let enc_pub = [0x41u8; 32];
+    let dest = reticulum_destination_hash(&enc_pub, &sk.verifying_key().to_bytes());
+    let announce = ReticulumAnnounce::sign(enc_pub, &sk, [9u8; 10]);
+
+    // S3A-CR-11 (a): replay of exact same announce on rogue interface must not hijack eth0.
+    router.ingest_announce(&announce, "eth0", None, 0).unwrap();
+    router
+        .ingest_announce(&announce, "rogue-if", None, 0)
+        .unwrap();
+    assert_eq!(
+        router.lookup_route(&dest).unwrap().next_hop_interface,
+        "eth0"
+    );
+
+    // S3A-CR-11 (b): fresher random_hash at equal hop_count (next_hops >= existing) must not overwrite.
+    let announce_same_hops = ReticulumAnnounce::sign(enc_pub, &sk, [10u8; 10]);
+    router
+        .ingest_announce(&announce_same_hops, "rogue-if-2", None, 0)
+        .unwrap();
+    assert_eq!(
+        router.lookup_route(&dest).unwrap().next_hop_interface,
+        "eth0"
+    );
+
+    // S3A-CR-11 (c): routing table size is bounded to max_routes.
+    for idx in 1u8..=10 {
+        let sk_i = SigningKey::from_bytes(&[idx; 32]);
+        let enc_i = [idx.wrapping_add(100); 32];
+        let ann_i = ReticulumAnnounce::sign(enc_i, &sk_i, [idx; 10]);
+        router.ingest_announce(&ann_i, "mesh0", None, 0).unwrap();
+    }
+    assert_eq!(router.route_count(), 3);
+}

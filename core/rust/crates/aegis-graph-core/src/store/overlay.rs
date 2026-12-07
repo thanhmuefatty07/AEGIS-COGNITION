@@ -2,6 +2,7 @@
 
 use crate::model::{
     ExtractedFile, Lang, PackedEdgeMeta, Provenance, RelKind, ResolvedEdge, SymKind,
+    derive_short_name,
 };
 use crate::store::format::{FileBuildRecord, SymBuildRecord, build_csr_bytes};
 use crate::store::mmap_csr::MmapCsr;
@@ -93,6 +94,8 @@ impl DeltaOverlay {
         let mut file_by_path = BTreeMap::new();
         let mut syms_by_file: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         let mut communities = BTreeMap::new();
+        let mut file_imports: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut reverse_importers: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
 
         if let Some(csr) = base {
             for fid in 0..base_file_count {
@@ -100,13 +103,36 @@ impl DeltaOverlay {
                     file_by_path.insert(fv.rel_path.to_owned(), fid);
                 }
             }
+            let mut sym_to_fid = vec![u32::MAX; base_sym_count as usize];
             for sid in 0..base_sym_count {
                 if let Some(sv) = csr.sym(sid) {
+                    sym_to_fid[sid as usize] = sv.file_id;
                     syms_by_file.entry(sv.file_id).or_default().push(sid);
                     if sv.community_id != 0 {
                         communities.insert(sid, sv.community_id);
                     }
                 }
+            }
+            // Restore cross-file import / caller dependencies directly from persisted CSR edges
+            // so cold `open_or_build()` supports <5ms incremental reverse-importer closure.
+            let mut file_imp_sets: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+            for sid in 0..base_sym_count {
+                let sf = sym_to_fid[sid as usize];
+                if sf == u32::MAX {
+                    continue;
+                }
+                csr.for_each_fwd_edge(sid, |dst, _| {
+                    if let Some(&df) = sym_to_fid.get(dst as usize)
+                        && df != u32::MAX
+                        && df != sf
+                    {
+                        file_imp_sets.entry(sf).or_default().insert(df);
+                        reverse_importers.entry(df).or_default().insert(sf);
+                    }
+                });
+            }
+            for (sf, targets) in file_imp_sets {
+                file_imports.insert(sf, targets.into_iter().collect());
             }
         }
 
@@ -125,8 +151,8 @@ impl DeltaOverlay {
             file_by_path,
             syms_by_file,
             extracted_cache: BTreeMap::new(),
-            file_imports: BTreeMap::new(),
-            reverse_importers: BTreeMap::new(),
+            file_imports,
+            reverse_importers,
             communities,
             scip_edge_count: 0,
             dynamic_cov_edge_count: 0,
@@ -176,26 +202,72 @@ impl DeltaOverlay {
         if edge.src_sym_id == edge.dst_sym_id {
             return;
         }
+        let mut inserted_new = false;
+        let mut upgraded_to_scip = false;
+        let mut upgraded_to_dyn = false;
+
         let fwd_list = self.added_fwd.entry(edge.src_sym_id).or_default();
-        if !fwd_list
-            .iter()
-            .any(|&(t, m)| t == edge.dst_sym_id && m.rel_kind() == edge.meta.rel_kind())
+        if let Some((_, existing_meta)) = fwd_list
+            .iter_mut()
+            .find(|(t, m)| *t == edge.dst_sym_id && m.rel_kind() == edge.meta.rel_kind())
         {
+            if is_stronger_edge_meta(edge.meta, *existing_meta) {
+                if edge.meta.provenance() == Provenance::CompilerProven
+                    && existing_meta.provenance() != Provenance::CompilerProven
+                {
+                    upgraded_to_scip = true;
+                } else if edge.meta.rel_kind() == RelKind::DynamicCovered
+                    && existing_meta.rel_kind() != RelKind::DynamicCovered
+                {
+                    upgraded_to_dyn = true;
+                }
+                *existing_meta = edge.meta;
+            }
+        } else {
             fwd_list.push((edge.dst_sym_id, edge.meta));
+            inserted_new = true;
         }
+
         let rev_list = self.added_rev.entry(edge.dst_sym_id).or_default();
-        if !rev_list
-            .iter()
-            .any(|&(s, m)| s == edge.src_sym_id && m.rel_kind() == edge.meta.rel_kind())
+        if let Some((_, existing_meta)) = rev_list
+            .iter_mut()
+            .find(|(s, m)| *s == edge.src_sym_id && m.rel_kind() == edge.meta.rel_kind())
         {
+            if is_stronger_edge_meta(edge.meta, *existing_meta) {
+                *existing_meta = edge.meta;
+            }
+        } else {
             rev_list.push((edge.src_sym_id, edge.meta));
         }
-        if edge.meta.provenance() == Provenance::CompilerProven {
+
+        if (inserted_new && edge.meta.provenance() == Provenance::CompilerProven)
+            || upgraded_to_scip
+        {
             self.scip_edge_count += 1;
-        } else if edge.meta.rel_kind() == RelKind::DynamicCovered {
+        } else if (inserted_new && edge.meta.rel_kind() == RelKind::DynamicCovered)
+            || upgraded_to_dyn
+        {
             self.dynamic_cov_edge_count += 1;
         }
     }
+}
+
+#[inline]
+fn provenance_strength(prov: Provenance) -> u8 {
+    match prov {
+        Provenance::CompilerProven => 3,
+        Provenance::DynamicCovered => 2,
+        Provenance::Extracted => 1,
+        Provenance::Inferred => 0,
+    }
+}
+
+#[inline]
+fn is_stronger_edge_meta(new_meta: PackedEdgeMeta, old_meta: PackedEdgeMeta) -> bool {
+    let new_rank = provenance_strength(new_meta.provenance());
+    let old_rank = provenance_strength(old_meta.provenance());
+    new_rank > old_rank
+        || (new_rank == old_rank && new_meta.effective_weight() > old_meta.effective_weight())
 }
 
 /// Borrowed zero-copy view of one live symbol across base CSR and delta overlay.
@@ -283,12 +355,7 @@ impl GraphSnapshot {
         let comm = self.overlay.communities.get(&sym_id).copied();
         if sym_id < self.overlay.base_sym_count {
             let sv = self.base.as_ref()?.sym(sym_id)?;
-            let short = sv
-                .qualname
-                .rsplit(['.', ':'])
-                .next()
-                .unwrap_or(sv.qualname)
-                .to_owned();
+            let short = derive_short_name(sv.kind, sv.qualname).to_owned();
             Some(SymRecord {
                 sym_id,
                 file_id: sv.file_id,
@@ -398,7 +465,7 @@ impl GraphSnapshot {
                 if !self.overlay.tombstoned_syms.contains(sid as usize)
                     && let Some(sv) = base.sym(sid)
                 {
-                    let short = sv.qualname.rsplit(['.', ':']).next().unwrap_or(sv.qualname);
+                    let short = derive_short_name(sv.kind, sv.qualname);
                     f(LiveSymRef {
                         sym_id: sid,
                         file_id: sv.file_id,
@@ -521,6 +588,15 @@ impl GraphSnapshot {
 
     /// Compact base CSR + live overlay into a fresh tombstone-free binary CSR image.
     pub fn compact_to_bytes(&self) -> Vec<u8> {
+        self.compact_to_bytes_with_remap(None).0
+    }
+
+    /// Compact base CSR + live overlay into a fresh tombstone-free binary CSR image,
+    /// returning `(csr_bytes, old_to_new_sid)` and optionally overriding `community_id`s.
+    pub fn compact_to_bytes_with_remap(
+        &self,
+        community_override: Option<&BTreeMap<u32, u32>>,
+    ) -> (Vec<u8>, BTreeMap<u32, u32>) {
         let mut old_to_new_fid: BTreeMap<u32, u32> = BTreeMap::new();
         let mut files = Vec::new();
         for f in self.live_files() {
@@ -547,6 +623,9 @@ impl GraphSnapshot {
                 .parent_sym_id
                 .and_then(|p| old_to_new_sid.get(&p).copied())
                 .unwrap_or(u32::MAX);
+            let comm_id = community_override
+                .and_then(|m| m.get(&s.sym_id).copied())
+                .unwrap_or(s.community_id);
             syms.push(SymBuildRecord {
                 file_id: new_fid,
                 parent_sym_id: new_parent,
@@ -558,7 +637,7 @@ impl GraphSnapshot {
                 kind: s.kind,
                 lang: s.lang,
                 flags: s.flags,
-                community_id: s.community_id,
+                community_id: comm_id,
                 ast_hash: s.ast_hash,
             });
         }
@@ -577,6 +656,40 @@ impl GraphSnapshot {
             });
         }
 
-        build_csr_bytes(self.epoch, self.merkle_root, &files, &syms, &edges)
+        let bytes = build_csr_bytes(self.epoch, self.merkle_root, &files, &syms, &edges);
+        (bytes, old_to_new_sid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_overlay_add_edge_upgrades_provenance_to_compiler_proven() {
+        let mut ov = DeltaOverlay::for_base(None);
+        ov.add_edge(ResolvedEdge {
+            src_sym_id: 1,
+            dst_sym_id: 2,
+            meta: PackedEdgeMeta::pack(RelKind::Calls, Provenance::Extracted, 0.85, 0),
+        });
+        assert_eq!(ov.scip_edge_count, 0);
+        assert_eq!(ov.added_fwd[&1][0].1.provenance(), Provenance::Extracted);
+
+        // S3A-GC-05: stronger CompilerProven provenance must upgrade existing overlay edge
+        ov.add_edge(ResolvedEdge {
+            src_sym_id: 1,
+            dst_sym_id: 2,
+            meta: PackedEdgeMeta::pack(RelKind::Calls, Provenance::CompilerProven, 1.0, 0),
+        });
+        assert_eq!(ov.scip_edge_count, 1);
+        assert_eq!(
+            ov.added_fwd[&1][0].1.provenance(),
+            Provenance::CompilerProven
+        );
+        assert_eq!(
+            ov.added_rev[&2][0].1.provenance(),
+            Provenance::CompilerProven
+        );
     }
 }

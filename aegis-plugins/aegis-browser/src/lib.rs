@@ -12,6 +12,8 @@ pub enum BrowserError {
     InvalidUrl,
     #[error("driver error: {0}")]
     Driver(String),
+    #[error("serialization failed: {0}")]
+    Serde(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -123,8 +125,13 @@ impl BrowserOptions {
             ));
         }
         if let Some(proxy) = &self.proxy {
-            Url::parse(&proxy.endpoint)
+            let parsed = Url::parse(&proxy.endpoint)
                 .map_err(|_| BrowserError::InvalidOption("invalid proxy endpoint".to_string()))?;
+            if !matches!(parsed.scheme(), "http" | "https" | "socks5") || !parsed.has_host() {
+                return Err(BrowserError::InvalidOption(
+                    "unsupported proxy scheme or missing host".to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -143,9 +150,10 @@ impl BrowserOptions {
 }
 
 impl BrowserCommand {
-    pub fn hash(&self) -> [u8; 32] {
-        let payload = serde_json::to_vec(self).unwrap_or_default();
-        *blake3::hash(&payload).as_bytes()
+    pub fn hash(&self) -> Result<[u8; 32], BrowserError> {
+        let payload =
+            serde_json::to_vec(self).map_err(|err| BrowserError::Serde(err.to_string()))?;
+        Ok(*blake3::hash(&payload).as_bytes())
     }
 }
 
@@ -179,7 +187,10 @@ impl<D: BrowserDriver> BrowserContext<D> {
 
 impl<D: BrowserDriver> Page<'_, D> {
     pub fn navigate(&mut self, url: &str) -> Result<BrowserEvent, BrowserError> {
-        Url::parse(url).map_err(|_| BrowserError::InvalidUrl)?;
+        let parsed = Url::parse(url).map_err(|_| BrowserError::InvalidUrl)?;
+        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+            return Err(BrowserError::InvalidUrl);
+        }
         self.context
             .browser
             .driver
@@ -242,7 +253,7 @@ impl BrowserDriver for MemoryBrowserDriver {
             BrowserCommand::ExecuteJs { script } => format!("js:{}", script.len()),
         };
         Ok(BrowserEvent {
-            command_hash: command.hash(),
+            command_hash: command.hash()?,
             output,
         })
     }
@@ -270,5 +281,41 @@ mod tests {
         let event = page.extract_text("#q").unwrap();
         assert_eq!(event.output, "aegis");
         assert!(event.command_hash.iter().any(|byte| *byte != 0));
+    }
+
+    #[test]
+    fn navigate_and_proxy_reject_disallowed_schemes_and_hash_propagates_result() {
+        let bad_proxy = BrowserOptions {
+            proxy: Some(ProxyConfig {
+                kind: ProxyKind::Http,
+                endpoint: "file:///tmp/proxy.sock".to_string(),
+            }),
+            ..BrowserOptions::default()
+        };
+        assert!(matches!(
+            bad_proxy.validate(),
+            Err(BrowserError::InvalidOption(_))
+        ));
+
+        let browser =
+            Browser::new(BrowserOptions::default(), MemoryBrowserDriver::default()).unwrap();
+        let mut context = browser.context();
+        let mut page = context.page();
+        for bad_url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://example.com/file",
+        ] {
+            assert!(
+                matches!(page.navigate(bad_url), Err(BrowserError::InvalidUrl)),
+                "navigate must reject scheme: {bad_url}"
+            );
+        }
+
+        let cmd = BrowserCommand::Navigate {
+            url: "https://example.com".to_string(),
+        };
+        assert_eq!(cmd.hash().unwrap(), cmd.hash().unwrap());
     }
 }

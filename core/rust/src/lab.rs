@@ -1381,32 +1381,35 @@ pub fn evaluate_benchmark(
     if !contamination_flags.is_empty() {
         failure_reasons.push("contamination_detected".to_string());
     }
-    let (estimate, ci_low, ci_high) =
-        if trials.is_empty() || trials.iter().any(|value| !value.is_finite()) {
-            (None, None, None)
-        } else if let Some(percentile) = protocol.percentile {
-            let mut sorted = trials.to_vec();
-            sorted.sort_by(f64::total_cmp);
-            let index = (((percentile as usize - 1) * sorted.len()) / 100).min(sorted.len() - 1);
-            (
-                Some(sorted[index]),
-                Some(sorted[index]),
-                Some(sorted[index]),
-            )
+    let (estimate, ci_low, ci_high) = if protocol.validate().is_err()
+        || trials.is_empty()
+        || trials.iter().any(|value| !value.is_finite())
+    {
+        (None, None, None)
+    } else if let Some(percentile) = protocol.percentile {
+        let mut sorted = trials.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let pct_offset = (percentile as usize).saturating_sub(1);
+        let index = ((pct_offset * sorted.len()) / 100).min(sorted.len() - 1);
+        (
+            Some(sorted[index]),
+            Some(sorted[index]),
+            Some(sorted[index]),
+        )
+    } else {
+        let mean = trials.iter().sum::<f64>() / trials.len() as f64;
+        let variance = if trials.len() > 1 {
+            trials
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / (trials.len() - 1) as f64
         } else {
-            let mean = trials.iter().sum::<f64>() / trials.len() as f64;
-            let variance = if trials.len() > 1 {
-                trials
-                    .iter()
-                    .map(|value| (value - mean).powi(2))
-                    .sum::<f64>()
-                    / (trials.len() - 1) as f64
-            } else {
-                0.0
-            };
-            let margin = 1.96 * variance.sqrt() / (trials.len() as f64).sqrt();
-            (Some(mean), Some(mean - margin), Some(mean + margin))
+            0.0
         };
+        let margin = 1.96 * variance.sqrt() / (trials.len() as f64).sqrt();
+        (Some(mean), Some(mean - margin), Some(mean + margin))
+    };
     if let (Some(base), Some(low), Some(high)) = (baseline, ci_low, ci_high) {
         if !base.is_finite()
             || (protocol.direction == BenchmarkDirection::HigherIsBetter && low <= base)
@@ -1995,21 +1998,22 @@ impl LabController {
         let controller: Self =
             serde_json::from_str(snapshot).map_err(|_| LabError::InvalidEvent)?;
         controller.runtime.validate_snapshot_contents()?;
+        let total_budget = controller.runtime.mission().budget_policy.total;
         if controller.steps > controller.runtime.mission().max_steps
             || !controller.external_attempt_budget_valid()
-            || !controller.budget.snapshot_valid()
             || !controller
                 .budget
                 .exploration_reserve()
-                .fits_within(controller.runtime.mission().budget_policy.total)
+                .fits_within(total_budget)
             || !controller
                 .budget
                 .finalization_reserve()
-                .fits_within(controller.runtime.mission().budget_policy.total)
+                .fits_within(total_budget)
             || !controller
                 .budget
                 .recovery_reserve()
-                .fits_within(controller.runtime.mission().budget_policy.total)
+                .fits_within(total_budget)
+            || !controller.budget.snapshot_valid()
         {
             return Err(LabError::InvalidEvent);
         }
@@ -2079,7 +2083,13 @@ impl LabController {
         {
             return Err(LabError::InvalidTransition);
         }
+        if event.sequence > 1 && event.kind == LabEventKind::MissionCreated {
+            return Err(LabError::InvalidTransition);
+        }
         self.validate_projection_event(&event)?;
+        if !self.projection_state_allows(event.kind) {
+            return Err(LabError::InvalidTransition);
+        }
         self.budget
             .consume_exploration(spend)
             .map_err(LabError::Contract)?;
@@ -2135,7 +2145,13 @@ impl LabController {
         ) {
             return Err(LabError::InvalidRecord);
         }
+        if event.sequence > 1 && event.kind == LabEventKind::MissionCreated {
+            return Err(LabError::InvalidTransition);
+        }
         self.validate_projection_event(&event)?;
+        if !self.projection_state_allows(event.kind) {
+            return Err(LabError::InvalidTransition);
+        }
         if event.kind == LabEventKind::StateChanged {
             let Some(next_state) = projection_state else {
                 return Err(LabError::InvalidEvent);
@@ -2205,7 +2221,13 @@ impl LabController {
         if event.payload_hash != projection_payload_hash(&payload) {
             return Err(LabError::InvalidEvent);
         }
+        if event.sequence > 1 && event.kind == LabEventKind::MissionCreated {
+            return Err(LabError::InvalidTransition);
+        }
         self.validate_projection_event(&event)?;
+        if !self.projection_state_allows(event.kind) {
+            return Err(LabError::InvalidTransition);
+        }
         let is_goal_verification = event.kind == LabEventKind::ReviewRecorded
             && payload
                 .as_object()
@@ -4258,6 +4280,45 @@ impl LabController {
         if !self.goal_verification_was_recorded_while_reviewing(event.sequence) {
             return false;
         }
+        // Reject stale goal_verification if subsequent events reopened review or
+        // added unverified research/experiment/execution evidence after it.
+        for later in self
+            .runtime
+            .events
+            .iter()
+            .filter(|later| later.sequence > event.sequence)
+        {
+            let invalidating_state = later.kind == LabEventKind::StateChanged
+                && self.projected_event_state(later).is_none_or(|state| {
+                    !matches!(state, LabRunState::Reviewing | LabRunState::Completed)
+                });
+            if invalidating_state
+                || matches!(
+                    later.kind,
+                    LabEventKind::FinalizationReopened
+                        | LabEventKind::BlockerRecorded
+                        | LabEventKind::SourceCaptured
+                        | LabEventKind::ClaimRecorded
+                        | LabEventKind::HypothesisRecorded
+                        | LabEventKind::ExperimentScheduled
+                        | LabEventKind::ExperimentExecutionAdmitted
+                        | LabEventKind::ExperimentExecutionRecorded
+                        | LabEventKind::ToolExecutionAdmitted
+                        | LabEventKind::ToolExecutionRecorded
+                        | LabEventKind::ObservationRecorded
+                        | LabEventKind::BrowserActionAdmitted
+                        | LabEventKind::BrowserActionRecorded
+                        | LabEventKind::BrowserObservationAdmitted
+                        | LabEventKind::BrowserObservationRecorded
+                        | LabEventKind::ResearchProgramAdmitted
+                        | LabEventKind::ResearchProgramExecuted
+                        | LabEventKind::SkillAdmissionRecorded
+                        | LabEventKind::SkillExecutionRecorded
+                )
+            {
+                return false;
+            }
+        }
         let Some(object) = payload.as_object() else {
             return false;
         };
@@ -4276,6 +4337,38 @@ impl LabController {
             == Some(true)
     }
 
+    fn projected_event_state(&self, event: &LabEvent) -> Option<LabRunState> {
+        let projected_state = self
+            .projection_payloads
+            .get(&event.sequence)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|payload| payload.get("state"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| match value {
+                "planned" => Some(LabRunState::Planned),
+                "researching" => Some(LabRunState::Researching),
+                "experimenting" => Some(LabRunState::Experimenting),
+                "reviewing" => Some(LabRunState::Reviewing),
+                "completed" => Some(LabRunState::Completed),
+                "blocked" => Some(LabRunState::Blocked),
+                "aborted" => Some(LabRunState::Aborted),
+                _ => None,
+            });
+        projected_state.or_else(|| {
+            [
+                LabRunState::Planned,
+                LabRunState::Researching,
+                LabRunState::Experimenting,
+                LabRunState::Reviewing,
+                LabRunState::Completed,
+                LabRunState::Blocked,
+                LabRunState::Aborted,
+            ]
+            .into_iter()
+            .find(|candidate| event.payload_hash == canonical_hash(candidate))
+        })
+    }
+
     fn goal_verification_was_recorded_while_reviewing(&self, sequence: u64) -> bool {
         let mut state = LabRunState::Planned;
         for event in self
@@ -4287,36 +4380,7 @@ impl LabController {
             if event.kind != LabEventKind::StateChanged {
                 continue;
             }
-            let projected_state = self
-                .projection_payloads
-                .get(&event.sequence)
-                .and_then(serde_json::Value::as_object)
-                .and_then(|payload| payload.get("state"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(|value| match value {
-                    "planned" => Some(LabRunState::Planned),
-                    "researching" => Some(LabRunState::Researching),
-                    "experimenting" => Some(LabRunState::Experimenting),
-                    "reviewing" => Some(LabRunState::Reviewing),
-                    "completed" => Some(LabRunState::Completed),
-                    "blocked" => Some(LabRunState::Blocked),
-                    "aborted" => Some(LabRunState::Aborted),
-                    _ => None,
-                });
-            let next_state = projected_state.or_else(|| {
-                [
-                    LabRunState::Planned,
-                    LabRunState::Researching,
-                    LabRunState::Experimenting,
-                    LabRunState::Reviewing,
-                    LabRunState::Completed,
-                    LabRunState::Blocked,
-                    LabRunState::Aborted,
-                ]
-                .into_iter()
-                .find(|candidate| event.payload_hash == canonical_hash(candidate))
-            });
-            let Some(next_state) = next_state else {
+            let Some(next_state) = self.projected_event_state(event) else {
                 return false;
             };
             if state != next_state && !state.can_transition_to(next_state) {
@@ -8126,6 +8190,101 @@ mod tests {
                 candidate_count: 0,
                 provider: "fixture".to_string(),
             }),
+            Err(LabError::InvalidTransition)
+        );
+    }
+
+    #[test]
+    fn evaluate_benchmark_percentile_zero_does_not_panic() {
+        let proto = BenchmarkProtocolV2 {
+            name: "p".into(),
+            metric: "m".into(),
+            direction: BenchmarkDirection::HigherIsBetter,
+            alpha_bps: 500,
+            min_trials: 30,
+            warmups: 10,
+            paired_blocks: 30,
+            preregistered_seeds: vec![1, 2, 3, 4, 5],
+            frozen_split_hash: [1; 32],
+            contamination_checks: vec!["c".into()],
+            percentile: Some(0),
+        };
+        let res = evaluate_benchmark(&proto, &[1.0, 2.0], None, &[]);
+        assert!(!res.passed);
+        assert!(
+            res.failure_reasons
+                .contains(&"invalid_protocol".to_string())
+        );
+    }
+
+    #[test]
+    fn from_snapshot_json_rejects_overflowing_budget_reserves_without_panic() {
+        let ctrl = LabController::new(mission()).unwrap();
+        let mut val: serde_json::Value =
+            serde_json::from_str(&ctrl.snapshot_json().unwrap()).unwrap();
+        val["budget"]["exploration_remaining"]["tokens"] = serde_json::json!(u64::MAX);
+        val["budget"]["finalization_remaining"]["tokens"] = serde_json::json!(1u64);
+        let res = LabController::from_snapshot_json(&val.to_string());
+        assert_eq!(res, Err(LabError::InvalidEvent));
+    }
+
+    #[test]
+    fn admit_projection_event_rejects_finalization_in_aborted_or_planned_state() {
+        let mut ctrl = LabController::new(mission()).unwrap();
+        let prev = ctrl.runtime().events().last().unwrap().event_hash;
+        let ev = LabEvent::new(2, 1, LabEventKind::FinalizationStarted, [9; 32], prev);
+        assert_eq!(
+            ctrl.admit_projection_event(ev, None),
+            Err(LabError::InvalidTransition)
+        );
+    }
+
+    #[test]
+    fn completion_rejects_goal_verification_predating_review_reopen() {
+        let (contract_json, contract_hash) = explicit_goal_contract_json();
+        let mut ctrl = LabController::new(explicit_goal_mission()).unwrap();
+        ctrl.transition(LabRunState::Researching).unwrap();
+        append_projection_record_for_test(
+            &mut ctrl,
+            LabEventKind::SourceCaptured,
+            source_projection_payload(),
+            None,
+        )
+        .unwrap();
+        ctrl.transition(LabRunState::Experimenting).unwrap();
+        ctrl.transition(LabRunState::Reviewing).unwrap();
+        append_projection_record_for_test(
+            &mut ctrl,
+            LabEventKind::ReviewRecorded,
+            goal_verification_payload(&contract_json, contract_hash, true),
+            None,
+        )
+        .unwrap();
+
+        // Reopen into Researching, then return to Reviewing without a fresh goal_verification
+        ctrl.transition(LabRunState::Researching).unwrap();
+        ctrl.transition(LabRunState::Experimenting).unwrap();
+        ctrl.transition(LabRunState::Reviewing).unwrap();
+
+        assert_eq!(
+            ctrl.transition(LabRunState::Completed),
+            Err(LabError::InvalidTransition)
+        );
+        let last = ctrl.runtime().events().last().unwrap().clone();
+        let comp_payload = serde_json::json!({"record_type": "state_change", "state": "completed"});
+        let comp_ev = LabEvent::new(
+            last.sequence + 1,
+            last.state_epoch + 1,
+            LabEventKind::StateChanged,
+            projection_payload_hash(&comp_payload),
+            last.event_hash,
+        );
+        assert_eq!(
+            ctrl.admit_projection_record(
+                comp_ev,
+                &comp_payload.to_string(),
+                Some(LabRunState::Completed)
+            ),
             Err(LabError::InvalidTransition)
         );
     }

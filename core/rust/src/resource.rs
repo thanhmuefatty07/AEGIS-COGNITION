@@ -1051,6 +1051,8 @@ pub enum CooperativeAdmissionDecision {
     AlreadyAdmitted(CooperativeAdmissionLease),
 }
 
+const MAX_RETAINED_RELEASED_COOPERATIVE_ATTEMPTS: usize = 4096;
+
 /// Resource-model admission for cooperative plans.  This is deliberately
 /// independent from the planner-only `placement::CooperativeReservationLedger`
 /// and the legacy v1 placement reservation API until runtime wiring is
@@ -1065,6 +1067,7 @@ pub struct CooperativeAdmissionLedger {
     active: BTreeMap<LeaseId, CooperativeAdmissionLease>,
     active_by_attempt: BTreeMap<(TaskId, u64), LeaseId>,
     attempt_digests: BTreeMap<(TaskId, u64), String>,
+    released_attempt_order: VecDeque<(TaskId, u64)>,
 }
 
 impl CooperativeAdmissionLedger {
@@ -1078,6 +1081,7 @@ impl CooperativeAdmissionLedger {
             active: BTreeMap::new(),
             active_by_attempt: BTreeMap::new(),
             attempt_digests: BTreeMap::new(),
+            released_attempt_order: VecDeque::new(),
         })
     }
 
@@ -1250,8 +1254,16 @@ impl CooperativeAdmissionLedger {
             .remove(&lease.lease_id)
             .ok_or(ResourceError::UnknownLease(lease.lease_id))?;
         self.used = subtract_cooperative_admission_reservation(&self.used, &current.reservation)?;
-        self.active_by_attempt
-            .remove(&(current.task_id, current.attempt_id));
+        let key = (current.task_id, current.attempt_id);
+        self.active_by_attempt.remove(&key);
+        self.released_attempt_order.push_back(key);
+        while self.released_attempt_order.len() > MAX_RETAINED_RELEASED_COOPERATIVE_ATTEMPTS {
+            if let Some(evicted) = self.released_attempt_order.pop_front() {
+                if !self.active_by_attempt.contains_key(&evicted) {
+                    self.attempt_digests.remove(&evicted);
+                }
+            }
+        }
         Ok(current)
     }
 
@@ -1586,7 +1598,7 @@ fn subtract_cooperative_u64_map(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GrantedResources {
     pub cpu_threads: u32,
     pub host_memory_bytes: u64,
@@ -2150,11 +2162,12 @@ impl AdmissionController {
                 self.baseline_capacity.host_memory_bytes / 4,
             );
         }
-        if sample.cpu_threads_active > 0 {
-            self.capacity.cpu_threads = self
-                .capacity
-                .cpu_threads
-                .min(sample.cpu_threads_active.max(self.used.cpu_threads));
+        if self.memory_pressure_state == MemoryPressureState::Normal && !immediate_memory_pressure {
+            self.capacity.cpu_threads = move_towards(
+                u64::from(self.capacity.cpu_threads),
+                u64::from(self.baseline_capacity.cpu_threads),
+                1,
+            ) as u32;
         }
         if available_memory_percent(sample).is_some() {
             let target_process_limit = match self.memory_pressure_state {
@@ -2294,49 +2307,73 @@ impl AdmissionController {
         Ok(self.queued_requests.len())
     }
 
-    pub fn admit(&mut self, request: ResourceRequest, now_ms: u64) -> AdmissionDecision {
-        if let Err(error) = request.validate(now_ms) {
-            return AdmissionDecision::Rejected { reason: error };
-        }
+    pub fn check_feasibility(
+        &self,
+        request: &ResourceRequest,
+        now_ms: u64,
+    ) -> Result<(), ResourceError> {
+        request.validate(now_ms)?;
         let accelerator_requested = request.work_kind == WorkKind::Accelerator
             || request.accelerator.is_some()
             || request.accelerator_memory.is_some();
         if accelerator_requested && !self.accelerator_available {
-            return AdmissionDecision::Rejected {
-                reason: ResourceError::CapabilityDenied(
-                    "no healthy accelerator backend is advertised".to_string(),
-                ),
-            };
+            return Err(ResourceError::CapabilityDenied(
+                "no healthy accelerator backend is advertised".to_string(),
+            ));
         }
         if let Some(accelerator) = &request.accelerator {
             if !self.accelerator_kinds.contains(&accelerator.kind) {
-                return AdmissionDecision::Rejected {
-                    reason: ResourceError::CapabilityDenied(
-                        "requested accelerator kind is unavailable".to_string(),
-                    ),
-                };
+                return Err(ResourceError::CapabilityDenied(
+                    "requested accelerator kind is unavailable".to_string(),
+                ));
             }
             if accelerator
                 .backend
                 .is_some_and(|backend| !self.accelerator_backends.contains(&backend))
             {
-                return AdmissionDecision::Rejected {
-                    reason: ResourceError::CapabilityDenied(
-                        "requested accelerator backend is unavailable".to_string(),
-                    ),
-                };
+                return Err(ResourceError::CapabilityDenied(
+                    "requested accelerator backend is unavailable".to_string(),
+                ));
             }
             if accelerator
                 .required_capabilities
                 .iter()
                 .any(|capability| !self.accelerator_capabilities.contains(capability))
             {
-                return AdmissionDecision::Rejected {
-                    reason: ResourceError::CapabilityDenied(
-                        "requested accelerator capability is unavailable".to_string(),
-                    ),
-                };
+                return Err(ResourceError::CapabilityDenied(
+                    "requested accelerator capability is unavailable".to_string(),
+                ));
             }
+        }
+        Ok(())
+    }
+
+    pub fn can_enqueue(&self, request: &ResourceRequest) -> Result<(), ResourceError> {
+        if let Some(existing) = self.queued_requests.iter().find(|queued| {
+            queued.task_id == request.task_id && queued.attempt_id == request.attempt_id
+        }) {
+            if existing == request {
+                return Ok(());
+            }
+            return Err(ResourceError::InvalidRequest(
+                "queued task attempt already has a different resource request".to_string(),
+            ));
+        }
+        if self.queued_requests.len() >= self.queue_limit {
+            return Err(ResourceError::ResourceExhausted);
+        }
+        let key = (request.task_id, request.attempt_id);
+        if self.queued_attempts.contains(&key) {
+            return Err(ResourceError::ResourceUnavailable(
+                "queued attempt index is inconsistent".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn admit(&mut self, request: ResourceRequest, now_ms: u64) -> AdmissionDecision {
+        if let Err(reason) = self.check_feasibility(&request, now_ms) {
+            return AdmissionDecision::Rejected { reason };
         }
         if self.memory_pressure_state == MemoryPressureState::Critical
             && request.priority == Priority::Background
@@ -2584,6 +2621,12 @@ impl ExecutionLaneRegistry {
             },
         );
         Self { lanes }
+    }
+
+    pub fn can_acquire(&self, lane: ExecutionLane) -> bool {
+        self.lanes
+            .get(&lane)
+            .is_some_and(|limit| limit.active < limit.max_in_flight)
     }
 
     pub fn try_acquire(&mut self, lane: ExecutionLane) -> bool {
@@ -4004,5 +4047,66 @@ mod tests {
             controller.admit(req2, 101),
             AdmissionDecision::Rejected { .. }
         ));
+    }
+
+    #[test]
+    fn cpu_capacity_feedback_does_not_permanently_ratchet_to_one() {
+        let mut ctrl = AdmissionController::new(
+            GrantedResources {
+                cpu_threads: 8,
+                host_memory_bytes: 4096,
+                accelerator_memory_bytes: 0,
+                io_in_flight: 4,
+                process_limit: 4,
+                thread_limit: 8,
+                fd_limit: 256,
+            },
+            4,
+        );
+        let idle_sample = ResourceUsageSample {
+            schema: RESOURCE_CONTRACT_SCHEMA_V1.to_string(),
+            sampled_at_ms: 1,
+            cpu_threads_active: 1,
+            host_memory_bytes: Some(4096),
+            host_memory_available_bytes: Some(3072),
+            queue_depth: 0,
+            memory_pressure: false,
+        };
+        ctrl.capacity_feedback(&idle_sample);
+        let mut req = ResourceRequest::minimal(1, WorkKind::NativeTask);
+        req.cpu = CpuRequest {
+            min_threads: 4,
+            max_threads: 4,
+        };
+        assert!(matches!(ctrl.admit(req, 2), AdmissionDecision::Admitted(_)));
+    }
+
+    #[test]
+    fn cooperative_admission_ledger_bounds_released_attempt_digests() {
+        let mut cap = crate::placement::CooperativeReservation::default();
+        cap.executor_queue_slots.insert("exec-0".to_string(), 4);
+        let mut ledger = CooperativeAdmissionLedger::new(cap).unwrap();
+        let total = MAX_RETAINED_RELEASED_COOPERATIVE_ATTEMPTS + 64;
+        for idx in 1..=total {
+            let mut res = crate::placement::CooperativeReservation::default();
+            res.executor_queue_slots.insert("exec-0".to_string(), 1);
+            let req = CooperativeAdmissionRequest {
+                schema: COOPERATIVE_ADMISSION_SCHEMA_V1.to_string(),
+                task_id: idx as u128,
+                attempt_id: 1,
+                plan_digest: format!("plan-{idx}"),
+                reservation: res,
+                spill_paths: BTreeMap::new(),
+            };
+            let lease = match ledger.admit(req, idx as u64).unwrap() {
+                CooperativeAdmissionDecision::Admitted(lease) => lease,
+                other => panic!("expected admitted lease, got {other:?}"),
+            };
+            ledger.release(&lease).unwrap();
+        }
+        assert_eq!(
+            ledger.attempt_digests.len(),
+            MAX_RETAINED_RELEASED_COOPERATIVE_ATTEMPTS
+        );
     }
 }

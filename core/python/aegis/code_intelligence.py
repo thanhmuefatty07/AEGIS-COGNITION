@@ -11,6 +11,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import math
 import ntpath
 import os
 import re
@@ -2611,6 +2612,245 @@ def _estimate_repository_map_tokens(text: str) -> int:
     return _estimate_repository_map_tokens_from_utf8_len(len(text.encode("utf-8")))
 
 
+def estimate_bpe_calibrated_tokens(text: str) -> int:
+    """Estimate tokens using tiktoken if available, else a BPE-calibrated 1.22x heuristic."""
+
+    if not text:
+        return 0
+    try:
+        import tiktoken  # type: ignore[import-not-found]
+
+        enc = tiktoken.get_encoding("o200k_base")
+        return len(enc.encode(text, disallowed_special=()))
+    except Exception:
+        utf8_len = len(text.encode("utf-8"))
+        return max(1, math.ceil((utf8_len / 4.0) * 1.22))
+
+
+@dataclass(frozen=True)
+class MarkdownSectionRecord:
+    relative_path: str
+    level: int
+    title: str
+    slug: str
+    start_line: int
+    end_line: int
+    token_estimate: int
+    handle: str
+
+
+def _slugify_markdown_heading(title: str) -> str:
+    lowered = re.sub(r"[^\w\s-]", "", title.strip().casefold())
+    slug = re.sub(r"[-\s]+", "-", lowered).strip("-")
+    return slug or "section"
+
+
+def _normalize_relative_path(relative_path: str) -> str:
+    cleaned = relative_path.replace("\\", "/").strip("/")
+    return str(PurePosixPath(cleaned)) if cleaned else ""
+
+
+def extract_markdown_sections(relative_path: str, text: str) -> tuple[MarkdownSectionRecord, ...]:
+    """Extract fence- and frontmatter-aware ATX H1-H6 headings as `@sec:` slices."""
+
+    norm_rel = _normalize_relative_path(relative_path)
+    lines = text.splitlines()
+    if not lines:
+        return ()
+
+    start_idx = 0
+    if lines[0].strip() == "---":
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() in {"---", "..."}:
+                start_idx = idx + 1
+                break
+
+    raw_headings: list[tuple[int, str, int]] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for idx in range(start_idx, len(lines)):
+        stripped = lines[idx].lstrip()
+        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if fence_char is None:
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and stripped[len(marker) :].strip() == "":
+                fence_char = None
+                fence_len = 0
+            continue
+        if fence_char is not None:
+            continue
+        heading_match = re.match(r"^(#{1,6})\s+(.+?)\s*(?:#+\s*)?$", lines[idx])
+        if heading_match:
+            level = len(heading_match.group(1))
+            title = heading_match.group(2).strip()
+            raw_headings.append((level, title, idx + 1))
+
+    if not raw_headings:
+        return ()
+
+    seen_slugs: dict[str, int] = {}
+    records: list[MarkdownSectionRecord] = []
+    total_lines = len(lines)
+    for pos, (level, title, start_line) in enumerate(raw_headings):
+        base_slug = _slugify_markdown_heading(title)
+        count = seen_slugs.get(base_slug, 0)
+        seen_slugs[base_slug] = count + 1
+        slug = base_slug if count == 0 else f"{base_slug}-{count}"
+
+        end_line = total_lines
+        for nxt_level, _nxt_title, nxt_start in raw_headings[pos + 1 :]:
+            if nxt_level <= level:
+                end_line = nxt_start - 1
+                break
+        section_text = "\n".join(lines[start_line - 1 : end_line])
+        records.append(
+            MarkdownSectionRecord(
+                relative_path=norm_rel,
+                level=level,
+                title=title,
+                slug=slug,
+                start_line=start_line,
+                end_line=end_line,
+                token_estimate=estimate_bpe_calibrated_tokens(section_text),
+                handle=f"@sec:{norm_rel}#{slug}",
+            )
+        )
+    return tuple(records)
+
+
+def read_markdown_section_slice(
+    root: Path | str,
+    relative_path: str,
+    section_ref: str,
+    *,
+    max_chars: int = 8_000,
+    max_lines: int = 200,
+) -> dict[str, object]:
+    """Read a bounded, line-numbered Markdown section slice inside `root`."""
+
+    raw_bytes = scan_read_beneath(root, relative_path, max_bytes=MAX_FILE_BYTES)
+    text = raw_bytes.decode("utf-8", errors="replace")
+    norm_rel = _normalize_relative_path(relative_path)
+    sections = extract_markdown_sections(norm_rel, text)
+    if not sections:
+        raise CodeIntelligenceError(f"no markdown headings found in {norm_rel}")
+
+    target_ref = section_ref.strip()
+    if target_ref.startswith("@sec:"):
+        _, _, frag = target_ref.partition("#")
+        target_ref = frag or target_ref
+    target_ref = target_ref.lstrip("#").strip()
+
+    matched: MarkdownSectionRecord | None = None
+    for sec in sections:
+        if sec.slug == target_ref:
+            matched = sec
+            break
+    if matched is None:
+        folded = target_ref.casefold()
+        for sec in sections:
+            if sec.title.casefold() == folded or sec.slug.casefold() == folded:
+                matched = sec
+                break
+    if matched is None:
+        raise CodeIntelligenceError(f"markdown section {section_ref!r} not found in {norm_rel}")
+
+    all_lines = text.splitlines()
+    slice_lines = all_lines[matched.start_line - 1 : matched.end_line]
+    rendered_lines: list[str] = []
+    char_count = 0
+    truncated = False
+    for offset, line in enumerate(slice_lines):
+        if len(rendered_lines) >= max_lines:
+            truncated = True
+            break
+        numbered = f"L{matched.start_line + offset}: {line}"
+        if char_count + len(numbered) + 1 > max_chars and rendered_lines:
+            truncated = True
+            break
+        rendered_lines.append(numbered)
+        char_count += len(numbered) + 1
+
+    return {
+        "handle": matched.handle,
+        "relative_path": matched.relative_path,
+        "level": matched.level,
+        "title": matched.title,
+        "slug": matched.slug,
+        "start_line": matched.start_line,
+        "end_line": matched.end_line,
+        "total_lines": matched.end_line - matched.start_line + 1,
+        "truncated": truncated,
+        "content": "\n".join(rendered_lines),
+    }
+
+
+def read_symbol_slice(
+    root: Path | str,
+    relative_path: str,
+    symbol_name: str,
+    *,
+    snapshot: SourceSnapshot | None = None,
+    max_chars: int = 8_000,
+    max_lines: int = 200,
+) -> dict[str, object]:
+    """Read a bounded, line-numbered symbol body slice using AST symbol coordinates."""
+
+    norm_rel = _normalize_relative_path(relative_path)
+    root_path = Path(root).expanduser().resolve()
+    snap = snapshot if snapshot is not None else SourceMapper(root_path).snapshot()
+    file_rec = next((rec for rec in snap.files if rec.relative_path == norm_rel), None)
+    if file_rec is None:
+        raise CodeIntelligenceError(f"indexed source file not found: {norm_rel}")
+    target = symbol_name.strip()
+    if target.startswith("@sym:"):
+        target = target.removeprefix("@sym:").split("@", 1)[0]
+    matched_sym: SymbolRecord | None = None
+    for sym in file_rec.symbols:
+        qual = f"{sym.parent}.{sym.name}" if sym.parent else sym.name
+        if sym.name == target or qual == target or f"{sym.kind}:{qual}" == target:
+            matched_sym = sym
+            break
+    if matched_sym is None:
+        raise CodeIntelligenceError(f"symbol {symbol_name!r} not found in {norm_rel}")
+
+    raw_bytes = scan_read_beneath(root_path, norm_rel, max_bytes=MAX_FILE_BYTES)
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    start_line = max(1, matched_sym.line)
+    end_line = (
+        matched_sym.end_line
+        if matched_sym.end_line and matched_sym.end_line >= start_line
+        else min(len(lines), start_line + max_lines - 1)
+    )
+    rendered_lines: list[str] = []
+    char_count = 0
+    truncated = False
+    for offset, line in enumerate(lines[start_line - 1 : end_line]):
+        if len(rendered_lines) >= max_lines:
+            truncated = True
+            break
+        numbered = f"L{start_line + offset}: {line}"
+        if char_count + len(numbered) + 1 > max_chars and rendered_lines:
+            truncated = True
+            break
+        rendered_lines.append(numbered)
+        char_count += len(numbered) + 1
+    qual = f"{matched_sym.parent}.{matched_sym.name}" if matched_sym.parent else matched_sym.name
+    return {
+        "handle": f"@sym:{norm_rel}#{qual}@L{start_line}-L{end_line}",
+        "relative_path": norm_rel,
+        "symbol": qual,
+        "kind": matched_sym.kind,
+        "start_line": start_line,
+        "end_line": end_line,
+        "truncated": truncated,
+        "content": "\n".join(rendered_lines),
+    }
+
+
 def _digest(prefix: str, *parts: str) -> str:
     hasher = hashlib.sha256()
     hasher.update(prefix.encode())
@@ -2772,6 +3012,7 @@ __all__ = [
     "BoundedSnapshotWatcher",
     "CodeIntelligenceError",
     "LineageCandidate",
+    "MarkdownSectionRecord",
     "NativeSnapshotWatcher",
     "ProjectIdentity",
     "RepositoryMap",
@@ -2785,6 +3026,10 @@ __all__ = [
     "build_compact_skeleton",
     "build_repository_map",
     "compare_snapshots",
+    "estimate_bpe_calibrated_tokens",
+    "extract_markdown_sections",
     "invalidate_dependencies",
+    "read_markdown_section_slice",
+    "read_symbol_slice",
     "scan_read_beneath",
 ]

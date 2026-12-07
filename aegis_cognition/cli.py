@@ -18,6 +18,8 @@ Setup flow (< 2 minutes):
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -101,6 +103,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_bench(sub_args)
     elif command in ("mcp-serve", "mcp"):
         return _cmd_mcp_serve(sub_args)
+    elif command == "acp-serve":
+        return _cmd_acp_serve(sub_args)
+    elif command == "acp-client":
+        return _cmd_acp_client(sub_args)
     elif command in ("-h", "--help", "help"):
         _print_help()
     else:
@@ -127,6 +133,8 @@ def _print_help() -> None:
     aegis verify gate [options]       Run mechanical AESE verification enforcement gate
     aegis bench gate [options]        Run anti-toy benchmark enforcement gate
     aegis mcp-serve [options]         Serve the bidirectional AEGIS MCP Hub
+    aegis acp-serve [options]         Serve the bidirectional AEGIS ACP agent
+    aegis acp-client [options]        Run an ACP prompt against an external ACP agent
 
   Quick Start:
     pip install aegis-cognition
@@ -479,6 +487,21 @@ def _cmd_bench(args: list[str]) -> int:
     return 0 if bool(report.get("ok", False)) else 1
 
 
+def _resolve_mcp_http_auth_token(auth_token: str | None, *, no_auth: bool) -> str | None:
+    """Resolve HTTP bearer auth token, generating a CSPRNG default when unconfigured."""
+
+    if no_auth and auth_token is not None:
+        raise ValueError("--auth-token cannot be combined with --no-auth")
+    if no_auth:
+        return None
+    if auth_token is not None:
+        stripped = auth_token.strip()
+        if not stripped:
+            raise ValueError("--auth-token must be non-empty")
+        return stripped
+    return secrets.token_urlsafe(32)
+
+
 def _cmd_mcp_serve(args: list[str]) -> int:
     """Serve the bidirectional AEGIS MCP Hub or print harness MCP client configs."""
     import argparse
@@ -489,6 +512,8 @@ def _cmd_mcp_serve(args: list[str]) -> int:
     parser.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--auth-token", default=None)
+    parser.add_argument("--no-auth", action="store_true")
     parser.add_argument("--catalog", choices=("full", "hot-cold"), default="full")
     parser.add_argument("--workspace", default=".")
     parser.add_argument("--index-workspace", action="store_true")
@@ -498,23 +523,19 @@ def _cmd_mcp_serve(args: list[str]) -> int:
         default=None,
     )
     parser.add_argument("--dry-run", action="store_true")
+    usage = (
+        "Usage: aegis mcp-serve [--transport stdio|http] [--host 127.0.0.1] [--port 0] "
+        "[--auth-token TOKEN | --no-auth] [--catalog full|hot-cold] [--workspace PATH] "
+        "[--index-workspace] [--print-config claude_code|codex|antigravity|dsh] [--dry-run]"
+    )
     try:
         parsed = parser.parse_args(args)
     except SystemExit:
-        print(
-            "Usage: aegis mcp-serve [--transport stdio|http] [--host 127.0.0.1] [--port 0] "
-            "[--catalog full|hot-cold] [--workspace PATH] [--index-workspace] "
-            "[--print-config claude_code|codex|antigravity|dsh] [--dry-run]",
-            file=sys.stderr,
-        )
+        print(usage, file=sys.stderr)
         return 2
 
     if parsed.help:
-        print(
-            "Usage: aegis mcp-serve [--transport stdio|http] [--host 127.0.0.1] [--port 0] "
-            "[--catalog full|hot-cold] [--workspace PATH] [--index-workspace] "
-            "[--print-config claude_code|codex|antigravity|dsh] [--dry-run]"
-        )
+        print(usage)
         return 0
 
     from .hypergraph import HypergraphEngine, build_workspace_hypergraph
@@ -575,8 +596,20 @@ def _cmd_mcp_serve(args: list[str]) -> int:
         return 0
 
     try:
-        with server.serve_loopback_http(host=parsed.host, port=parsed.port) as endpoint_url:
+        http_auth_token = _resolve_mcp_http_auth_token(parsed.auth_token, no_auth=bool(parsed.no_auth))
+    except ValueError as error:
+        print(f"MCP HTTP configuration error: {error}", file=sys.stderr)
+        return 2
+
+    try:
+        with server.serve_loopback_http(
+            host=parsed.host,
+            port=parsed.port,
+            auth_token=http_auth_token,
+        ) as endpoint_url:
             print(f"AEGIS MCP HTTP server listening on {endpoint_url}", flush=True)
+            if http_auth_token is not None and parsed.auth_token is None:
+                print(f"AEGIS MCP HTTP bearer token: {http_auth_token}", flush=True)
             while True:
                 time.sleep(0.5)
     except KeyboardInterrupt:
@@ -586,19 +619,246 @@ def _cmd_mcp_serve(args: list[str]) -> int:
         return 1
 
 
+def _cmd_acp_serve(args: list[str]) -> int:
+    """Serve the bidirectional AEGIS Agent Client Protocol (ACP) stdio endpoint."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="aegis acp-serve", add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--workspace", default=".")
+    parser.add_argument("--catalog", choices=("full", "hot-cold"), default="hot-cold")
+    parser.add_argument("--index-workspace", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    usage = "Usage: aegis acp-serve [--workspace PATH] [--catalog full|hot-cold] [--index-workspace] [--dry-run]"
+    try:
+        parsed = parser.parse_args(args)
+    except SystemExit:
+        print(usage, file=sys.stderr)
+        return 2
+
+    if parsed.help:
+        print(usage)
+        return 0
+
+    from .hypergraph import HypergraphEngine, build_workspace_hypergraph
+    from .mcp_server import AegisAcpServer, AegisMcpServer
+
+    workspace_root = Path(parsed.workspace).expanduser().resolve()
+    try:
+        hg = build_workspace_hypergraph(workspace_root) if parsed.index_workspace else HypergraphEngine()
+        hub = AegisMcpServer(
+            workspace_root=workspace_root,
+            hypergraph=hg,
+            catalog_mode=cast(Literal["full", "hot-cold"], parsed.catalog),
+        )
+        acp_server = AegisAcpServer(mcp_server=hub, workspace_root=workspace_root)
+    except Exception as error:
+        print(f"ACP server initialization error: {error}", file=sys.stderr)
+        return 1
+
+    if parsed.dry_run:
+        init_resp, _ = acp_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        sess_resp, _ = acp_server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
+        raw_init = init_resp.get("result") if isinstance(init_resp, Mapping) else None
+        raw_sess = sess_resp.get("result") if isinstance(sess_resp, Mapping) else None
+        init_result: Mapping[str, object] = (
+            cast(Mapping[str, object], raw_init) if isinstance(raw_init, Mapping) else {}
+        )
+        sess_result: Mapping[str, object] = (
+            cast(Mapping[str, object], raw_sess) if isinstance(raw_sess, Mapping) else {}
+        )
+        print(
+            json.dumps(
+                {
+                    "status": "ACP_SERVE_DRY_RUN_OK",
+                    "protocol_version": init_result.get("protocolVersion"),
+                    "session_id": sess_result.get("sessionId"),
+                }
+            )
+        )
+        return 0
+
+    acp_server.serve_stdio()
+    return 0
+
+
+def _cmd_acp_client(args: list[str]) -> int:
+    """Connect to an external ACP agent over stdio and execute a bounded prompt."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="aegis acp-client", add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--agent", default=None)
+    parser.add_argument("--command", default=None)
+    parser.add_argument("--arg", action="append", default=[])
+    parser.add_argument("--workspace", default=".")
+    parser.add_argument("--prompt", default="")
+    parser.add_argument("--timeout", type=float, default=60.0)
+    parser.add_argument("--allow-read", action="store_true")
+    parser.add_argument("--allow-write", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    usage = (
+        "Usage: aegis acp-client (--agent NAME | --command EXE [--arg ARG ...]) "
+        "[--workspace PATH] [--prompt TEXT] [--timeout SEC] [--allow-read] [--allow-write] [--dry-run]"
+    )
+    try:
+        parsed = parser.parse_args(args)
+    except SystemExit:
+        print(usage, file=sys.stderr)
+        return 2
+
+    if parsed.help:
+        print(usage)
+        return 0
+
+    if not parsed.agent and not parsed.command:
+        print(usage, file=sys.stderr)
+        return 2
+
+    from .mcp_server import AegisAcpClient, HarnessDelegationAdapter
+
+    workspace_root = Path(parsed.workspace).expanduser().resolve()
+    try:
+        if parsed.command:
+            cmd = tuple([str(parsed.command), *(str(a) for a in parsed.arg)])
+        else:
+            adapter = HarnessDelegationAdapter(workspace_root)
+            cmd = adapter.build_acp_command(str(parsed.agent))
+    except Exception as error:
+        print(f"ACP client command resolution error: {error}", file=sys.stderr)
+        return 1
+
+    if parsed.dry_run:
+        print(
+            json.dumps(
+                {
+                    "status": "ACP_CLIENT_DRY_RUN_OK",
+                    "command": list(cmd),
+                    "workspace": str(workspace_root),
+                }
+            )
+        )
+        return 0
+
+    if not str(parsed.prompt).strip():
+        print("ACP client requires --prompt TEXT unless --dry-run is specified", file=sys.stderr)
+        return 2
+
+    try:
+        client = AegisAcpClient(
+            cmd,
+            cwd=workspace_root,
+            allow_fs_read=bool(parsed.allow_read),
+            allow_fs_write=bool(parsed.allow_write),
+        )
+        result = client.run_prompt(str(parsed.prompt), timeout_seconds=float(parsed.timeout))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except Exception as error:
+        print(f"ACP client error: {error}", file=sys.stderr)
+        return 1
+
+
+_LLM_PROVIDER_ALIASES = {
+    "gemini": "google-gemini",
+    "google": "google-gemini",
+    "grok": "xai",
+    "nvidia": "nvidia-nim",
+    "custom": "openai-compatible",
+}
+
+_DEFAULT_MODEL_BY_PROVIDER = {
+    "openai": "gpt-5.4",
+    "anthropic": "claude-sonnet-4-6",
+    "google-gemini": "gemini-2.5-pro",
+    "openrouter": "openai/gpt-5.4",
+    "xai": "grok-3",
+    "nvidia-nim": "meta/llama-3.3-70b-instruct",
+    "ollama": "llama3.2",
+    "openai-compatible": "default",
+}
+
+
 def _build_llm_from_config(config: dict[str, object]) -> object | None:
-    """Build only the explicitly selected local provider; leave other providers unchanged."""
+    """Build an LLM client from config via the canonical provider registry."""
 
     raw_llm = config.get("llm")
     if not isinstance(raw_llm, Mapping):
         return None
     typed_llm = cast(Mapping[str, object], raw_llm)
-    provider = typed_llm.get("provider")
-    if not isinstance(provider, str) or provider.strip().lower() != "chatgpt-web":
+    raw_provider = typed_llm.get("provider")
+    if not isinstance(raw_provider, str) or not raw_provider.strip():
         return None
-    from core.python.chatgpt_web_client import ChatGPTWebClient
+    provider = raw_provider.strip().lower()
+    if provider == "chatgpt-web":
+        from core.python.chatgpt_web_client import ChatGPTWebClient
 
-    return ChatGPTWebClient.from_mapping(typed_llm)
+        return ChatGPTWebClient.from_mapping(typed_llm)
+
+    from core.python.aegis.connection_clients import (
+        AnthropicMessagesClient,
+        OpenAICompatibleClient,
+        OpenAIResponsesClient,
+        XaiResponsesClient,
+    )
+    from core.python.aegis.connections import ConnectionRecord
+    from core.python.aegis.provider_registry import CUSTOM_PROVIDER_KIND, provider_spec
+
+    canonical_kind = _LLM_PROVIDER_ALIASES.get(provider, provider)
+    spec = provider_spec(canonical_kind)
+    if spec is None and canonical_kind != CUSTOM_PROVIDER_KIND:
+        return None
+
+    endpoint_raw = typed_llm.get("endpoint") or typed_llm.get("base_url") or (spec.endpoint if spec is not None else "")
+    endpoint = str(endpoint_raw).strip()
+    if not endpoint:
+        return None
+
+    protocol_raw = typed_llm.get("protocol") or (spec.protocol if spec is not None else "chat-completions")
+    protocol = str(protocol_raw).strip()
+    model_raw = typed_llm.get("model") or _DEFAULT_MODEL_BY_PROVIDER.get(canonical_kind, "default")
+    model = str(model_raw).strip() or "default"
+
+    raw_api_key = typed_llm.get("api_key")
+    api_key = raw_api_key.strip() if isinstance(raw_api_key, str) else ""
+    if not api_key and spec is not None:
+        for flow in spec.auth_flows:
+            if flow.env_var_hint:
+                env_val = os.environ.get(flow.env_var_hint, "").strip()
+                if env_val:
+                    api_key = env_val
+                    break
+
+    raw_secret_ref = typed_llm.get("secret_ref")
+    secret_ref = raw_secret_ref.strip() if isinstance(raw_secret_ref, str) and raw_secret_ref.strip() else None
+    secret_resolver = None
+    if api_key:
+        secret_ref = secret_ref or f"config://llm.{canonical_kind}.api_key"
+
+        def _resolve_inline_secret(_ref: str, _secret: str = api_key) -> str:
+            return _secret
+
+        secret_resolver = _resolve_inline_secret
+    elif secret_ref is None and canonical_kind not in {"ollama", CUSTOM_PROVIDER_KIND}:
+        return None
+
+    connection = ConnectionRecord(
+        connection_id=f"cli-{canonical_kind}",
+        provider_kind=canonical_kind,
+        endpoint=endpoint,
+        protocol=protocol,
+        secret_ref=secret_ref,
+        enabled=True,
+        revision=1,
+        updated_at_ms=0,
+    )
+    if protocol == "openai-responses":
+        return OpenAIResponsesClient(connection, model=model, secret_resolver=secret_resolver)
+    if protocol == "xai-responses":
+        return XaiResponsesClient(connection, model=model, secret_resolver=secret_resolver)
+    if protocol == "anthropic-messages":
+        return AnthropicMessagesClient(connection, model=model, secret_resolver=secret_resolver)
+    return OpenAICompatibleClient(connection, model=model, secret_resolver=secret_resolver)
 
 
 def _cmd_examples() -> None:

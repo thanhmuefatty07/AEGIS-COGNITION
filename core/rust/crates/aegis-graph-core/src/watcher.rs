@@ -51,7 +51,7 @@ impl GraphWatcher {
             .spawn(move || {
                 run_debounce_loop(&engine, &rx);
             })
-            .expect("spawn graph watcher thread");
+            .map_err(notify::Error::io)?;
 
         Ok(Self {
             _watcher: watcher,

@@ -157,6 +157,58 @@ pub struct MmapBridgeView {
 /// for large payloads: the bridge can use the file-backed data tier without
 /// first creating a second full-size heap buffer.  The final header is written
 /// only after the complete payload hash and length have been verified.
+fn is_bridge_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn open_bridge_file_nofollow(path: &Path, for_write: bool) -> Result<std::fs::File, &'static str> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_bridge_reparse_or_symlink(&meta) || !meta.is_file() {
+                return Err("refusing symlink or non-file mmap bridge path");
+            }
+        }
+        Err(err) if for_write && err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("failed to open mmap bridge file"),
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if for_write {
+        opts.write(true).create(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|_| "failed to open mmap bridge file")?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|_| "failed to stat mmap bridge file")?;
+    if is_bridge_reparse_or_symlink(&opened_meta) || !opened_meta.is_file() {
+        return Err("refusing symlink or non-file mmap bridge path");
+    }
+    Ok(file)
+}
+
 pub struct MmapBridgeWriter {
     file: std::fs::File,
     header: MmapBridgeHeader,
@@ -177,13 +229,7 @@ impl MmapBridgeWriter {
         let total_len = MMAP_BRIDGE_HEADER_BYTES
             .checked_add(payload_len)
             .ok_or("mmap bridge frame too large")?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .map_err(|_| "failed to open mmap bridge file")?;
+        let mut file = open_bridge_file_nofollow(path.as_ref(), true)?;
         file.set_len(total_len as u64)
             .map_err(|_| "failed to size mmap bridge file")?;
 
@@ -481,10 +527,7 @@ pub fn write_mmap_bridge_frame<P: AsRef<Path>>(
 }
 
 pub fn open_mmap_bridge_view<P: AsRef<Path>>(path: P) -> Result<MmapBridgeView, &'static str> {
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .map_err(|_| "failed to open mmap bridge file")?;
+    let file = open_bridge_file_nofollow(path.as_ref(), false)?;
     let metadata = file
         .metadata()
         .map_err(|_| "failed to stat mmap bridge file")?;
@@ -684,5 +727,24 @@ mod decode_regression_tests {
             same_path_writer.write_file(&same_path, 4),
             Err("mmap bridge source and destination must differ")
         );
+    }
+
+    #[test]
+    fn bridge_mmap_rejects_directory_and_symlink_targets() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        assert!(MmapBridgeWriter::new(directory.path(), 1, 1, 8).is_err());
+        assert!(open_mmap_bridge_view(directory.path()).is_err());
+
+        let victim = directory.path().join("victim.bin");
+        std::fs::write(&victim, b"untouched-victim").unwrap();
+        let link_path = directory.path().join("link.aegmmap");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&victim, &link_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&victim, &link_path).is_ok();
+        if linked {
+            assert!(MmapBridgeWriter::new(&link_path, 1, 1, 8).is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched-victim");
+        }
     }
 }

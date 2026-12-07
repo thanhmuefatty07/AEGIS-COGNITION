@@ -527,7 +527,7 @@ def read_private_json_or_quarantine(path: Path) -> dict[str, Any]:
         return dict(decoded)
     except Exception as exc:
         if exc.__class__.__name__ in {"InvalidTag", "JSONDecodeError", "UnicodeDecodeError"} or isinstance(
-            exc, (ValueError, OSError)
+            exc, ValueError
         ):
             quarantine_corrupt_file(path)
             bak_path = path.with_name(f"{path.name}.bak")
@@ -819,13 +819,7 @@ class OAuthTokenKeeper:
         """Return a valid access token using two-tier single-flight locking + absorb-before-rotate."""
 
         key = f"{provider_kind}:{account_id}"
-        observed_now = time.time() if now is None else float(now)
         initial = self.read_token(provider_kind, account_id)
-        initial_meta = self.read_metadata(provider_kind, account_id)
-
-        if initial is not None and not force_refresh and self._is_fresh(initial, initial_meta, observed_now):
-            return RefreshOutcome(record=initial, absorbed_from_peer=False, upstream_calls=0)
-
         initial_gen = initial.token_generation if initial is not None else 0
         nerve = _load_native_nerve()
         eval_pre_fn = getattr(nerve, "aegis_auth_evaluate_pre_refresh", None) if nerve is not None else None
@@ -833,7 +827,8 @@ class OAuthTokenKeeper:
 
         with self._in_flight.acquire(key), cross_process_file_lock(self._lock_path(provider_kind, account_id)):
             current_now = time.time() if now is None else float(now)
-            # Absorb-before-rotate: re-read store AFTER acquiring both locks!
+            # Read metadata strictly inside cross_process_file_lock (never unlocked!)
+            # and absorb-before-rotate on the locked view.
             latest = self.read_token(provider_kind, account_id)
             meta = self.read_metadata(provider_kind, account_id)
             if latest is None:
@@ -865,7 +860,11 @@ class OAuthTokenKeeper:
                 )
                 action = pre_decision.get("action")
                 if action == "absorb_from_peer":
-                    return RefreshOutcome(record=latest, absorbed_from_peer=True, upstream_calls=0)
+                    return RefreshOutcome(
+                        record=latest,
+                        absorbed_from_peer=(latest.token_generation > initial_gen),
+                        upstream_calls=0,
+                    )
                 if action == "in_cooldown":
                     raise OAuthKeeperError(
                         "OAuth refresh is in persistent backoff cooldown",
@@ -878,7 +877,7 @@ class OAuthTokenKeeper:
                 if latest.token_generation > initial_gen and latest.expires_at > current_now:
                     return RefreshOutcome(record=latest, absorbed_from_peer=True, upstream_calls=0)
                 if not force_refresh and self._is_fresh(latest, meta, current_now):
-                    return RefreshOutcome(record=latest, absorbed_from_peer=True, upstream_calls=0)
+                    return RefreshOutcome(record=latest, absorbed_from_peer=False, upstream_calls=0)
                 if cooldown_f is not None and cooldown_f > current_now:
                     raise OAuthKeeperError(
                         "OAuth refresh is in persistent backoff cooldown",

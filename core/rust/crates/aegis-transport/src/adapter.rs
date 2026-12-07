@@ -103,7 +103,7 @@ impl PeerEndpoint {
     /// Parses pinned 32/64-hex peer key from canonical URI suffix and rejects unpinned wireless endpoints
     /// unless explicitly marked `pairing_xx_enrolled = true`.
     pub fn validate_pinning(&self) -> Result<(), TransportError> {
-        let Some((scheme, authority)) = self.uri.split_once("://") else {
+        let Some((_scheme, authority)) = self.uri.split_once("://") else {
             return Err(TransportError::InvalidEndpoint(
                 "missing URI scheme".to_string(),
             ));
@@ -116,9 +116,6 @@ impl PeerEndpoint {
             return Err(TransportError::InvalidEndpoint(
                 "disallowed URI authority/query/fragment".to_string(),
             ));
-        }
-        if matches!(scheme, "http" | "https") {
-            return Ok(());
         }
         let last = authority.rsplit('/').next().unwrap_or_default();
         let valid_hex = matches!(last.len(), 32 | 64)
@@ -133,6 +130,25 @@ impl PeerEndpoint {
             return Err(TransportError::InvalidEndpoint(
                 "pinned_pubkey_hex mismatch with URI".to_string(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Validates pinning and ensures the endpoint URI scheme is in `allowed_schemes`.
+    pub fn validate_pinning_for_schemes(
+        &self,
+        allowed_schemes: &[&str],
+    ) -> Result<(), TransportError> {
+        self.validate_pinning()?;
+        let scheme = self
+            .uri
+            .split_once("://")
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        if !allowed_schemes.contains(&scheme) {
+            return Err(TransportError::InvalidEndpoint(format!(
+                "disallowed URI scheme `{scheme}` for transport adapter"
+            )));
         }
         Ok(())
     }

@@ -5,12 +5,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import http.server
 import io
+import ipaddress
 import json
 import math
 import secrets
 import select
+import socket
+import ssl
 import threading
 import time
 import webbrowser
@@ -68,7 +72,7 @@ class McpOAuthClient:
         profile_id: str,
         client_id: str | None,
         secret_store: McpOAuthSecretStore,
-        request: OAuthRequester,
+        request: OAuthRequester | None = None,
         browser_open: BrowserOpener = webbrowser.open,
     ) -> None:
         self.resource_uri = _canonical_resource_uri(endpoint)
@@ -76,11 +80,12 @@ class McpOAuthClient:
         self.profile_id = _bounded_identity(profile_id, "profile id")
         if client_id is not None and (type(client_id) is not str or not client_id.strip() or len(client_id) > 2_048):
             raise McpOAuthError("OAuth client ID is invalid")
-        if not callable(request) or not callable(browser_open):
+        effective_request = pinned_https_request if request is None else request
+        if not callable(effective_request) or not callable(browser_open):
             raise TypeError("MCP OAuth callbacks must be callable")
         self.client_id = client_id.strip() if client_id else None
         self._secret_store = secret_store
-        self._request = request
+        self._request = effective_request
         self._browser_open = browser_open
         self._secret_ref = _secret_reference(self.profile_id, self.server_id, self.resource_uri)
         self._record: dict[str, object] | None = None
@@ -822,6 +827,9 @@ def _canonical_resource_uri(endpoint: str) -> str:
     ):
         raise McpOAuthError("OAuth requires an HTTPS MCP endpoint without URL credentials, query, or fragment")
     host = parsed.hostname.casefold().rstrip(".")
+    literal = _parse_oauth_ip_literal(host)
+    if literal is not None and _is_forbidden_oauth_ip(literal, allow_doc_range=True):
+        raise McpOAuthError("OAuth endpoint rejects private, loopback, link-local, or metadata IP destinations")
     try:
         port = parsed.port
     except ValueError:
@@ -857,7 +865,146 @@ def _authorization_metadata_urls(issuer: str) -> tuple[str, ...]:
     )
 
 
-def _validate_https_url(value: str, label: str, *, allow_query: bool = True) -> None:
+_OAUTH_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_OAUTH_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_OAUTH_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+_OAUTH_AWS_IMDS_V6 = ipaddress.IPv6Address("fd00:ec2::254")
+_OAUTH_DOC_V6 = ipaddress.IPv6Network("2001:db8::/32")
+
+
+def _parse_oauth_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = host.strip().rstrip(".")
+    if not cleaned:
+        return None
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        try:
+            return ipaddress.ip_address(socket.inet_ntoa(socket.inet_aton(cleaned)))
+        except OSError, ValueError:
+            return None
+
+
+def _is_forbidden_oauth_ip(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_local: bool = False,
+    allow_doc_range: bool = False,
+) -> bool:
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return _is_forbidden_oauth_ip(address.ipv4_mapped, allow_local=allow_local, allow_doc_range=allow_doc_range)
+        if address.sixtofour is not None and _is_forbidden_oauth_ip(
+            address.sixtofour, allow_local=allow_local, allow_doc_range=allow_doc_range
+        ):
+            return True
+        if address.teredo is not None and (
+            _is_forbidden_oauth_ip(address.teredo[0], allow_local=allow_local, allow_doc_range=allow_doc_range)
+            or _is_forbidden_oauth_ip(address.teredo[1], allow_local=allow_local, allow_doc_range=allow_doc_range)
+        ):
+            return True
+        if address in _OAUTH_NAT64_WELL_KNOWN or address in _OAUTH_NAT64_LOCAL_USE:
+            return True
+        if address == _OAUTH_AWS_IMDS_V6:
+            return True
+        if allow_doc_range and address in _OAUTH_DOC_V6:
+            return False
+    if address.is_loopback:
+        return not allow_local
+    if isinstance(address, ipaddress.IPv4Address) and address in _OAUTH_CGNAT_NETWORK:
+        return True
+    return any(
+        (
+            not address.is_global,
+            address.is_private,
+            address.is_link_local,
+            address.is_multicast,
+            address.is_reserved,
+            address.is_unspecified,
+        )
+    )
+
+
+def resolve_pinned_oauth_host(host: str, port: int, *, allow_local: bool = False) -> tuple[str, ...]:
+    normalized = host.strip().casefold().rstrip(".")
+    if not normalized:
+        raise McpOAuthError("OAuth endpoint host is empty")
+    if normalized == "localhost" and not allow_local:
+        raise McpOAuthError("OAuth endpoint rejects loopback destinations")
+    literal = _parse_oauth_ip_literal(normalized)
+    if literal is not None:
+        if _is_forbidden_oauth_ip(literal, allow_local=allow_local):
+            raise McpOAuthError("OAuth endpoint rejects private, loopback, link-local, or metadata IP destinations")
+        return (str(literal),)
+    try:
+        infos = socket.getaddrinfo(normalized, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise McpOAuthError("OAuth endpoint host resolution failed") from exc
+    addresses = tuple(dict.fromkeys(str(info[4][0]) for info in infos if len(info) >= 5 and info[4]))
+    if not addresses:
+        raise McpOAuthError("OAuth endpoint host has no usable address")
+    for address in addresses:
+        parsed = _parse_oauth_ip_literal(address)
+        if parsed is None or _is_forbidden_oauth_ip(parsed, allow_local=allow_local):
+            raise McpOAuthError("OAuth endpoint resolved to a private, loopback, link-local, or metadata address")
+    return addresses
+
+
+class _PinnedOAuthHttpsConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, resolved_address: str, timeout: float) -> None:
+        self._ssl_context = ssl.create_default_context()
+        super().__init__(host, port, timeout=timeout, context=self._ssl_context)
+        self._resolved_address = resolved_address
+
+    def connect(self) -> None:
+        raw_socket = socket.create_connection((self._resolved_address, self.port), self.timeout)
+        try:
+            self.sock = self._ssl_context.wrap_socket(raw_socket, server_hostname=self.host)
+        except BaseException:
+            raw_socket.close()
+            raise
+
+
+def pinned_https_request(
+    url: str,
+    method: str,
+    headers: Mapping[str, str],
+    body: bytes | None,
+    max_bytes: int,
+    *,
+    timeout_seconds: float = 15.0,
+) -> OAuthHttpResponse:
+    _validate_https_url(url, "OAuth endpoint")
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").casefold().rstrip(".")
+    port = parsed.port or 443
+    addresses = resolve_pinned_oauth_host(host, port, allow_local=False)
+    path_and_query = parsed.path or "/"
+    if parsed.query:
+        path_and_query = f"{path_and_query}?{parsed.query}"
+    last_error: Exception | None = None
+    for resolved_ip in addresses:
+        conn = _PinnedOAuthHttpsConnection(host, port, resolved_ip, timeout_seconds)
+        try:
+            conn.request(method, path_and_query, body=body, headers=dict(headers))
+            resp = conn.getresponse()
+            if 300 <= resp.status < 400:
+                raise McpOAuthError("OAuth endpoint redirects are not allowed")
+            raw_body = resp.read(max_bytes + 1)
+            resp_headers = {str(k).casefold(): str(v) for k, v in resp.getheaders()}
+            return OAuthHttpResponse(status=int(resp.status), headers=resp_headers, body=raw_body)
+        except McpOAuthError:
+            raise
+        except (OSError, TimeoutError, http.client.HTTPException) as exc:
+            last_error = exc
+        finally:
+            conn.close()
+    raise McpOAuthError("An OAuth endpoint request failed") from last_error
+
+
+def _validate_https_url(value: str, label: str, *, allow_query: bool = True, allow_local: bool = False) -> None:
     if (
         type(value) is not str
         or not value
@@ -880,6 +1027,12 @@ def _validate_https_url(value: str, label: str, *, allow_query: bool = True) -> 
         or (port is not None and not 1 <= port <= 65_535)
     ):
         raise McpOAuthError(f"{label} must be an absolute HTTPS URL without credentials or a fragment")
+    hostname = parsed.hostname.casefold().rstrip(".")
+    if hostname == "localhost" and not allow_local:
+        raise McpOAuthError(f"{label} rejects loopback destinations")
+    literal = _parse_oauth_ip_literal(hostname)
+    if literal is not None and _is_forbidden_oauth_ip(literal, allow_local=allow_local):
+        raise McpOAuthError(f"{label} rejects private, loopback, link-local, or metadata IP destinations")
 
 
 def _requested_scope(

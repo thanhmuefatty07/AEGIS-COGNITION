@@ -11,9 +11,15 @@
 
 use crate::eac::events::{self, EventBus};
 use blake3::Hasher;
+use core::mem::DropGuard;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static EAC_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Skill Blueprint DSL
@@ -159,7 +165,8 @@ impl SandboxRuntime {
         let mut step_proofs = Vec::new();
 
         // Hash the entire program for the trace root.
-        let blueprint_bytes = serde_json::to_vec(blueprint).unwrap_or_default();
+        let blueprint_bytes =
+            serde_json::to_vec(blueprint).map_err(|e| format!("Serialization failed: {e}"))?;
         let program_hash = *Hasher::new().update(&blueprint_bytes).finalize().as_bytes();
 
         for (idx, cmd) in blueprint.steps.iter().enumerate() {
@@ -198,10 +205,12 @@ impl SandboxRuntime {
             current_data = output;
 
             // Hash command + output for the step proof.
-            let cmd_bytes = serde_json::to_vec(cmd).unwrap_or_default();
+            let cmd_bytes =
+                serde_json::to_vec(cmd).map_err(|e| format!("Serialization failed: {e}"))?;
             let cmd_hash = *Hasher::new().update(&cmd_bytes).finalize().as_bytes();
 
-            let out_bytes = serde_json::to_vec(&current_data).unwrap_or_default();
+            let out_bytes = serde_json::to_vec(&current_data)
+                .map_err(|e| format!("Serialization failed: {e}"))?;
             let output_hash = *Hasher::new().update(&out_bytes).finalize().as_bytes();
 
             step_proofs.push(StepProof {
@@ -268,32 +277,216 @@ pub struct TurnState {
     pub prev_state_hash: Option<String>,
 }
 
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn ensure_confined_dir(root: &Path, relative_subpath: &Path) -> Result<(PathBuf, PathBuf), String> {
+    if relative_subpath.as_os_str().is_empty() || relative_subpath.is_absolute() {
+        return Err("Security Violation: FilesystemSerde requires a non-empty relative path inside a sandbox root".to_string());
+    }
+    let root_meta =
+        std::fs::symlink_metadata(root).map_err(|e| format!("Sandbox root unavailable: {e}"))?;
+    if is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
+        return Err("Security Violation: Sandbox root must be a non-symlink directory".to_string());
+    }
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("Failed to canonicalize sandbox root: {e}"))?;
+
+    let mut current = canonical_root.clone();
+    for component in relative_subpath.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let part_str = part.to_string_lossy();
+                if part_str.contains('\0') {
+                    return Err("Security Violation: NUL byte in path".to_string());
+                }
+                current.push(part);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                            return Err("Security Violation: Refusing symlink/reparse or non-directory component".to_string());
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&current)
+                            .map_err(|e| format!("Failed to create state directory: {e}"))?;
+                        let created_meta = std::fs::symlink_metadata(&current)
+                            .map_err(|e| format!("Failed to stat state directory: {e}"))?;
+                        if is_reparse_or_symlink(&created_meta) || !created_meta.is_dir() {
+                            return Err(
+                                "Security Violation: Created directory is a symlink/reparse point"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        return Err(format!("Failed to inspect state directory: {err}"));
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(
+                    "Security Violation: Path traversal or root prefix forbidden".to_string(),
+                );
+            }
+        }
+    }
+
+    let canonical_base = std::fs::canonicalize(&current)
+        .map_err(|e| format!("Failed to canonicalize state directory: {e}"))?;
+    if !canonical_base.starts_with(&canonical_root) {
+        return Err("Security Violation: State directory escaped sandbox root".to_string());
+    }
+    Ok((canonical_root, canonical_base))
+}
+
+fn open_read_nofollow_confined(root: &Path, path: &Path) -> Result<Vec<u8>, String> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("Failed to read state file: {e}"))?;
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return Err("Security Violation: Refusing to follow symlink or non-file".to_string());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("Failed to read state file: {e}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat opened state file: {e}"))?;
+    if is_reparse_or_symlink(&opened_meta) || !opened_meta.is_file() {
+        return Err("Security Violation: Opened state file is a symlink/reparse point".to_string());
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("Failed to canonicalize state file: {e}"))?;
+    if !canonical.starts_with(root) {
+        return Err("Security Violation: State file escaped sandbox root".to_string());
+    }
+    const MAX_TURN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    let mut buf = Vec::new();
+    let mut limited = (&mut file).take(MAX_TURN_FILE_BYTES + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read state file: {e}"))?;
+    if (buf.len() as u64) > MAX_TURN_FILE_BYTES {
+        return Err("State file exceeds maximum allowed size".to_string());
+    }
+    Ok(buf)
+}
+
+/// Write `bytes` to `target_path` using an exclusive unique temp file in the
+/// same directory, `sync_all`, and atomic rename without pre-unlinking `target_path`.
+pub(crate) fn atomic_write_exclusive(target_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(target_path)
+        && is_reparse_or_symlink(&meta)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink or reparse point",
+        ));
+    }
+    let parent = target_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path has no parent",
+        )
+    })?;
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state");
+    let pid = std::process::id();
+
+    let mut chosen_tmp: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..32 {
+        let seq = EAC_ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        match opts.open(&candidate) {
+            Ok(file) => {
+                chosen_tmp = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp_path, mut file) = chosen_tmp.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temp file",
+        )
+    })?;
+    let guard = DropGuard::new(tmp_path.clone(), |path| {
+        let _ = std::fs::remove_file(path);
+    });
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, target_path)?;
+    let _ = DropGuard::dismiss(guard);
+    Ok(())
+}
+
 /// Filesystem-backed state serialization with atomic writes and BLAKE3
 /// chain integrity.
 #[derive(Debug)]
 pub struct FilesystemSerde {
-    base_dir: String,
+    root_dir: PathBuf,
+    base_dir: PathBuf,
 }
 
 impl FilesystemSerde {
+    /// Confine state persistence to a relative subdirectory beneath `root`.
+    pub fn in_root(root: &Path, relative_subpath: &Path) -> Result<Self, String> {
+        let raw = relative_subpath.to_string_lossy();
+        security_scan(&raw, None)?;
+        let (root_dir, base_dir) = ensure_confined_dir(root, relative_subpath)?;
+        Ok(Self { root_dir, base_dir })
+    }
+
     pub fn new(base_dir: &str) -> Result<Self, String> {
-        // Security: block path traversal in the base directory itself.
+        // Security: block path traversal and injection patterns before resolving root.
         security_scan(base_dir, None)?;
-
-        std::fs::create_dir_all(base_dir)
-            .map_err(|e| format!("Failed to create state directory: {}", e))?;
-
-        Ok(Self {
-            base_dir: base_dir.to_string(),
-        })
+        let rel = Path::new(base_dir);
+        if rel.is_absolute() || base_dir.contains('\\') && base_dir.contains(':') {
+            return Err("Security Violation: FilesystemSerde::new requires a relative path inside the workspace sandbox root".to_string());
+        }
+        let root =
+            std::env::current_dir().map_err(|e| format!("Failed to resolve sandbox root: {e}"))?;
+        Self::in_root(&root, rel)
     }
 
     /// Build the file path for a given turn index.
     fn turn_path(&self, turn_index: u64) -> std::path::PathBuf {
-        Path::new(&self.base_dir).join(format!("turn_{:08}.json", turn_index))
+        self.base_dir.join(format!("turn_{:08}.json", turn_index))
     }
 
-    /// Persist state to disk using atomic write (write-to-temp + rename).
+    /// Persist state to disk using atomic write (exclusive temp file + sync + rename).
     ///
     /// Computes a BLAKE3 hash of the serialized data and stores it in the
     /// `TurnState` for chain integrity verification.
@@ -323,20 +516,8 @@ impl FilesystemSerde {
             .map_err(|e| format!("Serialization failed: {}", e))?;
 
         let target_path = self.turn_path(turn_index);
-        let temp_path = target_path.with_extension("json.tmp");
-
-        // Atomic write: temp file → rename.
-        std::fs::write(&temp_path, &serialized)
-            .map_err(|e| format!("Failed to write temp file: {}", e))?;
-
-        // On Windows, rename can fail if target exists. Handle gracefully.
-        if std::fs::rename(&temp_path, &target_path).is_err() {
-            let _ = std::fs::remove_file(&target_path);
-            if std::fs::rename(&temp_path, &target_path).is_err() {
-                std::fs::write(&target_path, &serialized)
-                    .map_err(|e| format!("Failed to write state file: {}", e))?;
-            }
-        }
+        atomic_write_exclusive(&target_path, serialized.as_bytes())
+            .map_err(|e| format!("Failed to write state file: {}", e))?;
 
         let bytes_written = serialized.len();
 
@@ -356,8 +537,9 @@ impl FilesystemSerde {
     /// Load state from disk for a given turn index.
     pub fn load(&self, turn_index: u64, event_bus: Option<&EventBus>) -> Result<TurnState, String> {
         let path = self.turn_path(turn_index);
-        let contents = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Failed to read state file: {}", e))?;
+        let raw_bytes = open_read_nofollow_confined(&self.root_dir, &path)?;
+        let contents = String::from_utf8(raw_bytes)
+            .map_err(|e| format!("Failed to decode state file UTF-8: {e}"))?;
 
         let turn_state: TurnState = serde_json::from_str(&contents)
             .map_err(|e| format!("Deserialization failed: {}", e))?;
@@ -558,10 +740,11 @@ mod tests {
 
     #[test]
     fn test_persist_and_load_state() {
-        let temp_dir = std::env::temp_dir().join("aegis_fs_serde_test_1");
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let temp_root = std::env::temp_dir().join("aegis_fs_serde_test_1");
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
 
-        let serde = FilesystemSerde::new(temp_dir.to_str().unwrap()).unwrap();
+        let serde = FilesystemSerde::in_root(&temp_root, Path::new("state")).unwrap();
         let bus = EventBus::new();
 
         let mut data = BTreeMap::new();
@@ -585,15 +768,16 @@ mod tests {
         assert_eq!(events.len(), 2); // persist + load
 
         // Cleanup
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 
     #[test]
     fn test_chain_integrity() {
-        let temp_dir = std::env::temp_dir().join("aegis_fs_serde_test_2");
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let temp_root = std::env::temp_dir().join("aegis_fs_serde_test_2");
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
 
-        let serde = FilesystemSerde::new(temp_dir.to_str().unwrap()).unwrap();
+        let serde = FilesystemSerde::in_root(&temp_root, Path::new("state")).unwrap();
 
         let mut data0 = BTreeMap::new();
         data0.insert("turn".to_string(), serde_json::json!(0));
@@ -609,7 +793,7 @@ mod tests {
         assert!(serde.verify_chain(0, 1).is_ok());
 
         // Cleanup
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 
     #[test]
@@ -621,10 +805,11 @@ mod tests {
 
     #[test]
     fn test_state_hash_mismatch_detection() {
-        let temp_dir = std::env::temp_dir().join("aegis_fs_serde_test_3");
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let temp_root = std::env::temp_dir().join("aegis_fs_serde_test_3");
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
 
-        let serde = FilesystemSerde::new(temp_dir.to_str().unwrap()).unwrap();
+        let serde = FilesystemSerde::in_root(&temp_root, Path::new("state")).unwrap();
 
         let mut data = BTreeMap::new();
         data.insert("key".to_string(), serde_json::json!("value"));
@@ -642,6 +827,16 @@ mod tests {
         assert!(result.unwrap_err().contains("hash mismatch"));
 
         // Cleanup
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn filesystem_serde_denylist_bypass_via_forward_slash_or_arbitrary_abs_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().to_string_lossy().replace('\\', "/");
+        assert!(
+            FilesystemSerde::new(&target).is_err(),
+            "unconfined arbitrary path must be rejected"
+        );
     }
 }

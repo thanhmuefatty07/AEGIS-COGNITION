@@ -119,7 +119,13 @@ impl MemoryPool for SlabMemoryPool {
     }
 
     fn available(&self) -> isize {
-        self.capacity as isize - self.used.load(Ordering::Relaxed) as isize
+        let used = self.used.load(Ordering::Relaxed);
+        if self.capacity >= used {
+            isize::try_from(self.capacity - used).unwrap_or(isize::MAX)
+        } else {
+            let deficit = isize::try_from(used - self.capacity).unwrap_or(isize::MAX);
+            deficit.saturating_neg()
+        }
     }
 
     fn used(&self) -> usize {
@@ -389,5 +395,11 @@ mod tests {
             unsafe { std::ptr::read_volatile(buf.as_ptr().add(page)) },
             0
         );
+    }
+
+    #[test]
+    fn slab_pool_available_handles_large_capacity_without_wrap() {
+        let pool = SlabMemoryPool::new((isize::MAX as usize).saturating_add(1024));
+        assert_eq!(pool.available(), isize::MAX);
     }
 }

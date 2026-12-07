@@ -151,7 +151,7 @@ impl TransportAdapter for Rs232SerialAdapter {
         _deadline_ms: u64,
     ) -> TransportFuture<'a, SendReceipt> {
         Box::pin(async move {
-            peer.validate_pinning()?;
+            peer.validate_pinning_for_schemes(&["serial", "optical", "dtn"])?;
             if frame.len() > self.caps.mtu_bytes {
                 return Err(TransportError::MtuExceeded {
                     len: frame.len(),
@@ -175,32 +175,34 @@ impl TransportAdapter for Rs232SerialAdapter {
 
     fn recv_frame(&self, timeout_ms: u64) -> TransportFuture<'_, Option<ReceivedFrame>> {
         Box::pin(async move {
-            let mut len_buf = [0u8; 4];
             let dur = tokio::time::Duration::from_millis(timeout_ms.max(1));
-            let Ok(Ok(())) =
-                tokio::time::timeout(dur, read_port_exact(&self.port, &mut len_buf)).await
-            else {
-                return Ok(None);
+            let fut = async {
+                let mut len_buf = [0u8; 4];
+                read_port_exact(&self.port, &mut len_buf).await?;
+                let len = u32::from_be_bytes(len_buf) as usize;
+                if len == 0 || len > self.caps.mtu_bytes {
+                    return Err(TransportError::InvalidFrame(
+                        "invalid RS-232 frame length".to_string(),
+                    ));
+                }
+                let mut payload = vec![0u8; len];
+                read_port_exact(&self.port, &mut payload).await?;
+                Ok(Some(ReceivedFrame {
+                    peer_id: "rs232".to_string(),
+                    payload,
+                    telemetry: LinkTelemetry {
+                        rssi_dbm: None,
+                        snr_db: None,
+                        lqi: None,
+                        freq_hz: None,
+                        timestamp_ms: 1,
+                    },
+                }))
             };
-            let len = u32::from_be_bytes(len_buf) as usize;
-            if len == 0 || len > self.caps.mtu_bytes {
-                return Err(TransportError::InvalidFrame(
-                    "invalid RS-232 frame length".to_string(),
-                ));
+            match tokio::time::timeout(dur, fut).await {
+                Ok(res) => res,
+                Err(_) => Ok(None),
             }
-            let mut payload = vec![0u8; len];
-            read_port_exact(&self.port, &mut payload).await?;
-            Ok(Some(ReceivedFrame {
-                peer_id: "rs232".to_string(),
-                payload,
-                telemetry: LinkTelemetry {
-                    rssi_dbm: None,
-                    snr_db: None,
-                    lqi: None,
-                    freq_hz: None,
-                    timestamp_ms: 1,
-                },
-            }))
         })
     }
 }
@@ -280,7 +282,7 @@ impl TransportAdapter for OpticalQrAdapter {
         _deadline_ms: u64,
     ) -> TransportFuture<'a, SendReceipt> {
         Box::pin(async move {
-            peer.validate_pinning()?;
+            peer.validate_pinning_for_schemes(&["serial", "optical", "dtn"])?;
             let qr_frames = encode_optical_raptorq_qr_frames(frame, 128, 4)?;
             let count = qr_frames.len();
             self.remote_tx

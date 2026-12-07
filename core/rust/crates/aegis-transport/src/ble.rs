@@ -12,8 +12,9 @@ use crate::error::TransportError;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 #[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 
 /// 128-bit AEGIS GATT Service UUID matching `macos/aegis-bt-helper`.
@@ -145,6 +146,37 @@ pub struct MacHelperResponse {
     pub error: Option<String>,
 }
 
+/// Maximum JSON-line response bytes accepted from the macOS BT UDS helper (`256 KiB`).
+pub const MAX_MAC_HELPER_LINE_BYTES: usize = 256 * 1024;
+
+/// Reads a single newline-delimited response bounded by both `timeout` and `max_bytes`.
+pub async fn read_bounded_line_with_timeout<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    timeout: tokio::time::Duration,
+) -> Result<String, TransportError> {
+    let mut resp_line = String::new();
+    let n = tokio::time::timeout(timeout, async {
+        reader
+            .take((max_bytes as u64).saturating_add(1))
+            .read_line(&mut resp_line)
+            .await
+    })
+    .await
+    .map_err(|_| TransportError::Timeout)??;
+    if n == 0 {
+        return Err(TransportError::Unavailable(
+            "macOS BT helper EOF".to_string(),
+        ));
+    }
+    if resp_line.len() > max_bytes || !resp_line.ends_with('\n') {
+        return Err(TransportError::InvalidFrame(
+            "macOS BT helper response exceeded max line size or lacked newline".to_string(),
+        ));
+    }
+    Ok(resp_line)
+}
+
 #[cfg(unix)]
 /// Async Unix domain socket client talking to `aegis-bt-helper.app` in Aqua GUI session.
 pub struct MacBtUdsBridge {
@@ -167,15 +199,13 @@ impl MacBtUdsBridge {
         let mut line =
             serde_json::to_string(req).map_err(|e| TransportError::InvalidFrame(e.to_string()))?;
         line.push('\n');
+        let timeout = tokio::time::Duration::from_secs(10);
         let mut guard = self.stream.lock().await;
-        guard.get_mut().write_all(line.as_bytes()).await?;
-        let mut resp_line = String::new();
-        let n = guard.read_line(&mut resp_line).await?;
-        if n == 0 {
-            return Err(TransportError::Unavailable(
-                "macOS BT helper EOF".to_string(),
-            ));
-        }
+        tokio::time::timeout(timeout, guard.get_mut().write_all(line.as_bytes()))
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+        let resp_line =
+            read_bounded_line_with_timeout(&mut *guard, MAX_MAC_HELPER_LINE_BYTES, timeout).await?;
         serde_json::from_str(&resp_line).map_err(|e| TransportError::InvalidFrame(e.to_string()))
     }
 }
@@ -265,7 +295,7 @@ impl TransportAdapter for BleAdapter {
         _deadline_ms: u64,
     ) -> TransportFuture<'a, SendReceipt> {
         Box::pin(async move {
-            peer.validate_pinning()?;
+            peer.validate_pinning_for_schemes(&["ble", "dtn"])?;
             if self.use_l2cap && !self.profile.supports_l2cap_coc {
                 return Err(TransportError::UnsupportedOnPlatform(
                     "BLE L2CAP CoC unavailable on this host OS (Windows WinRT lacks L2CAP CoC)",

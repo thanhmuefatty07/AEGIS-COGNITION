@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hmac
 import mmap
+import os
 import struct
 import sys
 from pathlib import Path
 from typing import BinaryIO
+
+import blake3
 
 
 MMAP_BRIDGE_MAGIC = b"AEGMMAP1"
@@ -136,13 +140,22 @@ class MmapBridgeHeader:
 class MmapBridgeFrame:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self._file: BinaryIO = self.path.open("rb")
+        self._file: BinaryIO | None = self.path.open("rb")
         self._mmap: mmap.mmap | None = None
         try:
+            file_size = os.fstat(self._file.fileno()).st_size
+            if file_size < MMAP_BRIDGE_HEADER_BYTES:
+                raise ValueError("short mmap bridge header")
             self._mmap = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
             self.header = _decode_header(self._mmap[:MMAP_BRIDGE_HEADER_BYTES])
             if not self.header.is_valid(len(self._mmap)):
                 raise ValueError("invalid mmap bridge frame")
+            start = self.header.payload_offset
+            end = start + self.header.payload_len
+            with memoryview(self._mmap) as mv, mv[start:end] as payload_mv:
+                actual_digest = blake3.blake3(payload_mv).digest()
+            if not hmac.compare_digest(actual_digest, self.header.payload_blake3):
+                raise ValueError("mmap bridge payload BLAKE3 mismatch")
         except BaseException:
             self.close()
             raise
@@ -159,12 +172,12 @@ class MmapBridgeFrame:
 
     def close(self) -> None:
         if getattr(self, "_mmap", None) is not None:
-            try:
-                self._mmap.close()  # type: ignore[union-attr]
-            finally:
-                self._mmap = None
-        if getattr(self, "_file", None) is not None:
-            self._file.close()
+            self._mmap.close()  # type: ignore[union-attr]
+            self._mmap = None
+        file_obj = getattr(self, "_file", None)
+        if file_obj is not None:
+            file_obj.close()
+            self._file = None
 
     def __enter__(self) -> MmapBridgeFrame:
         return self

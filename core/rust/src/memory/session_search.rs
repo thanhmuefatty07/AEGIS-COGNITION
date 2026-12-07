@@ -428,6 +428,8 @@ impl SessionSearchIndex {
                     SessionStoreError::Index(LexicalIndexError::LicenseRequired(error))
                 })?;
         }
+        let doc_id =
+            u64::try_from(session_id).map_err(|_| SessionStoreError::InvalidStoredRecord)?;
         let document =
             SessionDocument::new_scoped(session_id, content, timestamp, scope_kind, owner_id)
                 .ok_or(SessionStoreError::InvalidStoredRecord)?;
@@ -445,7 +447,8 @@ impl SessionSearchIndex {
             .connection
             .as_mut()
             .ok_or(SessionStoreError::NotPersistent)?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute(
             "INSERT INTO session_documents
                 (session_id, content_hash, content, observed_at_ms, scope_kind, owner_id)
@@ -464,15 +467,10 @@ impl SessionSearchIndex {
              VALUES (?1, ?2)",
             params![session_id.to_string(), content],
         )?;
-        transaction.commit()?;
-
         self.inverted_index
-            .insert_document(
-                document.content_hash,
-                u64::try_from(session_id).map_err(|_| SessionStoreError::InvalidStoredRecord)?,
-                &terms,
-            )
+            .insert_document(document.content_hash, doc_id, &terms)
             .map_err(SessionStoreError::Index)?;
+        transaction.commit()?;
         let content_hash = document.content_hash;
         self.documents.insert(session_id, document);
         self.indexed_count = self.indexed_count.saturating_add(1);
@@ -865,5 +863,21 @@ mod tests {
             reopened_again.read_session_content(13).unwrap().as_deref(),
             Some("legacy transcript")
         );
+    }
+
+    #[test]
+    fn durable_session_index_does_not_commit_unreopenable_u128_session_id() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let epoch = *blake3::hash(b"epoch").as_bytes();
+        let mut idx = SessionSearchIndex::open(&db, epoch).unwrap();
+        let mut ledger = LearningLedger::new();
+        let big_id = (u64::MAX as u128) + 1;
+        assert!(
+            idx.index_session_durable(big_id, "hello world", 1_700_000_000_000, &mut ledger, None)
+                .is_err()
+        );
+        drop(idx);
+        assert!(SessionSearchIndex::open(&db, epoch).is_ok());
     }
 }

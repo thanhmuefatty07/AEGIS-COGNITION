@@ -195,9 +195,9 @@ impl Bpv7Bundle {
         let blocks = top
             .as_array()
             .ok_or_else(|| TransportError::Cbor("BPv7 bundle must be CBOR array".to_string()))?;
-        if blocks.len() < 2 {
+        if blocks.len() != 2 {
             return Err(TransportError::Cbor(
-                "BPv7 bundle missing payload block".to_string(),
+                "BPv7 bundle must contain exactly primary and payload blocks".to_string(),
             ));
         }
 
@@ -226,20 +226,23 @@ impl Bpv7Bundle {
             .as_integer()
             .and_then(|i| u64::try_from(i).ok())
             .ok_or_else(|| TransportError::Cbor("invalid BPv7 crc_type".to_string()))?;
-        if crc_type == 2 {
-            let expected_crc = primary[8]
-                .as_bytes()
-                .ok_or_else(|| TransportError::Cbor("missing primary CRC bytes".to_string()))?;
-            let mut zeroed = primary.clone();
-            zeroed[8] = Value::Bytes(vec![0u8; 4]);
-            let mut tmp = Vec::new();
-            ciborium::into_writer(&Value::Array(zeroed), &mut tmp)
-                .map_err(|e| TransportError::Cbor(e.to_string()))?;
-            if crc32c_castagnoli(&tmp).to_be_bytes().as_slice() != expected_crc.as_slice() {
-                return Err(TransportError::Cbor(
-                    "BPv7 primary block CRC-32C mismatch".to_string(),
-                ));
-            }
+        if crc_type != 2 {
+            return Err(TransportError::Cbor(format!(
+                "unsupported BPv7 primary crc_type {crc_type}: CRC-32C required"
+            )));
+        }
+        let expected_crc = primary[8]
+            .as_bytes()
+            .ok_or_else(|| TransportError::Cbor("missing primary CRC bytes".to_string()))?;
+        let mut zeroed = primary.clone();
+        zeroed[8] = Value::Bytes(vec![0u8; 4]);
+        let mut tmp = Vec::new();
+        ciborium::into_writer(&Value::Array(zeroed), &mut tmp)
+            .map_err(|e| TransportError::Cbor(e.to_string()))?;
+        if crc32c_castagnoli(&tmp).to_be_bytes().as_slice() != expected_crc.as_slice() {
+            return Err(TransportError::Cbor(
+                "BPv7 primary block CRC-32C mismatch".to_string(),
+            ));
         }
         let destination = IpnEid::from_cbor_value(&primary[3])?;
         let source = IpnEid::from_cbor_value(&primary[4])?;
@@ -273,24 +276,36 @@ impl Bpv7Bundle {
                 "BPv7 payload block length mismatch".to_string(),
             ));
         }
+        let blk_type = payload_blk[0]
+            .as_integer()
+            .and_then(|i| u64::try_from(i).ok())
+            .ok_or_else(|| TransportError::Cbor("invalid payload block type".to_string()))?;
+        if blk_type != 1 {
+            return Err(TransportError::Cbor(format!(
+                "unsupported BPv7 payload block type {blk_type}: expected 1"
+            )));
+        }
         let blk_crc_type = payload_blk[3]
             .as_integer()
             .and_then(|i| u64::try_from(i).ok())
             .ok_or_else(|| TransportError::Cbor("invalid payload crc_type".to_string()))?;
-        if blk_crc_type == 2 {
-            let expected_crc = payload_blk[5]
-                .as_bytes()
-                .ok_or_else(|| TransportError::Cbor("missing payload CRC bytes".to_string()))?;
-            let mut zeroed = payload_blk.clone();
-            zeroed[5] = Value::Bytes(vec![0u8; 4]);
-            let mut tmp = Vec::new();
-            ciborium::into_writer(&Value::Array(zeroed), &mut tmp)
-                .map_err(|e| TransportError::Cbor(e.to_string()))?;
-            if crc32c_castagnoli(&tmp).to_be_bytes().as_slice() != expected_crc.as_slice() {
-                return Err(TransportError::Cbor(
-                    "BPv7 payload block CRC-32C mismatch".to_string(),
-                ));
-            }
+        if blk_crc_type != 2 {
+            return Err(TransportError::Cbor(format!(
+                "unsupported BPv7 payload crc_type {blk_crc_type}: CRC-32C required"
+            )));
+        }
+        let expected_crc = payload_blk[5]
+            .as_bytes()
+            .ok_or_else(|| TransportError::Cbor("missing payload CRC bytes".to_string()))?;
+        let mut zeroed = payload_blk.clone();
+        zeroed[5] = Value::Bytes(vec![0u8; 4]);
+        let mut tmp = Vec::new();
+        ciborium::into_writer(&Value::Array(zeroed), &mut tmp)
+            .map_err(|e| TransportError::Cbor(e.to_string()))?;
+        if crc32c_castagnoli(&tmp).to_be_bytes().as_slice() != expected_crc.as_slice() {
+            return Err(TransportError::Cbor(
+                "BPv7 payload block CRC-32C mismatch".to_string(),
+            ));
         }
         let payload = payload_blk[4]
             .as_bytes()
@@ -431,12 +446,13 @@ impl DtnBundleStore {
             return Ok(None);
         };
         let side_effect = SideEffectClass::parse_str(&side_effect_raw)?;
+        let bundle = Bpv7Bundle::decode_cbor(&cbor)?;
         tx.execute(
             "DELETE FROM dtn_bpv7_bundles WHERE bundle_id = ?1",
             params![bundle_id],
         )?;
         tx.commit()?;
-        Ok(Some((Bpv7Bundle::decode_cbor(&cbor)?, side_effect)))
+        Ok(Some((bundle, side_effect)))
     }
 
     /// Pops the oldest non-expired bundle (and purges expired entries).
@@ -455,5 +471,30 @@ impl DtnBundleStore {
             |r| r.get(0),
         )?;
         Ok(usize::try_from(cnt).unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pop_next_with_class_does_not_delete_row_when_cbor_decode_fails() {
+        let store = DtnBundleStore::open_in_memory().unwrap();
+        {
+            let guard = store.conn.lock().unwrap();
+            guard
+                .execute(
+                    "INSERT INTO dtn_bpv7_bundles (bundle_id, side_effect_class, cbor_bytes, expires_at_ms, enqueued_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params!["bad-cbor-id", "LOCAL_REVERSIBLE", vec![0xFFu8, 0x00, 0x01], 2_000_000i64, 1_000i64],
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            store.pop_next_with_class(1_500),
+            Err(TransportError::Cbor(_))
+        ));
+        assert_eq!(store.pending_count(1_500).unwrap(), 1);
     }
 }

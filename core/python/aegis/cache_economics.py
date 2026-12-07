@@ -178,7 +178,7 @@ class CachePromptPlan:
         prompt_cache_ttl: str | None = None,
     ) -> CachePromptPlan:
         normalized_provider = _canonical_prompt_text(provider, "provider").strip().lower()
-        normalized_model = _canonical_prompt_text(model or "unknown", "model").strip()
+        normalized_model = _canonical_prompt_text(model or "unknown", "model").strip().casefold()
         normalized_namespace = _canonical_prompt_text(namespace, "namespace").strip()
         normalized_prefix = _canonical_prompt_text(stable_prefix, "stable_prefix")
         normalized_suffix = _canonical_prompt_text(dynamic_suffix, "dynamic_suffix")
@@ -535,6 +535,45 @@ def _first_counter(layers: Sequence[Mapping[str, object]], names: tuple[str, ...
     return 0
 
 
+def build_b6_cache_prompt_plan(
+    *,
+    provider: str,
+    model: str | None,
+    namespace: str,
+    system_instructions: str,
+    repo_skeleton: str = "",
+    delta_handles: Sequence[str] = (),
+    dynamic_query: str = "",
+    prompt_cache_ttl: str | None = None,
+) -> CachePromptPlan:
+    """Split prompts into a KV-pinned static prefix and delta-handle dynamic suffix."""
+
+    prefix_parts = [_canonical_prompt_text(system_instructions, "system_instructions")]
+    if repo_skeleton.strip():
+        prefix_parts.append(_canonical_prompt_text(repo_skeleton, "repo_skeleton"))
+    stable_prefix = "\n\n".join(part for part in prefix_parts if part)
+
+    suffix_parts: list[str] = []
+    if delta_handles:
+        cleaned_handles = [
+            _canonical_prompt_text(str(h), "delta_handle").strip() for h in delta_handles if str(h).strip()
+        ]
+        if cleaned_handles:
+            suffix_parts.append("[DELTA_HANDLES]\n" + "\n".join(cleaned_handles) + "\n[/DELTA_HANDLES]")
+    if dynamic_query.strip():
+        suffix_parts.append(_canonical_prompt_text(dynamic_query, "dynamic_query"))
+    dynamic_suffix = "\n\n".join(suffix_parts)
+
+    return CachePromptPlan.from_parts(
+        provider=provider,
+        model=model,
+        namespace=namespace,
+        stable_prefix=stable_prefix,
+        dynamic_suffix=dynamic_suffix,
+        prompt_cache_ttl=prompt_cache_ttl,
+    )
+
+
 __all__ = [
     "CACHE_ECONOMICS_SCHEMA_V1",
     "CACHE_PROMPT_SCHEMA_V1",
@@ -545,6 +584,7 @@ __all__ = [
     "CacheUsage",
     "ContextCompactionDecision",
     "EconomicContextCompaction",
+    "build_b6_cache_prompt_plan",
     "estimate_cache_cost",
     "extract_cache_usage",
     "stable_prefix_hash",

@@ -246,8 +246,8 @@ impl InLoopOutputAccumulator {
     ) -> String {
         let iter_digest = sha256_hex(output_bytes);
         self.distinct_output_digests.insert(iter_digest.clone());
-        let mut iter_buf = [0u8; 20];
-        let iter_bytes = format_usize_ascii(iteration, &mut iter_buf);
+        let mut iter_buf = core::fmt::NumBuffer::new();
+        let iter_bytes = iteration.format_into(&mut iter_buf).as_bytes();
         let mut chain_input = Vec::with_capacity(
             self.running_digest.len()
                 + iter_bytes.len()
@@ -1621,20 +1621,6 @@ pub fn sha256_hex(data: &[u8]) -> String {
         }
     }
     out
-}
-
-fn format_usize_ascii(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
-    if value == 0 {
-        buf[19] = b'0';
-        return &buf[19..];
-    }
-    let mut pos = buf.len();
-    while value > 0 {
-        pos -= 1;
-        buf[pos] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    &buf[pos..]
 }
 
 /// Pure RFC 7693 unkeyed BLAKE2b-256 (32-byte digest, 64 lowercase hex chars),

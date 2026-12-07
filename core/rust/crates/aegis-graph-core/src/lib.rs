@@ -12,7 +12,10 @@ pub mod security;
 pub mod store;
 pub mod watcher;
 
-use crate::analytics::leiden::{CommunitySummary, detect_communities};
+use crate::analytics::leiden::{
+    CommunitySummary, detect_communities, detect_communities_from_build,
+    summarize_persisted_communities,
+};
 use crate::analytics::ppr::BlastRadiusResult;
 use crate::analytics::retrieval::{RetrievalHit, hybrid_retrieve};
 use crate::coverage::dynamic_ingest::{DynamicCoverageReport, ingest_coverage_artifact};
@@ -22,9 +25,13 @@ use crate::frontend::resolver::resolve_intra_language;
 use crate::frontend::scip::{ScipError, ScipIngestReport, decode_scip_index, resolve_scip_edges};
 use crate::frontend::treesitter;
 use crate::model::{
-    ExtractedFile, GraphStatus, HydratedSpan, Lang, ResolvedEdge, SymKind, surface_tags,
+    ExtractedFile, ExtractedSymbol, GraphStatus, HydratedSpan, Lang, ResolvedEdge, SectionSlice,
+    SymKind, surface_tags,
 };
-use crate::protocol::{hydrate_handles, render_l0_skeleton, render_l2_blast_radius};
+use crate::protocol::{
+    hydrate_handles, query_section as protocol_query_section, render_l0_skeleton,
+    render_l2_blast_radius, render_l2_blast_radius_with_budget,
+};
 use crate::seams::{SeamLinker, default_seam_linkers, link_all_seams};
 use crate::security::{
     ContainmentError, WalkLimits, compute_merkle_root, normalize_rel_path, read_contained_file,
@@ -164,6 +171,15 @@ impl GraphEngine {
             }
         }
 
+        // Compute Leiden communities BEFORE CSR serialization so `.aegis/graph.csr` persists non-zero community_ids.
+        let (sym_to_comm, summaries) =
+            detect_communities_from_build(&syms_build, &all_edges, 64, None);
+        for (&sid, &cid) in &sym_to_comm {
+            if let Some(srec) = syms_build.get_mut(sid as usize) {
+                srec.community_id = cid;
+            }
+        }
+
         let csr_bytes = build_csr_bytes(1, walk.merkle_root, &files_build, &syms_build, &all_edges);
         let base_csr = if persist_csr {
             let csr_path = persist_csr_generation(&canon_root, 1, &csr_bytes)?;
@@ -176,18 +192,14 @@ impl GraphEngine {
         overlay.extracted_cache = extracted_cache;
         overlay.file_imports = file_imports_map;
         overlay.reverse_importers = rev_importers_map;
+        overlay.communities = sym_to_comm;
 
-        let mut initial_snap = GraphSnapshot {
+        let initial_snap = GraphSnapshot {
             epoch: 1,
             merkle_root: walk.merkle_root,
             base: Some(base_csr),
             overlay: Arc::new(overlay),
         };
-
-        let (sym_to_comm, summaries) = detect_communities(&initial_snap, 64, None);
-        let mut ov_with_comm = (*initial_snap.overlay).clone();
-        ov_with_comm.communities = sym_to_comm;
-        initial_snap.overlay = Arc::new(ov_with_comm);
 
         Ok(Arc::new(Self {
             workspace_root: canon_root,
@@ -206,20 +218,27 @@ impl GraphEngine {
             let epoch = csr.header().epoch;
             let merkle = csr.header().merkle_root;
             let overlay = DeltaOverlay::for_base(Some(&csr));
+            let has_persisted_communities = !overlay.communities.is_empty();
             let snap = GraphSnapshot {
                 epoch,
                 merkle_root: merkle,
                 base: Some(csr),
                 overlay: Arc::new(overlay),
             };
-            let (sym_to_comm, summaries) = detect_communities(&snap, 64, None);
-            let mut ov = (*snap.overlay).clone();
-            ov.communities = sym_to_comm;
-            let snap_final = GraphSnapshot {
-                epoch,
-                merkle_root: merkle,
-                base: snap.base,
-                overlay: Arc::new(ov),
+            let (snap_final, summaries) = if has_persisted_communities {
+                let summaries = summarize_persisted_communities(&snap, &snap.overlay.communities);
+                (snap, summaries)
+            } else {
+                let (sym_to_comm, summaries) = detect_communities(&snap, 64, None);
+                let mut ov = (*snap.overlay).clone();
+                ov.communities = sym_to_comm;
+                let s_final = GraphSnapshot {
+                    epoch,
+                    merkle_root: merkle,
+                    base: snap.base,
+                    overlay: Arc::new(ov),
+                };
+                (s_final, summaries)
             };
             return Ok(Arc::new(Self {
                 workspace_root: canon_root,
@@ -435,15 +454,55 @@ impl GraphEngine {
                 expanded_fids.extend(revs.iter().copied());
             }
         }
-        // Only fall back to seam-provider scan when dirty files created brand-new unresolved files without edges yet
+        // Match newly added imports/calls from reparsed files against live paths so clean targets
+        // on cold-reopened engines are included even if `file_imports` didn't link them previously.
+        for &rfid in &reparsed_fids {
+            if let Some(ext) = next_overlay.extracted_cache.get(&rfid) {
+                for imp in &ext.imports {
+                    let norm_mod = imp
+                        .raw_module
+                        .trim()
+                        .trim_start_matches("crate::")
+                        .trim_start_matches("cargo:")
+                        .trim_start_matches("pypi:")
+                        .trim_start_matches("npm:")
+                        .trim_start_matches("mcp_arg:")
+                        .trim_start_matches("./")
+                        .replace("::", "/")
+                        .replace('.', "/");
+                    if norm_mod.is_empty() {
+                        continue;
+                    }
+                    let tail = norm_mod.rsplit('/').next().unwrap_or(&norm_mod);
+                    for (cand_path, &cand_fid) in &next_overlay.file_by_path {
+                        if cand_fid != rfid
+                            && (cand_path.contains(&norm_mod)
+                                || (!tail.is_empty() && cand_path.contains(tail)))
+                        {
+                            expanded_fids.insert(cand_fid);
+                        }
+                    }
+                }
+            }
+        }
+        // Only fall back to full scan when dirty files created brand-new unresolved files without edges yet
         if reparsed_fids.iter().any(|fid| {
             !next_overlay.file_imports.contains_key(fid)
                 && next_overlay.extracted_cache.get(fid).is_some_and(|f| {
                     !f.seams.is_empty() || !f.calls.is_empty() || !f.imports.is_empty()
                 })
-        }) && next_overlay.extracted_cache.len() <= 256
+        }) && next_overlay.file_by_path.len() <= 256
         {
-            expanded_fids.extend(next_overlay.extracted_cache.keys().copied());
+            expanded_fids.extend(next_overlay.file_by_path.values().copied());
+        }
+
+        // Lazily hydrate clean CSR files inside `expanded_fids` that are not yet in `extracted_cache`.
+        for &fid in &expanded_fids {
+            if !next_overlay.extracted_cache.contains_key(&fid)
+                && let Some(ext) = hydrate_clean_extracted_file(&self.workspace_root, &cur, fid)
+            {
+                next_overlay.extracted_cache.insert(fid, Arc::new(ext));
+            }
         }
 
         for fid in expanded_fids {
@@ -460,6 +519,19 @@ impl GraphEngine {
             }
         }
 
+        // Clear stale outgoing import links for reparsed files before applying refreshed `scoped_edges`.
+        let reparsed_set: BTreeSet<u32> = reparsed_fids.iter().copied().collect();
+        for &rfid in &reparsed_fids {
+            if let Some(old_targets) = next_overlay.file_imports.remove(&rfid) {
+                for dst in old_targets {
+                    if let Some(revs) = next_overlay.reverse_importers.get_mut(&dst) {
+                        revs.remove(&rfid);
+                    }
+                }
+            }
+            next_overlay.file_imports.insert(rfid, Vec::new());
+        }
+
         if !scope_files.is_empty() {
             let scoped_edges = resolve_scoped_overlay_subset(
                 &scope_files,
@@ -468,18 +540,36 @@ impl GraphEngine {
                 &touched_fids,
                 &scope_fids,
             );
+            let mut sid_to_fid: BTreeMap<u32, u32> = BTreeMap::new();
+            for (idx, &fid) in scope_fids.iter().enumerate() {
+                let base = scope_offsets[idx];
+                for sym in &scope_files[idx].symbols {
+                    sid_to_fid.insert(base + sym.local_idx as u32, fid);
+                }
+            }
             for edge in scoped_edges {
+                if let (Some(&sf), Some(&df)) = (
+                    sid_to_fid.get(&edge.src_sym_id),
+                    sid_to_fid.get(&edge.dst_sym_id),
+                ) && sf != df
+                    && (reparsed_set.contains(&sf) || touched_fids.contains(&sf))
+                {
+                    let imps = next_overlay.file_imports.entry(sf).or_default();
+                    if !imps.contains(&df) {
+                        imps.push(df);
+                    }
+                    next_overlay
+                        .reverse_importers
+                        .entry(df)
+                        .or_default()
+                        .insert(sf);
+                }
                 next_overlay.add_edge(edge);
             }
         }
 
-        // Recompute Merkle root over live files
-        let new_merkle = compute_merkle_root(
-            next_overlay
-                .extracted_cache
-                .values()
-                .map(|ext| (ext.rel_path.as_str(), &ext.blake3_hash)),
-        );
+        // Recompute Merkle root over ALL live files (base CSR live files + overlay added live files).
+        let new_merkle = compute_live_merkle_root(cur.base.as_deref(), &next_overlay);
 
         let next_snap = GraphSnapshot {
             epoch: stats.epoch,
@@ -496,7 +586,9 @@ impl GraphEngine {
         let _guard = self.write_lock.lock();
         let cur = self.snapshot.load_full();
         let next_epoch = cur.epoch + 1;
-        let bytes = cur.compact_to_bytes();
+
+        let (sym_to_comm, summaries) = detect_communities(&cur, 64, Some(&cur.overlay.communities));
+        let (bytes, old_to_new_sid) = cur.compact_to_bytes_with_remap(Some(&sym_to_comm));
         let new_csr = if persist_csr {
             let path = persist_csr_generation(&self.workspace_root, next_epoch, &bytes)?;
             Arc::new(MmapCsr::open_mmap(&path)?)
@@ -519,41 +611,55 @@ impl GraphEngine {
         }
         for (&old_fid, imps) in &cur.overlay.file_imports {
             if let Some(&nfid) = old_to_new_fid.get(&old_fid) {
-                next_overlay.file_imports.insert(
-                    nfid,
-                    imps.iter()
-                        .filter_map(|o| old_to_new_fid.get(o).copied())
-                        .collect(),
-                );
+                let entry = next_overlay.file_imports.entry(nfid).or_default();
+                for o in imps {
+                    if let Some(&ni) = old_to_new_fid.get(o)
+                        && !entry.contains(&ni)
+                    {
+                        entry.push(ni);
+                    }
+                }
             }
         }
         for (&old_fid, revs) in &cur.overlay.reverse_importers {
             if let Some(&nfid) = old_to_new_fid.get(&old_fid) {
-                next_overlay.reverse_importers.insert(
-                    nfid,
-                    revs.iter()
-                        .filter_map(|o| old_to_new_fid.get(o).copied())
-                        .collect(),
-                );
+                let entry = next_overlay.reverse_importers.entry(nfid).or_default();
+                for o in revs {
+                    if let Some(&nr) = old_to_new_fid.get(o) {
+                        entry.insert(nr);
+                    }
+                }
             }
         }
-        let temp_snap = GraphSnapshot {
+        let mut remapped_comms = BTreeMap::new();
+        for (&old_sid, &cid) in &sym_to_comm {
+            if let Some(&new_sid) = old_to_new_sid.get(&old_sid) {
+                remapped_comms.insert(new_sid, cid);
+            }
+        }
+        let remapped_summaries: Vec<CommunitySummary> = summaries
+            .into_iter()
+            .map(|mut s| {
+                s.sym_ids = s
+                    .sym_ids
+                    .into_iter()
+                    .filter_map(|old_sid| old_to_new_sid.get(&old_sid).copied())
+                    .collect();
+                s.sym_ids.sort_unstable();
+                s
+            })
+            .filter(|s| !s.sym_ids.is_empty())
+            .collect();
+        next_overlay.communities = remapped_comms;
+        *self.communities_cache.lock() = remapped_summaries;
+
+        let mut reflect_guard = self.reflect.lock();
+        reflect_guard.remap_sym_ids(&old_to_new_sid);
+        self.snapshot.store(Arc::new(GraphSnapshot {
             epoch: next_epoch,
             merkle_root: cur.merkle_root,
             base: Some(new_csr),
             overlay: Arc::new(next_overlay),
-        };
-        let (sym_to_comm, summaries) =
-            detect_communities(&temp_snap, 64, Some(&cur.overlay.communities));
-        let mut ov_final = (*temp_snap.overlay).clone();
-        ov_final.communities = sym_to_comm;
-        *self.communities_cache.lock() = summaries;
-
-        self.snapshot.store(Arc::new(GraphSnapshot {
-            epoch: next_epoch,
-            merkle_root: cur.merkle_root,
-            base: temp_snap.base,
-            overlay: Arc::new(ov_final),
         }));
         Ok(())
     }
@@ -613,6 +719,18 @@ impl GraphEngine {
         hops: u8,
         include_tests: bool,
     ) -> String {
+        self.query_skeleton_at(query, token_budget, hops, include_tests, current_unix_ms())
+    }
+
+    /// Deterministic-timestamp variant of [`Self::query_skeleton`] for reproducible tests.
+    pub fn query_skeleton_at(
+        &self,
+        query: &str,
+        token_budget: usize,
+        hops: u8,
+        include_tests: bool,
+        now_ms: u64,
+    ) -> String {
         let snap = self.snapshot.load_full();
         let ref_store = self.reflect.lock();
         render_l0_skeleton(
@@ -622,15 +740,35 @@ impl GraphEngine {
             hops,
             include_tests,
             Some(&ref_store),
-            1_700_000_000_000,
+            now_ms,
         )
     }
 
     /// Retrieve ranked symbol hits directly.
     pub fn retrieve(&self, query: &str, top_k: usize) -> Vec<RetrievalHit> {
+        self.retrieve_at(query, top_k, current_unix_ms())
+    }
+
+    /// Deterministic-timestamp variant of [`Self::retrieve`] for reproducible tests.
+    pub fn retrieve_at(&self, query: &str, top_k: usize, now_ms: u64) -> Vec<RetrievalHit> {
         let snap = self.snapshot.load_full();
         let ref_store = self.reflect.lock();
-        hybrid_retrieve(&snap, query, top_k, Some(&ref_store), 1_700_000_000_000)
+        hybrid_retrieve(&snap, query, top_k, Some(&ref_store), now_ms)
+    }
+
+    /// L1b: Bounded (`<= 8000` chars), line-numbered Markdown section slice (`@sec:`).
+    pub fn query_section(
+        &self,
+        target: &str,
+        max_chars: usize,
+    ) -> Result<Option<SectionSlice>, GraphEngineError> {
+        let snap = self.snapshot.load_full();
+        Ok(protocol_query_section(
+            &self.workspace_root,
+            &snap,
+            target,
+            max_chars,
+        )?)
     }
 
     /// L1: Hash-verified line-span hydration for chosen `@sym:` handles.
@@ -660,6 +798,26 @@ impl GraphEngine {
     ) -> (BlastRadiusResult, String) {
         let snap = self.snapshot.load_full();
         render_l2_blast_radius(&snap, changed_paths, max_hops, include_seams, include_tests)
+    }
+
+    /// L2 with explicit BPE-calibrated token budget cap.
+    pub fn blast_radius_with_budget(
+        &self,
+        changed_paths: &[String],
+        max_hops: u8,
+        include_seams: bool,
+        include_tests: bool,
+        token_budget: usize,
+    ) -> (BlastRadiusResult, String) {
+        let snap = self.snapshot.load_full();
+        render_l2_blast_radius_with_budget(
+            &snap,
+            changed_paths,
+            max_hops,
+            include_seams,
+            include_tests,
+            token_budget,
+        )
     }
 
     /// Query security-surface routing tags (`@surf:*`) for a symbol.
@@ -727,19 +885,121 @@ impl ExtractedSymHelper for crate::model::ExtractedSymbol {
     }
 }
 
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn hydrate_clean_extracted_file(
+    workspace_root: &Path,
+    snap: &GraphSnapshot,
+    fid: u32,
+) -> Option<ExtractedFile> {
+    if !snap.is_file_alive(fid) {
+        return None;
+    }
+    let f_rec = snap.file(fid)?;
+    let contained = read_contained_file(workspace_root, &f_rec.rel_path, 2 * 1024 * 1024).ok()?;
+    if contained.blake3_hash != f_rec.blake3_hash {
+        return None;
+    }
+    let text = String::from_utf8(contained.bytes).ok()?;
+    Some(treesitter::extract_file(
+        &f_rec.rel_path,
+        f_rec.lang,
+        contained.blake3_hash,
+        &text,
+    ))
+}
+
+fn compute_live_merkle_root(base: Option<&MmapCsr>, overlay: &DeltaOverlay) -> [u8; 32] {
+    let mut entries: Vec<(&str, &[u8; 32])> = Vec::new();
+    if let Some(csr) = base {
+        for fid in 0..overlay.base_file_count {
+            if !overlay.tombstoned_files.contains(fid as usize)
+                && let Some(fv) = csr.file(fid)
+            {
+                entries.push((fv.rel_path, fv.blake3_hash));
+            }
+        }
+    }
+    for ov in &overlay.added_files {
+        if !overlay.added_tombstones_overlay_files.contains(&ov.file_id) {
+            entries.push((ov.rel_path.as_str(), &ov.blake3_hash));
+        }
+    }
+    compute_merkle_root(entries)
+}
+
 fn collect_cached_files_and_offsets(snap: &GraphSnapshot) -> (Vec<ExtractedFile>, Vec<u32>) {
     let mut files = Vec::new();
     let mut offsets = Vec::new();
-    for (&fid, ext) in &snap.overlay.extracted_cache {
+    let total_fids = snap.total_file_capacity();
+    for fid in 0..total_fids {
         if !snap.is_file_alive(fid) {
             continue;
         }
-        if let Some(sids) = snap.overlay.syms_by_file.get(&fid)
-            && let Some(&first_sid) = sids.first()
-        {
+        let Some(sids) = snap.overlay.syms_by_file.get(&fid) else {
+            continue;
+        };
+        let Some(&first_sid) = sids.first() else {
+            continue;
+        };
+        if let Some(ext) = snap.overlay.extracted_cache.get(&fid) {
             files.push((**ext).clone());
             offsets.push(first_sid);
+            continue;
         }
+        // Cold-reopened CSR fallback: reconstruct lightweight ExtractedFile metadata directly
+        // from MmapCsr so `ingest_scip_bytes` and `ingest_coverage_bytes` work without re-parsing.
+        let Some(f_rec) = snap.file(fid) else {
+            continue;
+        };
+        let mut syms = Vec::with_capacity(sids.len());
+        let mut max_line = 1u32;
+        for &sid in sids {
+            if let Some(sv) = snap.sym(sid) {
+                max_line = max_line.max(sv.end_line);
+                syms.push(ExtractedSymbol {
+                    local_idx: (sid - first_sid) as usize,
+                    parent_local_idx: sv
+                        .parent_sym_id
+                        .filter(|&p| p >= first_sid)
+                        .map(|p| (p - first_sid) as usize),
+                    name: sv.short_name,
+                    qualname: sv.qualname,
+                    signature: sv.signature,
+                    start_line: sv.start_line,
+                    end_line: sv.end_line,
+                    kind: sv.kind,
+                    lang: sv.lang,
+                    flags: sv.flags,
+                    ast_hash: sv.ast_hash,
+                    base_names: Vec::new(),
+                    surface_hints: Vec::new(),
+                });
+            }
+        }
+        let is_test_file = syms
+            .first()
+            .is_some_and(|s| (s.flags & crate::model::sym_flags::IS_TEST) != 0);
+        files.push(ExtractedFile {
+            rel_path: f_rec.rel_path,
+            lang: f_rec.lang,
+            blake3_hash: f_rec.blake3_hash,
+            line_count: max_line,
+            is_test_file,
+            symbols: syms,
+            imports: Vec::new(),
+            exports: Vec::new(),
+            local_aliases: Vec::new(),
+            calls: Vec::new(),
+            seams: Vec::new(),
+            literal_refs: Vec::new(),
+        });
+        offsets.push(first_sid);
     }
     (files, offsets)
 }
@@ -1035,9 +1295,9 @@ fn persist_csr_generation(
     let gen_name = format!("graph.{epoch}.csr");
     let csr_path = atomic_write_contained_aegis_file(&canon_root, &canon_dir, &gen_name, bytes)?;
 
-    // Best-effort canonical alias; reject symlinks/reparse points if pre-planted at `graph.csr`.
+    // Canonical alias; reject symlinks/reparse points and propagate alias write errors cleanly.
     reject_symlink_or_non_file_if_exists(&canon_dir.join("graph.csr"))?;
-    let _ = atomic_write_contained_aegis_file(&canon_root, &canon_dir, "graph.csr", bytes);
+    atomic_write_contained_aegis_file(&canon_root, &canon_dir, "graph.csr", bytes)?;
 
     atomic_write_contained_aegis_file(
         &canon_root,
@@ -1083,10 +1343,19 @@ fn try_open_latest_csr(root: &Path) -> Result<Option<Arc<MmapCsr>>, GraphEngineE
         }
     }
 
-    if let Some(canon_file) = open_contained_aegis_file_read(&canon_root, &canon_dir, "graph.csr")?
-        && let Ok(csr) = MmapCsr::open_mmap_file(canon_file)
+    if let Some(mut canon_file) =
+        open_contained_aegis_file_read(&canon_root, &canon_dir, "graph.csr")?
     {
-        return Ok(Some(Arc::new(csr)));
+        // Read the mutable `graph.csr` alias into an owned buffer instead of holding a file
+        // mapping on Windows, so subsequent `persist_csr_generation` renames succeed cleanly.
+        let mut buf = Vec::new();
+        canon_file
+            .by_ref()
+            .take(128 * 1024 * 1024)
+            .read_to_end(&mut buf)?;
+        if let Ok(csr) = MmapCsr::from_vec(buf) {
+            return Ok(Some(Arc::new(csr)));
+        }
     }
     Ok(None)
 }

@@ -67,7 +67,10 @@ pub fn aegis_llm_reject(request_id: u128, session_id: u128, error: String) -> Py
 #[pyfunction]
 pub fn aegis_harness_generate_skeleton(code: String) -> PyResult<String> {
     use crate::harness::{NeuroSymbolicHarness, SkeletonGenerator};
-    py_safe(move || NeuroSymbolicHarness::generate_skeleton(&code).unwrap_or_else(|e| e))
+    py_safe(move || {
+        NeuroSymbolicHarness::generate_skeleton(&code)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    })?
 }
 
 #[pyfunction]

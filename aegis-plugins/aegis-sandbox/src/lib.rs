@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -200,6 +200,7 @@ impl SandboxPolicy {
                 }
             }
         }
+        validate_fstrings_in_code(&normalized)?;
         Ok(())
     }
 
@@ -443,6 +444,156 @@ fn extract_identifiers_outside_strings(stmt: &str) -> Vec<String> {
         idents.push(current);
     }
     idents
+}
+
+fn has_fstring_prefix(bytes: &[u8], quote_idx: usize) -> bool {
+    for prefix_len in [2usize, 1usize] {
+        if quote_idx < prefix_len {
+            continue;
+        }
+        let start = quote_idx - prefix_len;
+        if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            continue;
+        }
+        let prefix = &bytes[start..quote_idx];
+        let is_f = match prefix {
+            [a] => a.eq_ignore_ascii_case(&b'f'),
+            [a, b] => {
+                (a.eq_ignore_ascii_case(&b'f') && b.eq_ignore_ascii_case(&b'r'))
+                    || (a.eq_ignore_ascii_case(&b'r') && b.eq_ignore_ascii_case(&b'f'))
+            }
+            _ => false,
+        };
+        if is_f {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_fstring_expressions(code: &str) -> Result<Vec<&str>, SandboxError> {
+    let bytes = code.as_bytes();
+    let mut exprs = Vec::new();
+    let mut i = 0usize;
+    let mut state = QuoteState::None;
+    let mut in_comment = false;
+    let mut in_fstring = false;
+
+    while i < bytes.len() {
+        if in_comment {
+            if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if state == QuoteState::None {
+            if bytes[i] == b'#' {
+                in_comment = true;
+                i += 1;
+                continue;
+            }
+            let prev_state = state;
+            let step = advance_quote_state(bytes, i, &mut state);
+            if step > 0 {
+                if prev_state == QuoteState::None && state != QuoteState::None {
+                    in_fstring = has_fstring_prefix(bytes, i);
+                }
+                i += step;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Inside string literal.
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if in_fstring {
+            if bytes[i] == b'{' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    i += 2;
+                    continue;
+                }
+                let expr_start = i + 1;
+                let mut j = expr_start;
+                let mut brace_depth = 1usize;
+                let mut inner_state = QuoteState::None;
+                let mut inner_comment = false;
+                let mut closed = false;
+                while j < bytes.len() {
+                    if inner_comment {
+                        if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                            inner_comment = false;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    let step = advance_quote_state(bytes, j, &mut inner_state);
+                    if step > 0 {
+                        j += step;
+                        continue;
+                    }
+                    if inner_state == QuoteState::None {
+                        match bytes[j] {
+                            b'#' => inner_comment = true,
+                            b'{' => brace_depth += 1,
+                            b'}' => {
+                                brace_depth -= 1;
+                                if brace_depth == 0 {
+                                    exprs.push(&code[expr_start..j]);
+                                    i = j + 1;
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    return Err(SandboxError::Policy(
+                        "unterminated f-string expression".to_string(),
+                    ));
+                }
+                continue;
+            }
+            if bytes[i] == b'}' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    i += 2;
+                    continue;
+                }
+                return Err(SandboxError::Policy(
+                    "unmatched '}' in f-string".to_string(),
+                ));
+            }
+        }
+
+        let step = advance_quote_state(bytes, i, &mut state);
+        if state == QuoteState::None {
+            in_fstring = false;
+        }
+        i += step.max(1);
+    }
+    Ok(exprs)
+}
+
+fn validate_fstrings_in_code(code: &str) -> Result<(), SandboxError> {
+    for expr in extract_fstring_expressions(code)? {
+        reject_non_ascii_outside_strings_and_comments(expr)?;
+        validate_fstrings_in_code(expr)?;
+        for ident in extract_identifiers_outside_strings(expr) {
+            if ident == "import" || is_blocked_identifier(&ident) {
+                return Err(SandboxError::Policy(format!(
+                    "blocked identifier `{ident}` in f-string expression"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_blocked_identifier(ident: &str) -> bool {
@@ -713,6 +864,143 @@ fn find_working_python(executable: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+mod windows_job {
+    use super::SandboxError;
+    use std::os::windows::io::AsRawHandle;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
+    const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0800;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *const core::ffi::c_void,
+            lp_name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn SetInformationJobObject(
+            h_job: *mut core::ffi::c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const core::ffi::c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(
+            h_job: *mut core::ffi::c_void,
+            h_process: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    }
+
+    pub(super) struct JobGuard(*mut core::ffi::c_void);
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn enforce_memory_limit(
+        child: &std::process::Child,
+        memory_bytes: u64,
+    ) -> Result<JobGuard, SandboxError> {
+        let mem_limit = usize::try_from(memory_bytes).map_err(|_| {
+            SandboxError::Backend("memory limit exceeds Windows process address width".to_string())
+        })?;
+        let job = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
+        if job.is_null() {
+            return Err(SandboxError::Backend(format!(
+                "CreateJobObjectW failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let guard = JobGuard(job);
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.process_memory_limit = mem_limit;
+        info.job_memory_limit = mem_limit;
+        let ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast(),
+                core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(SandboxError::Backend(format!(
+                "SetInformationJobObject failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) };
+        if assigned == 0 {
+            return Err(SandboxError::Backend(format!(
+                "AssignProcessToJobObject failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(guard)
+    }
+}
+
+fn reap_and_join_child(
+    child: &mut std::process::Child,
+    stdout_handle: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_handle: Option<std::thread::JoinHandle<Vec<u8>>>,
+) {
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+}
+
 impl SandboxBackend for SubprocessSandboxBackend {
     fn execute(
         &self,
@@ -754,6 +1042,19 @@ impl SandboxBackend for SubprocessSandboxBackend {
             .spawn()
             .map_err(|err| SandboxError::Backend(format!("failed to spawn sandbox: {err}")))?;
 
+        #[cfg(windows)]
+        let _job_guard = if policy.limits.memory_bytes > 0 {
+            match windows_job::enforce_memory_limit(&child, policy.limits.memory_bytes) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    reap_and_join_child(&mut child, None, None);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
         let max_bytes = policy.limits.max_stdout_bytes;
         let stdout_handle = child.stdout.take().map(|mut pipe| {
             std::thread::spawn(move || {
@@ -779,20 +1080,13 @@ impl SandboxBackend for SubprocessSandboxBackend {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        if let Some(h) = stdout_handle {
-                            let _ = h.join();
-                        }
-                        if let Some(h) = stderr_handle {
-                            let _ = h.join();
-                        }
+                        reap_and_join_child(&mut child, stdout_handle, stderr_handle);
                         return Err(SandboxError::Timeout(policy.limits.timeout_ms));
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => {
-                    let _ = child.kill();
+                    reap_and_join_child(&mut child, stdout_handle, stderr_handle);
                     return Err(SandboxError::Backend(format!("wait failed: {err}")));
                 }
             }
@@ -824,14 +1118,19 @@ code = sys.argv[1]
 allowed = frozenset(json.loads(sys.argv[2]))
 mem_limit = int(sys.argv[3])
 
-if mem_limit > 0:
-    try:
-        import resource
+_darwin_mem_check = False
+_darwin_rss_base = 0
+if mem_limit > 0 and sys.platform != "win32":
+    import resource
+    if sys.platform == "darwin":
+        import tracemalloc
+        tracemalloc.start()
+        _darwin_rss_base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        _darwin_mem_check = True
+    else:
         soft, hard = resource.getrlimit(resource.RLIMIT_AS)
         target = mem_limit if hard == resource.RLIM_INFINITY else min(mem_limit, hard)
         resource.setrlimit(resource.RLIMIT_AS, (target, hard))
-    except Exception:
-        pass
 
 tree = ast.parse(code, filename="<sandbox>", mode="exec")
 blocked_names = frozenset({
@@ -850,7 +1149,7 @@ blocked_names = frozenset({
     "cell_contents", "mro", "subclasses", "bases", "base", "class",
     "subprocess", "os", "sys", "io", "codecs", "socket", "ctypes", "cffi",
     "multiprocessing", "shutil", "pathlib", "tempfile", "urllib", "http", "ssl",
-    "pickle", "marshal", "runpy", "pty", "inspect", "gc", "signal", "resource",
+    "pickle", "marshal", "runpy", "pty", "inspect", "gc", "signal", "resource", "tracemalloc",
     "threading", "asyncio", "posix", "nt", "_io", "_os", "_posixsubprocess", "_winapi",
     "msvcrt", "winreg", "sqlite3", "tarfile", "zipfile", "webbrowser", "code", "codeop",
     "pdb", "bdb", "linecache", "tokenize", "pkgutil", "zipimport", "sysconfig", "site",
@@ -1047,6 +1346,11 @@ def _sandbox_audit_hook(event, args):
 
 sys.addaudithook(_sandbox_audit_hook)
 exec(compiled, {"__builtins__": safe_builtins})
+if _darwin_mem_check:
+    _cur_mem, _peak_mem = tracemalloc.get_traced_memory()
+    _rss_delta = max(0, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - _darwin_rss_base)
+    if _peak_mem > mem_limit or _rss_delta > mem_limit:
+        raise MemoryError(f"sandbox memory limit exceeded: peak={_peak_mem} rss_delta={_rss_delta} limit={mem_limit}")
 "#
 }
 
@@ -1157,10 +1461,11 @@ impl SandboxStateStore {
 
     fn path_for_key(&self, key: &str) -> Result<PathBuf, SandboxError> {
         if key.is_empty()
-            || key.contains(['/', '\\'])
-            || Path::new(key)
-                .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
+            || key == "."
+            || key == ".."
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
         {
             return Err(SandboxError::InvalidStateKey);
         }
@@ -1414,6 +1719,67 @@ mod tests {
                 !String::from_utf8_lossy(&output.stdout).contains("ESCAPED"),
                 "bootstrap leaked escape output for `{direct_payload}`"
             );
+        }
+    }
+
+    #[test]
+    fn policy_validates_fstring_ast_and_state_store_blocks_ntfs_ads_and_memory_limit_enforced() {
+        let policy = SandboxPolicy::default();
+        // S3A-CR-13 (a): f-string embedded AST expressions must be validated.
+        for bad_fstring in [
+            "x = f'{__builtins__}'",
+            "x = F\"{getattr(1, 'real')}\"",
+            "x = rf'{eval(\"1+1\")}'",
+            "x = f\"{f'{__import__}'}\"",
+            "x = f\"{\u{ff45}\u{ff56}\u{ff41}\u{ff4c}('1')}\"",
+        ] {
+            assert!(
+                policy.validate_code(bad_fstring).is_err(),
+                "f-string expression must be rejected: {bad_fstring}"
+            );
+        }
+        // Benign f-strings and escaped literal braces remain allowed.
+        assert!(
+            policy
+                .validate_code("name = 'aegis'\nprint(f'hello {{world}} {name}')")
+                .is_ok()
+        );
+
+        // S3A-CR-13 (d): NTFS ADS ':' and non-whitelist state keys must be rejected.
+        let dir = tempfile::tempdir().unwrap();
+        let store = SandboxStateStore::new(dir.path()).unwrap();
+        let val = BTreeMap::from([("k", 1)]);
+        for bad_key in ["foo:ads", "C:drive", ".", "..", "a/b", "a\\b", "bad key"] {
+            assert!(
+                matches!(
+                    store.save_state(bad_key, &val),
+                    Err(SandboxError::InvalidStateKey)
+                ),
+                "key must be rejected: {bad_key}"
+            );
+        }
+        assert!(store.save_state("valid_key-1.0", &val).is_ok());
+
+        // S3A-CR-13 (b): memory limit is enforced by Windows Job Object / Unix RLIMIT_AS when Python is available.
+        let backend = SubprocessSandboxBackend::new();
+        if backend.resolve_python().is_ok() {
+            let mut tight_policy = SandboxPolicy::default();
+            tight_policy.limits.memory_bytes = 32 * 1024 * 1024;
+            let runtime = SandboxRuntime::new(
+                tight_policy,
+                SandboxStateStore::new(dir.path()).unwrap(),
+                backend,
+            );
+            let res = runtime.execute(ExecutionRequest {
+                code: "buf = bytearray(128 * 1024 * 1024)\nprint(len(buf))".to_string(),
+                entrypoint: None,
+            });
+            if let Ok(report) = res {
+                assert!(
+                    !report.accepted,
+                    "128 MiB allocation under 32 MiB limit must fail closed"
+                );
+            }
         }
     }
 }

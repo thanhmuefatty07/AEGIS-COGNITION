@@ -89,7 +89,9 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
             && std::is_x86_feature_detected!("avx512vnni")
         {
             let n64 = a.len() & !63;
-            let head_query_sum: i32 = b[..n64].iter().map(|&x| x as i32).sum();
+            let head_query_sum: i32 = b[..n64]
+                .iter()
+                .fold(0i32, |acc, &x| acc.wrapping_add(x as i32));
             // SAFETY: runtime probe verified `avx512f` + `avx512vnni` and lengths match.
             return unsafe { dot_i8_avx512vnni(a, b, head_query_sum) };
         }
@@ -123,7 +125,9 @@ pub fn dot_i8_with_backend(a: &[i8], b: &[i8], backend: Int8KernelBackend) -> i3
                     && std::is_x86_feature_detected!("avx512vnni")
                 {
                     let n64 = a.len() & !63;
-                    let head_query_sum: i32 = b[..n64].iter().map(|&x| x as i32).sum();
+                    let head_query_sum: i32 = b[..n64]
+                        .iter()
+                        .fold(0i32, |acc, &x| acc.wrapping_add(x as i32));
                     // SAFETY: runtime probe verified `avx512f` + `avx512vnni` and lengths match.
                     return unsafe { dot_i8_avx512vnni(a, b, head_query_sum) };
                 }
@@ -480,7 +484,7 @@ pub struct Int8EmbeddingSlab {
     dim: usize,
     stride: usize,
     vectors: Vec<i8>,
-    norm_sq: Vec<u32>,
+    norm_sq: Vec<u64>,
     inv_norms: Vec<f32>,
     row_ids: Vec<u64>,
 }
@@ -503,18 +507,28 @@ impl Int8EmbeddingSlab {
         } else {
             dim.next_multiple_of(SLAB_ROW_ALIGNMENT)
         };
-        let mut vectors = vec![0i8; rows.len().saturating_mul(stride)];
+        let total_bytes = rows
+            .len()
+            .checked_mul(stride)
+            .ok_or("int8 slab buffer size overflow")?;
+        let mut vectors = vec![0i8; total_bytes];
         let mut norm_sq = Vec::with_capacity(rows.len());
         let mut inv_norms = Vec::with_capacity(rows.len());
         for (idx, row) in rows.iter().enumerate() {
             let offset = idx * stride;
             vectors[offset..offset + dim].copy_from_slice(row);
-            let sq: u32 = row.iter().map(|&v| (v as i32 * v as i32) as u32).sum();
+            let sq: u64 = row
+                .iter()
+                .map(|&v| {
+                    let x = i64::from(v);
+                    (x * x) as u64
+                })
+                .sum();
             norm_sq.push(sq);
             inv_norms.push(if sq == 0 {
                 0.0
             } else {
-                1.0 / (sq as f32).sqrt()
+                (1.0f64 / (sq as f64).sqrt()) as f32
             });
         }
         Ok(Self {
@@ -563,7 +577,14 @@ impl Int8EmbeddingSlab {
         query: &[i8],
         k: usize,
     ) -> Result<Vec<ScoredNeighbor>, &'static str> {
-        self.cosine_top_k_with_backend(query, k, Int8KernelBackend::detect())
+        // On aarch64, single-query (Q=1) `vaddvq_s32` horizontal reduction per row regressed
+        // vs LLVM auto-vectorized scalar (0.58x on Apple M1 Pro); keep scalar for Q=1 and
+        // use 4-query tiled NEON dotprod for Q>=4.
+        #[cfg(target_arch = "aarch64")]
+        let backend = Int8KernelBackend::Scalar;
+        #[cfg(not(target_arch = "aarch64"))]
+        let backend = Int8KernelBackend::detect();
+        self.cosine_top_k_with_backend(query, k, backend)
     }
 
     /// Cosine Top-K search forced onto a specific [`Int8KernelBackend`] (falls back to scalar if unsupported).
@@ -579,40 +600,112 @@ impl Int8EmbeddingSlab {
         if query.len() != self.dim {
             return Err("query dimension mismatch");
         }
-        let q_sq: u32 = query.iter().map(|&v| (v as i32 * v as i32) as u32).sum();
+        let q_sq: u64 = query
+            .iter()
+            .map(|&v| {
+                let x = i64::from(v);
+                (x * x) as u64
+            })
+            .sum();
         let q_inv_norm = if q_sq == 0 {
             0.0
         } else {
-            1.0 / (q_sq as f32).sqrt()
+            (1.0f64 / (q_sq as f64).sqrt()) as f32
         };
         let mut padded_query = vec![0i8; self.stride];
         padded_query[..self.dim].copy_from_slice(query);
-        let q_sum: i32 = padded_query.iter().map(|&x| x as i32).sum();
+        let q_sum: i32 = padded_query
+            .iter()
+            .fold(0i32, |acc, &x| acc.wrapping_add(x as i32));
 
+        // Hoist runtime CPU feature dispatch outside the per-row loop.
         let effective = resolve_runtime_backend(backend);
         let q_scale = q_inv_norm;
         let vectors = &self.vectors;
         let stride = self.stride;
+        let dim = self.dim;
         let inv_norms = &self.inv_norms;
         let row_ids = &self.row_ids;
+        const ROW_TILE: usize = 256;
+        // Each 65,536-dim slice has max magnitude 65536 * 128 * 128 = 2^30 < i32::MAX,
+        // preventing i32 wraparound in SIMD accumulators when dim >= 131_072.
+        const SAFE_I32_DIM_CHUNK: usize = 65_536;
 
-        let score_row = |idx: usize| -> ScoredNeighbor {
-            let start = idx * stride;
-            let row_padded = &vectors[start..start + stride];
-            let dot = dot_padded_resolved(row_padded, &padded_query, q_sum, effective);
-            let score = (dot as f32) * q_scale * inv_norms[idx];
-            ScoredNeighbor {
-                index: idx,
-                row_id: row_ids[idx],
-                score,
-                dot,
+        let mut scored: Vec<ScoredNeighbor> = if dim > SAFE_I32_DIM_CHUNK {
+            let score_wide_row = |idx: usize| -> ScoredNeighbor {
+                let start = idx * stride;
+                let row = &vectors[start..start + dim];
+                let mut dot_i64 = 0i64;
+                let mut pos = 0usize;
+                while pos < dim {
+                    let end = (pos + SAFE_I32_DIM_CHUNK).min(dim);
+                    dot_i64 += i64::from(dot_i8_with_backend(
+                        &row[pos..end],
+                        &padded_query[pos..end],
+                        effective,
+                    ));
+                    pos = end;
+                }
+                let score =
+                    ((dot_i64 as f64) * f64::from(q_scale) * f64::from(inv_norms[idx])) as f32;
+                let dot = dot_i64.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                ScoredNeighbor {
+                    index: idx,
+                    row_id: row_ids[idx],
+                    score,
+                    dot,
+                }
+            };
+            if self.rows >= 1024 {
+                (0..self.rows).into_par_iter().map(score_wide_row).collect()
+            } else {
+                (0..self.rows).map(score_wide_row).collect()
             }
-        };
-
-        let mut scored: Vec<ScoredNeighbor> = if self.rows >= 1024 {
-            (0..self.rows).into_par_iter().map(score_row).collect()
         } else {
-            (0..self.rows).map(score_row).collect()
+            let score_chunk = |chunk_idx: usize| -> Vec<ScoredNeighbor> {
+                let row_start = chunk_idx * ROW_TILE;
+                let row_end = (row_start + ROW_TILE).min(self.rows);
+                let chunk_rows = row_end - row_start;
+                let mut dots = [0i32; ROW_TILE];
+                let vec_slice = &vectors[row_start * stride..row_end * stride];
+                run_tile1_resolved(
+                    vec_slice,
+                    stride,
+                    &padded_query,
+                    q_sum,
+                    &mut dots[..chunk_rows],
+                    effective,
+                );
+                let mut local = Vec::with_capacity(chunk_rows);
+                for (local_i, &dot) in dots[..chunk_rows].iter().enumerate() {
+                    let idx = row_start + local_i;
+                    let score = (dot as f32)
+                        .algebraic_mul(q_scale)
+                        .algebraic_mul(inv_norms[idx]);
+                    local.push(ScoredNeighbor {
+                        index: idx,
+                        row_id: row_ids[idx],
+                        score,
+                        dot,
+                    });
+                }
+                local
+            };
+
+            let num_chunks = self.rows.div_ceil(ROW_TILE);
+            if self.rows >= 1024 {
+                (0..num_chunks)
+                    .into_par_iter()
+                    .map(score_chunk)
+                    .flatten()
+                    .collect()
+            } else {
+                let mut all = Vec::with_capacity(self.rows);
+                for c in 0..num_chunks {
+                    all.extend(score_chunk(c));
+                }
+                all
+            }
         };
 
         let keep = k.min(scored.len());
@@ -633,12 +726,16 @@ impl Int8EmbeddingSlab {
         if queries.iter().any(|q| q.len() != self.dim) {
             return Err("query dimension mismatch in batch");
         }
-        let mut data = vec![0i8; queries.len().saturating_mul(self.stride)];
+        let total_bytes = queries
+            .len()
+            .checked_mul(self.stride)
+            .ok_or("packed query buffer size overflow")?;
+        let mut data = vec![0i8; total_bytes];
         let mut sums = Vec::with_capacity(queries.len());
         for (q_idx, q) in queries.iter().enumerate() {
             let offset = q_idx * self.stride;
             data[offset..offset + self.dim].copy_from_slice(q);
-            sums.push(q.iter().map(|&x| x as i32).sum());
+            sums.push(q.iter().fold(0i32, |acc, &x| acc.wrapping_add(x as i32)));
         }
         Ok(PrepackedQueries {
             count: queries.len(),
@@ -759,7 +856,7 @@ impl Int8EmbeddingSlab {
         self.batch_dot_argmax(queries, Int8KernelBackend::Scalar)
     }
 
-    pub fn norm_sq_slice(&self) -> &[u32] {
+    pub fn norm_sq_slice(&self) -> &[u64] {
         &self.norm_sq
     }
 }
@@ -824,59 +921,6 @@ fn resolve_runtime_backend(requested: Int8KernelBackend) -> Int8KernelBackend {
             Int8KernelBackend::Scalar
         }
         Int8KernelBackend::Scalar => Int8KernelBackend::Scalar,
-    }
-}
-
-#[inline]
-fn dot_padded_resolved(
-    a_padded: &[i8],
-    b_padded: &[i8],
-    b_sum: i32,
-    resolved: Int8KernelBackend,
-) -> i32 {
-    match resolved {
-        Int8KernelBackend::NeonDotProd => {
-            #[cfg(target_arch = "aarch64")]
-            {
-                let _ = b_sum;
-                // SAFETY: `resolve_runtime_backend` verified `dotprod`, and slices share `stride`.
-                unsafe { dot_i8_neon_dotprod(a_padded, b_padded) }
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                let _ = b_sum;
-                dot_i8_scalar(a_padded, b_padded)
-            }
-        }
-        Int8KernelBackend::Avx512Vnni => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                // SAFETY: `resolve_runtime_backend` verified `avx512f` + `avx512vnni`; `stride` % 64 == 0.
-                unsafe { dot_i8_avx512vnni(a_padded, b_padded, b_sum) }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                let _ = b_sum;
-                dot_i8_scalar(a_padded, b_padded)
-            }
-        }
-        Int8KernelBackend::Avx2 => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let _ = b_sum;
-                // SAFETY: `resolve_runtime_backend` verified `avx2`.
-                unsafe { dot_i8_avx2(a_padded, b_padded) }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                let _ = b_sum;
-                dot_i8_scalar(a_padded, b_padded)
-            }
-        }
-        Int8KernelBackend::Scalar => {
-            let _ = b_sum;
-            dot_i8_scalar(a_padded, b_padded)
-        }
     }
 }
 
@@ -1531,5 +1575,52 @@ mod tests {
                 .unwrap(),
             slab.batch_dot_argmax_scalar(&q_refs).unwrap()
         );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn norm_sq_u64_prevents_u32_overflow_at_large_dim_and_hoisted_cosine_matches_scalar() {
+        // S3A-CR-09: dim = 262_144 with all -128 -> norm_sq = 262_144 * 16_384 = 4_294_967_296 > u32::MAX.
+        let dim = 262_144usize;
+        let v_min = vec![i8::MIN; dim];
+        let v_pos = vec![1i8; dim];
+        let slab = Int8EmbeddingSlab::from_rows(&[&v_min[..], &v_pos[..]], &[1, 2]).expect("slab");
+        assert_eq!(slab.norm_sq_slice()[0], 4_294_967_296u64);
+        assert_eq!(slab.norm_sq_slice()[1], dim as u64);
+
+        let top = slab.cosine_top_k(&v_min, 2).expect("cosine_top_k");
+        assert_eq!(top[0].row_id, 1);
+        assert!(
+            (top[0].score - 1.0).abs() <= 1e-5,
+            "expected ~1.0 cosine score at u32-overflow dim, got {}",
+            top[0].score
+        );
+
+        // Verify hoisted backend cosine_top_k_with_backend across all backends & parallel threshold (1025 rows)
+        let rows = 1025usize;
+        let d = 96usize;
+        let owned: Vec<Vec<i8>> = (0..rows)
+            .map(|i| deterministic_i8_vec(0x7777 + i as u64, d))
+            .collect();
+        let refs: Vec<&[i8]> = owned.iter().map(Vec::as_slice).collect();
+        let ids: Vec<u64> = (0..rows as u64).collect();
+        let big_slab = Int8EmbeddingSlab::from_rows(&refs, &ids).expect("big_slab");
+        let q = deterministic_i8_vec(0x5555, d);
+        let scalar_hits = big_slab
+            .cosine_top_k_with_backend(&q, 10, Int8KernelBackend::Scalar)
+            .unwrap();
+        for backend in [
+            Int8KernelBackend::Avx2,
+            Int8KernelBackend::Avx512Vnni,
+            Int8KernelBackend::NeonDotProd,
+        ] {
+            let hits = big_slab.cosine_top_k_with_backend(&q, 10, backend).unwrap();
+            assert_eq!(hits.len(), 10);
+            for (h, s) in hits.iter().zip(scalar_hits.iter()) {
+                assert_eq!(h.index, s.index);
+                assert_eq!(h.dot, s.dot);
+                assert!((h.score - s.score).abs() <= 1e-6);
+            }
+        }
     }
 }

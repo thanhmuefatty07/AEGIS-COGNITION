@@ -13,6 +13,7 @@ from typing import Literal
 
 CatalogStrategy = Literal["compatible", "anthropic", "google", "openrouter"]
 DiscoveryAuth = Literal["bearer", "anthropic-key", "google-key"]
+DualModeAuthClass = Literal["mode_a_interactive", "mode_b_autonomous"]
 AuthFlowMode = Literal[
     "api_key",
     "oauth2_pkce_loopback",
@@ -37,6 +38,7 @@ class AuthFlowSpec:
     env_var_hint: str | None = None
     cli_binary: str | None = None
     requires_user_client_id: bool = False
+    mode_a_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -299,6 +301,20 @@ def provider_auth_flows(provider_kind: str) -> tuple[AuthFlowSpec, ...]:
     return spec.auth_flows if spec is not None else ()
 
 
+def classify_auth_flow_policy(flow: AuthFlowSpec) -> DualModeAuthClass:
+    """Classify an auth flow under AEGIS Dual-Mode Policy (Mode A human vs Mode B autonomous)."""
+
+    if flow.mode_a_only or flow.mode in {"oauth2_pkce_loopback", "oauth2_device_code"}:
+        return "mode_a_interactive"
+    if flow.mode == "cli_delegated" and (flow.cli_binary or "").strip().casefold() in {
+        "claude",
+        "copilot",
+        "antigravity",
+    }:
+        return "mode_a_interactive"
+    return "mode_b_autonomous"
+
+
 __all__ = [
     "CUSTOM_PROVIDER_KIND",
     "PROVIDER_SPECS",
@@ -306,7 +322,9 @@ __all__ = [
     "AuthFlowSpec",
     "CatalogStrategy",
     "DiscoveryAuth",
+    "DualModeAuthClass",
     "ProviderSpec",
+    "classify_auth_flow_policy",
     "key_prefix_specs",
     "provider_auth_flows",
     "provider_choices",

@@ -14,6 +14,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import blake3
+
 ROOT = Path(__file__).resolve().parents[4]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -126,7 +128,7 @@ def _write_synthetic_mmap_frame(path: Path, payload: bytes) -> None:
     header[32:48] = (177).to_bytes(16, "little")
     header[48:64] = (188).to_bytes(16, "little")
     struct.pack_into("<QQ", header, 64, MMAP_BRIDGE_HEADER_BYTES, len(payload))
-    header[80:112] = bytes(range(32))
+    header[80:112] = blake3.blake3(payload).digest()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(header + payload)
 

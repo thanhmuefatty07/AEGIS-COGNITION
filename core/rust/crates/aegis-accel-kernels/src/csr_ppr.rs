@@ -73,6 +73,9 @@ impl CsrGraph {
         if num_nodes == 0 {
             return Err("CSR graph requires at least 1 node");
         }
+        if num_nodes > i32::MAX as usize {
+            return Err("CSR graph node count exceeds i32::MAX");
+        }
         let mut out_sum = vec![0.0f64; num_nodes];
         for &(src, dst, weight) in edges {
             if src >= num_nodes || dst >= num_nodes {
@@ -86,13 +89,14 @@ impl CsrGraph {
             }
         }
 
-        let mut in_lists: Vec<Vec<(u32, f32)>> = vec![Vec::new(); num_nodes];
+        // 2-pass flat counting sort replaces `N` per-node heap `Vec` allocations.
+        let mut in_counts = vec![0usize; num_nodes];
+        let mut total_nnz = 0usize;
         for &(src, dst, weight) in edges {
-            if weight <= 0.0 || out_sum[src] <= 0.0 {
-                continue;
+            if weight > 0.0 && out_sum[src] > 0.0 {
+                in_counts[dst] += 1;
+                total_nnz += 1;
             }
-            let norm = ((weight as f64) / out_sum[src]) as f32;
-            in_lists[dst].push((src as u32, norm));
         }
 
         let mut dangling_mask = Vec::with_capacity(num_nodes);
@@ -106,18 +110,40 @@ impl CsrGraph {
             }
         }
 
-        let total_nnz: usize = in_lists.iter().map(Vec::len).sum();
         let mut row_offsets = Vec::with_capacity(num_nodes + 1);
+        let mut write_pos = Vec::with_capacity(num_nodes);
+        let mut running = 0usize;
+        for &c in &in_counts {
+            row_offsets.push(u32::try_from(running).map_err(|_| "CSR nnz overflow")?);
+            write_pos.push(running);
+            running += c;
+        }
+        row_offsets.push(u32::try_from(running).map_err(|_| "CSR nnz overflow")?);
+
+        let mut pairs = vec![(0u32, 0.0f32); total_nnz];
+        for &(src, dst, weight) in edges {
+            if weight <= 0.0 || out_sum[src] <= 0.0 {
+                continue;
+            }
+            let norm = ((weight as f64) / out_sum[src]) as f32;
+            let pos = write_pos[dst];
+            write_pos[dst] += 1;
+            pairs[pos] = (src as u32, norm);
+        }
+
         let mut col_indices = Vec::with_capacity(total_nnz);
         let mut norm_weights = Vec::with_capacity(total_nnz);
-        row_offsets.push(0u32);
-        for mut row in in_lists {
-            row.sort_unstable_by_key(|&(u, _)| u);
-            for (u, nw) in row {
+        for v in 0..num_nodes {
+            let start = row_offsets[v] as usize;
+            let end = row_offsets[v + 1] as usize;
+            let row = &mut pairs[start..end];
+            if row.len() > 1 {
+                row.sort_unstable_by_key(|&(u, _)| u);
+            }
+            for &(u, nw) in row.iter() {
                 col_indices.push(u);
                 norm_weights.push(nw);
             }
-            row_offsets.push(u32::try_from(col_indices.len()).map_err(|_| "CSR nnz overflow")?);
         }
 
         Ok(Self {
@@ -351,11 +377,55 @@ fn invalid_input_err(msg: &'static str) -> Result<(), &'static str> {
     Err(msg)
 }
 
+/// Validate raw CSR buffers before passing pointers to unsafe GPU (Metal / CUDA) FFI shims.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_gpu_csr_buffers(
+    num_nodes: usize,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    norm_weights: &[f32],
+    dangling_mask: &[u8],
+    seed_mass: &[f32],
+    alpha: f32,
+    out_scores: &[f32],
+) -> Option<(u32, u32)> {
+    let n_u32 = u32::try_from(num_nodes).ok()?;
+    if n_u32 == 0 || n_u32 == u32::MAX {
+        return None;
+    }
+    let nnz_u32 = u32::try_from(col_indices.len()).ok()?;
+    let expected_offsets = num_nodes.checked_add(1)?;
+    if row_offsets.len() != expected_offsets
+        || norm_weights.len() != col_indices.len()
+        || dangling_mask.len() != num_nodes
+        || seed_mass.len() != num_nodes
+        || out_scores.len() != num_nodes
+        || !alpha.is_finite()
+        || !(0.0..1.0).contains(&alpha)
+    {
+        return None;
+    }
+    let mut prev = 0u32;
+    for &off in row_offsets {
+        if off < prev || off > nnz_u32 {
+            return None;
+        }
+        prev = off;
+    }
+    if row_offsets.last().copied() != Some(nnz_u32) {
+        return None;
+    }
+    if col_indices.iter().any(|&c| c >= n_u32) {
+        return None;
+    }
+    Some((n_u32, nnz_u32))
+}
+
 #[inline]
 fn dangling_mass_sparse(rank: &[f32], dangling_nodes: &[u32]) -> f32 {
     let mut sum = 0.0f32;
     for &u in dangling_nodes {
-        sum += rank[u as usize];
+        sum = sum.algebraic_add(rank[u as usize]);
     }
     sum
 }
@@ -384,7 +454,9 @@ fn run_ppr_20iters_scalar(
             let start = row_offsets[v] as usize;
             let end = row_offsets[v + 1] as usize;
             let accum = spmv_row_scalar(rank, &col_indices[start..end], &norm_weights[start..end]);
-            *dst = alpha.mul_add(accum, teleport * seed_mass[v]);
+            *dst = alpha
+                .algebraic_mul(accum)
+                .algebraic_add(teleport.algebraic_mul(seed_mass[v]));
         };
         if n >= 2048 {
             nxt.par_iter_mut().enumerate().for_each(update_row);
@@ -580,7 +652,7 @@ fn spmv_row_scalar(rank: &[f32], cols: &[u32], weights: &[f32]) -> f32 {
     let mut accum = 0.0f32;
     for (&c, &w) in cols.iter().zip(weights.iter()) {
         // SAFETY/INVARIANT: constructor validated `c < num_nodes == rank.len()`.
-        accum += rank[c as usize] * w;
+        accum = accum.algebraic_add(rank[c as usize].algebraic_mul(w));
     }
     accum
 }
@@ -918,5 +990,78 @@ mod tests {
                 "degree-boundary mismatch at node {idx}: got={a}, expected={b}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_num_nodes_above_i32_max_and_invalid_gpu_csr_buffers() {
+        // S3A-CR-01: prevent negative signed i32 gather offsets in AVX2 `_mm256_i32gather_ps`
+        assert!(CsrGraph::from_directed_edges((i32::MAX as usize) + 1, &[]).is_err());
+
+        // S3A-CR-02: validate GPU CSR buffers cleanly before Metal/CUDA FFI
+        let mut out = [0.0f32; 2];
+        let mask = [0u8, 0];
+        let seed = [0.5f32, 0.5];
+        let weights = [1.0f32];
+        // Valid 2-node 1-edge CSR
+        assert_eq!(
+            validate_gpu_csr_buffers(2, &[0, 0, 1], &[0], &weights, &mask, &seed, 0.85, &out),
+            Some((2, 1))
+        );
+        // Non-monotone row_offsets
+        assert!(
+            validate_gpu_csr_buffers(
+                2,
+                &[0, 2, 1],
+                &[0, 1],
+                &[0.5, 0.5],
+                &mask,
+                &seed,
+                0.85,
+                &out
+            )
+            .is_none()
+        );
+        // row_offsets exceeding nnz
+        assert!(
+            validate_gpu_csr_buffers(2, &[0, 0, 5], &[0], &weights, &mask, &seed, 0.85, &out)
+                .is_none()
+        );
+        // Out-of-range col_index (>= num_nodes)
+        assert!(
+            validate_gpu_csr_buffers(2, &[0, 0, 1], &[2], &weights, &mask, &seed, 0.85, &out)
+                .is_none()
+        );
+        // num_nodes == u32::MAX rejected (prevents `num_nodes + 1` u32 wrap)
+        assert!(
+            validate_gpu_csr_buffers(u32::MAX as usize, &[], &[], &[], &[], &[], 0.85, &[])
+                .is_none()
+        );
+        // Safe FFI dispatchers return None on corrupt CSR rather than calling GPU
+        assert!(
+            metal_backend::try_csr_ppr_20iters(
+                2,
+                &[0, 0, 1],
+                &[9],
+                &weights,
+                &mask,
+                &seed,
+                0.85,
+                &mut out
+            )
+            .is_none()
+        );
+        assert!(
+            cuda_backend::try_csr_ppr_20iters(
+                2,
+                &[0, 0, 1],
+                &[9],
+                &weights,
+                &mask,
+                &seed,
+                0.85,
+                &mut out
+            )
+            .is_none()
+        );
     }
 }

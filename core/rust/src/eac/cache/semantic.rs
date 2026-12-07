@@ -257,26 +257,7 @@ impl SemanticCache {
         let serialized = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        // Atomic write via temporary file to prevent corruption
-        let temp_file_name = format!(
-            "{}.tmp",
-            path_ref
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("cache")
-        );
-        let temp_path = path_ref.with_file_name(temp_file_name);
-
-        std::fs::write(&temp_path, &serialized)?;
-        if let Err(_) = std::fs::rename(&temp_path, path_ref) {
-            // Fallback for Windows/permission issues: remove destination if exists, and try renaming again
-            let _ = std::fs::remove_file(path_ref);
-            if let Err(_) = std::fs::rename(&temp_path, path_ref) {
-                // Final fallback: write directly if rename fails
-                std::fs::write(path_ref, &serialized)?;
-            }
-        }
-        Ok(())
+        crate::eac::sandbox::runtime::atomic_write_exclusive(path_ref, serialized.as_bytes())
     }
 
     pub fn load_from_file(&mut self, path: &str) -> std::io::Result<()> {

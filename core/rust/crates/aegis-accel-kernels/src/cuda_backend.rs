@@ -36,24 +36,19 @@ pub fn try_csr_ppr_20iters(
     alpha: f32,
     out_scores: &mut [f32],
 ) -> Option<()> {
+    let (n_u32, nnz_u32) = crate::csr_ppr::validate_gpu_csr_buffers(
+        num_nodes,
+        row_offsets,
+        col_indices,
+        norm_weights,
+        dangling_mask,
+        seed_mass,
+        alpha,
+        out_scores,
+    )?;
     #[cfg(feature = "cuda")]
     {
-        let Ok(n_u32) = u32::try_from(num_nodes) else {
-            return None;
-        };
-        let Ok(nnz_u32) = u32::try_from(col_indices.len()) else {
-            return None;
-        };
-        if n_u32 == 0
-            || row_offsets.len() != num_nodes + 1
-            || norm_weights.len() != col_indices.len()
-            || dangling_mask.len() != num_nodes
-            || seed_mass.len() != num_nodes
-            || out_scores.len() != num_nodes
-        {
-            return None;
-        }
-        // SAFETY: All slice bounds and lengths were validated immediately above.
+        // SAFETY: All slice bounds, CSR monotonicity, and column indices were validated above.
         let rc = unsafe {
             aegis_cuda_csr_ppr_20iters(
                 n_u32,
@@ -71,16 +66,7 @@ pub fn try_csr_ppr_20iters(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (
-            num_nodes,
-            row_offsets,
-            col_indices,
-            norm_weights,
-            dangling_mask,
-            seed_mass,
-            alpha,
-            out_scores,
-        );
+        let _ = (n_u32, nnz_u32);
         None
     }
 }

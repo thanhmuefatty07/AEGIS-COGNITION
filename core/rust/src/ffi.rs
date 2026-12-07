@@ -25,6 +25,7 @@ mod hot;
 mod lab;
 mod learning;
 mod mmap;
+mod protocol;
 mod runtime;
 mod security;
 mod source_watcher;
@@ -86,24 +87,28 @@ pub use lab::{
 pub use learning::{
     aegis_agw2_decode_json, aegis_agw2_encode_json, aegis_backup_memory_store,
     aegis_capture_memory, aegis_correct_memory, aegis_forget_memory, aegis_get_learning_stats,
-    aegis_grant_memory_access, aegis_graph_core_query_json, aegis_hypergraph_analyze_json,
-    aegis_hypergraph_close, aegis_hypergraph_community_agw2, aegis_hypergraph_impact_agw2,
-    aegis_hypergraph_neighbors_agw2, aegis_hypergraph_node_json, aegis_hypergraph_open,
-    aegis_hypergraph_path_agw2, aegis_hypergraph_query_agw2, aegis_hypergraph_record_reflect,
-    aegis_hypergraph_stats, aegis_hypergraph_sync_workspace, aegis_hypergraph_upsert_delta,
-    aegis_index_session, aegis_index_session_scoped, aegis_inspect_memory,
-    aegis_link_memory_file_relation, aegis_list_current_memory_file_relations,
-    aegis_list_memory_file_relations, aegis_list_memory_file_relations_page, aegis_purge_memory,
-    aegis_read_session_content, aegis_read_session_content_scoped,
-    aegis_read_session_record_scoped, aegis_record_memory_reflection, aegis_restore_memory,
-    aegis_revoke_memory_access, aegis_search_memories, aegis_search_past_sessions,
-    aegis_search_past_sessions_scoped, aegis_trigger_memory_nudge,
-    aegis_unlink_memory_file_relation, aegis_validate_memory,
+    aegis_grant_memory_access, aegis_graph_core_blast_radius_json, aegis_graph_core_query_json,
+    aegis_graph_core_section_json, aegis_hypergraph_analyze_json, aegis_hypergraph_close,
+    aegis_hypergraph_community_agw2, aegis_hypergraph_impact_agw2, aegis_hypergraph_neighbors_agw2,
+    aegis_hypergraph_node_json, aegis_hypergraph_open, aegis_hypergraph_path_agw2,
+    aegis_hypergraph_query_agw2, aegis_hypergraph_record_reflect, aegis_hypergraph_stats,
+    aegis_hypergraph_sync_workspace, aegis_hypergraph_upsert_delta, aegis_index_session,
+    aegis_index_session_scoped, aegis_inspect_memory, aegis_link_memory_file_relation,
+    aegis_list_current_memory_file_relations, aegis_list_memory_file_relations,
+    aegis_list_memory_file_relations_page, aegis_purge_memory, aegis_read_session_content,
+    aegis_read_session_content_scoped, aegis_read_session_record_scoped,
+    aegis_record_memory_reflection, aegis_restore_memory, aegis_revoke_memory_access,
+    aegis_search_memories, aegis_search_past_sessions, aegis_search_past_sessions_scoped,
+    aegis_trigger_memory_nudge, aegis_unlink_memory_file_relation, aegis_validate_memory,
 };
 pub use mmap::{
     PyMmapBridgeWriter, aegis_execute_mmap_wasm_bridge_frame, aegis_mmap_bridge_header_bytes,
     aegis_mmap_bridge_payload_alignment, aegis_validate_mmap_bridge_frame,
     aegis_write_mmap_bridge_pattern,
+};
+pub use protocol::{
+    aegis_check_dual_mode_policy, aegis_plan_cache_prefix, aegis_validate_acp_frame,
+    aegis_validate_utcp_manual,
 };
 pub use runtime::{
     aegis_cooperative_placement_admit, aegis_cooperative_placement_preview,
@@ -132,24 +137,23 @@ pub use status::{
 pub use wasm_plugins::PyWasmPlugin;
 
 type ProfileKey = (PathBuf, String);
-type SessionIndexResult = Result<Arc<Mutex<SessionSearchIndex>>, String>;
-type SessionIndexMap = HashMap<ProfileKey, SessionIndexResult>;
+type SessionIndexArc = Arc<Mutex<SessionSearchIndex>>;
+type SessionIndexMap = HashMap<ProfileKey, SessionIndexArc>;
 type LearningLedgerResult = Arc<Mutex<LearningLedger>>;
-type MemoryRepositoryResult = Result<Arc<Mutex<MemoryRepository>>, String>;
-type ConnectionRepositoryResult = Result<Arc<Mutex<ConnectionRepository>>, String>;
-type ConversationRepositoryResult = Result<Arc<Mutex<ConversationRepository>>, String>;
+type MemoryRepositoryArc = Arc<Mutex<MemoryRepository>>;
+type ConnectionRepositoryArc = Arc<Mutex<ConnectionRepository>>;
+type ConversationRepositoryArc = Arc<Mutex<ConversationRepository>>;
 
 static SESSION_INDEXES: OnceLock<Mutex<SessionIndexMap>> = OnceLock::new();
 static SESSION_LEDGERS: OnceLock<Mutex<HashMap<ProfileKey, LearningLedgerResult>>> =
     OnceLock::new();
 static PROFILE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, (String, File)>>> = OnceLock::new();
-static MEMORY_REPOSITORIES: OnceLock<Mutex<HashMap<ProfileKey, MemoryRepositoryResult>>> =
+static MEMORY_REPOSITORIES: OnceLock<Mutex<HashMap<ProfileKey, MemoryRepositoryArc>>> =
     OnceLock::new();
-static CONNECTION_REPOSITORIES: OnceLock<Mutex<HashMap<ProfileKey, ConnectionRepositoryResult>>> =
+static CONNECTION_REPOSITORIES: OnceLock<Mutex<HashMap<ProfileKey, ConnectionRepositoryArc>>> =
     OnceLock::new();
-static CONVERSATION_REPOSITORIES: OnceLock<
-    Mutex<HashMap<ProfileKey, ConversationRepositoryResult>>,
-> = OnceLock::new();
+static CONVERSATION_REPOSITORIES: OnceLock<Mutex<HashMap<ProfileKey, ConversationRepositoryArc>>> =
+    OnceLock::new();
 static AUTHORITATIVE_RUNTIME: OnceLock<Mutex<crate::runtime::AuthoritativeRuntime>> =
     OnceLock::new();
 
@@ -243,18 +247,15 @@ fn get_session_index() -> Result<Arc<Mutex<SessionSearchIndex>>, String> {
     let indexes = SESSION_INDEXES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut indexes = indexes.lock();
     if let Some(existing) = indexes.get(&key) {
-        return existing.as_ref().map(Arc::clone).map_err(Clone::clone);
+        return Ok(Arc::clone(existing));
     }
-    let result = (|| {
-        acquire_profile_lock(&path)?;
-        let epoch_hash = *blake3::hash(b"aegis-session-index-epoch-v1").as_bytes();
-        SessionSearchIndex::open_scoped(path, epoch_hash, &profile_id)
-            .map(|index| Arc::new(Mutex::new(index)))
-            .map_err(|error| format!("{error:?}"))
-    })();
-    let outcome = result.as_ref().map(Arc::clone).map_err(Clone::clone);
-    indexes.insert(key, result);
-    outcome
+    acquire_profile_lock(&path)?;
+    let epoch_hash = *blake3::hash(b"aegis-session-index-epoch-v1").as_bytes();
+    let created = SessionSearchIndex::open_scoped(path, epoch_hash, &profile_id)
+        .map(|index| Arc::new(Mutex::new(index)))
+        .map_err(|error| format!("{error:?}"))?;
+    indexes.insert(key, Arc::clone(&created));
+    Ok(created)
 }
 
 fn get_session_ledger() -> Result<Arc<Mutex<LearningLedger>>, String> {
@@ -277,19 +278,16 @@ fn get_memory_repository() -> Result<Arc<Mutex<MemoryRepository>>, String> {
     let repositories = MEMORY_REPOSITORIES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut repositories = repositories.lock();
     if let Some(existing) = repositories.get(&key) {
-        return existing.as_ref().map(Arc::clone).map_err(Clone::clone);
+        return Ok(Arc::clone(existing));
     }
-    let result = (|| {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        MemoryRepository::open(path)
-            .map(|repository| Arc::new(Mutex::new(repository)))
-            .map_err(|error| format!("{error:?}"))
-    })();
-    let outcome = result.as_ref().map(Arc::clone).map_err(Clone::clone);
-    repositories.insert(key, result);
-    outcome
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let created = MemoryRepository::open(path)
+        .map(|repository| Arc::new(Mutex::new(repository)))
+        .map_err(|error| format!("{error:?}"))?;
+    repositories.insert(key, Arc::clone(&created));
+    Ok(created)
 }
 
 fn get_connection_repository() -> Result<Arc<Mutex<ConnectionRepository>>, String> {
@@ -300,19 +298,16 @@ fn get_connection_repository() -> Result<Arc<Mutex<ConnectionRepository>>, Strin
     let repositories = CONNECTION_REPOSITORIES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut repositories = repositories.lock();
     if let Some(existing) = repositories.get(&key) {
-        return existing.as_ref().map(Arc::clone).map_err(Clone::clone);
+        return Ok(Arc::clone(existing));
     }
-    let result = (|| {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        ConnectionRepository::open(path)
-            .map(|repository| Arc::new(Mutex::new(repository)))
-            .map_err(|error| format!("{error:?}"))
-    })();
-    let outcome = result.as_ref().map(Arc::clone).map_err(Clone::clone);
-    repositories.insert(key, result);
-    outcome
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let created = ConnectionRepository::open(path)
+        .map(|repository| Arc::new(Mutex::new(repository)))
+        .map_err(|error| format!("{error:?}"))?;
+    repositories.insert(key, Arc::clone(&created));
+    Ok(created)
 }
 
 fn get_conversation_repository() -> Result<Arc<Mutex<ConversationRepository>>, String> {
@@ -323,19 +318,16 @@ fn get_conversation_repository() -> Result<Arc<Mutex<ConversationRepository>>, S
     let repositories = CONVERSATION_REPOSITORIES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut repositories = repositories.lock();
     if let Some(existing) = repositories.get(&key) {
-        return existing.as_ref().map(Arc::clone).map_err(Clone::clone);
+        return Ok(Arc::clone(existing));
     }
-    let result = (|| {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        ConversationRepository::open(path)
-            .map(|repository| Arc::new(Mutex::new(repository)))
-            .map_err(|error| format!("{error:?}"))
-    })();
-    let outcome = result.as_ref().map(Arc::clone).map_err(Clone::clone);
-    repositories.insert(key, result);
-    outcome
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let created = ConversationRepository::open(path)
+        .map(|repository| Arc::new(Mutex::new(repository)))
+        .map_err(|error| format!("{error:?}"))?;
+    repositories.insert(key, Arc::clone(&created));
+    Ok(created)
 }
 
 fn get_authoritative_runtime() -> &'static Mutex<crate::runtime::AuthoritativeRuntime> {
@@ -492,6 +484,8 @@ pub fn aegis_nerve(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(aegis_search_past_sessions_scoped, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_record_memory_reflection, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_graph_core_query_json, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_graph_core_section_json, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_graph_core_blast_radius_json, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_hypergraph_analyze_json, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_hypergraph_open, m)?)?;
     m.add_function(wrap_pyfunction!(aegis_hypergraph_upsert_delta, m)?)?;
@@ -577,6 +571,10 @@ pub fn aegis_nerve(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         aegis_lab_verify_archive_against_legacy_manifest,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(aegis_validate_acp_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_validate_utcp_manual, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_check_dual_mode_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(aegis_plan_cache_prefix, m)?)?;
     Ok(())
 }
 

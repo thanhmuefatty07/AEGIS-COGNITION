@@ -129,8 +129,15 @@ impl BatchExecutor {
         batch_worker_pool().install(|| {
             calls
                 .into_par_iter()
-                .filter_map(|call| {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| executor(call))).ok()
+                .map(|call| {
+                    let call_id = call.call_id;
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| executor(call)))
+                        .unwrap_or_else(|_| ToolResult {
+                            call_id,
+                            success: false,
+                            output: String::new(),
+                            error: Some("tool call panicked".to_string()),
+                        })
                 })
                 .collect()
         })
@@ -144,7 +151,13 @@ impl BatchExecutor {
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
             let call_id = call.call_id;
-            let result = executor(call);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| executor(call)))
+                .unwrap_or_else(|_| ToolResult {
+                    call_id,
+                    success: false,
+                    output: String::new(),
+                    error: Some("tool call panicked".to_string()),
+                });
             let success = result.success;
             results.push(result);
             if !success {
@@ -368,6 +381,7 @@ mod tests {
                 arguments: serde_json::json!({ "id": id }),
             })
             .collect();
+        let bus = EventBus::new();
         let results = BatchExecutor::execute_batch(
             calls,
             TransactionPolicy::ContinueOnFailure,
@@ -382,11 +396,58 @@ mod tests {
                     error: None,
                 }
             },
-            None,
+            Some(&bus),
         );
-        // Panicking task 17 is dropped via catch_unwind while all 63 others complete
-        assert_eq!(results.len(), 63);
-        assert!(!results.iter().any(|r| r.call_id == 17));
-        assert!(results.iter().all(|r| r.success));
+        assert_eq!(results.len(), 64);
+        let panicked = results.iter().find(|r| r.call_id == 17).unwrap();
+        assert!(!panicked.success);
+        assert_eq!(panicked.error.as_deref(), Some("tool call panicked"));
+        assert_eq!(results.iter().filter(|r| r.success).count(), 63);
+        let events = bus.drain();
+        assert!(matches!(
+            events[0],
+            crate::eac::events::EacEvent::BatchExecuted {
+                batch_size: 64,
+                succeeded: 63,
+                failed: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn halt_on_failure_catches_panic_and_emits_consistent_batch_event() {
+        let bus = EventBus::new();
+        let calls = vec![
+            ToolCall {
+                call_id: 1,
+                tool_name: "p".into(),
+                arguments: serde_json::json!({}),
+            },
+            ToolCall {
+                call_id: 2,
+                tool_name: "ok".into(),
+                arguments: serde_json::json!({}),
+            },
+        ];
+        let results = BatchExecutor::execute_batch(
+            calls,
+            TransactionPolicy::HaltOnFailure,
+            |_| panic!("boom"),
+            Some(&bus),
+        );
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].success);
+        assert_eq!(results[0].error.as_deref(), Some("tool call panicked"));
+        let events = bus.drain();
+        assert!(matches!(
+            events[0],
+            crate::eac::events::EacEvent::BatchExecuted {
+                batch_size: 2,
+                succeeded: 0,
+                failed: 1,
+                ..
+            }
+        ));
     }
 }

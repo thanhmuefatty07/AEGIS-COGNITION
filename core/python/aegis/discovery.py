@@ -6,15 +6,17 @@ redirect, or treats an unrecognized capability claim as known.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import re
+import socket
+import ssl
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request
 
 from .provider_models import is_reasoning_effort_value, provider_reasoning_profile
 from .provider_registry import provider_spec_for_endpoint
@@ -312,39 +314,183 @@ def _models_url(endpoint: str, *, provider_kind: str = "openai-compatible") -> s
         raise DiscoveryError("provider endpoint is not a supported URL")
     if parsed.query or parsed.fragment or not parsed.netloc:
         raise DiscoveryError("provider endpoint must not contain query or fragment data")
-    if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname or ""):
+    hostname = parsed.hostname or ""
+    if parsed.scheme == "http" and not _is_loopback_host(hostname):
         raise DiscoveryError("plain HTTP discovery is allowed only for loopback endpoints")
-    spec = provider_spec_for_endpoint(provider_kind, parsed.hostname or "")
+    literal = _parse_discovery_ip_literal(hostname)
+    if literal is not None and _is_forbidden_discovery_ip(literal, allow_loopback=True):
+        raise DiscoveryError("provider endpoint rejects private, link-local, metadata, or reserved IP destinations")
+    spec = provider_spec_for_endpoint(provider_kind, hostname)
     resource = spec.models_resource if spec is not None else "models"
     path = parsed.path.rstrip("/") + f"/{resource}"
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
+_DISCOVERY_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_DISCOVERY_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_DISCOVERY_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+_DISCOVERY_AWS_IMDS_V6 = ipaddress.IPv6Address("fd00:ec2::254")
+
+
+def _parse_discovery_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = host.strip().rstrip(".")
+    if not cleaned:
+        return None
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        try:
+            return ipaddress.ip_address(socket.inet_ntoa(socket.inet_aton(cleaned)))
+        except OSError, ValueError:
+            return None
+
+
+def _is_forbidden_discovery_ip(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool = False,
+) -> bool:
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return _is_forbidden_discovery_ip(address.ipv4_mapped, allow_loopback=allow_loopback)
+        if address.sixtofour is not None and _is_forbidden_discovery_ip(
+            address.sixtofour, allow_loopback=allow_loopback
+        ):
+            return True
+        if address.teredo is not None and (
+            _is_forbidden_discovery_ip(address.teredo[0], allow_loopback=allow_loopback)
+            or _is_forbidden_discovery_ip(address.teredo[1], allow_loopback=allow_loopback)
+        ):
+            return True
+        if address in _DISCOVERY_NAT64_WELL_KNOWN or address in _DISCOVERY_NAT64_LOCAL_USE:
+            return True
+        if address == _DISCOVERY_AWS_IMDS_V6:
+            return True
+    if address.is_loopback:
+        return not allow_loopback
+    if isinstance(address, ipaddress.IPv4Address) and address in _DISCOVERY_CGNAT_NETWORK:
+        return True
+    return any(
+        (
+            not address.is_global,
+            address.is_private,
+            address.is_link_local,
+            address.is_multicast,
+            address.is_reserved,
+            address.is_unspecified,
+        )
+    )
+
+
 def _is_loopback_host(host: str) -> bool:
-    normalized = host.lower()
+    normalized = host.strip().lower()
     if normalized == "localhost":
         return True
-    try:
-        return ipaddress.ip_address(normalized).is_loopback
-    except ValueError:
+    literal = _parse_discovery_ip_literal(normalized)
+    if literal is None:
         return False
+    if isinstance(literal, ipaddress.IPv6Address) and literal.ipv4_mapped is not None:
+        return literal.ipv4_mapped.is_loopback
+    return literal.is_loopback
+
+
+def _resolve_pinned_discovery_host(host: str, port: int, *, allow_loopback: bool) -> tuple[str, ...]:
+    literal = _parse_discovery_ip_literal(host)
+    if literal is not None:
+        if _is_forbidden_discovery_ip(literal, allow_loopback=allow_loopback):
+            raise DiscoveryError("model discovery endpoint resolved to a forbidden private or link-local IP")
+        return (str(literal),)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise DiscoveryError("model discovery host resolution failed") from exc
+    addresses = tuple(dict.fromkeys(str(info[4][0]) for info in infos if len(info) >= 5 and info[4]))
+    if not addresses:
+        raise DiscoveryError("model discovery host has no usable address")
+    for address in addresses:
+        parsed = _parse_discovery_ip_literal(address)
+        if parsed is None or _is_forbidden_discovery_ip(parsed, allow_loopback=allow_loopback):
+            raise DiscoveryError("model discovery host resolved to a private, link-local, or non-global address")
+        if allow_loopback and not (
+            parsed.ipv4_mapped.is_loopback
+            if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None
+            else parsed.is_loopback
+        ):
+            raise DiscoveryError("loopback discovery endpoint resolved to a non-loopback address")
+    return addresses
+
+
+class _PinnedHttpConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, resolved_address: str, timeout: float) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._resolved_address = resolved_address
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection((self._resolved_address, self.port), self.timeout)
+
+
+class _PinnedHttpsConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, resolved_address: str, timeout: float) -> None:
+        self._ssl_context = ssl.create_default_context()
+        super().__init__(host, port, timeout=timeout, context=self._ssl_context)
+        self._resolved_address = resolved_address
+
+    def connect(self) -> None:
+        raw_socket = socket.create_connection((self._resolved_address, self.port), self.timeout)
+        try:
+            self.sock = self._ssl_context.wrap_socket(raw_socket, server_hostname=self.host)
+        except BaseException:
+            raw_socket.close()
+            raise
 
 
 def _request_json(url: str, headers: Mapping[str, str], timeout_seconds: float) -> DiscoveryResponse:
-    request = Request(url, headers=dict(headers), method="GET")
-    opener = build_opener(_NoRedirectHandler)
-    try:
-        with opener.open(request, timeout=timeout_seconds) as response:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.casefold()
+    host = parsed.hostname or ""
+    if scheme not in {"http", "https"} or not host:
+        raise DiscoveryError("model discovery URL is invalid")
+    allow_loopback = _is_loopback_host(host)
+    if scheme == "http" and not allow_loopback:
+        raise DiscoveryError("plain HTTP discovery is allowed only for loopback endpoints")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    resolved_addresses = _resolve_pinned_discovery_host(host, port, allow_loopback=allow_loopback)
+    path_and_query = parsed.path or "/"
+    if parsed.query:
+        path_and_query = f"{path_and_query}?{parsed.query}"
+
+    last_error: Exception | None = None
+    for resolved_ip in resolved_addresses:
+        conn: http.client.HTTPConnection = (
+            _PinnedHttpsConnection(host, port, resolved_ip, timeout_seconds)
+            if scheme == "https"
+            else _PinnedHttpConnection(host, port, resolved_ip, timeout_seconds)
+        )
+        try:
+            conn.request("GET", path_and_query, headers=dict(headers))
+            response = conn.getresponse()
+            if 300 <= response.status < 400:
+                raise DiscoveryError("model discovery redirects are not allowed", status_code=int(response.status))
+            if response.status >= 400:
+                raise DiscoveryError(
+                    f"model discovery returned HTTP {response.status}",
+                    status_code=int(response.status),
+                )
             body = response.read(MAX_DISCOVERY_BODY_BYTES + 1)
             return DiscoveryResponse(
                 status=int(response.status),
                 body=body,
-                content_type=response.headers.get("Content-Type"),
+                content_type=response.getheader("Content-Type"),
             )
-    except HTTPError as exc:
-        raise DiscoveryError(f"model discovery returned HTTP {exc.code}", status_code=exc.code) from exc
-    except (URLError, OSError, TimeoutError) as exc:
-        raise DiscoveryError("model discovery request failed") from exc
+        except DiscoveryError:
+            raise
+        except (OSError, TimeoutError, http.client.HTTPException) as exc:
+            last_error = exc
+        finally:
+            conn.close()
+    raise DiscoveryError("model discovery request failed") from last_error
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):

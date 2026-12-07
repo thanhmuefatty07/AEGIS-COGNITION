@@ -97,6 +97,7 @@ pub struct RfcommSppAdapter {
     local_rx: VirtualRfcommEndpoint,
     remote_tx: VirtualRfcommEndpoint,
     reassembler: Mutex<RfcommStreamReassembler>,
+    pending_frames: Mutex<VecDeque<ReceivedFrame>>,
 }
 
 impl RfcommSppAdapter {
@@ -122,6 +123,7 @@ impl RfcommSppAdapter {
             local_rx,
             remote_tx,
             reassembler: Mutex::new(RfcommStreamReassembler::default()),
+            pending_frames: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -146,7 +148,7 @@ impl TransportAdapter for RfcommSppAdapter {
         _deadline_ms: u64,
     ) -> TransportFuture<'a, SendReceipt> {
         Box::pin(async move {
-            peer.validate_pinning()?;
+            peer.validate_pinning_for_schemes(&["rfcomm", "dtn"])?;
             let chunks = frame_rfcomm_chunks(frame)?;
             let frag_count = chunks.len();
             {
@@ -169,15 +171,19 @@ impl TransportAdapter for RfcommSppAdapter {
 
     fn recv_frame(&self, timeout_ms: u64) -> TransportFuture<'_, Option<ReceivedFrame>> {
         Box::pin(async move {
+            if let Some(frame) = self.pending_frames.lock().await.pop_front() {
+                return Ok(Some(frame));
+            }
             let deadline = tokio::time::Duration::from_millis(timeout_ms.max(1));
             let fut = async {
                 loop {
                     let next = self.local_rx.chunks.lock().await.pop_front();
                     if let Some((peer_id, chunk)) = next {
-                        let mut frames = self.reassembler.lock().await.push_chunk(&chunk)?;
-                        if let Some(payload) = frames.drain(..).next() {
-                            return Ok(Some(ReceivedFrame {
-                                peer_id,
+                        let frames = self.reassembler.lock().await.push_chunk(&chunk)?;
+                        let mut pending = self.pending_frames.lock().await;
+                        for payload in frames {
+                            pending.push_back(ReceivedFrame {
+                                peer_id: peer_id.clone(),
                                 payload,
                                 telemetry: LinkTelemetry {
                                     rssi_dbm: Some(-48),
@@ -186,7 +192,10 @@ impl TransportAdapter for RfcommSppAdapter {
                                     freq_hz: Some(2_441_000_000),
                                     timestamp_ms: 1,
                                 },
-                            }));
+                            });
+                        }
+                        if let Some(first) = pending.pop_front() {
+                            return Ok(Some(first));
                         }
                         continue;
                     }
@@ -198,5 +207,32 @@ impl TransportAdapter for RfcommSppAdapter {
                 Err(_) => Ok(None),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rfcomm_recv_preserves_coalesced_frames_in_single_chunk() {
+        let (ep_a, ep_b) = virtual_rfcomm_pair();
+        let adapter = RfcommSppAdapter::new_virtual("rf-coalesced", ep_a.clone(), ep_b);
+        let mut combined = frame_rfcomm_chunks(b"rfcomm-one").unwrap().concat();
+        combined.extend_from_slice(&frame_rfcomm_chunks(b"rfcomm-two").unwrap().concat());
+        ep_a.chunks
+            .lock()
+            .await
+            .push_back(("peer-rf".to_string(), combined));
+        ep_a.notify.notify_one();
+
+        let f1 = adapter.recv_frame(100).await.unwrap().expect("first frame");
+        let f2 = adapter
+            .recv_frame(100)
+            .await
+            .unwrap()
+            .expect("second coalesced frame");
+        assert_eq!(f1.payload, b"rfcomm-one");
+        assert_eq!(f2.payload, b"rfcomm-two");
     }
 }

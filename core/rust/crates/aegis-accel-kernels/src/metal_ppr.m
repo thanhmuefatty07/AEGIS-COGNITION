@@ -74,11 +74,11 @@ int32_t aegis_metal_csr_ppr_20iters(
     float* out_scores,
     const char* msl_source
 ) {
-    if (num_nodes == 0 || row_offsets == NULL || dangling_mask == NULL ||
-        seed_mass == NULL || out_scores == NULL || msl_source == NULL) {
+    if (num_nodes == 0u || num_nodes == UINT32_MAX || row_offsets == NULL ||
+        dangling_mask == NULL || seed_mass == NULL || out_scores == NULL || msl_source == NULL) {
         return -10;
     }
-    if (nnz > 0 && (col_indices == NULL || norm_weights == NULL)) {
+    if (nnz > 0u && (col_indices == NULL || norm_weights == NULL)) {
         return -11;
     }
     @autoreleasepool {
@@ -87,24 +87,28 @@ int32_t aegis_metal_csr_ppr_20iters(
             return init_rc;
         }
 
-        const uint32_t tg_size = 256u;
-        const uint32_t rows_per_tg = 16u;
-        uint32_t num_dangle_tgs = (num_nodes + tg_size - 1u) / tg_size;
-        if (num_dangle_tgs == 0u) {
-            num_dangle_tgs = 1u;
+        const uint64_t tg_size = 256ull;
+        const uint64_t rows_per_tg = 16ull;
+        uint64_t num_dangle_tgs_u64 = ((uint64_t)num_nodes + tg_size - 1ull) / tg_size;
+        if (num_dangle_tgs_u64 == 0ull) {
+            num_dangle_tgs_u64 = 1ull;
         }
-        uint32_t num_warp_tgs = (num_nodes + rows_per_tg - 1u) / rows_per_tg;
-        if (num_warp_tgs == 0u) {
-            num_warp_tgs = 1u;
+        if (num_dangle_tgs_u64 > (uint64_t)UINT32_MAX) {
+            return -12;
+        }
+        uint32_t num_dangle_tgs = (uint32_t)num_dangle_tgs_u64;
+        uint64_t num_warp_tgs_u64 = ((uint64_t)num_nodes + rows_per_tg - 1ull) / rows_per_tg;
+        if (num_warp_tgs_u64 == 0ull) {
+            num_warp_tgs_u64 = 1ull;
         }
 
         const MTLResourceOptions shared = MTLResourceStorageModeShared;
-        NSUInteger row_off_bytes = (NSUInteger)(num_nodes + 1u) * sizeof(uint32_t);
-        NSUInteger edge_idx_bytes = (NSUInteger)(nnz > 0 ? nnz : 1u) * sizeof(uint32_t);
-        NSUInteger edge_w_bytes = (NSUInteger)(nnz > 0 ? nnz : 1u) * sizeof(float);
+        NSUInteger row_off_bytes = ((NSUInteger)num_nodes + 1u) * sizeof(uint32_t);
+        NSUInteger edge_idx_bytes = (NSUInteger)(nnz > 0u ? (uint64_t)nnz : 1ull) * sizeof(uint32_t);
+        NSUInteger edge_w_bytes = (NSUInteger)(nnz > 0u ? (uint64_t)nnz : 1ull) * sizeof(float);
         NSUInteger node_f32_bytes = (NSUInteger)num_nodes * sizeof(float);
         NSUInteger node_u8_bytes = (NSUInteger)num_nodes * sizeof(uint8_t);
-        NSUInteger partial_bytes = (NSUInteger)num_dangle_tgs * sizeof(float);
+        NSUInteger partial_bytes = (NSUInteger)num_dangle_tgs_u64 * sizeof(float);
 
         uint32_t dummy_u32 = 0u;
         float dummy_f32 = 0.0f;
@@ -130,9 +134,9 @@ int32_t aegis_metal_csr_ppr_20iters(
             return -13;
         }
 
-        MTLSize tg_dims = MTLSizeMake(tg_size, 1, 1);
-        MTLSize dangle_grid = MTLSizeMake(num_dangle_tgs, 1, 1);
-        MTLSize warp_grid = MTLSizeMake(num_warp_tgs, 1, 1);
+        MTLSize tg_dims = MTLSizeMake((NSUInteger)tg_size, 1, 1);
+        MTLSize dangle_grid = MTLSizeMake((NSUInteger)num_dangle_tgs_u64, 1, 1);
+        MTLSize warp_grid = MTLSizeMake((NSUInteger)num_warp_tgs_u64, 1, 1);
 
         id<MTLBuffer> rank_in = buf_rank_a;
         id<MTLBuffer> rank_out = buf_rank_b;

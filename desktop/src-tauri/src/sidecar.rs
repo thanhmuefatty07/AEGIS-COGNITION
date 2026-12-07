@@ -1,15 +1,17 @@
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const SERVICE_SHUTDOWN_GRACE: Duration = Duration::from_secs(12);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const SERVICE_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RESPAWN_INITIAL_BACKOFF_MS: u64 = 150;
 const RESPAWN_MAX_BACKOFF_MS: u64 = 5_000;
@@ -315,6 +317,82 @@ fn daemon_denied_reply(frame: &str, message: &str) -> String {
 
 const DEFAULT_UDS_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Eq, PartialEq)]
+struct TimeoutEntry {
+    deadline: Instant,
+    seq: u64,
+    timeout_ms: u128,
+    request_id: String,
+}
+
+impl Ord for TimeoutEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.seq.cmp(&other.seq))
+            .then_with(|| self.request_id.cmp(&other.request_id))
+    }
+}
+
+impl PartialOrd for TimeoutEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Default)]
+struct TimeoutQueueInner {
+    next_seq: u64,
+    heap: BinaryHeap<Reverse<TimeoutEntry>>,
+}
+
+#[derive(Default)]
+struct TimeoutQueue {
+    inner: Mutex<TimeoutQueueInner>,
+    cvar: Condvar,
+}
+
+impl TimeoutQueue {
+    fn schedule(&self, request_id: String, timeout: Duration) {
+        let mut guard = lock_or_recover(&self.inner);
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        guard.heap.push(Reverse(TimeoutEntry {
+            deadline: Instant::now() + timeout,
+            seq,
+            timeout_ms: timeout.as_millis(),
+            request_id,
+        }));
+        self.cvar.notify_one();
+    }
+
+    fn notify_shutdown(&self) {
+        let mut guard = lock_or_recover(&self.inner);
+        guard.heap.clear();
+        self.cvar.notify_all();
+    }
+}
+
+struct PendingCleanupGuard<'a> {
+    pending: &'a Mutex<HashMap<String, PendingResponder>>,
+    request_id: Option<String>,
+}
+
+impl<'a> PendingCleanupGuard<'a> {
+    fn disarm(&mut self) {
+        self.request_id = None;
+    }
+}
+
+impl Drop for PendingCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(request_id) = self.request_id.take() {
+            let mut guard = lock_or_recover(self.pending);
+            guard.remove(&request_id);
+        }
+    }
+}
+
 /// Async multiplexed sidecar supervisor supporting non-blocking requests, `aegis://event` push,
 /// reconnect replay, authenticated loopback WebSocket/UDS daemon endpoints, and crash/restart recovery.
 pub struct AsyncSidecarClient {
@@ -322,6 +400,8 @@ pub struct AsyncSidecarClient {
     writer_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<WriterMsg>>>>,
     shutting_down: Arc<AtomicBool>,
     child_holder: Arc<Mutex<Option<Child>>>,
+    timeouts: Arc<TimeoutQueue>,
+    request_timeout: Duration,
     daemon_auth_token: String,
     daemon_authorizer: Option<DaemonRequestAuthorizer>,
     pub replay: EventReplayState,
@@ -399,6 +479,7 @@ impl AsyncSidecarClient {
             Arc::new(Mutex::new(None));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let child_holder: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let timeouts = Arc::new(TimeoutQueue::default());
         let replay = EventReplayState::default();
 
         let (stdin, stdout, child) = spawn_and_handshake(&command_builder)?;
@@ -412,6 +493,8 @@ impl AsyncSidecarClient {
             writer_tx: writer_tx_holder.clone(),
             shutting_down: shutting_down.clone(),
             child_holder: child_holder.clone(),
+            timeouts: timeouts.clone(),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             daemon_auth_token,
             daemon_authorizer,
             replay: replay.clone(),
@@ -426,8 +509,11 @@ impl AsyncSidecarClient {
         });
 
         spawn_writer_thread(stdin, w_rx);
+        spawn_timeout_thread(Arc::downgrade(&client), timeouts, shutting_down);
 
-        let supervisor_client = Arc::clone(&client);
+        // Hold Weak<AsyncSidecarClient> in background threads so Drop::drop() is never blocked
+        // by an Arc reference cycle (`S3B-05`).
+        let supervisor_weak = Arc::downgrade(&client);
         let builder_arc = Arc::new(command_builder);
         std::thread::Builder::new()
             .name("aegis-sidecar-reader".to_string())
@@ -437,7 +523,12 @@ impl AsyncSidecarClient {
                 loop {
                     let mut reader = BufReader::new(current_stdout);
                     loop {
-                        match read_bounded_json_line(&mut reader) {
+                        // Never hold a strong Arc across blocking `read_bounded_json_line`.
+                        let read_res = read_bounded_json_line(&mut reader);
+                        let Some(supervisor_client) = supervisor_weak.upgrade() else {
+                            return;
+                        };
+                        match read_res {
                             Ok(val) => {
                                 demux_incoming_frame(
                                     val,
@@ -459,6 +550,9 @@ impl AsyncSidecarClient {
                         }
                     }
 
+                    let Some(supervisor_client) = supervisor_weak.upgrade() else {
+                        break;
+                    };
                     if supervisor_client.shutting_down.load(Ordering::Acquire) {
                         break;
                     }
@@ -472,11 +566,17 @@ impl AsyncSidecarClient {
                             let _ = old_child.wait();
                         }
                     }
+                    drop(supervisor_client);
 
                     loop {
+                        let Some(supervisor_client) = supervisor_weak.upgrade() else {
+                            return;
+                        };
                         if supervisor_client.shutting_down.load(Ordering::Acquire) {
                             return;
                         }
+                        drop(supervisor_client);
+
                         let delay_ms = if consecutive_failures == 0 {
                             RESPAWN_INITIAL_BACKOFF_MS
                         } else {
@@ -486,17 +586,35 @@ impl AsyncSidecarClient {
                         };
                         let deadline = Instant::now() + Duration::from_millis(delay_ms);
                         while Instant::now() < deadline {
+                            let Some(supervisor_client) = supervisor_weak.upgrade() else {
+                                return;
+                            };
                             if supervisor_client.shutting_down.load(Ordering::Acquire) {
                                 return;
                             }
+                            drop(supervisor_client);
                             std::thread::sleep(Duration::from_millis(50));
                         }
+                        let Some(supervisor_client) = supervisor_weak.upgrade() else {
+                            return;
+                        };
                         if supervisor_client.shutting_down.load(Ordering::Acquire) {
                             return;
                         }
+                        drop(supervisor_client);
 
                         match spawn_and_handshake(&*builder_arc) {
-                            Ok((new_stdin, new_stdout, new_child)) => {
+                            Ok((new_stdin, new_stdout, mut new_child)) => {
+                                let Some(supervisor_client) = supervisor_weak.upgrade() else {
+                                    let _ = new_child.kill();
+                                    let _ = new_child.wait();
+                                    return;
+                                };
+                                if supervisor_client.shutting_down.load(Ordering::Acquire) {
+                                    let _ = new_child.kill();
+                                    let _ = new_child.wait();
+                                    return;
+                                }
                                 consecutive_failures = 0;
                                 *lock_or_recover(&supervisor_client.child_holder) = Some(new_child);
                                 let (new_w_tx, new_w_rx) = std::sync::mpsc::channel::<WriterMsg>();
@@ -532,6 +650,9 @@ impl AsyncSidecarClient {
                             }
                             Err(_) => {
                                 consecutive_failures = consecutive_failures.saturating_add(1);
+                                let Some(supervisor_client) = supervisor_weak.upgrade() else {
+                                    return;
+                                };
                                 let failed_event = serde_json::json!({
                                     "schema": EVENT_SCHEMA,
                                     "seq": 0,
@@ -573,8 +694,22 @@ impl AsyncSidecarClient {
         Err("daemon workspace authority is not configured".to_string())
     }
 
+    #[cfg(test)]
+    pub fn pending_request_count(&self) -> usize {
+        lock_or_recover(&self.pending).len()
+    }
+
     pub async fn request(&self, frame: &str) -> Result<String, String> {
+        self.request_with_timeout(frame, self.request_timeout).await
+    }
+
+    pub async fn request_with_timeout(
+        &self,
+        frame: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let request_id = validate_outbound_frame(frame)?;
+        let bounded_timeout = timeout.max(Duration::from_millis(1));
         let (tx, mut rx) = tauri::async_runtime::channel::<Result<String, String>>(1);
         {
             let mut guard = self
@@ -586,6 +721,11 @@ impl AsyncSidecarClient {
             }
             guard.insert(request_id.clone(), tx);
         }
+
+        let mut cleanup = PendingCleanupGuard {
+            pending: &self.pending,
+            request_id: Some(request_id.clone()),
+        };
 
         let send_res = {
             let guard = self
@@ -601,23 +741,30 @@ impl AsyncSidecarClient {
         };
 
         if let Err(err) = send_res {
-            let mut guard = lock_or_recover(&self.pending);
-            guard.remove(&request_id);
             return Err(err);
         }
 
+        self.timeouts.schedule(request_id, bounded_timeout);
+
         match rx.recv().await {
-            Some(result) => result,
-            None => {
-                let mut guard = lock_or_recover(&self.pending);
-                guard.remove(&request_id);
-                Err("desktop service dropped request before replying".to_string())
+            Some(result) => {
+                cleanup.disarm();
+                result
             }
+            None => Err("desktop service dropped request before replying".to_string()),
         }
     }
 
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        self.timeouts.notify_shutdown();
+        let waiters: Vec<PendingResponder> = {
+            let mut guard = lock_or_recover(&self.pending);
+            guard.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in waiters {
+            let _ = tx.try_send(Err("desktop service is shutting down".to_string()));
+        }
         let shutdown_frame = serde_json::json!({
             "schema": "aegis-desktop-command-v1",
             "protocol_version": PROTOCOL_VERSION,
@@ -626,7 +773,7 @@ impl AsyncSidecarClient {
             "payload": {}
         })
         .to_string();
-        if let Some(w_tx) = lock_or_recover(&self.writer_tx).as_ref() {
+        if let Some(w_tx) = lock_or_recover(&self.writer_tx).take() {
             let _ = w_tx.send(WriterMsg::Frame(shutdown_frame));
             let _ = w_tx.send(WriterMsg::Shutdown);
         }
@@ -636,9 +783,13 @@ impl AsyncSidecarClient {
                 let _ = child.wait();
             }
         }
+        if let Some(addr) = lock_or_recover(&self.daemon_ws_addr).take() {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+        }
         #[cfg(unix)]
         {
             if let Some(sock_path) = lock_or_recover(&self.daemon_uds_path).take() {
+                let _ = std::os::unix::net::UnixStream::connect(&sock_path);
                 let _ = std::fs::remove_file(&sock_path);
             }
             if let Some(priv_dir) = lock_or_recover(&self.daemon_uds_dir).take() {
@@ -651,19 +802,23 @@ impl AsyncSidecarClient {
         if let Ok(listener) = TcpListener::bind("127.0.0.1:0") {
             if let Ok(addr) = listener.local_addr() {
                 *lock_or_recover(&self.daemon_ws_addr) = Some(addr);
-                let client = Arc::clone(self);
+                let client_weak = Arc::downgrade(self);
                 let ws_port = addr.port();
                 let _ = std::thread::Builder::new()
                     .name("aegis-daemon-ws".to_string())
                     .spawn(move || {
                         for stream_res in listener.incoming() {
+                            let Some(client) = client_weak.upgrade() else {
+                                break;
+                            };
                             if client.shutting_down.load(Ordering::Acquire) {
                                 break;
                             }
                             if let Ok(stream) = stream_res {
-                                let conn_client = Arc::clone(&client);
+                                let conn_weak = Arc::downgrade(&client);
+                                drop(client);
                                 std::thread::spawn(move || {
-                                    let _ = handle_ws_connection(conn_client, stream, ws_port);
+                                    let _ = handle_ws_connection(conn_weak, stream, ws_port);
                                 });
                             }
                         }
@@ -735,18 +890,22 @@ impl AsyncSidecarClient {
                     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
                 *lock_or_recover(&self.daemon_uds_dir) = Some(priv_dir);
                 *lock_or_recover(&self.daemon_uds_path) = Some(sock_path);
-                let client = Arc::clone(self);
+                let client_weak = Arc::downgrade(self);
                 let _ = std::thread::Builder::new()
                     .name("aegis-daemon-uds".to_string())
                     .spawn(move || {
                         for stream_res in uds.incoming() {
+                            let Some(client) = client_weak.upgrade() else {
+                                break;
+                            };
                             if client.shutting_down.load(Ordering::Acquire) {
                                 break;
                             }
                             if let Ok(stream) = stream_res {
-                                let conn_client = Arc::clone(&client);
+                                let conn_weak = Arc::downgrade(&client);
+                                drop(client);
                                 std::thread::spawn(move || {
-                                    handle_uds_connection(conn_client, stream);
+                                    handle_uds_connection(conn_weak, stream);
                                 });
                             }
                         }
@@ -775,7 +934,13 @@ fn generate_opaque_uds_dir_suffix() -> Result<String, String> {
 }
 
 #[cfg(unix)]
-fn handle_uds_connection(client: Arc<AsyncSidecarClient>, stream: std::os::unix::net::UnixStream) {
+fn handle_uds_connection(
+    client_weak: Weak<AsyncSidecarClient>,
+    stream: std::os::unix::net::UnixStream,
+) {
+    let Some(client) = client_weak.upgrade() else {
+        return;
+    };
     // Enforce bounded auth handshake timeout (10s default, configurable in tests) (`SEC-L3CI-019`).
     let _ = stream.set_read_timeout(Some(client.uds_auth_timeout));
     let _ = stream.set_write_timeout(Some(client.uds_auth_timeout));
@@ -821,6 +986,7 @@ fn handle_uds_connection(client: Arc<AsyncSidecarClient>, stream: std::os::unix:
 
     let uds_writer = Arc::new(Mutex::new(writer));
     let event_rx = client.replay.subscribe_ws();
+    drop(client);
     let writer_for_events = Arc::clone(&uds_writer);
     std::thread::spawn(move || {
         while let Ok(msg) = event_rx.recv() {
@@ -835,9 +1001,13 @@ fn handle_uds_connection(client: Arc<AsyncSidecarClient>, stream: std::os::unix:
     });
 
     while let Ok(val) = read_bounded_json_line(&mut reader) {
+        let Some(client) = client_weak.upgrade() else {
+            break;
+        };
         if val.get("type").and_then(Value::as_str) == Some("replay") {
             let since_seq = val.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
             let replay_json = client.replay.replay_since(since_seq).to_string();
+            drop(client);
             let mut guard = lock_or_recover(&uds_writer);
             if guard.write_all(replay_json.as_bytes()).is_err()
                 || guard.write_all(b"\n").is_err()
@@ -853,6 +1023,7 @@ fn handle_uds_connection(client: Arc<AsyncSidecarClient>, stream: std::os::unix:
                     .unwrap_or_else(|e| serde_json::json!({"error": e}).to_string()),
                 Err(msg) => daemon_denied_reply(&raw, &msg),
             };
+            drop(client);
             let mut guard = lock_or_recover(&uds_writer);
             if guard.write_all(reply.as_bytes()).is_err()
                 || guard.write_all(b"\n").is_err()
@@ -909,6 +1080,76 @@ where
         return Err("desktop service handshake is invalid".to_string());
     }
     Ok((stdin, reader.into_inner(), child))
+}
+
+fn spawn_timeout_thread(
+    client_weak: Weak<AsyncSidecarClient>,
+    timeouts: Arc<TimeoutQueue>,
+    shutting_down: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("aegis-sidecar-timeouts".to_string())
+        .spawn(move || {
+            let mut guard = lock_or_recover(&timeouts.inner);
+            loop {
+                if shutting_down.load(Ordering::Acquire) || client_weak.strong_count() == 0 {
+                    guard.heap.clear();
+                    break;
+                }
+                let now = Instant::now();
+                let mut expired = Vec::new();
+                while let Some(Reverse(top)) = guard.heap.peek() {
+                    if top.deadline <= now {
+                        if let Some(Reverse(entry)) = guard.heap.pop() {
+                            expired.push((entry.request_id, entry.timeout_ms));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if !expired.is_empty() {
+                    let has_more = !guard.heap.is_empty();
+                    drop(guard);
+                    let Some(client) = client_weak.upgrade() else {
+                        break;
+                    };
+                    {
+                        let mut pending_guard = lock_or_recover(&client.pending);
+                        for (request_id, timeout_ms) in expired {
+                            if let Some(tx) = pending_guard.remove(&request_id) {
+                                let _ = tx.try_send(Err(format!(
+                                    "desktop request '{request_id}' timed out after {timeout_ms}ms"
+                                )));
+                            }
+                        }
+                    }
+                    drop(client);
+                    guard = lock_or_recover(&timeouts.inner);
+                    if shutting_down.load(Ordering::Acquire) {
+                        guard.heap.clear();
+                        break;
+                    }
+                    if has_more {
+                        continue;
+                    }
+                }
+                if let Some(Reverse(top)) = guard.heap.peek() {
+                    let wait_for = top.deadline.saturating_duration_since(Instant::now());
+                    if !wait_for.is_zero() {
+                        let (next_guard, _) = timeouts
+                            .cvar
+                            .wait_timeout(guard, wait_for)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        guard = next_guard;
+                    }
+                } else {
+                    guard = timeouts
+                        .cvar
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        });
 }
 
 fn spawn_writer_thread(mut stdin: ChildStdin, rx: std::sync::mpsc::Receiver<WriterMsg>) {
@@ -1175,10 +1416,13 @@ fn read_ws_http_request(stream: &mut TcpStream) -> std::io::Result<Option<String
 }
 
 fn handle_ws_connection(
-    client: Arc<AsyncSidecarClient>,
+    client_weak: Weak<AsyncSidecarClient>,
     mut stream: TcpStream,
     ws_port: u16,
 ) -> std::io::Result<()> {
+    let Some(client) = client_weak.upgrade() else {
+        return Ok(());
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let Some(req_text) = read_ws_http_request(&mut stream)? else {
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
@@ -1205,6 +1449,7 @@ fn handle_ws_connection(
     let cloned_stream = stream.try_clone()?;
     let ws_writer = Arc::new(Mutex::new(cloned_stream));
     let event_rx = client.replay.subscribe_ws();
+    drop(client);
     let writer_for_events = Arc::clone(&ws_writer);
     std::thread::spawn(move || {
         while let Ok(msg) = event_rx.recv() {
@@ -1225,11 +1470,15 @@ fn handle_ws_connection(
             continue;
         }
         if opcode == 0x1 {
+            let Some(client) = client_weak.upgrade() else {
+                break;
+            };
             let text = String::from_utf8_lossy(&payload).into_owned();
             if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
                 if parsed.get("type").and_then(Value::as_str) == Some("replay") {
                     let since_seq = parsed.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
                     let replay_json = client.replay.replay_since(since_seq).to_string();
+                    drop(client);
                     let mut guard = lock_or_recover(&ws_writer);
                     write_ws_text_frame(&mut guard, &replay_json)?;
                     continue;
@@ -1240,6 +1489,7 @@ fn handle_ws_connection(
                     .unwrap_or_else(|e| serde_json::json!({"error": e}).to_string()),
                 Err(msg) => daemon_denied_reply(&text, &msg),
             };
+            drop(client);
             let mut guard = lock_or_recover(&ws_writer);
             write_ws_text_frame(&mut guard, &reply)?;
         }

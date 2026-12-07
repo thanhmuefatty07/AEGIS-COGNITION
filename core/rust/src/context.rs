@@ -491,8 +491,10 @@ impl ContextGovernor {
             candidate_order_with_file_relation_support(left, right, related_memory_ids)
         });
         for candidate in candidates {
-            if token_count.saturating_add(candidate.token_cost) <= self.config.token_budget {
-                token_count += candidate.token_cost;
+            if let Some(next_tokens) = token_count.checked_add(candidate.token_cost)
+                && next_tokens <= self.config.token_budget
+            {
+                token_count = next_tokens;
                 selected.push(candidate.node_id);
             }
         }
@@ -714,8 +716,10 @@ impl ContextGovernor {
         candidates.sort_by(|left, right| candidate_order(left, right));
 
         for candidate in candidates {
-            if token_count.saturating_add(candidate.token_cost) <= self.config.token_budget {
-                token_count += candidate.token_cost;
+            if let Some(next_tokens) = token_count.checked_add(candidate.token_cost)
+                && next_tokens <= self.config.token_budget
+            {
+                token_count = next_tokens;
                 utility_score = utility_score.saturating_add(candidate.deterministic_utility());
                 selected.push(candidate.node_id);
             }
@@ -838,10 +842,11 @@ impl ContextGovernor {
                     removable_index += 1;
                     continue;
                 }
-                let swapped_tokens = token_count
-                    .saturating_sub(removable.token_cost)
-                    .saturating_add(candidate.token_cost);
-                if swapped_tokens <= self.config.token_budget {
+                if let Some(swapped_tokens) = token_count
+                    .checked_sub(removable.token_cost)
+                    .and_then(|base| base.checked_add(candidate.token_cost))
+                    && swapped_tokens <= self.config.token_budget
+                {
                     selected.swap_remove(removable_index);
                     selected.push(candidate.node_id);
                     if let Ok(index) = selected_lookup.binary_search(&removable_id) {
@@ -1676,5 +1681,27 @@ mod confirmed_file_memory_relation_tests {
             governor.build_hydrated_context_pack_with_file_relations(&[0xf00], &wrong_kind, &[]),
             Err(ContextGovernorError::InvalidRelation)
         );
+    }
+
+    #[test]
+    fn context_governor_does_not_saturate_past_u32_max_budget() {
+        let mut governor =
+            ContextGovernor::new(ContextGovernorConfig::bounded(u32::MAX, 4)).unwrap();
+        governor
+            .insert_node(ContextNode::new(
+                1,
+                ContextNodeKind::Task,
+                u32::MAX - 5,
+                1000,
+                0,
+                0,
+            ))
+            .unwrap();
+        governor
+            .insert_node(ContextNode::new(2, ContextNodeKind::Memory, 100, 900, 0, 0))
+            .unwrap();
+        let pack = governor.build_context_pack(1, &[]).unwrap();
+        assert_eq!(pack.node_ids, vec![1]);
+        assert_eq!(pack.token_count, u32::MAX - 5);
     }
 }

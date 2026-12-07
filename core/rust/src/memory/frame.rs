@@ -171,12 +171,24 @@ pub struct CsrGraphSnapshot {
 
 impl CsrGraphSnapshot {
     pub fn neighbors(&self, row: usize) -> (&[usize], &[f32]) {
-        if row + 1 >= self.row_offsets.len() {
+        let Some(next_row) = row.checked_add(1) else {
+            return (&[], &[]);
+        };
+        let (Some(&start), Some(&end)) =
+            (self.row_offsets.get(row), self.row_offsets.get(next_row))
+        else {
+            return (&[], &[]);
+        };
+        if start > end {
             return (&[], &[]);
         }
-        let start = self.row_offsets[row];
-        let end = self.row_offsets[row + 1];
-        (&self.col_indices[start..end], &self.weights[start..end])
+        match (
+            self.col_indices.get(start..end),
+            self.weights.get(start..end),
+        ) {
+            (Some(cols), Some(w)) => (cols, w),
+            _ => (&[], &[]),
+        }
     }
 }
 
@@ -423,5 +435,16 @@ impl MemoryFrame {
 
     pub fn payload_len(&self) -> usize {
         self.payload.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csr_snapshot_neighbors_handles_usize_max_row_without_panic() {
+        let snap = MemoryGraph::new().build_csr_snapshot(None);
+        assert_eq!(snap.neighbors(usize::MAX), (&[][..], &[][..]));
     }
 }
