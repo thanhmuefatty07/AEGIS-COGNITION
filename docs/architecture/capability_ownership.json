@@ -1,5 +1,5 @@
 {
-  "artifact_hash": "a8ab394e156b99f2707db9727f99c0d4f9ea234f32ba4281315c90caefa1599c",
+  "artifact_hash": "90aadae966c394ea87a00637ca9fd7b317ef486c7ed7670c0e5d2633b6ef3943",
   "layer_hierarchy": [
     "L0_core_rust",
     "L1_ffi_bridge",
@@ -1582,7 +1582,8 @@
         "config",
         "verify",
         "bench",
-        "mcp-serve"
+        "mcp-serve",
+        "design"
       ],
       "consumers": [
         "pyproject.toml",

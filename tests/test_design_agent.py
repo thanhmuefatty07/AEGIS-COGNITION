@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 from pathlib import Path
 
 import pytest
@@ -17,8 +16,6 @@ from aegis_cognition.design_agent import (
     AuthorBlindedVisionCritic,
     BoundedRefinementLoop,
     ContentBoundary,
-    DesignSystemSpec,
-    DesignToken,
     ProgressiveSkillRouter,
     SkillDescriptor,
     StaticAuditFinding,
@@ -134,7 +131,7 @@ def test_design_memory_dtcg_css_roundtrip_and_token_audits() -> None:
     dtcg = export_dtcg_json(spec)
     assert dtcg["dark"]["surface-0"]["$value"] == "#0e1014"
     css = emit_css_tokens(spec)
-    assert ":root[data-theme=\"dark\"]" in css
+    assert ':root[data-theme="dark"]' in css
     assert wcag_contrast_ratio("#edf1f7", "#0e1014") > 12.0
 
     # Static auditor catches luminance inversion, undefined --danger, zoom, infinite loop, <24px, missing reduced-motion, JSX XSS.
@@ -149,7 +146,7 @@ def test_design_memory_dtcg_css_roundtrip_and_token_audits() -> None:
             "Bad.tsx": (
                 '<div role="menu"><input aria-label="Search" /></div>\n'
                 '<button role="listitem">Row</button>\n'
-                '<div dangerouslySetInnerHTML={{ __html: userInput }} />\n'
+                "<div dangerouslySetInnerHTML={{ __html: userInput }} />\n"
             ),
         },
         surface_mode="operate",
@@ -213,7 +210,14 @@ def test_browser_qa_csprng_boundary_snapshot_epoch_and_pixelmatch() -> None:
 
     axe_proj = project_axe_violations(
         {
-            "violations": [{"id": "aria-required-children", "impact": "critical", "help": "Fix children", "nodes": [{"target": ["#menu"]}]}],
+            "violations": [
+                {
+                    "id": "aria-required-children",
+                    "impact": "critical",
+                    "help": "Fix children",
+                    "nodes": [{"target": ["#menu"]}],
+                }
+            ],
             "passes": [{"id": f"pass-{i}"} for i in range(40)],
         }
     )
@@ -255,7 +259,7 @@ def test_author_blinded_critic_and_monotonic_refinement_loop() -> None:
     def fake_critic(obs, prompt: str) -> VisualCritiqueReport:
         seen_prompts.append(obs.text_context + prompt)
         # On iter 1 flag a P1 clipping issue; on iter 2 clear it.
-        if "rules\": [\"TOK-ZOOM" in obs.text_context:
+        if 'rules": ["TOK-ZOOM' in obs.text_context:
             return VisualCritiqueReport(
                 surface_mode="operate",
                 findings=(VisualCritiqueFinding(severity="P1", category="layout", summary="Trigger occluded"),),
@@ -269,7 +273,11 @@ def test_author_blinded_critic_and_monotonic_refinement_loop() -> None:
     def evaluate(iteration: int):
         if iteration == 1:
             return (
-                [StaticAuditFinding(rule_id="TOK-ZOOM-PORTAL-HAZARD", severity="P1", category="layout", oracle="rem", message="zoom")],
+                [
+                    StaticAuditFinding(
+                        rule_id="TOK-ZOOM-PORTAL-HAZARD", severity="P1", category="layout", oracle="rem", message="zoom"
+                    )
+                ],
                 png_1x1,
                 '- button "Open" [ref=@e1]',
             )
@@ -291,14 +299,22 @@ def test_author_blinded_critic_and_monotonic_refinement_loop() -> None:
     def p1_to_p0_eval(iteration: int):
         if iteration == 1:
             return (
-                [StaticAuditFinding(rule_id="A11Y-TARGET-UNDER-24PX", severity="P1", category="a11y", oracle="24px", message="small")],
+                [
+                    StaticAuditFinding(
+                        rule_id="A11Y-TARGET-UNDER-24PX", severity="P1", category="a11y", oracle="24px", message="small"
+                    )
+                ],
                 png_1x1,
                 '- button "Ok" [ref=@e1]',
             )
         return (
             [
-                StaticAuditFinding(rule_id="SEC-UNSAFE-HTML-EVAL", severity="P0", category="security", oracle="xss", message="xss"),
-                StaticAuditFinding(rule_id="A11Y-TARGET-UNDER-24PX", severity="P1", category="a11y", oracle="24px", message="small"),
+                StaticAuditFinding(
+                    rule_id="SEC-UNSAFE-HTML-EVAL", severity="P0", category="security", oracle="xss", message="xss"
+                ),
+                StaticAuditFinding(
+                    rule_id="A11Y-TARGET-UNDER-24PX", severity="P1", category="a11y", oracle="24px", message="small"
+                ),
             ],
             png_1x1,
             '- button "Ok" [ref=@e1]',
@@ -354,7 +370,12 @@ def test_mcp_cold_tools_and_cli_design_subcommands(tmp_path: Path) -> None:
     init_tools = {t["name"] for t in hub.catalog.visible_descriptors(hub._get_or_create_session("s1"))}
     assert "design_route_skills" not in init_tools  # Strictly Mode B Cold!
     resp, _ = hub.handle_jsonrpc_message(
-        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "aegis_discover_tools", "arguments": {"query": "design_route_skills"}}},
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "aegis_discover_tools", "arguments": {"query": "design_route_skills"}},
+        },
         session_id="s1",
     )
     assert resp is not None
@@ -366,7 +387,12 @@ def test_mcp_cold_tools_and_cli_design_subcommands(tmp_path: Path) -> None:
 
     # Test executing design_validate_tokens via JSON-RPC after cold activation
     call_resp, _ = hub.handle_jsonrpc_message(
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "design_route_skills", "arguments": {"query": "24px target focus trap"}}},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "design_route_skills", "arguments": {"query": "24px target focus trap"}},
+        },
         session_id="s1",
     )
     assert call_resp is not None and not call_resp["result"].get("isError", False)

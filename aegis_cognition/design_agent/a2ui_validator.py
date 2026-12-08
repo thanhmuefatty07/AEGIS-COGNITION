@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 MAX_A2UI_GLOBAL_DEPTH = 16
 MAX_A2UI_COMPONENTS = 256
@@ -55,11 +55,13 @@ def _validate_value(val: Any, depth: int) -> None:
             raise A2uiValidationError("A2UI props rejected unsafe script/data URI")
         return
     if isinstance(val, list):
-        for item in val:
+        items = cast(list[Any], val)
+        for item in items:
             _validate_value(item, depth + 1)
         return
     if isinstance(val, Mapping):
-        for k, v in val.items():
+        mapping_val = cast(Mapping[Any, Any], val)
+        for k, v in mapping_val.items():
             if not isinstance(k, str):
                 raise A2uiValidationError("A2UI prop keys must be strings")
             if k.lower() in {"dangerouslysetinnerhtml", "innerhtml"}:
@@ -117,7 +119,7 @@ def validate_a2ui_envelope(
 
         if kind in _INTERACTIVE_KINDS:
             a11y = node.get("accessibility")
-            label = a11y.get("label") if isinstance(a11y, Mapping) else None
+            label = cast(Mapping[str, Any], a11y).get("label") if isinstance(a11y, Mapping) else None
             if not isinstance(label, str) or not label.strip():
                 raise A2uiValidationError(
                     f"interactive A2UI component {comp_id!r} ({kind}) missing accessibility.label"
@@ -128,13 +130,16 @@ def validate_a2ui_envelope(
             _validate_value(props, depth + 1)
 
         raw_children = node.get("children")
-        children = [] if raw_children is None else raw_children
-        if not isinstance(children, list):
+        if raw_children is None:
+            children_list: list[Any] = []
+        elif isinstance(raw_children, list):
+            children_list = cast(list[Any], raw_children)
+        else:
             raise A2uiValidationError("A2UI component children must be a list")
-        for child in children:
+        for child in children_list:
             if not isinstance(child, Mapping):
                 raise A2uiValidationError("A2UI child must be a mapping")
-            _walk(child, depth + 1)
+            _walk(cast(Mapping[str, Any], child), depth + 1)
 
-    _walk(root, 1)
+    _walk(cast(Mapping[str, Any], root), 1)
     return count

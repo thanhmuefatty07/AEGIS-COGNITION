@@ -33,7 +33,9 @@ MAX_REFINEMENT_ITERATIONS = 4
 
 CriticCallable = Callable[[VisionObservation, str], VisualCritiqueReport | Awaitable[VisualCritiqueReport]]
 StateEvaluatorCallable = Callable[[int], tuple[Sequence[StaticAuditFinding], bytes, str]]
-RepairHookCallable = Callable[[int, tuple[StaticAuditFinding, ...], VisualCritiqueReport | None], Awaitable[None] | None]
+RepairHookCallable = Callable[
+    [int, tuple[StaticAuditFinding, ...], VisualCritiqueReport | None], Awaitable[None] | None
+]
 
 
 async def _maybe_await(val: Any) -> Any:
@@ -200,8 +202,14 @@ class BoundedRefinementLoop:
             ).hexdigest()
 
             # Monotonic non-regression gate on blocking severities (P0, P1).
-            accepted = best_score is None or (p0, p1) <= (best_score[0], best_score[1])
-            reason = "ACCEPTED" if accepted else f"REGRESSION_REJECTED:({p0},{p1})>({best_score[0]},{best_score[1]})"
+            if best_score is None:
+                accepted = True
+                reason = "ACCEPTED"
+            else:
+                accepted = (p0, p1) <= (best_score[0], best_score[1])
+                reason = (
+                    "ACCEPTED" if accepted else f"REGRESSION_REJECTED:({p0},{p1})>({best_score[0]},{best_score[1]})"
+                )
             history.append(
                 RefinementIteration(
                     iteration=idx,

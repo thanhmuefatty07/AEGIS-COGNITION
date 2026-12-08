@@ -2,7 +2,7 @@
   "deletion": "PROHIBITED_UNTIL_SUPERSESSION_PROOF",
   "direct_cutover": "PROHIBITED",
   "disposition_counts": {
-    "RETAIN_UNCHANGED": 338
+    "RETAIN_UNCHANGED": 339
   },
   "items": [
     {
@@ -10283,6 +10283,44 @@
       "migration_disposition": "RETAIN_UNCHANGED",
       "outputs": [],
       "owner": "UNKNOWN_OWNER",
+      "path": "tests/test_design_agent.py",
+      "platform": "UNKNOWN",
+      "platform_requirement": "UNKNOWN",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "replacement_id": null,
+      "resource_cost": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "rollback_path": "Re-run the existing native runner directly.",
+      "runner_backend": "pytest",
+      "runtime_class": "UNKNOWN",
+      "scope": "tests",
+      "security_criticality": "UNKNOWN",
+      "side_effects": [
+        "UNKNOWN"
+      ],
+      "stable_id": "AESE-PYTHON_TEST-BDC1066246F74AFF",
+      "supersession_rationale": "No stronger replacement evidence is recorded; preserve the existing authoritative path.",
+      "target": null
+    },
+    {
+      "claims_supported": [],
+      "cost": "UNKNOWN",
+      "current_status": "NOT_VERIFIED",
+      "dependencies": [],
+      "determinism": "UNKNOWN",
+      "domain": "UNKNOWN",
+      "evidence_produced": [],
+      "failure_semantics": "UNKNOWN",
+      "hardware_requirement": "UNKNOWN",
+      "inputs": [],
+      "invariants_checked": [],
+      "kind": "PYTHON_TEST",
+      "known_defects": [],
+      "mapping_status": "NOT_MAPPED",
+      "migration_disposition": "RETAIN_UNCHANGED",
+      "outputs": [],
+      "owner": "UNKNOWN_OWNER",
       "path": "tests/test_design_closure_collector.py",
       "platform": "UNKNOWN",
       "platform_requirement": "UNKNOWN",
@@ -12859,16 +12897,16 @@
   "phase": "PHASE_0_REBIND_REALITY",
   "schema": "aese-current-evidence-system-inventory-v1",
   "scope_counts": {
-    "inventoried_items": 338,
+    "inventoried_items": 339,
     "missing_scopes": 0,
-    "represented_paths": 310,
-    "tracked_files": 820,
+    "represented_paths": 311,
+    "tracked_files": 843,
     "workflow_jobs": 28
   },
   "scope_policy": "tracked_files_only; native runners remain authoritative",
-  "source_head": "97ba4956f0f4c0b998624d3a8bd86c2540f91bac",
-  "source_tree_sha256": "573e6c2f58d4f1a833c8765c929a0f9064bb2b33bc14bab7c4fa532106af02d5",
+  "source_head": "3f3a9da8dc6e11d9c0d0353377ac10d52113cf06",
+  "source_tree_sha256": "8ee161159c96cc9f42c8f18c48648f5b09e7881b5793ac7b0180f44512af2832",
   "status": "INVENTORY_COMPLETE_DISPOSITIONS_RETAINED_MAPPING_PENDING",
-  "worktree_epoch": "cb7fd7e3bd5a5f2cb1dd641540109ab391cf4bc24fe44bda69899be74ec0428b",
+  "worktree_epoch": "b4e959355742b808ecf0ce458c403d496b468b6221e65f2a4f9077e053aacebf",
   "worktree_status": "DIRTY"
 }

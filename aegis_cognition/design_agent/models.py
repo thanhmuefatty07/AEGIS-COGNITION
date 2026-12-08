@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -268,6 +268,10 @@ class RefinementIteration:
     report_digest: str
 
 
+def _empty_metadata() -> dict[str, object]:
+    return {}
+
+
 @dataclass(frozen=True, slots=True)
 class DesignAgentRunReport:
     surface_mode: SurfaceMode
@@ -275,7 +279,7 @@ class DesignAgentRunReport:
     stopped_reason: str
     iterations: tuple[RefinementIteration, ...]
     final_findings: tuple[StaticAuditFinding, ...] = ()
-    metadata: Mapping[str, object] = field(default_factory=dict)
+    metadata: Mapping[str, object] = field(default_factory=_empty_metadata)
 
     def passed(self) -> bool:
         return all(f.severity not in {"P0", "P1"} for f in self.final_findings) and (

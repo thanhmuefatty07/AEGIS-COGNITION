@@ -127,20 +127,25 @@ def audit_source_texts(
                         evidence=line.strip()[:120],
                     )
                 )
-            if mode in {"operate", "read"} and _INFINITE_ANIM_RE.search(line):
-                if "spin" not in line.lower() and "loading" not in line.lower() and "indicator" not in line.lower():
-                    findings.append(
-                        StaticAuditFinding(
-                            rule_id="MOTION-DECORATIVE-INFINITE-LOOP",
-                            severity="P1",
-                            category="motion",
-                            oracle="Operate/Read surfaces prohibit non-progress infinite animations (C1 resolution)",
-                            message="Infinite decorative CSS animation violates operate-mode motion restraint",
-                            file_path=path,
-                            line=lineno,
-                            evidence=line.strip()[:120],
-                        )
+            if (
+                mode in {"operate", "read"}
+                and _INFINITE_ANIM_RE.search(line)
+                and "spin" not in line.lower()
+                and "loading" not in line.lower()
+                and "indicator" not in line.lower()
+            ):
+                findings.append(
+                    StaticAuditFinding(
+                        rule_id="MOTION-DECORATIVE-INFINITE-LOOP",
+                        severity="P1",
+                        category="motion",
+                        oracle="Operate/Read surfaces prohibit non-progress infinite animations (C1 resolution)",
+                        message="Infinite decorative CSS animation violates operate-mode motion restraint",
+                        file_path=path,
+                        line=lineno,
+                        evidence=line.strip()[:120],
                     )
+                )
             if _SLOP_COPY_RE.search(line):
                 findings.append(
                     StaticAuditFinding(

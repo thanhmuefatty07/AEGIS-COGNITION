@@ -16,9 +16,9 @@ import math
 import re
 import tempfile
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ..verification.skill_supply_chain_audit import check_skills
 from .models import (
@@ -27,7 +27,6 @@ from .models import (
     SkillSectionSlice,
     SurfaceMode,
     estimate_word_tokens,
-    sha256_text,
     validate_surface_mode,
 )
 
@@ -37,7 +36,7 @@ _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
 # Directives that conflict with `operate`/`read` desktop restraint (Conflicts C1-C6).
 _OPERATE_CONFLICT_LINE_RE = re.compile(
     r"(?:infinite\s+loop|continuous\s+animate|always\s+bounce|hover\s+scale\s+1\.1|"
-    r"never\s+use\s+system-ui|ban\s+system-ui|score\s+0\s*[-–]\s*10|"
+    r"never\s+use\s+system-ui|ban\s+system-ui|score\s+0\s*[-\u2013]\s*10|"
     r"npx\s+skills\s+add\b|--permission-mode\s+bypassPermissions|curl\s+.*\|\s*(?:sh|bash))",
     re.IGNORECASE,
 )
@@ -64,12 +63,14 @@ def verify_skill_supply_chain(
         skills_map = lockfile.get("skills")
         if not isinstance(skills_map, Mapping):
             return False, "LOCKFILE_MISSING_SKILLS_MAP"
-        entry = skills_map.get(skill.name)
+        skills_map_typed = cast(Mapping[str, Any], skills_map)
+        entry = skills_map_typed.get(skill.name)
         if entry is None:
             if require_lock:
                 return False, f"LOCKFILE_MISSING_ENTRY:{skill.name}"
         elif isinstance(entry, Mapping):
-            expected = str(entry.get("computedHash") or entry.get("computed_hash") or "").strip().lower()
+            entry_map = cast(Mapping[str, Any], entry)
+            expected = str(entry_map.get("computedHash") or entry_map.get("computed_hash") or "").strip().lower()
             actual = skill.resolved_sha256().lower()
             if not expected or expected != actual:
                 return False, f"LOCKFILE_SHA256_MISMATCH:{skill.name}"
@@ -220,9 +221,7 @@ class ProgressiveSkillRouter:
     def register(self, skill: SkillDescriptor) -> bool:
         """Index one skill after supply-chain gate, stub filter, and SHA-256 deduplication."""
 
-        ok, reason = verify_skill_supply_chain(
-            skill, lockfile=self._lockfile, require_lock=self._require_lock
-        )
+        ok, reason = verify_skill_supply_chain(skill, lockfile=self._lockfile, require_lock=self._require_lock)
         if not ok:
             self.blocked_skills.append(f"{skill.name}:{reason}")
             return False
@@ -329,7 +328,9 @@ class ProgressiveSkillRouter:
         for idx, (bm25_score, skill, digest) in enumerate(top_matches):
             if remaining <= 0:
                 break
-            per_skill_cap = remaining if idx == len(top_matches) - 1 else max(256, remaining // (len(top_matches) - idx))
+            per_skill_cap = (
+                remaining if idx == len(top_matches) - 1 else max(256, remaining // (len(top_matches) - idx))
+            )
             slices, res = slice_markdown_sections(
                 skill.content,
                 query,
@@ -371,4 +372,4 @@ def load_lockfile(path: Path) -> Mapping[str, Any]:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, Mapping):
         raise ValueError("skills-lock.json must be a JSON object")
-    return raw
+    return cast(Mapping[str, Any], raw)
