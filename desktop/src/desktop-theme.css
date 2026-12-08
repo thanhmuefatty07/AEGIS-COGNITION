@@ -14,8 +14,10 @@
   --work-width: 360px;
   --control-size: 36px;
   --aegis-ui-scale: 1;
-  --aegis-viewport-width: calc(100vw / var(--aegis-ui-scale));
-  --aegis-viewport-height: calc(100vh / var(--aegis-ui-scale));
+  --aegis-viewport-width: 100vw;
+  --aegis-viewport-height: 100vh;
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
   --ease: cubic-bezier(0.23, 1, 0.32, 1);
   --press-scale: 0.97;
   --aegis-radius-row: 8px;
@@ -52,19 +54,16 @@ body {
   line-height: 1.5;
 }
 
-/* Keep text, controls, spacing, and hit targets proportional when the user changes size. */
-:root[data-font-size="tall"] { --aegis-ui-scale: .92; }
-:root[data-font-size="grande"] { --aegis-ui-scale: 1; }
-:root[data-font-size="venti"] { --aegis-ui-scale: 1.08; }
-:root[data-font-size="trenta"] { --aegis-ui-scale: 1.16; }
+/* Scale text, controls, and spacing via root `rem` instead of `#root { zoom }` so portaled overlays never drift (`P1-07`). */
+:root[data-font-size="tall"] { --aegis-ui-scale: .92; font-size: 12.88px; }
+:root[data-font-size="grande"] { --aegis-ui-scale: 1; font-size: 14px; }
+:root[data-font-size="venti"] { --aegis-ui-scale: 1.08; font-size: 15.12px; }
+:root[data-font-size="trenta"] { --aegis-ui-scale: 1.16; font-size: 16.24px; }
 #root {
-  /* Keep the root tied to the native viewport; compensating its width for zoom
-     makes the desktop shell underfill and clips Settings at small sizes. */
   width: 100%;
-  height: var(--aegis-viewport-height, 100vh);
-  min-height: var(--aegis-viewport-height, 100vh);
-  max-height: var(--aegis-viewport-height, 100vh);
-  zoom: var(--aegis-ui-scale);
+  height: 100vh;
+  min-height: 100vh;
+  max-height: 100vh;
   max-width: 100%;
   overflow-x: hidden;
 }
@@ -109,8 +108,8 @@ body {
   --sidebar-surface: #0d0f13;
   --text-primary: #f3f5f8;
   --text-secondary: #c4cad4;
-  --text-muted: #949eae;
-  --text-faint: #b4bcc8;
+  --text-muted: #9ba6b8;
+  --text-faint: #7d889b;
   --line: #2b313c;
   --line-soft: #222730;
   --line-strong: #3e4756;
@@ -1426,7 +1425,7 @@ body {
    renderer-safe, but use the same surface geometry and keyboard-first shape. */
 .search-overlay {
   position: fixed;
-  z-index: 40;
+  z-index: var(--z-modal, 60);
   inset: 0;
   display: flex;
   align-items: flex-start;
@@ -1609,16 +1608,15 @@ body {
 }
 
 .home-project-switcher-menu.project-switcher-popover {
-  position: fixed;
-  z-index: 120;
+  position: relative;
+  top: auto;
+  left: auto;
+  z-index: var(--z-popover, 40);
   transform: none;
 }
 
 .session-row-menu {
-  position: absolute;
-  top: 27px;
-  right: 0;
-  z-index: 90;
+  position: relative;
   display: grid;
   width: 184px;
   gap: 2px;
@@ -1639,16 +1637,14 @@ body {
   text-align: left;
 }
 
-.session-row-menu button:hover {
+.session-row-menu button:hover,
+.session-row-menu button[data-highlighted] {
   color: var(--text-primary);
   background: var(--hover);
 }
 
 .project-row-menu {
-  position: absolute;
-  top: 27px;
-  right: 0;
-  z-index: 90;
+  position: relative;
   display: grid;
   width: 184px;
   gap: 2px;
@@ -1669,7 +1665,8 @@ body {
   text-align: left;
 }
 
-.project-row-menu button:hover {
+.project-row-menu button:hover,
+.project-row-menu button[data-highlighted] {
   color: var(--text-primary);
   background: var(--hover);
 }
@@ -1679,7 +1676,7 @@ body {
   top: calc(var(--aegis-toolbar-height) + 32px);
   left: 14px;
   right: auto;
-  z-index: 80;
+  z-index: var(--z-popover, 40);
   display: grid;
   width: 172px;
   gap: 2px;
@@ -1892,7 +1889,7 @@ body {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  z-index: 100;
+  z-index: var(--z-popover, 40);
   display: flex;
   width: min(270px, calc(var(--aegis-viewport-width) - 32px));
   max-height: min(280px, 42vh);
@@ -2575,11 +2572,15 @@ body {
    actual endpoint/model editor behind an explicit action. */
 .model-configuration-page {
   display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   gap: 34px;
 }
 
 .model-section {
   display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
 
@@ -2593,9 +2594,10 @@ body {
 
 .model-section-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 16px;
 }
 
 .model-section-heading h2 span {
@@ -2616,6 +2618,8 @@ body {
 .model-vendor-empty,
 .model-catalog-row {
   display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
   min-height: 72px;
   align-items: center;
   gap: 16px;
@@ -4927,10 +4931,11 @@ body {
   left: 12px;
   display: flex;
   align-items: center;
+  visibility: hidden;
   opacity: 0;
   pointer-events: none;
-  transform: translateX(-36px);
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease;
+  transform: translateX(-8px);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease, visibility 0s linear 180ms;
 }
 
 .conversation-topbar.ct-collapsed {
@@ -4939,9 +4944,11 @@ body {
 
 .conversation-topbar.ct-collapsed .ct-lead {
   left: 12px;
+  visibility: visible;
   opacity: 1;
   pointer-events: auto;
   transform: translateX(0);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease, visibility 0s;
 }
 
 .conversation-topbar .ct-lead > .ct-icon-btn {
@@ -5147,15 +5154,17 @@ body {
   min-height: 0;
   flex: 1;
   flex-direction: column;
-  overflow: hidden;
+  gap: 8px;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .file-tree {
   display: block;
   min-height: 0;
-  flex: 1;
-  overflow: auto;
-  padding: 6px 6px 16px;
+  flex: 0 0 auto;
+  overflow: visible;
+  padding: 6px 6px 12px;
 }
 
 .file-tree-row {
@@ -6968,16 +6977,17 @@ body {
   gap: 8px;
 }
 
-.meta-inline-list > span + span::before {
-  content: "";
-  display: inline-block;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: 0.45;
-  margin-right: 8px;
-  vertical-align: middle;
+.meta-inline-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.meta-inline-list > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 button:focus-visible,
@@ -7608,6 +7618,14 @@ button.settings-primary:hover:not(:disabled),
   opacity: 0.92;
 }
 
+.icon-btn {
+  min-width: 28px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 /* Unified 8px radius across all icon buttons & send button (no mixed circles/10px) */
 .icon-btn,
 .ct-icon-btn,
@@ -7843,9 +7861,18 @@ button:active:not(:disabled),
 .file-search input:focus-visible,
 .home-project-switcher-search input:focus-visible,
 .composer-model-search input:focus-visible {
-  outline: 1px solid transparent;
-  outline-offset: 0;
-  box-shadow: none;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.search-input-row input.search-input,
+.home-project-switcher-search input {
+  min-height: 28px;
+}
+
+input[type="range"] {
+  min-height: 24px;
 }
 
 .mcp-registry-search-form {
@@ -7859,7 +7886,7 @@ button:active:not(:disabled),
 .mcp-add-card select,
 .graph-toolbar select {
   appearance: none;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238a8a93' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-image: var(--select-chevron);
   background-repeat: no-repeat;
   background-position: right 11px center;
   padding-right: 32px;
@@ -8125,11 +8152,11 @@ button:focus-visible:not(:disabled) .aegis-capability-icon[data-animate-ui-icon=
 }
 
 .cockpit-popover {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
-  z-index: 60;
+  position: relative;
+  z-index: var(--z-popover, 40);
   width: min(340px, calc(100vw - 24px));
+  max-height: min(76vh, 520px);
+  overflow-y: auto;
   border: 1px solid var(--line-strong);
   border-radius: 12px;
   padding: 12px;
@@ -8292,12 +8319,51 @@ button:focus-visible:not(:disabled) .aegis-capability-icon[data-animate-ui-icon=
 .mode-badge {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
+  max-width: 100%;
   border-radius: 999px;
   padding: 3px 9px;
   font-size: 11px;
   font-weight: 600;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.working-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 20px;
+  padding: 0 2px;
+}
+.working-indicator-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.45;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .working-indicator-dot {
+    animation: aegis-indicator-pulse 1.2s var(--ease) infinite;
+  }
+  .working-indicator-dot:nth-child(2) {
+    animation-delay: 0.2s;
+  }
+  .working-indicator-dot:nth-child(3) {
+    animation-delay: 0.4s;
+  }
+}
+@keyframes aegis-indicator-pulse {
+  0%, 80%, 100% { opacity: 0.35; transform: scale(0.9); }
+  40% { opacity: 1; transform: scale(1.1); }
+}
+
+.chat-scroll:focus-visible,
+.settings-content:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .mode-badge-a {
@@ -8314,6 +8380,7 @@ button:focus-visible:not(:disabled) .aegis-capability-icon[data-animate-ui-icon=
 
 .auth-flow-container {
   display: flex;
+  min-width: 0;
   flex-direction: column;
   gap: 10px;
 }
@@ -8504,4 +8571,33 @@ button:focus-visible:not(:disabled) .aegis-capability-icon[data-animate-ui-icon=
     transition: none !important;
     transform: none !important;
   }
+}
+
+.meta-inline-list {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 0;
+}
+
+.meta-inline-list > span + span::before {
+  content: "·";
+  margin-inline: 6px;
+  color: var(--text-faint);
+}
+
+.session-row {
+  gap: 6px;
+  overflow: hidden;
+}
+
+.session-row .session-info {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.session-row .task-state-badge {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }

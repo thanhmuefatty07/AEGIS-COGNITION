@@ -122,15 +122,21 @@ export default function WorkspaceGraphView({ graph, loadMemories, loadFileRelati
     () => orderWorkspaceGraphNodes(filteredFiles.slice(0, MAX_VISIBLE_NODES), graph.edges),
     [filteredFiles, graph.edges],
   );
-  const visibleIds = new Set(visibleFiles.map((file) => file.id));
-  const layout = workspaceGraphLayout(viewportWidth, zoom);
-  const positions = new Map(visibleFiles.map((file, index) => [
-    file.id,
-    {
-      x: layout.nodeGap + (index % layout.columns) * (layout.nodeWidth + layout.nodeGap),
-      y: layout.nodeGap + Math.floor(index / layout.columns) * (layout.nodeHeight + layout.nodeGap),
-    },
-  ]));
+  const visibleIds = useMemo(() => new Set(visibleFiles.map((file) => file.id)), [visibleFiles]);
+  const layout = useMemo(() => workspaceGraphLayout(viewportWidth, zoom), [viewportWidth, zoom]);
+  const positions = useMemo(
+    () =>
+      new Map(
+        visibleFiles.map((file, index) => [
+          file.id,
+          {
+            x: layout.nodeGap + (index % layout.columns) * (layout.nodeWidth + layout.nodeGap),
+            y: layout.nodeGap + Math.floor(index / layout.columns) * (layout.nodeHeight + layout.nodeGap),
+          },
+        ]),
+      ),
+    [visibleFiles, layout],
+  );
   const rows = Math.max(1, Math.ceil(visibleFiles.length / layout.columns));
   const canvasHeight = rows * layout.nodeHeight + (rows + 1) * layout.nodeGap;
   const listGroups = useMemo(() => {
@@ -724,7 +730,7 @@ export default function WorkspaceGraphView({ graph, loadMemories, loadFileRelati
         </div>
         {inspectorPanel}
       </div>}
-      <div className="graph-legend" aria-label="Project map legend">
+      <div className="graph-legend" role="group" aria-label="Project map legend">
         <span><i className="legend-dot observed" /> observed containment</span>
         <span><i className="legend-line candidate" /> candidate import or lineage</span>
         <span>unresolved candidates: {graph.stats.unresolved_candidates}</span>

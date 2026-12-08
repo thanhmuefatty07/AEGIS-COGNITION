@@ -676,7 +676,7 @@ def build_ownership_payload() -> dict[str, Any]:
             "surface": "Python CLI (`aegis`)",
             "layer": "L3_surfaces",
             "canonical_owner": "aegis_cognition/cli.py",
-            "commands": ["init", "run", "examples", "version", "config", "verify", "bench", "mcp-serve"],
+            "commands": ["init", "run", "examples", "version", "config", "verify", "bench", "mcp-serve", "design"],
             "consumers": [
                 "pyproject.toml",
                 "tests/test_public_route_boundary.py",

@@ -107,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_acp_serve(sub_args)
     elif command == "acp-client":
         return _cmd_acp_client(sub_args)
+    elif command == "design":
+        return _cmd_design(sub_args)
     elif command in ("-h", "--help", "help"):
         _print_help()
     else:
@@ -135,6 +137,7 @@ def _print_help() -> None:
     aegis mcp-serve [options]         Serve the bidirectional AEGIS MCP Hub
     aegis acp-serve [options]         Serve the bidirectional AEGIS ACP agent
     aegis acp-client [options]        Run an ACP prompt against an external ACP agent
+    aegis design <subcmd> [options]   Route UI skills, audit surfaces, validate DESIGN.md tokens
 
   Quick Start:
     pip install aegis-cognition
@@ -884,6 +887,112 @@ def _cmd_examples() -> None:
 """.strip()
         + "\n"
     )
+
+
+def _cmd_design(args: list[str]) -> int:
+    """Autonomous UI/UX Design Agent CLI (`audit`, `validate-tokens`, `route`)."""
+    from .design_agent import (
+        ProgressiveSkillRouter,
+        SkillDescriptor,
+        audit_directory,
+        validate_design_system_path,
+        validate_surface_mode,
+    )
+
+    if not args or args[0] in ("-h", "--help"):
+        print(
+            "Usage:\n"
+            "  aegis design audit <path> [--mode operate|read|market|play]\n"
+            "  aegis design validate-tokens <path>\n"
+            "  aegis design route <query> [--mode operate] [--budget 2000] [--skills-dir <dir>]"
+        )
+        return 0 if args else 2
+
+    sub = args[0]
+    rest = args[1:]
+    if sub == "audit":
+        if not rest:
+            print("Usage: aegis design audit <path> [--mode operate|read|market|play]", file=sys.stderr)
+            return 2
+        target = Path(rest[0])
+        mode_raw = "operate"
+        if "--mode" in rest:
+            idx = rest.index("--mode")
+            if idx + 1 >= len(rest):
+                print("--mode requires a value", file=sys.stderr)
+                return 2
+            mode_raw = rest[idx + 1]
+        mode = validate_surface_mode(mode_raw)
+        findings = audit_directory(target, surface_mode=mode)
+        blocking = sum(1 for f in findings if f.severity in {"P0", "P1"})
+        print(
+            json.dumps(
+                {
+                    "target": str(target),
+                    "surface_mode": mode,
+                    "total_findings": len(findings),
+                    "blocking_count": blocking,
+                    "findings": [f.as_dict() for f in findings],
+                },
+                indent=2,
+            )
+        )
+        return 1 if blocking > 0 else 0
+
+    if sub == "validate-tokens":
+        if not rest:
+            print("Usage: aegis design validate-tokens <path>", file=sys.stderr)
+            return 2
+        target = Path(rest[0])
+        findings = validate_design_system_path(target)
+        print(
+            json.dumps(
+                {
+                    "target": str(target),
+                    "valid": len(findings) == 0,
+                    "total_findings": len(findings),
+                    "findings": [f.as_dict() for f in findings],
+                },
+                indent=2,
+            )
+        )
+        return 1 if any(f.severity in {"P0", "P1"} for f in findings) else 0
+
+    if sub == "route":
+        if not rest:
+            print("Usage: aegis design route <query> [--mode operate] [--budget 2000] [--skills-dir <dir>]", file=sys.stderr)
+            return 2
+        query = rest[0]
+        mode_raw = "operate"
+        budget = 2_000
+        skills_dir = Path("aegis-plugins/aegis-skills/skills")
+        if "--mode" in rest:
+            i = rest.index("--mode")
+            mode_raw = rest[i + 1]
+        if "--budget" in rest:
+            i = rest.index("--budget")
+            budget = int(rest[i + 1])
+        if "--skills-dir" in rest:
+            i = rest.index("--skills-dir")
+            skills_dir = Path(rest[i + 1])
+        mode = validate_surface_mode(mode_raw)
+        router = ProgressiveSkillRouter(min_words=10)
+        if skills_dir.is_dir():
+            router.register_directory(skills_dir)
+        if router.indexed_count == 0:
+            router.register(
+                SkillDescriptor(
+                    name="design-agent-skill",
+                    description="Operate/read/market/play UI design, DESIGN.md, a11y, critique",
+                    content="# Overview\nFollow surface_mode rules, WCAG 2.2 AA 24px targets, and CSPRNG content boundaries.",
+                )
+            )
+        packet = router.route(query, surface_mode=mode, budget_tokens=budget)
+        print(json.dumps(packet.as_dict(), indent=2))
+        return 0
+
+    print(f"Unknown design subcommand: {sub}", file=sys.stderr)
+    return 2
 
 
 def _cmd_version() -> None:

@@ -38,7 +38,16 @@ export function createExternalStore<T>(initialState: T): ExternalStore<T> {
   return { getSnapshot, setState, subscribe };
 }
 
-/** Subscribe a React component to an external store slice via `useSyncExternalStore`. */
-export function useExternalStore<T>(store: ExternalStore<T>): T {
-  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+/** Subscribe a React component to an external store snapshot or derived slice via `useSyncExternalStore`. */
+export function useExternalStore<T>(store: ExternalStore<T>): T;
+export function useExternalStore<T, S>(store: ExternalStore<T>, selector: (state: T) => S): S;
+export function useExternalStore<T, S = T>(
+  store: ExternalStore<T>,
+  selector?: (state: T) => S,
+): T | S {
+  const getSlice = () => {
+    const snapshot = store.getSnapshot();
+    return selector ? selector(snapshot) : (snapshot as unknown as S);
+  };
+  return useSyncExternalStore(store.subscribe, getSlice, getSlice);
 }

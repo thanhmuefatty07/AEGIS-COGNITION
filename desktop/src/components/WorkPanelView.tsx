@@ -1,4 +1,4 @@
-import { lazy, Suspense, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
+import { lazy, Suspense, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
 import type {
   ConversationInspection,
   ConversationSnapshot,
@@ -220,20 +220,36 @@ export function WorkPanelView(props: WorkPanelViewProps) {
     }
     folder.files.push(file);
   }
-  const renderFileTree = (folder: FileTreeFolder, depth = 0): ReactNode => (
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  const renderFileTree = (folder: FileTreeFolder, depth = 0, prefix = ""): ReactNode => (
     <>
       {[...folder.folders.entries()]
         .sort(([left], [right]) => left.localeCompare(right))
-        .map(([name, child]) => (
-          <div key={`${depth}-${name}`}>
-            <div className="file-tree-row file-tree-folder" style={{ paddingLeft: 12 + depth * 14 }}>
-              <Icon name="chevron-down" size={12} />
-              <Icon name="folder" size={14} />
-              <span className="file-tree-name">{name}</span>
+        .map(([name, child]) => {
+          const folderKey = prefix ? `${prefix}/${name}` : name;
+          const collapsed = !fileFilter.trim() && Boolean(collapsedFolders[folderKey]);
+          return (
+            <div key={folderKey}>
+              <button
+                type="button"
+                className="file-tree-row file-tree-folder"
+                aria-expanded={!collapsed}
+                style={{ paddingLeft: 12 + depth * 14 }}
+                onClick={() =>
+                  setCollapsedFolders((prev) => ({
+                    ...prev,
+                    [folderKey]: !prev[folderKey],
+                  }))
+                }
+              >
+                <Icon name={collapsed ? "chevron-right" : "chevron-down"} size={12} />
+                <Icon name="folder" size={14} />
+                <span className="file-tree-name">{name}</span>
+              </button>
+              {!collapsed && renderFileTree(child, depth + 1, folderKey)}
             </div>
-            {renderFileTree(child, depth + 1)}
-          </div>
-        ))}
+          );
+        })}
       {folder.files
         .slice()
         .sort((left, right) => left.relative_path.localeCompare(right.relative_path))
@@ -413,7 +429,7 @@ export function WorkPanelView(props: WorkPanelViewProps) {
                         {fileReadError}
                       </p>
                     ) : selectedFileContent ? (
-                      <pre className="source-viewer-content" tabIndex={0} aria-label={`Source contents of ${selected.relative_path}`}>
+                      <pre className="source-viewer-content" role="region" tabIndex={0} aria-label={`Source contents of ${selected.relative_path}`}>
                         {selectedFileContent.content}
                       </pre>
                     ) : (
@@ -462,20 +478,21 @@ export function WorkPanelView(props: WorkPanelViewProps) {
                 ) : workspaceChanges ? (
                   workspaceChanges.entries.length ? (
                     <div className="changes-layout">
-                      <div className="changes-list" role="list" aria-label="Changed files">
+                      <ul className="changes-list" aria-label="Changed files">
                         {workspaceChanges.entries.map((entry) => (
-                          <button
-                            className={`changes-file ${selectedChangePath === entry.relative_path ? "active" : ""}`}
-                            key={entry.relative_path}
-                            type="button"
-                            role="listitem"
-                            onClick={() => onSelectChangePath(entry.relative_path)}
-                          >
-                            <Icon name="file" size={14} />
-                            <span>{entry.relative_path}</span>
-                          </button>
+                          <li key={entry.relative_path}>
+                            <button
+                              className={`changes-file ${selectedChangePath === entry.relative_path ? "active" : ""}`}
+                              type="button"
+                              aria-current={selectedChangePath === entry.relative_path ? "true" : undefined}
+                              onClick={() => onSelectChangePath(entry.relative_path)}
+                            >
+                              <Icon name="file" size={14} />
+                              <span>{entry.relative_path}</span>
+                            </button>
+                          </li>
                         ))}
-                      </div>
+                      </ul>
                       <section className="changes-diff" aria-label="Selected file diff">
                         <div className="changes-diff-heading">
                           <strong title={selectedDiff?.relative_path ?? selectedChangePath ?? ""}>

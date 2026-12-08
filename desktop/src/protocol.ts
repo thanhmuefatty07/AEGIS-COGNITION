@@ -9,7 +9,6 @@ import {
   type DesktopEventReplay,
   type DesktopPushEvent,
 } from "./event_bus";
-import { previewRequest } from "./preview_backend";
 
 export {
   EVENT_SCHEMA,
@@ -1032,6 +1031,22 @@ export function createRequest(command: DesktopCommand, payload: Record<string, u
   };
 }
 
+const HOST_CONFIRM_EXTENSION_COMMANDS = new Set<DesktopCommand>([
+  "extensions.add_mcp_metadata",
+  "extensions.set_state",
+  "extensions.test_mcp",
+  "extensions.activate_mcp",
+  "extensions.mcp_skill_set_state",
+]);
+
+export async function pickCloneDestination(): Promise<string | null> {
+  const nativeRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  if (!nativeRuntime) {
+    return null;
+  }
+  return invoke<string | null>("pick_clone_destination");
+}
+
 export async function desktopRequest<T>(
   command: DesktopCommand,
   payload: Record<string, unknown>,
@@ -1042,15 +1057,25 @@ export async function desktopRequest<T>(
   }
   const request = createRequest(command, payload);
   const nativeRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-  const response: unknown = nativeRuntime
-    ? JSON.parse(await invoke<string>("desktop_request", { frame: JSON.stringify(request) }))
-    : {
-        schema: RESPONSE_SCHEMA,
-        protocol_version: PROTOCOL_VERSION,
-        request_id: request.request_id,
-        status: "ok",
-        result: await previewRequest(command, payload),
-      };
+  let response: unknown;
+  if (nativeRuntime) {
+    const frame = JSON.stringify(request);
+    const tauriCmd = HOST_CONFIRM_EXTENSION_COMMANDS.has(command)
+      ? "host_confirm_extension_action"
+      : command === "workspace.open_external"
+        ? "host_open_external_path"
+        : "desktop_request";
+    response = JSON.parse(await invoke<string>(tauriCmd, { frame }));
+  } else {
+    const { previewRequest } = await import("./preview_backend");
+    response = {
+      schema: RESPONSE_SCHEMA,
+      protocol_version: PROTOCOL_VERSION,
+      request_id: request.request_id,
+      status: "ok",
+      result: await previewRequest(command, payload),
+    };
+  }
   if (!isDesktopResponse<T>(response)) {
     throw new Error("Desktop service returned an invalid response");
   }
