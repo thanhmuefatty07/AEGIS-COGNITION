@@ -960,7 +960,10 @@ def _cmd_design(args: list[str]) -> int:
 
     if sub == "route":
         if not rest:
-            print("Usage: aegis design route <query> [--mode operate] [--budget 2000] [--skills-dir <dir>]", file=sys.stderr)
+            print(
+                "Usage: aegis design route <query> [--mode operate] [--budget 2000] [--skills-dir <dir>]",
+                file=sys.stderr,
+            )
             return 2
         query = rest[0]
         mode_raw = "operate"

@@ -78,18 +78,15 @@ def emit_css_tokens(spec: DesignSystemSpec) -> str:
     light = [t for t in spec.tokens if t.theme == "light"]
 
     parts = ["@layer tokens {", "  :root {"]
-    for t in shared + dark:
-        parts.append(f"    {t.css_var_name()}: {t.value};")
+    parts.extend(f"    {t.css_var_name()}: {t.value};" for t in shared + dark)
     parts.append("  }")
     if dark:
         parts.append('  :root[data-theme="dark"] {')
-        for t in dark:
-            parts.append(f"    {t.css_var_name()}: {t.value};")
+        parts.extend(f"    {t.css_var_name()}: {t.value};" for t in dark)
         parts.append("  }")
     if light:
         parts.append('  :root[data-theme="light"] {')
-        for t in light:
-            parts.append(f"    {t.css_var_name()}: {t.value};")
+        parts.extend(f"    {t.css_var_name()}: {t.value};" for t in light)
         parts.append("  }")
     parts.append("}")
     return "\n".join(parts) + "\n"
@@ -117,7 +114,9 @@ def parse_design_md(text: str) -> DesignSystemSpec:
                 tok_name = cols[0]
                 tok_val = cols[1]
                 tok_type = cols[2] if len(cols) >= 3 else "color"
-                tok_theme = cols[3].lower() if len(cols) >= 4 and cols[3].lower() in {"dark", "light", "shared"} else "shared"
+                tok_theme = (
+                    cols[3].lower() if len(cols) >= 4 and cols[3].lower() in {"dark", "light", "shared"} else "shared"
+                )
                 tok_desc = cols[4] if len(cols) >= 5 else ""
                 if tok_val and not tok_val.startswith("---"):
                     tokens.append(
@@ -167,7 +166,7 @@ def audit_css_tokens(
             if tok.theme in ("dark", "light"):
                 theme_vars[tok.theme][tok.css_var_name()] = tok.value
 
-    for _, content in css_sources.items():
+    for content in css_sources.values():
         current_theme: Literal["dark", "light", "shared"] = "shared"
         brace_depth = 0
         theme_exit_depth = 0
@@ -175,7 +174,7 @@ def audit_css_tokens(
             if 'data-theme="light"' in raw_line:
                 current_theme = "light"
                 theme_exit_depth = brace_depth
-            elif 'data-theme="dark"' in raw_line or ":root" in raw_line and "light" not in raw_line:
+            elif 'data-theme="dark"' in raw_line or (":root" in raw_line and "light" not in raw_line):
                 current_theme = "dark"
                 theme_exit_depth = brace_depth
             brace_depth += raw_line.count("{") - raw_line.count("}")
@@ -190,20 +189,20 @@ def audit_css_tokens(
     distinct_z: dict[int, list[str]] = {}
     for file_path, content in css_sources.items():
         for lineno, raw_line in enumerate(content.splitlines(), 1):
-            for used in _CSS_VAR_USE_RE.findall(raw_line):
-                if used not in defined_vars:
-                    findings.append(
-                        StaticAuditFinding(
-                            rule_id="TOK-UNDEFINED-VAR",
-                            severity="P1",
-                            category="token",
-                            oracle="CSS var(--*) resolves to declared token",
-                            message=f"Undefined CSS custom property `{used}`",
-                            file_path=file_path,
-                            line=lineno,
-                            evidence=raw_line.strip()[:120],
-                        )
-                    )
+            findings.extend(
+                StaticAuditFinding(
+                    rule_id="TOK-UNDEFINED-VAR",
+                    severity="P1",
+                    category="token",
+                    oracle="CSS var(--*) resolves to declared token",
+                    message=f"Undefined CSS custom property `{used}`",
+                    file_path=file_path,
+                    line=lineno,
+                    evidence=raw_line.strip()[:120],
+                )
+                for used in _CSS_VAR_USE_RE.findall(raw_line)
+                if used not in defined_vars
+            )
             if _ZOOM_RE.search(raw_line):
                 findings.append(
                     StaticAuditFinding(

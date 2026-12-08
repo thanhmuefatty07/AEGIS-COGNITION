@@ -6,7 +6,7 @@ Extracts the strongest verified mechanisms from Group E:
 - `ChromeDevTools/chrome-devtools-mcp`: redundant `StaticText` child pruning &
   Reference-over-Value semantic summaries.
 - `browserbase/stagehand`: fail-closed snapshot generation epoch ID (`STALE_SNAPSHOT_ID_ERROR`).
-- `mapbox/pixelmatch` v8: clean-room OKLab + HyAB + N×N `window_size` + `ignore_mask`
+- `mapbox/pixelmatch` v8: clean-room OKLab + HyAB + NxN `window_size` + `ignore_mask`
   gated strictly on an approved baseline (`desktop/AGENTS.md`).
 - `dequelabs/axe-core`: violations-only projection (~470 tokens vs 2.13M raw JSON).
 """
@@ -19,7 +19,7 @@ import math
 import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from .models import VisualDiffResult
 
@@ -93,9 +93,7 @@ class CompactSnapshot:
 
     def resolve_ref(self, expected_epoch: int, ref_id: str) -> str:
         if expected_epoch != self.epoch:
-            raise ValueError(
-                f"STALE_SNAPSHOT_ID_ERROR: expected epoch {expected_epoch}, current epoch {self.epoch}"
-            )
+            raise ValueError(f"STALE_SNAPSHOT_ID_ERROR: expected epoch {expected_epoch}, current epoch {self.epoch}")
         if ref_id not in self.refs:
             raise KeyError(f"UNKNOWN_SNAPSHOT_REF: {ref_id}")
         return self.refs[ref_id]
@@ -131,7 +129,7 @@ def format_compact_snapshot(
         if compact and role in _STRUCTURAL_WRAPPERS and not name:
             for child in children:
                 if isinstance(child, Mapping):
-                    _walk(child, depth, parent_name)
+                    _walk(cast(Mapping[str, Any], child), depth, parent_name)
             return
 
         is_inter = bool(node.get("interactive")) or role in _INTERACTIVE_ROLES
@@ -152,7 +150,7 @@ def format_compact_snapshot(
         next_parent = name or parent_name
         for child in children:
             if isinstance(child, Mapping):
-                _walk(child, depth + (1 if include else 0), next_parent)
+                _walk(cast(Mapping[str, Any], child), depth + (1 if include else 0), next_parent)
 
     _walk(ax_tree, 0, "")
     return CompactSnapshot(epoch=epoch, origin=origin, refs=refs, lines=tuple(lines))
@@ -167,31 +165,40 @@ def diff_snapshot_lines(before: Sequence[str], after: Sequence[str]) -> list[str
 def project_axe_violations(raw_axe_report: Mapping[str, Any]) -> dict[str, Any]:
     """Project massive raw axe JSON (~2.1M tokens) to concise violation records (~470 tokens)."""
 
-    violations = raw_axe_report.get("violations") or []
-    incomplete = raw_axe_report.get("incomplete") or []
+    raw_violations = raw_axe_report.get("violations")
+    violations: list[Any] = cast(list[Any], raw_violations) if isinstance(raw_violations, list) else []
+    raw_incomplete = raw_axe_report.get("incomplete")
+    incomplete_count = (
+        len(cast(Sequence[Any], raw_incomplete))
+        if isinstance(raw_incomplete, Sequence) and not isinstance(raw_incomplete, (str, bytes))
+        else 0
+    )
     projected_violations: list[dict[str, Any]] = []
     for v in violations:
         if not isinstance(v, Mapping):
             continue
-        nodes = v.get("nodes") or []
-        targets = []
+        v_map = cast(Mapping[str, Any], v)
+        raw_nodes = v_map.get("nodes")
+        nodes: list[Any] = cast(list[Any], raw_nodes) if isinstance(raw_nodes, list) else []
+        targets: list[Any] = []
         for n in nodes[:5]:
             if isinstance(n, Mapping):
-                t = n.get("target")
+                n_map = cast(Mapping[str, Any], n)
+                t = n_map.get("target")
                 if t:
                     targets.append(t)
         projected_violations.append(
             {
-                "id": v.get("id"),
-                "impact": v.get("impact"),
-                "help": v.get("help"),
+                "id": v_map.get("id"),
+                "impact": v_map.get("impact"),
+                "help": v_map.get("help"),
                 "node_count": len(nodes),
                 "sample_targets": targets,
             }
         )
     return {
         "violation_count": len(projected_violations),
-        "incomplete_count": len(incomplete) if isinstance(incomplete, Sequence) else 0,
+        "incomplete_count": incomplete_count,
         "violations": projected_violations,
     }
 
@@ -232,7 +239,7 @@ def pixelmatch_rgba_bytes(
     window_size: int = 16,
     ignore_mask: Sequence[int] | None = None,
 ) -> VisualDiffResult:
-    """Perceptual OKLab+HyAB pixel diff with N×N local-defect window & approved-baseline gate."""
+    """Perceptual OKLab+HyAB pixel diff with NxN local-defect window & approved-baseline gate."""
 
     if not approved_baseline_sha256 or not approved_baseline_sha256.strip():
         raise ValueError("approved_baseline_sha256 is required (no ungrounded pixel parity claims)")
@@ -263,8 +270,14 @@ def pixelmatch_rgba_bytes(
         if b_slice == c_slice:
             continue
         delta = _oklab_hyab_abs(
-            b_slice[0], b_slice[1], b_slice[2], b_slice[3],
-            c_slice[0], c_slice[1], c_slice[2], c_slice[3],
+            b_slice[0],
+            b_slice[1],
+            b_slice[2],
+            b_slice[3],
+            c_slice[0],
+            c_slice[1],
+            c_slice[2],
+            c_slice[3],
         )
         if delta > max_delta:
             diff_grid[idx] = 1

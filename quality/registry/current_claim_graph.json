@@ -1138,8 +1138,8 @@
     "future_obligations": 20,
     "invariants": 46,
     "mapped_surfaces": 24,
-    "surfaces": 338,
-    "unmapped_surfaces": 314,
+    "surfaces": 339,
+    "unmapped_surfaces": 315,
     "unmapped_verifications": 35,
     "unresolved_code_references": 0,
     "verifications": 92
@@ -4401,13 +4401,13 @@
     "all_surfaces_mapped": false,
     "critical_high_risk_mapped": false,
     "criticality_known": false,
-    "unmapped_surface_count": 314
+    "unmapped_surface_count": 315
   },
   "mode": "SHADOW",
   "phase": "PHASE_1_CLAIM_EVIDENCE_GRAPH",
   "schema": "aese-shadow-claim-evidence-graph-v1",
-  "source_head": "97ba4956f0f4c0b998624d3a8bd86c2540f91bac",
-  "source_tree_sha256": "3d9e9cfa0213beaeb857b3fed214eb31015525eefe870098699127cacf01084e",
+  "source_head": "3f3a9da8dc6e11d9c0d0353377ac10d52113cf06",
+  "source_tree_sha256": "4e702962954a24ad8ed369bb756316ba11f33585f79195a7a4300c8d070e88b0",
   "status": "SHADOW_GRAPH_PARTIAL_MAPPING_SELECTION_DISABLED",
   "surfaces": [
     {
@@ -6201,6 +6201,19 @@
       "kind": "PYTHON_TEST",
       "mapping_status": "NOT_MAPPED",
       "path": "tests/test_constitution_audit_gates.py",
+      "release_critical": "UNKNOWN",
+      "release_criticality": "UNKNOWN",
+      "risk": "UNKNOWN",
+      "security_criticality": "UNKNOWN",
+      "target": null,
+      "unknown_dependency_policy": "INVALIDATE_CONSERVATIVELY"
+    },
+    {
+      "claim_refs": [],
+      "id": "AESE-PYTHON_TEST-BDC1066246F74AFF",
+      "kind": "PYTHON_TEST",
+      "mapping_status": "NOT_MAPPED",
+      "path": "tests/test_design_agent.py",
       "release_critical": "UNKNOWN",
       "release_criticality": "UNKNOWN",
       "risk": "UNKNOWN",
@@ -9768,6 +9781,6 @@
       "source_id": "AESE-011"
     }
   ],
-  "worktree_epoch": "d50002273952f683c5aa3daae715526b6853fa81d665cb717f10e8574e53f337",
+  "worktree_epoch": "9442183429057d79d5fbbb7db7b8d129df7c89a839cf5ce869cd3e090404acc8",
   "worktree_status": "DIRTY"
 }

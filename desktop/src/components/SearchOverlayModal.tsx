@@ -128,6 +128,29 @@ export function SearchOverlayModal({
                 onClose();
                 return;
               }
+              if (event.key === "Tab") {
+                const focusables = Array.from(
+                  event.currentTarget.querySelectorAll<HTMLElement>(
+                    'input:not([disabled]), button:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+                  ),
+                );
+                if (focusables.length > 0) {
+                  const first = focusables[0];
+                  const last = focusables[focusables.length - 1];
+                  const active = document.activeElement as HTMLElement | null;
+                  if (event.shiftKey && (!active || active === first || !event.currentTarget.contains(active))) {
+                    event.preventDefault();
+                    last.focus();
+                    return;
+                  }
+                  if (!event.shiftKey && (!active || active === last || !event.currentTarget.contains(active))) {
+                    event.preventDefault();
+                    first.focus();
+                    return;
+                  }
+                }
+                return;
+              }
               if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
               event.preventDefault();
               if (totalOptions <= 0 || noMatchQuery) return;
