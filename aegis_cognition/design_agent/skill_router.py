@@ -79,10 +79,13 @@ def verify_skill_supply_chain(
         return False, "LOCKFILE_REQUIRED"
 
     # Run AEGIS static supply-chain auditor on an isolated clean temp directory.
+    # Resolve the temp dir so OS firmware symlinks (e.g. macOS `/var` -> `/private/var`)
+    # do not trip the discovery-root symlink-chain check.
     with tempfile.TemporaryDirectory(prefix="aegis_skill_audit_") as tmp_dir:
-        tmp_path = Path(tmp_dir) / "SKILL.md"
+        resolved_dir = Path(tmp_dir).resolve()
+        tmp_path = resolved_dir / "SKILL.md"
         tmp_path.write_text(skill.content, encoding="utf-8")
-        report = check_skills([tmp_path], allowed_discovery_roots=[tmp_dir], fail_on_review=False)
+        report = check_skills([tmp_path], allowed_discovery_roots=[resolved_dir], fail_on_review=False)
         if report.verdict == "BLOCK" or report.verdict == "INCOMPLETE":
             reasons = ",".join(f.rule_id for f in report.findings[:4]) or ",".join(report.errors[:2])
             return False, f"SUPPLY_CHAIN_{report.verdict}:{reasons or 'blocked'}"

@@ -1060,12 +1060,12 @@ export async function desktopRequest<T>(
   let response: unknown;
   if (nativeRuntime) {
     const frame = JSON.stringify(request);
-    const tauriCmd = HOST_CONFIRM_EXTENSION_COMMANDS.has(command)
-      ? "host_confirm_extension_action"
+    const rawResponse = HOST_CONFIRM_EXTENSION_COMMANDS.has(command)
+      ? await invoke<string>("host_confirm_extension_action", { frame })
       : command === "workspace.open_external"
-        ? "host_open_external_path"
-        : "desktop_request";
-    response = JSON.parse(await invoke<string>(tauriCmd, { frame }));
+        ? await invoke<string>("host_open_external_path", { frame })
+        : await invoke<string>("desktop_request", { frame });
+    response = JSON.parse(rawResponse);
   } else {
     const { previewRequest } = await import("./preview_backend");
     response = {
