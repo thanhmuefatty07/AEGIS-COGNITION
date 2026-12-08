@@ -34,12 +34,18 @@ test("every frontend desktopRequest command is authorized or host-mediated in Ta
     [...authBody.matchAll(/"([a-z0-9_.]+)"/g)].map((m) => m[1]),
   );
 
-  assert.equal(
-    protocolSource.includes("invoke<string>(tauriCmd, { frame })") ||
-      protocolSource.includes("invoke(tauriCmd"),
-    true,
-    "protocol.ts must dispatch native desktop requests through invoke(tauriCmd)",
-  );
+  for (const fnName of [
+    "host_confirm_extension_action",
+    "host_open_external_path",
+    "desktop_request",
+  ]) {
+    assert.equal(
+      protocolSource.includes(`invoke<string>("${fnName}", { frame })`) ||
+        protocolSource.includes(`invoke("${fnName}", { frame })`),
+      true,
+      `protocol.ts must statically invoke ${fnName}`,
+    );
+  }
 
   const hostMediatedInvokes = new Map();
   const routedPairs = [
