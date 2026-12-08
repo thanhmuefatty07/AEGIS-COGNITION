@@ -19,20 +19,8 @@ impl Default for A2uiCatalogPolicy {
         let mut catalogs = BTreeSet::new();
         catalogs.insert("aegis-workbench-v1".to_string());
         let components = [
-            "Alert",
-            "Badge",
-            "Button",
-            "Card",
-            "Checkbox",
-            "Input",
-            "List",
-            "Metric",
-            "Modal",
-            "Select",
-            "Stack",
-            "Table",
-            "Tabs",
-            "Text",
+            "Alert", "Badge", "Button", "Card", "Checkbox", "Input", "List", "Metric", "Modal",
+            "Select", "Stack", "Table", "Tabs", "Text",
         ]
         .into_iter()
         .map(String::from)

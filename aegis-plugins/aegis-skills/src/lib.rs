@@ -478,9 +478,7 @@ pub fn slice_markdown_sections(
                 pending_heading.clear();
                 in_heading = true;
             }
-            Event::End(TagEnd::Heading(
-                HeadingLevel::H1 | HeadingLevel::H2 | HeadingLevel::H3,
-            )) => {
+            Event::End(TagEnd::Heading(HeadingLevel::H1 | HeadingLevel::H2 | HeadingLevel::H3)) => {
                 in_heading = false;
                 if !pending_heading.trim().is_empty() {
                     cur_heading = pending_heading.trim().to_string();
@@ -536,11 +534,7 @@ pub fn slice_markdown_sections(
         })
         .collect();
 
-    scored.sort_by(|(idx_a, a), (idx_b, b)| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| idx_a.cmp(idx_b))
-    });
+    scored.sort_by(|(idx_a, a), (idx_b, b)| b.score.cmp(&a.score).then_with(|| idx_a.cmp(idx_b)));
 
     let mut out = Vec::new();
     let mut used = 0usize;

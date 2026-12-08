@@ -92,7 +92,8 @@ fn is_interactive_role(role: &str) -> bool {
 
 fn is_structural_wrapper(node: &AxNode) -> bool {
     let role = node.role.to_ascii_lowercase();
-    matches!(role.as_str(), "generic" | "none" | "presentation" | "group") && node.name.trim().is_empty()
+    matches!(role.as_str(), "generic" | "none" | "presentation" | "group")
+        && node.name.trim().is_empty()
 }
 
 pub fn format_compact_snapshot(
@@ -159,7 +160,9 @@ pub fn format_compact_snapshot(
                     .as_deref()
                     .map(|v| format!(" value=\"{}\"", v.replace(['\r', '\n'], " ")))
                     .unwrap_or_default();
-                lines.push(format!("{indent}- {role_lower} \"{clean_name}\" [ref={ref_id}]{val_part}"));
+                lines.push(format!(
+                    "{indent}- {role_lower} \"{clean_name}\" [ref={ref_id}]{val_part}"
+                ));
             } else {
                 lines.push(format!("{indent}- {role_lower} \"{clean_name}\""));
             }
@@ -171,7 +174,15 @@ pub fn format_compact_snapshot(
             Some(trimmed_name)
         };
         for child in &node.children {
-            walk(child, depth + usize::from(include), next_parent, opts, lines, refs, next_ref);
+            walk(
+                child,
+                depth + usize::from(include),
+                next_parent,
+                opts,
+                lines,
+                refs,
+                next_ref,
+            );
         }
     }
 
