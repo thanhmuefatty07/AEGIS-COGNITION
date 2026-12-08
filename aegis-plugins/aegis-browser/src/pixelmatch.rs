@@ -117,7 +117,14 @@ fn has_many_siblings(img: &[u8], x1: usize, y1: usize, width: usize, height: usi
 }
 
 /// Vysniauskas 2009 anti-aliased edge classifier in 3x3 neighborhood.
-fn is_antialiased(img1: &[u8], x1: usize, y1: usize, width: usize, height: usize, img2: &[u8]) -> bool {
+fn is_antialiased(
+    img1: &[u8],
+    x1: usize,
+    y1: usize,
+    width: usize,
+    height: usize,
+    img2: &[u8],
+) -> bool {
     let x0 = x1.saturating_sub(1);
     let y0 = y1.saturating_sub(1);
     let x2 = (x1 + 1).min(width - 1);
@@ -302,8 +309,7 @@ pub fn pixelmatch_rgba(
         let mut worst = 0usize;
         for y in 0..=(height - win) {
             for x in 0..=(width - win) {
-                let count = prefix[(y + win) * stride + (x + win)]
-                    + prefix[y * stride + x]
+                let count = prefix[(y + win) * stride + (x + win)] + prefix[y * stride + x]
                     - prefix[(y + win) * stride + x]
                     - prefix[y * stride + (x + win)];
                 if count > worst {

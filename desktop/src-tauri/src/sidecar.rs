@@ -937,9 +937,9 @@ impl AsyncSidecarClient {
                                 break;
                             }
                             if let Ok(stream) = stream_res {
-                                let Some(slot) =
-                                    DaemonConnectionSlot::try_acquire(&client.active_daemon_connections)
-                                else {
+                                let Some(slot) = DaemonConnectionSlot::try_acquire(
+                                    &client.active_daemon_connections,
+                                ) else {
                                     drop(client);
                                     continue;
                                 };

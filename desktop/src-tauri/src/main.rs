@@ -115,19 +115,16 @@ impl WorkspaceAuthority {
     }
 }
 
+#[cfg(windows)]
 fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn canonical_directory(path: &Path, operation: &str) -> Result<PathBuf, String> {
@@ -2044,7 +2041,8 @@ fn main() {
             .expect("host-mediated validator must accept extensions.set_state");
         assert_eq!(cmd, "extensions.set_state");
         assert_eq!(subj, "demo-skill");
-        let bad_ext = serde_json::json!({ "command": "service.shutdown", "payload": {} }).to_string();
+        let bad_ext =
+            serde_json::json!({ "command": "service.shutdown", "payload": {} }).to_string();
         assert!(super::validate_host_mediated_extension_frame(&bad_ext).is_err());
 
         // P2-06: Release builds prefer bundled sidecar before AEGIS_DESKTOP_SERVICE env var.

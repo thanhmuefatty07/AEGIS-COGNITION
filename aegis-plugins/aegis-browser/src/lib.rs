@@ -361,7 +361,10 @@ mod tests {
         let wrapped = boundary.wrap("https://example.com", &hostile);
         assert!(wrapped.contains("AEGIS_PAGE_CONTENT_ESCAPED"));
         assert!(wrapped.contains("[REDACTED_NONCE]"));
-        assert!(wrapped.starts_with(&format!("--- AEGIS_PAGE_CONTENT nonce={}", boundary.nonce())));
+        assert!(wrapped.starts_with(&format!(
+            "--- AEGIS_PAGE_CONTENT nonce={}",
+            boundary.nonce()
+        )));
     }
 
     #[test]
@@ -393,7 +396,10 @@ mod tests {
             Err(BrowserError::Driver(_))
         ));
 
-        let diff = snapshot::diff_snapshot_lines(&snap.lines, &["- button \"Saved\" [ref=@e1]".to_string()]);
+        let diff = snapshot::diff_snapshot_lines(
+            &snap.lines,
+            &["- button \"Saved\" [ref=@e1]".to_string()],
+        );
         assert_eq!(diff.len(), 2);
     }
 
@@ -420,7 +426,8 @@ mod tests {
             ..Default::default()
         };
         let mut out = vec![0u8; w * h * 4];
-        let rep = pixelmatch::pixelmatch_rgba(&img1, &img2, w, h, &opts, None, Some(&mut out)).unwrap();
+        let rep =
+            pixelmatch::pixelmatch_rgba(&img1, &img2, w, h, &opts, None, Some(&mut out)).unwrap();
         assert_eq!(rep.total_diff_pixels, 16);
         assert_eq!(rep.max_window_diff, 16);
 
@@ -430,7 +437,8 @@ mod tests {
                 mask[y * w + x] = 1;
             }
         }
-        let rep_masked = pixelmatch::pixelmatch_rgba(&img1, &img2, w, h, &opts, Some(&mask), None).unwrap();
+        let rep_masked =
+            pixelmatch::pixelmatch_rgba(&img1, &img2, w, h, &opts, Some(&mask), None).unwrap();
         assert_eq!(rep_masked.total_diff_pixels, 0);
         assert_eq!(rep_masked.max_window_diff, 0);
     }
