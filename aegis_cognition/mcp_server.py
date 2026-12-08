@@ -2890,6 +2890,54 @@ class AegisMcpServer:
             read_only=True,
             handler=self._tool_acp_discover,
         )
+        self.catalog.register(
+            name="design_route_skills",
+            description="Route design-agent skills via external BM25 + L3 section slicing within a token budget.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "surface_mode": {"type": "string", "enum": ["operate", "read", "market", "play"]},
+                    "budget_tokens": {"type": "integer", "minimum": 128, "maximum": 8000},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 8},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            handler=self._tool_design_route_skills,
+        )
+        self.catalog.register(
+            name="design_audit_surface",
+            description="Run deterministic anti-slop, a11y, security, and token audits on a workspace UI directory.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "relative_path": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "surface_mode": {"type": "string", "enum": ["operate", "read", "market", "play"]},
+                },
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            handler=self._tool_design_audit_surface,
+        )
+        self.catalog.register(
+            name="design_validate_tokens",
+            description="Validate DESIGN.md tokens, W3C DTCG parity, luminance order, and CSS variables.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "relative_path": {"type": "string", "minLength": 1, "maxLength": 1024},
+                },
+                "required": ["relative_path"],
+                "additionalProperties": False,
+            },
+            hot=False,
+            read_only=True,
+            handler=self._tool_design_validate_tokens,
+        )
 
     def _tool_discover(self, args: Mapping[str, Any], session: _McpSessionState) -> dict[str, Any]:
         query = str(args.get("query", ""))
@@ -4286,6 +4334,64 @@ class AegisMcpServer:
             "agents": agents,
             "registry_entries": registry_entries,
             "registry_error": registry_error,
+        }
+
+    def _resolve_design_target(self, relative_path: str) -> Path:
+        candidate = (self.workspace_root / relative_path).resolve()
+        ws_root = self.workspace_root.resolve()
+        if not candidate.is_relative_to(ws_root):
+            raise ExtensionError(f"path escapes workspace root: {relative_path!r}")
+        if not candidate.exists():
+            raise ExtensionError(f"design path not found: {relative_path!r}")
+        return candidate
+
+    def _tool_design_route_skills(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        from .design_agent import ProgressiveSkillRouter, SkillDescriptor, validate_surface_mode
+
+        query = str(args["query"])
+        mode = validate_surface_mode(str(args.get("surface_mode", "operate")))
+        budget = max(128, min(8_000, int(args.get("budget_tokens", 2_000))))
+        top_k = max(1, min(8, int(args.get("top_k", 3))))
+        router = ProgressiveSkillRouter(min_words=10)
+        builtin_dir = self.workspace_root / "aegis-plugins" / "aegis-skills" / "skills"
+        if builtin_dir.is_dir():
+            router.register_directory(builtin_dir)
+        if router.indexed_count == 0:
+            router.register(
+                SkillDescriptor(
+                    name="design-agent-skill",
+                    description="Operate/read/market/play UI design, DESIGN.md tokens, a11y, and critique",
+                    content="# Overview\nFollow surface_mode restraint, WCAG 2.2 AA 24px targets, and CSPRNG content boundaries.",
+                )
+            )
+        return router.route(query, surface_mode=mode, top_k=top_k, budget_tokens=budget).as_dict()
+
+    def _tool_design_audit_surface(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        from .design_agent import audit_directory, validate_surface_mode
+
+        rel = str(args.get("relative_path", "desktop/src"))
+        mode = validate_surface_mode(str(args.get("surface_mode", "operate")))
+        target = self._resolve_design_target(rel)
+        findings = audit_directory(target, surface_mode=mode)
+        return {
+            "surface_mode": mode,
+            "target": rel,
+            "total_findings": len(findings),
+            "blocking_count": sum(1 for f in findings if f.severity in {"P0", "P1"}),
+            "findings": [f.as_dict() for f in findings[:64]],
+        }
+
+    def _tool_design_validate_tokens(self, args: Mapping[str, Any], _session: _McpSessionState) -> dict[str, Any]:
+        from .design_agent import validate_design_system_path
+
+        rel = str(args["relative_path"])
+        target = self._resolve_design_target(rel)
+        findings = validate_design_system_path(target)
+        return {
+            "target": rel,
+            "valid": len(findings) == 0,
+            "total_findings": len(findings),
+            "findings": [f.as_dict() for f in findings[:64]],
         }
 
     def handle_jsonrpc_message(

@@ -39,10 +39,20 @@ const previewRuns = new Map<string, PreviewRun>();
 const previewDesktopRuns = new Map<string, PreviewDesktopRun>();
 const previewConnections = new Map<string, Record<string, unknown>>();
 const previewCapabilityState = { revision: 0, records: [] as Array<Record<string, unknown>> };
+function initialPreviewTheme(): "system" | "dark" | "light" {
+  try {
+    const saved = typeof window !== "undefined" ? window.localStorage?.getItem("aegis-theme") : null;
+    if (saved === "dark" || saved === "light" || saved === "system") return saved;
+  } catch {
+    // Ignore storage access errors in restricted or non-DOM test environments.
+  }
+  return "system";
+}
+
 const previewSettings = {
   revision: 0,
   settings: {
-    theme: "system" as const,
+    theme: initialPreviewTheme(),
     font_size_preset: "Grande" as const,
     proxy_mode: "Direct" as const,
     permission_mode: "Ask every time" as const,

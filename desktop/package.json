@@ -7,18 +7,18 @@
     "dev": "vite --host 127.0.0.1",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test test/model-selection.test.mjs test/mcp-setup-suggestions.test.mjs test/workbench-core.test.mjs test/virtual-window.test.mjs && vitest run --dir test --exclude \"**/*.test.mjs\" --exclude \"**/e2e/**\" --maxWorkers=1",
+    "test": "node --test test/model-selection.test.mjs test/mcp-setup-suggestions.test.mjs test/workbench-core.test.mjs test/virtual-window.test.mjs test/ipc-contract-parity.test.mjs && vitest run --dir test --exclude \"**/*.test.mjs\" --exclude \"**/e2e/**\" --maxWorkers=1",
     "test:e2e": "npm run build && playwright test --timeout=60000",
     "tauri": "tauri",
     "sidecar:build": "node packaging/run_sidecar_build.mjs",
     "tauri:build": "tauri build --config src-tauri/tauri.bundle.conf.json"
   },
   "dependencies": {
+    "@base-ui/react": "^1.9.0",
     "@tauri-apps/api": "2.11.1",
     "lucide-react": "1.31.0",
     "react": "19.2.8",
-    "react-dom": "19.2.8",
-    "thinking-orbs": "0.3.2"
+    "react-dom": "19.2.8"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.13.0",

@@ -1,7 +1,11 @@
-import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, RefObject } from "react";
+import { lazy, Suspense, useRef, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import type { Conversation, ConversationSnapshot, DesktopRunStatus, WorkspaceSnapshot } from "../protocol";
 import { deriveTaskState, taskStateLabel } from "../task_state.js";
 import { AegisBrandLogo, Icon } from "./DesktopIcon";
+
+const SidebarActionMenu = lazy(() =>
+  import("./SidebarActionMenu").then((m) => ({ default: m.SidebarActionMenu })),
+);
 
 export type SidebarViewProps = {
   sidebarCollapsed: boolean;
@@ -37,6 +41,8 @@ export type SidebarViewProps = {
   onOpenProjectSettings: () => void;
   onSelectConversation: (id: string) => void;
   onToggleSessionMenu: (id: string) => void;
+  onCloseSessionMenu?: () => void;
+  onCloseProjectMenu?: () => void;
   onInspectConversation: (id: string, tab: "activity" | "context") => void;
   onPointerDownResize: (event: ReactPointerEvent<HTMLDivElement>) => void;
   onPointerMoveResize: (event: ReactPointerEvent<HTMLDivElement>) => void;
@@ -81,6 +87,8 @@ export function SidebarView({
   onOpenProjectSettings,
   onSelectConversation,
   onToggleSessionMenu,
+  onCloseSessionMenu,
+  onCloseProjectMenu,
   onInspectConversation,
   onPointerDownResize,
   onPointerMoveResize,
@@ -89,6 +97,9 @@ export function SidebarView({
   onLostPointerCaptureResize,
   onKeyDownResize,
 }: SidebarViewProps) {
+  const sessionMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const projectMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+
   const renderSessionRow = (item: Conversation) => {
     const run = desktopRunStatuses[item.conversation_id] ?? null;
     const taskState = deriveTaskState(
@@ -105,6 +116,7 @@ export function SidebarView({
         <button
           className="session-row thread-item-main"
           type="button"
+          aria-current={item.conversation_id === activeConversationId ? "true" : undefined}
           disabled={conversationActionBusy || projectSwitcherBusy}
           onClick={() => onSelectConversation(item.conversation_id)}
         >
@@ -119,24 +131,36 @@ export function SidebarView({
           )}
         </button>
         <button
+          ref={sessionMenuOpen === item.conversation_id ? sessionMenuTriggerRef : undefined}
           className="session-row-action thread-item-more"
           type="button"
           disabled={conversationActionBusy || projectSwitcherBusy}
-          onClick={() => onToggleSessionMenu(item.conversation_id)}
+          aria-haspopup="menu"
+          aria-expanded={sessionMenuOpen === item.conversation_id}
           aria-label={`More actions for ${displaySessionTitle(item.title)}`}
           title="More actions"
+          onClick={(event) => {
+            sessionMenuTriggerRef.current = event.currentTarget;
+            onToggleSessionMenu(item.conversation_id);
+          }}
         >
           <Icon name="more" size={16} />
         </button>
         {sessionMenuOpen === item.conversation_id && (
-          <div className="session-row-menu" role="menu">
-            <button type="button" role="menuitem" onClick={() => onInspectConversation(item.conversation_id, "activity")}>
-              Open activity
-            </button>
-            <button type="button" role="menuitem" onClick={() => onInspectConversation(item.conversation_id, "context")}>
-              Inspect context
-            </button>
-          </div>
+          <Suspense fallback={null}>
+            <SidebarActionMenu
+              className="session-row-menu"
+              anchorRef={sessionMenuTriggerRef}
+              items={[
+                { label: "Open activity", onSelect: () => onInspectConversation(item.conversation_id, "activity") },
+                { label: "Inspect context", onSelect: () => onInspectConversation(item.conversation_id, "context") },
+              ]}
+              onClose={() => {
+                if (onCloseSessionMenu) onCloseSessionMenu();
+                else if (sessionMenuOpen === item.conversation_id) onToggleSessionMenu(item.conversation_id);
+              }}
+            />
+          </Suspense>
         )}
       </div>
     );
@@ -178,7 +202,7 @@ export function SidebarView({
               <Icon name="plus" size={16} />
             </button>
           )}
-          <button className="sidebar-toggle" type="button" onClick={onToggleSidebar} aria-label="Toggle sidebar">
+          <button className="sidebar-toggle" type="button" onClick={onToggleSidebar} aria-label="Toggle sidebar" aria-expanded={!sidebarCollapsed}>
             <Icon name="sidebar" size={16} />
           </button>
         </div>
@@ -201,6 +225,7 @@ export function SidebarView({
             <button
               className={`reference-nav-item ${destination === "plugins" ? "active" : ""}`}
               type="button"
+              aria-current={destination === "plugins" ? "page" : undefined}
               onClick={() => onOpenDestination("plugins")}
             >
               <span className="reference-nav-icon">
@@ -222,7 +247,7 @@ export function SidebarView({
                   type="button"
                   onClick={(event) => onToggleProjectSwitcher(event.currentTarget)}
                   aria-label={activeProjectId ? "Switch project" : "Choose project"}
-                  aria-haspopup="menu"
+                  aria-haspopup="dialog"
                   aria-expanded={projectSwitcherOpen}
                   title={activeProjectId ? "Switch project" : "Choose project"}
                 >
@@ -239,7 +264,7 @@ export function SidebarView({
                 type="button"
                 onClick={(event) => onToggleProjectSwitcher(event.currentTarget)}
                 title={activeProjectPath ?? "Switch project"}
-                aria-haspopup="menu"
+                aria-haspopup="dialog"
                 aria-expanded={projectSwitcherOpen}
               >
                 <span className="project-chevron">
@@ -253,6 +278,7 @@ export function SidebarView({
               {!sidebarCollapsed && (
                 <span className="project-menu-anchor">
                   <button
+                    ref={projectMenuTriggerRef}
                     className="project-row-action project-menu-button"
                     type="button"
                     onClick={onToggleProjectMenu}
@@ -264,15 +290,21 @@ export function SidebarView({
                     <Icon name="more" size={16} />
                   </button>
                   {projectMenuOpen && (
-                    <div className="project-row-menu" role="menu">
-                      <span className="sidebar-mini-menu-title">Project actions</span>
-                      <button type="button" role="menuitem" onClick={onSwitchProjectFromMenu}>
-                        Switch project
-                      </button>
-                      <button type="button" role="menuitem" onClick={onOpenProjectSettings}>
-                        Project settings
-                      </button>
-                    </div>
+                    <Suspense fallback={null}>
+                      <SidebarActionMenu
+                        className="project-row-menu"
+                        anchorRef={projectMenuTriggerRef}
+                        groupLabel="Project actions"
+                        items={[
+                          { label: "Switch project", onSelect: onSwitchProjectFromMenu },
+                          { label: "Project settings", onSelect: onOpenProjectSettings },
+                        ]}
+                        onClose={() => {
+                          if (onCloseProjectMenu) onCloseProjectMenu();
+                          else if (projectMenuOpen) onToggleProjectMenu();
+                        }}
+                      />
+                    </Suspense>
                   )}
                 </span>
               )}
@@ -283,7 +315,7 @@ export function SidebarView({
                 className="project-row project-row-empty"
                 type="button"
                 onClick={(event) => onToggleProjectSwitcher(event.currentTarget)}
-                aria-haspopup="menu"
+                aria-haspopup="dialog"
                 aria-expanded={projectSwitcherOpen}
               >
                 <Icon name="folder" size={14} />
@@ -314,6 +346,7 @@ export function SidebarView({
           <button
             className={`footer-action utility-row ${destination === "settings" ? "active" : ""}`}
             type="button"
+            aria-current={destination === "settings" ? "page" : undefined}
             onClick={() => onOpenDestination("settings")}
             title="Settings"
             aria-label="Settings"
@@ -327,6 +360,7 @@ export function SidebarView({
             <button
               className={`footer-action utility-row ${destination === "plugins" ? "active" : ""}`}
               type="button"
+              aria-current={destination === "plugins" ? "page" : undefined}
               onClick={() => onOpenDestination("plugins")}
               title="Utilities"
               aria-label="Utilities"

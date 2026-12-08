@@ -624,7 +624,7 @@ test("Scenario 4: UI scale (Tall, Grande, Venti, Trenta) x viewport (640x480, 12
       // Test Project Switcher from Home composer under-bar trigger
       const composerTrigger = page.locator(".composer-under-action").first();
       await composerTrigger.click();
-      const projectMenu = page.getByRole("menu", { name: "Switch project" });
+      const projectMenu = page.getByRole("dialog", { name: "Switch project" });
       await expect(projectMenu).toBeVisible();
       const bounds = await projectMenu.boundingBox();
       expect(bounds).not.toBeNull();
@@ -648,7 +648,7 @@ test("Scenario 4: UI scale (Tall, Grande, Venti, Trenta) x viewport (640x480, 12
   }
   const sidebarSwitchBtn = page.getByRole("button", { name: "Switch project", exact: true });
   await sidebarSwitchBtn.click();
-  const sidebarMenu = page.getByRole("menu", { name: "Switch project" });
+  const sidebarMenu = page.getByRole("dialog", { name: "Switch project" });
   await expect(sidebarMenu).toBeVisible();
   const sidebarMenuBox = await sidebarMenu.boundingBox();
   expect(sidebarMenuBox).not.toBeNull();
@@ -721,7 +721,7 @@ test("Scenario 5: resize drag cancellation (Escape / blur) and outside-click dis
   // Open project switcher popover, resize viewport, and click outside to dismiss
   const projectTrigger = page.getByRole("button", { name: "Switch project", exact: true });
   await projectTrigger.click();
-  const projectMenu = page.getByRole("menu", { name: "Switch project" });
+  const projectMenu = page.getByRole("dialog", { name: "Switch project" });
   await expect(projectMenu).toBeVisible();
   await page.setViewportSize({ width: 1180, height: 760 });
   const menuBounds = await projectMenu.boundingBox();
@@ -1077,7 +1077,7 @@ test("Scenario 8: viewport x theme x reduced-motion matrix (640x480, 1280x800, 1
     if (section === "Projects") {
       const addProjectBtn = page.getByRole("button", { name: "Add project" });
       await addProjectBtn.click();
-      const switcherMenu = page.getByRole("menu", { name: "Switch project" });
+      const switcherMenu = page.getByRole("dialog", { name: "Switch project" });
       await expect(switcherMenu).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(switcherMenu).toHaveCount(0);

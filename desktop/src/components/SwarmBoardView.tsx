@@ -72,7 +72,7 @@ export function SwarmBoardView({
       </div>
 
       {boardMessages.length > 0 && (
-        <div className="subagent-event-list" aria-label="Swarm message board">
+        <div className="subagent-event-list" role="log" aria-label="Swarm message board">
           {boardMessages.slice(-6).map((msg) => (
             <div className="subagent-event" key={`board-${msg.seq}`}>
               <span className="activity-icon">
@@ -88,7 +88,7 @@ export function SwarmBoardView({
       )}
 
       {effectiveGraph && effectiveGraph.nodes.length > 0 && (
-        <div className="subagent-graph" aria-label="Subagent task graph">
+        <div className="subagent-graph" role="region" aria-label="Subagent task graph">
           <div className="eyebrow">Task graph</div>
           {effectiveGraph.nodes.map((node) => (
             <div className="subagent-graph-row" key={node.task_id}>

@@ -1,0 +1,133 @@
+@layer tokens {
+  :root {
+    --aegis-sidebar-width: 275px;
+    --aegis-toolbar-height: 52px;
+    --toolbar-height: 52px;
+    --aegis-content-width: 760px;
+    --work-width: 360px;
+    --control-size: 36px;
+    --aegis-ui-scale: 1;
+    --aegis-viewport-width: 100vw;
+    --aegis-viewport-height: 100vh;
+    --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+    --ease: cubic-bezier(0.23, 1, 0.32, 1);
+    --press-scale: 0.97;
+    --aegis-radius-row: 8px;
+    --aegis-radius-composer: 16px;
+    --aegis-shadow-composer: 0 2px 8px rgba(20, 31, 52, 0.045);
+    --radius-xs: 8px;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+    --radius-full: 999px;
+    --fast: 140ms;
+    --normal: 180ms;
+
+    /* Unified z-index hierarchy (`desktop/DESIGN.md`, closes P2-01) */
+    --z-base: 0;
+    --z-sticky: 10;
+    --z-panel: 20;
+    --z-popover: 40;
+    --z-modal: 60;
+    --z-toast: 80;
+  }
+
+  /* Root `rem` scaling replaces `#root { zoom }` so portaled popovers stay anchored (`P1-07`). */
+  :root[data-font-size="tall"] {
+    --aegis-ui-scale: 0.92;
+    font-size: 12.88px;
+  }
+  :root[data-font-size="grande"],
+  :root:not([data-font-size]) {
+    --aegis-ui-scale: 1;
+    font-size: 14px;
+  }
+  :root[data-font-size="venti"] {
+    --aegis-ui-scale: 1.08;
+    font-size: 15.12px;
+  }
+  :root[data-font-size="trenta"] {
+    --aegis-ui-scale: 1.16;
+    font-size: 16.24px;
+  }
+
+  :root[data-theme="dark"],
+  :root:not([data-theme="light"]) {
+    --surface-0: #0e1014;
+    --surface-1: #14171d;
+    --surface-2: #1a1e26;
+    --surface-3: #222732;
+    --surface-inset: #0b0d11;
+    --sidebar-surface: #101318;
+    --text-primary: #edf1f7;
+    --text-secondary: #c2cad8;
+    --text-muted: #9ba6b8;
+    --text-faint: #7d889b;
+    --line: rgba(255, 255, 255, 0.09);
+    --line-soft: rgba(255, 255, 255, 0.055);
+    --line-strong: rgba(255, 255, 255, 0.18);
+    --hover: rgba(255, 255, 255, 0.055);
+    --active: rgba(255, 255, 255, 0.09);
+    --accent: #5b9bff;
+    --accent-soft: rgba(91, 155, 255, 0.16);
+    --accent-contrast: #edf1f7;
+    --accent-on: #0e1014;
+    --focus-ring: #93c5fd;
+    --success: #4ade80;
+    --warning: #f59e0b;
+    --error: #f87171;
+    --error-soft: rgba(248, 113, 113, 0.15);
+    --selection-bg: rgba(91, 155, 255, 0.30);
+    --selection-fg: #f8fafc;
+    --subagent-live-bg: rgba(30, 48, 84, 0.50);
+    --subagent-live-fg: #dbeafe;
+    --subagent-result-bg: rgba(24, 58, 39, 0.48);
+    --subagent-result-fg: #dcfce7;
+    --subagent-cancel-bg: rgba(82, 27, 36, 0.45);
+    --subagent-cancel-fg: #fecaca;
+    --status-warning-bg: rgba(245, 158, 11, 0.14);
+    --status-warning-fg: #fcd34d;
+    --send-spinner-fg: #0e1014;
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%239ba6b8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
+  }
+
+  :root[data-theme="light"] {
+    --surface-0: #f7f8fa;
+    --surface-1: #ffffff;
+    --surface-2: #eef1f6;
+    --surface-3: #e3e7ef;
+    --surface-inset: #f1f3f8;
+    --sidebar-surface: #eff2f7;
+    --text-primary: #12161f;
+    --text-secondary: #2f3848;
+    --text-muted: #4a5568;
+    --text-faint: #647084;
+    --line: rgba(15, 23, 42, 0.11);
+    --line-soft: rgba(15, 23, 42, 0.06);
+    --line-strong: rgba(15, 23, 42, 0.22);
+    --hover: rgba(15, 23, 42, 0.05);
+    --active: rgba(15, 23, 42, 0.085);
+    --accent: #1d5fe0;
+    --accent-soft: rgba(29, 95, 224, 0.12);
+    --accent-contrast: #12161f;
+    --accent-on: #ffffff;
+    --focus-ring: #1d4ed8;
+    --success: #15803d;
+    --warning: #b45309;
+    --error: #b91c1c;
+    --error-soft: #fef2f2;
+    --selection-bg: rgba(29, 95, 224, 0.18);
+    --selection-fg: #0f172a;
+    --subagent-live-bg: #eff6ff;
+    --subagent-live-fg: #1e3a8a;
+    --subagent-result-bg: #f0fdf4;
+    --subagent-result-fg: #14532d;
+    --subagent-cancel-bg: #fef2f2;
+    --subagent-cancel-fg: #991b1b;
+    --status-warning-bg: #fffbeb;
+    --status-warning-fg: #92400e;
+    --send-spinner-fg: #ffffff;
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%234a5568' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
+  }
+}

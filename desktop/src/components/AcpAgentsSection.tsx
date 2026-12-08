@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Tabs } from "@base-ui/react/tabs";
 import {
   MODE_A_BADGE_META,
   MODE_B_BADGE_META,
@@ -54,140 +55,168 @@ export function ProviderAuthFlowsPanel({
         </span>
       </div>
 
-      <div className="auth-flow-tabs" role="tablist" aria-label="Provider connection flows">
-        {flows.map((flow) => {
-          const active = flow.mode === activeFlow.mode;
-          return (
-            <button
-              key={flow.mode}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              className={`auth-flow-tab ${active ? "active" : ""}`}
-              onClick={() => onSelectMode(flow.mode)}
-            >
-              {authFlowModeShortLabel(flow.mode)}
-            </button>
-          );
-        })}
-      </div>
+      <Tabs.Root
+        value={activeFlow.mode}
+        onValueChange={(value) => {
+          if (typeof value === "string") {
+            onSelectMode(value as AuthFlowSpec["mode"]);
+          }
+        }}
+      >
+        <Tabs.List className="auth-flow-tabs" aria-label="Provider connection flows">
+          {flows.map((flow) => {
+            const active = flow.mode === activeFlow.mode;
+            return (
+              <Tabs.Tab
+                key={flow.mode}
+                value={flow.mode}
+                className={`auth-flow-tab ${active ? "active" : ""}`}
+              >
+                {authFlowModeShortLabel(flow.mode)}
+              </Tabs.Tab>
+            );
+          })}
+        </Tabs.List>
 
-      {activeFlow.mode !== "api_key" && (
-        <div className="auth-flow-panel" role="tabpanel" aria-label={activeFlow.label}>
-          <div className="auth-flow-panel-copy">
-            <strong>{activeFlow.label}</strong>
-            {activeFlow.mode === "oauth2_pkce_loopback" && (
-              <>
-                <p>
-                  Clean-room OAuth 2.0 PKCE (S256) via system browser &amp; loopback redirect. Zero embedded client secrets or cookie scraping.
-                </p>
-                {activeFlow.authorization_endpoint && (
-                  <small className="auth-flow-meta">
-                    Authorize: <code>{activeFlow.authorization_endpoint}</code>
-                  </small>
-                )}
-                {activeFlow.token_endpoint && (
-                  <small className="auth-flow-meta">
-                    Token: <code>{activeFlow.token_endpoint}</code>
-                  </small>
-                )}
-              </>
-            )}
-            {activeFlow.mode === "oauth2_device_code" && (
-              <>
-                <p>
-                  RFC 8628 Device Authorization flow. Sign in on the vendor verification page using your own client configuration.
-                </p>
-                {activeFlow.device_authorization_endpoint && (
-                  <small className="auth-flow-meta">
-                    Device endpoint: <code>{activeFlow.device_authorization_endpoint}</code>
-                  </small>
-                )}
-              </>
-            )}
-            {activeFlow.mode === "cloud_adc_iam" && (
-              <>
-                <p>
-                  Uses Workload Identity or local Application Default Credentials for autonomous Mode B runtime calls.
-                </p>
-                <small className="auth-flow-meta">
-                  Env: <code>{activeFlow.env_var_hint ?? "GOOGLE_APPLICATION_CREDENTIALS"}</code>
-                  {activeFlow.cli_binary ? (
-                    <>
-                      {" "}
-                      · CLI: <code>{activeFlow.cli_binary} auth application-default login</code>
-                    </>
-                  ) : null}
-                </small>
-              </>
-            )}
-            {activeFlow.mode === "cli_delegated" && (
-              <>
-                <p>
-                  Consumer CLI login (<code>{activeFlow.cli_binary ?? "cli"}</code>) is strictly limited to{" "}
-                  <strong>Mode A (Human-Driven Interactive ACP)</strong>. AEGIS never extracts vendor OAuth tokens or routes consumer sessions into Swarm loops.
-                </p>
-              </>
-            )}
-            {activeFlow.mode === "loopback_bridge" && (
+        {activeFlow.mode === "api_key" ? (
+          <Tabs.Panel
+            value="api_key"
+            className="auth-flow-panel"
+            aria-label="Provider credential method"
+            render={(panelProps) => {
+              const { "aria-labelledby": _unusedLabelledBy, ...rest } = panelProps as Record<string, unknown>;
+              return <div {...rest} />;
+            }}
+          >
+            <div className="auth-flow-panel-copy">
+              <strong>{activeFlow.label}</strong>
               <p>
-                Connects only to an explicit local loopback Responses endpoint (<code>127.0.0.1</code>) without reading vendor storage or cookies.
+                Store an API key locally via your operating system credential manager or keyring.
               </p>
-            )}
-            {activeFlow.env_var_hint && activeFlow.mode !== "cloud_adc_iam" && (
-              <small className="auth-flow-meta">
-                Env hint: <code>{activeFlow.env_var_hint}</code>
-              </small>
-            )}
-            {activeFlow.default_scopes && activeFlow.default_scopes.length > 0 && (
-              <small className="auth-flow-meta">
-                Scopes: <code>{activeFlow.default_scopes.join(" ")}</code>
-              </small>
-            )}
-          </div>
+              {activeFlow.env_var_hint && (
+                <small className="auth-flow-meta">
+                  Env hint: <code>{activeFlow.env_var_hint}</code>
+                </small>
+              )}
+            </div>
+          </Tabs.Panel>
+        ) : (
+          <Tabs.Panel value={activeFlow.mode} className="auth-flow-panel">
+            <div className="auth-flow-panel-copy">
+              <strong>{activeFlow.label}</strong>
+              {activeFlow.mode === "oauth2_pkce_loopback" && (
+                <>
+                  <p>
+                    Clean-room OAuth 2.0 PKCE (S256) via system browser &amp; loopback redirect. Zero embedded client secrets or cookie scraping.
+                  </p>
+                  {activeFlow.authorization_endpoint && (
+                    <small className="auth-flow-meta">
+                      Authorize: <code>{activeFlow.authorization_endpoint}</code>
+                    </small>
+                  )}
+                  {activeFlow.token_endpoint && (
+                    <small className="auth-flow-meta">
+                      Token: <code>{activeFlow.token_endpoint}</code>
+                    </small>
+                  )}
+                </>
+              )}
+              {activeFlow.mode === "oauth2_device_code" && (
+                <>
+                  <p>
+                    RFC 8628 Device Authorization flow. Sign in on the vendor verification page using your own client configuration.
+                  </p>
+                  {activeFlow.device_authorization_endpoint && (
+                    <small className="auth-flow-meta">
+                      Device endpoint: <code>{activeFlow.device_authorization_endpoint}</code>
+                    </small>
+                  )}
+                </>
+              )}
+              {activeFlow.mode === "cloud_adc_iam" && (
+                <>
+                  <p>
+                    Uses Workload Identity or local Application Default Credentials for autonomous Mode B runtime calls.
+                  </p>
+                  <small className="auth-flow-meta">
+                    Env: <code>{activeFlow.env_var_hint ?? "GOOGLE_APPLICATION_CREDENTIALS"}</code>
+                    {activeFlow.cli_binary ? (
+                      <>
+                        {" "}
+                        · CLI: <code>{activeFlow.cli_binary} auth application-default login</code>
+                      </>
+                    ) : null}
+                  </small>
+                </>
+              )}
+              {activeFlow.mode === "cli_delegated" && (
+                <>
+                  <p>
+                    Consumer CLI login (<code>{activeFlow.cli_binary ?? "cli"}</code>) is strictly limited to{" "}
+                    <strong>Mode A (Human-Driven Interactive ACP)</strong>. AEGIS never extracts vendor OAuth tokens or routes consumer sessions into Swarm loops.
+                  </p>
+                </>
+              )}
+              {activeFlow.mode === "loopback_bridge" && (
+                <p>
+                  Connects only to an explicit local loopback Responses endpoint (<code>127.0.0.1</code>) without reading vendor storage or cookies.
+                </p>
+              )}
+              {activeFlow.env_var_hint && activeFlow.mode !== "cloud_adc_iam" && (
+                <small className="auth-flow-meta">
+                  Env hint: <code>{activeFlow.env_var_hint}</code>
+                </small>
+              )}
+              {activeFlow.default_scopes && activeFlow.default_scopes.length > 0 && (
+                <small className="auth-flow-meta">
+                  Scopes: <code>{activeFlow.default_scopes.join(" ")}</code>
+                </small>
+              )}
+            </div>
 
-          {activeFlow.requires_user_client_id && (
-            <label className="model-key-field">
-              <span>User OAuth Client ID (required by provider policy)</span>
-              <input
-                aria-label="User OAuth Client ID"
-                value={oauthClientId}
-                onChange={(event) => onOauthClientIdChange(event.target.value)}
-                placeholder="Enter your registered OAuth Client ID"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-          )}
+            {activeFlow.requires_user_client_id && (
+              <label className="model-key-field">
+                <span>User OAuth Client ID (required by provider policy)</span>
+                <input
+                  aria-label="User OAuth Client ID"
+                  value={oauthClientId}
+                  onChange={(event) => onOauthClientIdChange(event.target.value)}
+                  placeholder="Enter your registered OAuth Client ID"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </label>
+            )}
 
-          <div className="model-onboarding-actions">
-            {activeFlow.mode === "cli_delegated" && onJumpToAcp ? (
-              <button type="button" className="settings-secondary" onClick={onJumpToAcp}>
-                <Icon name="terminal" size={14} />
-                Open Mode A ACP Agents
-              </button>
-            ) : (
-              onPrepareNonKeyFlow && (
-                <button
-                  type="button"
-                  className="settings-secondary"
-                  disabled={Boolean(activeFlow.requires_user_client_id && !oauthClientId.trim())}
-                  onClick={() => onPrepareNonKeyFlow(activeFlow)}
-                >
-                  <Icon name="plug" size={14} />
-                  {activeFlow.mode === "oauth2_pkce_loopback"
-                    ? "Check PKCE configuration"
-                    : activeFlow.mode === "oauth2_device_code"
-                      ? "Check Device Flow configuration"
-                      : activeFlow.mode === "cloud_adc_iam"
-                        ? "Verify Cloud IAM / ADC setup"
-                        : "Verify loopback bridge setup"}
+            <div className="model-onboarding-actions">
+              {activeFlow.mode === "cli_delegated" && onJumpToAcp ? (
+                <button type="button" className="settings-secondary" onClick={onJumpToAcp}>
+                  <Icon name="terminal" size={14} />
+                  Open Mode A ACP Agents
                 </button>
-              )
-            )}
-          </div>
-        </div>
-      )}
+              ) : (
+                onPrepareNonKeyFlow && (
+                  <button
+                    type="button"
+                    className="settings-secondary"
+                    disabled={Boolean(activeFlow.requires_user_client_id && !oauthClientId.trim())}
+                    onClick={() => onPrepareNonKeyFlow(activeFlow)}
+                  >
+                    <Icon name="plug" size={14} />
+                    {activeFlow.mode === "oauth2_pkce_loopback"
+                      ? "Check PKCE configuration"
+                      : activeFlow.mode === "oauth2_device_code"
+                        ? "Check Device Flow configuration"
+                        : activeFlow.mode === "cloud_adc_iam"
+                          ? "Verify Cloud IAM / ADC setup"
+                          : "Verify loopback bridge setup"}
+                  </button>
+                )
+              )}
+            </div>
+          </Tabs.Panel>
+        )}
+      </Tabs.Root>
     </div>
   );
 }

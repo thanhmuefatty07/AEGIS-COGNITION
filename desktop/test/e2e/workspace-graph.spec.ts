@@ -213,8 +213,8 @@ test("manual memory text search reaches the local service and saves only after e
 
   try {
     await page.getByRole("button", { name: "Switch project", exact: true }).click();
-    const projectMenu = page.getByRole("menu", { name: "Switch project" });
-    await projectMenu.getByRole("menuitemradio", { name: /AEGIS-COGNITION/ }).click();
+    const projectMenu = page.getByRole("dialog", { name: "Switch project" });
+    await projectMenu.getByRole("option", { name: /AEGIS-COGNITION/ }).click();
     await page.getByRole("button", { name: /Browse project/ }).click();
     const workspace = page.locator('[data-workbench-pane="inspector"][aria-label="Workspace panel"]');
     await workspace.getByRole("tab", { name: "Focus Graph" }).click();
@@ -295,8 +295,8 @@ test("Focus Graph controls and provenance stay reachable at narrow and wide view
     state.__workspaceGraphOverflow = { calls, restore };
   });
   await page.getByRole("button", { name: "Switch project", exact: true }).click();
-  const projectMenu = page.getByRole("menu", { name: "Switch project" });
-  await projectMenu.getByRole("menuitemradio", { name: /AEGIS-COGNITION/ }).click();
+  const projectMenu = page.getByRole("dialog", { name: "Switch project" });
+  await projectMenu.getByRole("option", { name: /AEGIS-COGNITION/ }).click();
   await expect.poll(() => page.evaluate(() => {
     const state = window as typeof window & { __workspaceGraphOverflow?: { calls: DesktopCommand[] } };
     return state.__workspaceGraphOverflow?.calls.filter((command) => command === "workspace.source_snapshot").length ?? 0;

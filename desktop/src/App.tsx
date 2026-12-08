@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { createPortal } from "react-dom";
-import { ThinkingOrb } from "thinking-orbs";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   desktopRequest,
+  pickCloneDestination,
   parseExtensionCatalog,
   parseMcpActivation,
   parseMcpMetadata,
@@ -99,7 +98,7 @@ import { deriveTaskState, interruptedDesktopRunStatus, isProjectSwitchBlocked, i
 import { resolveWorkbenchShortcut, workbenchCommands, workbenchInspectorCommands } from "./command_registry.js";
 import type { WorkspaceGraph } from "./workspace_graph";
 import AmbiguousToolCallReconciliation from "./AmbiguousToolCallReconciliation";
-import ProviderContextDisclosure, { providerDestinationHost } from "./ProviderContextDisclosure";
+import ProviderContextDisclosure from "./ProviderContextDisclosure";
 import { clipboardImageFiles } from "./clipboard_images.js";
 import { findModelForConnectionAndId } from "./model_selection.js";
 import { parseExtensionPackImport } from "./mcp_setup_suggestions.js";
@@ -110,15 +109,48 @@ import {
   missingRequiredEnvironment,
 } from "./mcp_registry_selection.js";
 import { AegisBrandLogo, Icon, type IconName } from "./components/DesktopIcon";
+import { SettingsShell } from "./components/SettingsShell";
 import { SwarmBoardView } from "./components/SwarmBoardView";
-import { CockpitTelemetryPill } from "./components/CockpitTelemetryPill";
-import { AcpAgentsSection, ProviderAuthFlowsPanel } from "./components/AcpAgentsSection";
-import { MODE_B_BADGE_META } from "./cockpit_control_plane";
-import { CommandPaletteModal } from "./components/CommandPaletteModal";
-import { SearchOverlayModal, type SearchSettingTuple } from "./components/SearchOverlayModal";
 import { SidebarView } from "./components/SidebarView";
+import { WorkingIndicator } from "./components/WorkingIndicator";
 import { WorkPanelView } from "./components/WorkPanelView";
-import { ExtensionsView } from "./components/ExtensionsView";
+import type { SearchSettingTuple } from "./components/SearchOverlayModal";
+import {
+  AEGIS_MOTION_TOKENS,
+  UI_LOCALE_EN,
+  describeError,
+  displaySessionTitle,
+  emptyMcpDraft,
+  formatTime,
+  hasNativeWindow,
+  hasPrimaryModifier,
+  isMacOS,
+  isUnstartedConversation,
+  PERMISSION_OPTIONS,
+  primaryShortcutPrefix,
+  providerLabelForKind,
+  reasoningChoices,
+  reasoningLabel,
+  reasoningSelectionForModel,
+  shortPath,
+  type Destination,
+  type FontSizePreset,
+  type McpDraft,
+  type ProjectSort,
+  type SessionSort,
+  type Theme,
+  type ThinkingMode,
+  type WorkTab,
+} from "./workbench_helpers";
+
+const SettingsView = lazy(() => import("./components/SettingsView").then((m) => ({ default: m.SettingsView })));
+const ExtensionsView = lazy(() => import("./components/ExtensionsView").then((m) => ({ default: m.ExtensionsView })));
+const CockpitTelemetryPill = lazy(() => import("./components/CockpitTelemetryPill").then((m) => ({ default: m.CockpitTelemetryPill })));
+const CommandPaletteModal = lazy(() => import("./components/CommandPaletteModal").then((m) => ({ default: m.CommandPaletteModal })));
+const ProjectSwitcherPopover = lazy(() => import("./components/ProjectSwitcherPopover").then((m) => ({ default: m.ProjectSwitcherPopover })));
+const SearchOverlayModal = lazy(() => import("./components/SearchOverlayModal").then((m) => ({ default: m.SearchOverlayModal })));
+
+export { AEGIS_MOTION_TOKENS, UI_LOCALE_EN };
 import {
   appShellStore,
   bindDesktopPushEvents,
@@ -145,116 +177,7 @@ const SEARCH_SETTINGS_ITEMS: SearchSettingTuple[] = [
   ["Info", "Version and runtime details", "info"],
 ];
 
-// License: INTERNAL — Clean-room motion and English locale catalog for AEGIS Desktop.
-export const AEGIS_MOTION_TOKENS = {
-  easing: "cubic-bezier(0.23, 1, 0.32, 1)",
-  pressScale: 0.97,
-  durationFastMs: 140,
-  durationNormalMs: 180,
-} as const;
-
-export const UI_LOCALE_EN = {
-  skillLoadedFromLocalHost: (skillName: string) =>
-    `Opened skill “${skillName}” from the local host.`,
-  modelCatalogStateLabel: (state: ModelCatalogState | string | undefined) =>
-    state === "CACHED"
-      ? "using cached catalog"
-      : state === "STALE"
-        ? "using stale catalog because refresh failed"
-        : state === "UNAVAILABLE"
-          ? "model catalog unavailable"
-          : "live catalog",
-  providerKeySavedNotice: (providerLabel: string, catalogNote: string) =>
-    `${providerLabel} saved the key for this session · ${catalogNote}. You can refresh models later.`,
-  providerConnectedNotice: (providerLabel: string, modelCount: number, catalogNote: string) =>
-    `${providerLabel} connected (${modelCount} models available, ${catalogNote}) — key is kept for this session only.`,
-  providerConnectFailed: "Could not connect to the provider",
-  localSkillCatalogScanned: "Scanned local skill catalog.",
-  localMcpMetadataScanned: "Scanned local MCP metadata.",
-} as const;
-
-type Destination = "chat" | "settings" | "plugins";
-type WorkTab = "files" | "changes" | "map" | "activity" | "context";
-type Theme = "system" | "dark" | "light";
-type ThinkingMode = DesktopSettings["thinking_default"];
-type PendingImage = {
-  id: string;
-  name: string;
-  mimeType: string;
-  data: string;
-  dataUrl: string;
-  sizeBytes: number;
-};
-type QueuedPrompt = {
-  id: string;
-  conversationId: string;
-  message: string;
-  mode: "mock" | "live";
-  reasoningEffort: string;
-  attachments: PendingImage[];
-};
-
 const SUPPORTED_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-const isMacOS = typeof navigator !== "undefined" && /mac/i.test(`${navigator.platform} ${navigator.userAgent}`);
-const primaryShortcutPrefix = isMacOS ? "⌘" : "Ctrl+";
-const SHORTCUT_DESCRIPTIONS: Record<string, string> = {
-  "command-palette": "Search available workbench actions.",
-  "quick-open": "Find a task, file, or settings page.",
-  "new-task": "Start a separate task in this project.",
-  "toggle-navigator": "Show or hide task navigation.",
-  "find-in-project": "Search the project file list.",
-  send: "Send or queue the composer message.",
-  "stop-task": "Request a safe stop for the active task.",
-  preferences: "Open application settings.",
-  "focus-next-pane": "Move focus to the next workbench area.",
-  "focus-previous-pane": "Move focus to the previous workbench area.",
-};
-
-function hasPrimaryModifier(event: Pick<KeyboardEvent, "ctrlKey" | "metaKey">) {
-  return isMacOS ? event.metaKey : event.ctrlKey;
-}
-
-const REASONING_LABELS: Record<string, string> = {
-  none: "None",
-  minimal: "Minimal",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Xhigh",
-  max: "Max",
-};
-const PROVIDER_LABELS: Record<string, string> = {
-  anthropic: "Anthropic",
-  deepseek: "DeepSeek",
-  groq: "Groq",
-  "google-gemini": "Google Gemini",
-  openai: "OpenAI",
-  "openai-compatible": "Compatible provider",
-  openrouter: "OpenRouter",
-  perplexity: "Perplexity",
-  "nvidia-nim": "NVIDIA NIM",
-  xai: "xAI",
-};
-
-function reasoningChoices(model: ModelDescriptor | undefined): ThinkingMode[] {
-  return ["Auto", ...new Set(model?.reasoning_efforts ?? [])];
-}
-
-function reasoningSelectionForModel(model: ModelDescriptor | undefined, value: ThinkingMode): ThinkingMode {
-  if (value === "Auto" || value.toLowerCase() === "auto") return "Auto";
-  const supported = model?.reasoning_efforts ?? [];
-  return supported.find((level) => level === value)
-    ?? supported.find((level) => level.toLowerCase() === value.toLowerCase())
-    ?? "Auto";
-}
-
-function reasoningLabel(value: ThinkingMode): string {
-  return REASONING_LABELS[value.toLowerCase()] ?? value;
-}
-
-function providerLabelForKind(providerKind: string): string {
-  return PROVIDER_LABELS[providerKind.toLowerCase()] ?? providerKind;
-}
 const defaultEndpoint = "http://127.0.0.1:8080/v1";
 const SIDEBAR_WIDTH_MIN = 240;
 const SIDEBAR_WIDTH_DEFAULT = 343;
@@ -310,63 +233,26 @@ function responsiveSidebarMax(viewportWidth: number) {
   return Math.round(Math.max(SIDEBAR_WIDTH_MIN, Math.min(343, viewportWidth * 0.18)));
 }
 
-type SessionSort = "recent" | "oldest" | "name" | "created";
-
-type McpDraft = {
-  command: string;
-  cwd: string;
-  environment: string;
-  endpoint: string;
-  allowedHosts: string;
-  headers: string;
-  oauthClientId: string;
+type PendingImage = {
+  id: string;
+  name: string;
+  mimeType: string;
+  data: string;
+  dataUrl: string;
+  sizeBytes: number;
 };
-
-const emptyMcpDraft: McpDraft = {
-  command: "",
-  cwd: "",
-  environment: "{}",
-  endpoint: "",
-  allowedHosts: "",
-  headers: "{}",
-  oauthClientId: "",
+type QueuedPrompt = {
+  id: string;
+  conversationId: string;
+  message: string;
+  mode: "mock" | "live";
+  reasoningEffort: string;
+  attachments: PendingImage[];
 };
-
-function hasNativeWindow() {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
-function shortPath(value: string | null | undefined, length = 32) {
-  if (!value) return "—";
-  return value.length > length ? `…${value.slice(-length + 1)}` : value;
-}
-
-function describeError(reason: unknown, fallback: string) {
-  if (reason instanceof Error && reason.message.trim()) return reason.message;
-  if (typeof reason === "string" && reason.trim()) return reason;
-  if (typeof reason === "object" && reason !== null && "message" in reason) {
-    const message = (reason as { message?: unknown }).message;
-    if (typeof message === "string" && message.trim()) return message;
-  }
-  return fallback;
-}
 
 function clampSidebarWidth(value: number, max = SIDEBAR_WIDTH_MAX) {
   const upper = Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, Math.round(max)));
   return Math.round(Math.min(upper, Math.max(SIDEBAR_WIDTH_MIN, value)));
-}
-
-function formatTime(value: number) {
-  if (!value) return "—";
-  return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(value);
-}
-
-function displaySessionTitle(title: string) {
-  return title === "New thread" ? "New task" : title;
-}
-
-function isUnstartedConversation(conversation: Conversation) {
-  return conversation.revision === 1;
 }
 
 const TOPBAR_TITLE_MAX_LENGTH = 48;
@@ -383,117 +269,6 @@ function workspaceName(path: string | null | undefined) {
   const clean = path.replace(/[\\/]+$/, "");
   const parts = clean.split(/[\\/]/).filter(Boolean);
   return parts.at(-1) ?? clean;
-}
-
-type SettingsSelectOption = {
-  value: string;
-  label: string;
-  description?: string;
-};
-
-function SettingsSelect({
-  value,
-  options,
-  onChange,
-  ariaLabel,
-}: {
-  value: string;
-  options: SettingsSelectOption[];
-  onChange: (value: string) => void;
-  ariaLabel: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(0);
-  const anchorRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const selectedIndex = Math.max(0, options.findIndex((option) => option.value === value));
-  const selected = options[selectedIndex];
-
-  useEffect(() => {
-    if (!open) return;
-    setActiveIndex(selectedIndex);
-    optionRefs.current[selectedIndex]?.focus();
-    const onPointerDown = (event: PointerEvent) => {
-      if (!anchorRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
-      } else if (event.key === "Tab") {
-        setOpen(false);
-      }
-    };
-    window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, selectedIndex]);
-
-  return (
-    <div className="settings-select-anchor" ref={anchorRef}>
-      <button
-        ref={triggerRef}
-        className="aegis-settings-select-value"
-        type="button"
-        aria-label={ariaLabel}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        onKeyDown={(event) => {
-          if (!open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
-            event.preventDefault();
-            setOpen(true);
-          }
-        }}
-        onClick={() => setOpen((current) => !current)}
-      >
-        <span>{selected?.label ?? value}</span>
-        <Icon name="chevron-down" size={14} />
-      </button>
-      {open && (
-        <div className="settings-select-menu" role="listbox" aria-label={ariaLabel} onKeyDown={(event) => {
-          if (options.length === 0) return;
-          let nextIndex: number | null = null;
-          if (event.key === "ArrowDown") nextIndex = Math.min(options.length - 1, activeIndex + 1);
-          else if (event.key === "ArrowUp") nextIndex = Math.max(0, activeIndex - 1);
-          else if (event.key === "Home") nextIndex = 0;
-          else if (event.key === "End") nextIndex = options.length - 1;
-          if (nextIndex !== null) {
-            event.preventDefault();
-            setActiveIndex(nextIndex);
-            optionRefs.current[nextIndex]?.focus();
-          }
-        }}>
-          {options.map((option, index) => (
-            <button
-              ref={(element) => { optionRefs.current[index] = element; }}
-              key={option.value}
-              type="button"
-              role="option"
-              tabIndex={activeIndex === index ? 0 : -1}
-              aria-selected={option.value === value}
-              className={option.value === value ? "active" : ""}
-              onClick={() => {
-                onChange(option.value);
-                setOpen(false);
-                triggerRef.current?.focus();
-              }}
-            >
-              <span className="settings-select-option-copy">
-                <strong>{option.label}</strong>
-                {option.description && <small>{option.description}</small>}
-              </span>
-              {option.value === value && <Icon name="check" size={14} />}
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  );
 }
 
 type ComposerInputProps = {
@@ -649,27 +424,32 @@ function ComposerAutocomplete({
   onAccept: (item: ComposerSuggestion) => void;
 }) {
   return (
-    <div className="composer-autocomplete" role="listbox" aria-label={mode === "file" ? "Files" : "Commands"}>
-      <div className="composer-ac-list">
-        {items.length > 0 ? items.map((item, index) => (
-          <button
-            key={`${item.mode}:${item.value}`}
-            className={`composer-ac-item${highlight === index ? " kb-active" : ""}`}
-            type="button"
-            role="option"
-            aria-selected={highlight === index}
-            onMouseDown={(event) => event.preventDefault()}
-            onMouseMove={() => onHighlight(index)}
-            onClick={() => onAccept(item)}
-          >
-            <span className="composer-ac-icon"><Icon name={item.icon} size={14} /></span>
-            <span className="composer-ac-name">{item.label}</span>
-            <span className="composer-ac-desc">{item.detail}</span>
-          </button>
-        )) : (
-          <div className="composer-model-empty">{mode === "file" ? "No matching files" : "No matching commands"}</div>
-        )}
-      </div>
+    <div className="composer-autocomplete" role="region" aria-label={mode === "file" ? "Files" : "Commands"}>
+      {items.length > 0 ? (
+        <div className="composer-ac-list" role="listbox" aria-label={mode === "file" ? "Files" : "Commands"}>
+          {items.map((item, index) => (
+            <button
+              key={`${item.mode}:${item.value}`}
+              className={`composer-ac-item${highlight === index ? " kb-active" : ""}`}
+              type="button"
+              role="option"
+              tabIndex={-1}
+              aria-selected={highlight === index}
+              onMouseDown={(event) => event.preventDefault()}
+              onMouseMove={() => onHighlight(index)}
+              onClick={() => onAccept(item)}
+            >
+              <span className="composer-ac-icon"><Icon name={item.icon} size={14} /></span>
+              <span className="composer-ac-name">{item.label}</span>
+              <span className="composer-ac-desc">{item.detail}</span>
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="composer-model-empty" role="status" aria-live="polite">
+          {mode === "file" ? "No matching files" : "No matching commands"}
+        </div>
+      )}
       <div className="composer-ac-footer">
         <span className="meta-inline-list"><span>↑↓ navigate</span><span>Enter select</span><span>Esc close</span></span>
         <span>{mode === "file" ? "Workspace files" : "AEGIS commands"}</span>
@@ -749,7 +529,6 @@ export default function App() {
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [homeActionsOpen, setHomeActionsOpen] = useState(false);
   const [projectSwitcherOpen, setProjectSwitcherOpen] = useState(false);
-  const [projectSwitcherPosition, setProjectSwitcherPosition] = useState({ left: 0, top: 0 });
   const [projectSwitcherQuery, setProjectSwitcherQuery] = useState("");
   const [projectSwitcherView, setProjectSwitcherView] = useState<"list" | "clone">("list");
   const [projectCloneUrl, setProjectCloneUrl] = useState("");
@@ -757,12 +536,12 @@ export default function App() {
   const [fileFilter, setFileFilter] = useState("");
   const [settingsSection, setSettingsSection] = useState("General");
   const [settingsQuery, setSettingsQuery] = useState("");
-  const [fontSizePreset, setFontSizePreset] = useState<"Tall" | "Grande" | "Venti" | "Trenta">("Grande");
+  const [fontSizePreset, setFontSizePreset] = useState<FontSizePreset>("Grande");
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>("Auto");
   const [contextUsage, setContextUsage] = useState<"Remaining" | "Used">("Remaining");
   const [permissionMode, setPermissionMode] = useState<DesktopSettings["permission_mode"]>("Ask every time");
   const [enterToSend, setEnterToSend] = useState(true);
-  const [projectSort, setProjectSort] = useState<"Recent" | "Name">("Recent");
+  const [projectSort, setProjectSort] = useState<ProjectSort>("Recent");
   const [projectFilter, setProjectFilter] = useState("");
   const [composerMenuOpen, setComposerMenuOpen] = useState<"permission" | "model" | null>(null);
   const [composerModelView, setComposerModelView] = useState<"root" | "model" | "thinking">("root");
@@ -893,6 +672,18 @@ export default function App() {
   subagentRunIdRef.current = subagentRunId;
   const sidebarResizeRef = useRef<{ pointerId: number; startX: number; startWidth: number; currentWidth: number; handle: HTMLDivElement } | null>(null);
   const workPanelResizeRef = useRef<{ pointerId: number; startX: number; startWidth: number; currentWidth: number; handle: HTMLDivElement } | null>(null);
+  const userCollapsedSidebarRef = useRef(false);
+  const shortcutHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  const composerPermissionTriggerRef = useRef<HTMLButtonElement>(null);
+  const composerModelTriggerRef = useRef<HTMLButtonElement>(null);
+
+  function setSidebarCollapsedByUser(updater: boolean | ((current: boolean) => boolean)) {
+    setSidebarCollapsed((current) => {
+      const next = typeof updater === "function" ? updater(current) : updater;
+      userCollapsedSidebarRef.current = next;
+      return next;
+    });
+  }
 
   useEffect(() => {
     conversationStore.setState((prev) => ({
@@ -1102,7 +893,10 @@ export default function App() {
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: light)");
     const applyTheme = () => {
-      document.documentElement.dataset.theme = theme === "system" ? (media.matches ? "light" : "dark") : theme;
+      const resolved = theme === "system" ? (media.matches ? "light" : "dark") : theme;
+      document.documentElement.dataset.theme = resolved;
+      document.documentElement.style.colorScheme = resolved;
+      document.querySelector('meta[name="color-scheme"]')?.setAttribute("content", resolved);
     };
     applyTheme();
     window.localStorage.setItem("aegis-theme", theme);
@@ -1116,86 +910,88 @@ export default function App() {
     window.localStorage.setItem("aegis-workbench-v2", workbenchV2Enabled ? "enabled" : "disabled");
   }, [workbenchV2Enabled]);
 
+  shortcutHandlerRef.current = (event: KeyboardEvent) => {
+    if (event.defaultPrevented) return;
+    if (event.key === "Escape") {
+      if (sidebarResizeRef.current) finishSidebarResize(true);
+      if (workPanelResizeRef.current) finishWorkPanelResize(true);
+      commandPaletteOpenRef.current = false;
+      setCommandPaletteOpen(false);
+      searchOpenRef.current = false;
+      setSearchOpen(false);
+      setHomeActionsOpen(false);
+      setSessionSortOpen(false);
+      setSessionMenuOpen(null);
+      setProjectMenuOpen(false);
+      setProjectSwitcherOpen(false);
+      setComposerMenuOpen(null);
+      setComposerModelView("root");
+      setComposerModelQuery("");
+      setComposerAutocompleteMode(null);
+      setComposerAutocompleteQuery("");
+      searchRef.current?.blur();
+      return;
+    }
+    const command = workbenchV2Enabled
+      ? resolveWorkbenchShortcut(event, navigator.platform + " " + navigator.userAgent)
+      : null;
+    if (command) {
+      event.preventDefault();
+      switch (command) {
+        case "command-palette":
+          openCommandPalette();
+          break;
+        case "quick-open":
+          openQuickOpen();
+          break;
+        case "new-task":
+          startNewTask();
+          break;
+        case "toggle-navigator":
+          setSidebarCollapsedByUser((current) => !current);
+          break;
+        case "find-in-project":
+          openDestination("chat");
+          setWorkTab("files");
+          setWorkPanelOpen(true);
+          window.requestAnimationFrame(() => searchRef.current?.focus());
+          break;
+        case "send":
+          void sendMessage();
+          break;
+        case "stop-task":
+          if (activeDesktopRun) void cancelDesktopRun(activeDesktopRun);
+          else if (subagentRunId) void cancelSubagents();
+          break;
+        case "preferences":
+          openDestination("settings");
+          break;
+        case "focus-next-pane":
+          moveFocusToWorkbenchPane(false);
+          break;
+        case "focus-previous-pane":
+          moveFocusToWorkbenchPane(true);
+          break;
+      }
+      return;
+    }
+    if (!hasPrimaryModifier(event)) return;
+    const key = event.key.toLowerCase();
+    if (key === "k" || (key === "f" && !event.shiftKey && !event.altKey)) {
+      event.preventDefault();
+      openQuickOpen();
+    } else if (key === "j") {
+      event.preventDefault();
+      setDestination("chat");
+      setWorkPanelOpen((current) => !current);
+    }
+  };
+
   useEffect(() => {
-    const onShortcut = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      if (event.key === "Escape") {
-        if (sidebarResizeRef.current) finishSidebarResize(true);
-        if (workPanelResizeRef.current) finishWorkPanelResize(true);
-        commandPaletteOpenRef.current = false;
-        setCommandPaletteOpen(false);
-        searchOpenRef.current = false;
-        setSearchOpen(false);
-        setHomeActionsOpen(false);
-        setSessionSortOpen(false);
-        setSessionMenuOpen(null);
-        setProjectMenuOpen(false);
-        setProjectSwitcherOpen(false);
-        setComposerMenuOpen(null);
-        setComposerModelView("root");
-        setComposerModelQuery("");
-        setComposerAutocompleteMode(null);
-        setComposerAutocompleteQuery("");
-        searchRef.current?.blur();
-        return;
-      }
-      const command = workbenchV2Enabled
-        ? resolveWorkbenchShortcut(event, navigator.platform + " " + navigator.userAgent)
-        : null;
-      if (command) {
-        event.preventDefault();
-        switch (command) {
-          case "command-palette":
-            openCommandPalette();
-            break;
-          case "quick-open":
-            openQuickOpen();
-            break;
-          case "new-task":
-            startNewTask();
-            break;
-          case "toggle-navigator":
-            setSidebarCollapsed((current) => !current);
-            break;
-          case "find-in-project":
-            openDestination("chat");
-            setWorkTab("files");
-            setWorkPanelOpen(true);
-            window.requestAnimationFrame(() => searchRef.current?.focus());
-            break;
-          case "send":
-            void sendMessage();
-            break;
-          case "stop-task":
-            if (activeDesktopRun) void cancelDesktopRun(activeDesktopRun);
-            else if (subagentRunId) void cancelSubagents();
-            break;
-          case "preferences":
-            openDestination("settings");
-            break;
-          case "focus-next-pane":
-            moveFocusToWorkbenchPane(false);
-            break;
-          case "focus-previous-pane":
-            moveFocusToWorkbenchPane(true);
-            break;
-        }
-        return;
-      }
-      if (!hasPrimaryModifier(event)) return;
-      const key = event.key.toLowerCase();
-      if (key === "k" || (key === "f" && !event.shiftKey && !event.altKey)) {
-        event.preventDefault();
-        openQuickOpen();
-      } else if (key === "j") {
-        event.preventDefault();
-        setDestination("chat");
-        setWorkPanelOpen((current) => !current);
-      }
-    };
+    const onShortcut = (event: KeyboardEvent) => shortcutHandlerRef.current(event);
     window.addEventListener("keydown", onShortcut);
     return () => window.removeEventListener("keydown", onShortcut);
-  }, [activeDesktopRun, subagentRunId, workbenchV2Enabled]);
+  }, []);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -1363,6 +1159,8 @@ export default function App() {
     if (viewportWidth <= 1100) {
       setSidebarCollapsed(true);
       setWorkPanelOpen(false);
+    } else if (!userCollapsedSidebarRef.current) {
+      setSidebarCollapsed(false);
     }
   }, [viewportWidth]);
 
@@ -1406,43 +1204,6 @@ export default function App() {
   }, [settingsSection]);
 
   useEffect(() => {
-    if (!projectSwitcherOpen) return;
-    projectSwitcherInputRef.current?.focus();
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Element | null;
-      if (
-        !target?.closest(".project-switcher-trigger, .home-project-switcher-menu, .composer-under-action")
-        && (!projectSwitcherOpenerRef.current || !(target && projectSwitcherOpenerRef.current.contains(target)))
-      ) {
-        setProjectSwitcherOpen(false);
-      }
-    };
-    const onReposition = () => {
-      if (projectSwitcherOpenerRef.current) {
-        setProjectSwitcherPosition(projectSwitcherPositionFor(projectSwitcherOpenerRef.current));
-      }
-    };
-    window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("resize", onReposition);
-    window.addEventListener("scroll", onReposition, true);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("resize", onReposition);
-      window.removeEventListener("scroll", onReposition, true);
-    };
-  }, [projectSwitcherOpen, projectSwitcherView, sidebarWidth, sidebarCollapsed]);
-
-  useEffect(() => {
-    if (!sessionMenuOpen) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Element | null;
-      if (!target?.closest(".session-row-action, .session-row-menu")) setSessionMenuOpen(null);
-    };
-    window.addEventListener("pointerdown", onPointerDown);
-    return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [sessionMenuOpen]);
-
-  useEffect(() => {
     if (!homeActionsOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Element | null;
@@ -1461,16 +1222,6 @@ export default function App() {
     window.addEventListener("pointerdown", onPointerDown);
     return () => window.removeEventListener("pointerdown", onPointerDown);
   }, [composerMenuOpen]);
-
-  useEffect(() => {
-    if (!projectMenuOpen) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Element | null;
-      if (!target?.closest(".project-menu-anchor")) setProjectMenuOpen(false);
-    };
-    window.addEventListener("pointerdown", onPointerDown);
-    return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [projectMenuOpen]);
 
   useEffect(() => {
     // Destination pages share the document scroll container. Reset it when
@@ -1753,7 +1504,13 @@ export default function App() {
     setProjectSwitcherBusy(true);
     setError(null);
     try {
-      const result = await desktopRequest("workspace.clone", { clone_url: cloneUrl }, parseWorkspaceCloneResult);
+      let payload: Record<string, unknown> = { clone_url: cloneUrl };
+      if (hasNativeWindow()) {
+        const destinationRoot = await pickCloneDestination();
+        if (!destinationRoot) return;
+        payload = { clone_url: cloneUrl, destination_root: destinationRoot };
+      }
+      const result = await desktopRequest("workspace.clone", payload, parseWorkspaceCloneResult);
       await activateWorkspace(result.workspace_path);
       setProjectSwitcherOpen(false);
       setProjectSwitcherView("list");
@@ -3013,7 +2770,7 @@ export default function App() {
         });
         break;
       case "toggle-navigator":
-        setSidebarCollapsed((current) => !current);
+        setSidebarCollapsedByUser((current) => !current);
         restoreOpenerFocus();
         break;
       case "find-in-project":
@@ -3100,7 +2857,7 @@ export default function App() {
   }
 
   function renderCommandPalette() {
-    if (!workbenchV2Enabled) return null;
+    if (!workbenchV2Enabled || !commandPaletteOpen) return null;
     const commands = [
       ...workbenchCommands.filter((command) => command.id !== "command-palette").map((command) => ({
         id: command.id,
@@ -3114,20 +2871,22 @@ export default function App() {
       })),
     ];
     return (
-      <CommandPaletteModal
-        open={commandPaletteOpen}
-        commands={commands}
-        query={commandSearchQuery}
-        highlightIndex={commandHighlight}
-        inputRef={commandPaletteInputRef}
-        onQueryChange={setCommandSearchQuery}
-        onHighlightChange={setCommandHighlight}
-        onExecute={executeWorkbenchCommand}
-        onClose={() => {
-          commandPaletteOpenRef.current = false;
-          setCommandPaletteOpen(false);
-        }}
-      />
+      <Suspense fallback={null}>
+        <CommandPaletteModal
+          open={commandPaletteOpen}
+          commands={commands}
+          query={commandSearchQuery}
+          highlightIndex={commandHighlight}
+          inputRef={commandPaletteInputRef}
+          onQueryChange={setCommandSearchQuery}
+          onHighlightChange={setCommandHighlight}
+          onExecute={executeWorkbenchCommand}
+          onClose={() => {
+            commandPaletteOpenRef.current = false;
+            setCommandPaletteOpen(false);
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -3834,7 +3593,7 @@ export default function App() {
     const rawWidth = state.startWidth + event.clientX - state.startX;
     if (rawWidth < SIDEBAR_COLLAPSE_THRESHOLD) {
       finishSidebarResize(true);
-      setSidebarCollapsed(true);
+      setSidebarCollapsedByUser(true);
       return;
     }
     state.currentWidth = clampSidebarWidth(rawWidth, sidebarWidthMax);
@@ -3911,65 +3670,48 @@ export default function App() {
   }
 
   function renderSearchOverlay() {
+    if (!searchOpen) return null;
     return (
-      <SearchOverlayModal
-        open={searchOpen}
-        query={searchQuery}
-        highlightIndex={searchHighlight}
-        workspace={workspace}
-        conversation={conversation}
-        conversations={conversations}
-        sourceSnapshot={sourceSnapshot}
-        conversationActionBusy={conversationActionBusy}
-        projectSwitcherBusy={projectSwitcherBusy}
-        settingsItems={SEARCH_SETTINGS_ITEMS}
-        inputRef={globalSearchRef}
-        isUnstartedConversation={isUnstartedConversation}
-        displaySessionTitle={displaySessionTitle}
-        formatTime={formatTime}
-        shortPath={shortPath}
-        onQueryChange={setSearchQuery}
-        onHighlightChange={setSearchHighlight}
-        onClose={() => {
-          searchOpenRef.current = false;
-          setSearchOpen(false);
-        }}
-        onStartNewTask={startNewTask}
-        onChooseResult={chooseSearchResult}
-        onJumpToTurn={(turnId) => {
-          searchOpenRef.current = false;
-          setSearchOpen(false);
-          openDestination("chat");
-          window.requestAnimationFrame(() => {
-            document.getElementById(`turn-${turnId}`)?.scrollIntoView?.({ block: "center" });
-          });
-        }}
-      />
+      <Suspense fallback={null}>
+        <SearchOverlayModal
+          open={searchOpen}
+          query={searchQuery}
+          highlightIndex={searchHighlight}
+          workspace={workspace}
+          conversation={conversation}
+          conversations={conversations}
+          sourceSnapshot={sourceSnapshot}
+          conversationActionBusy={conversationActionBusy}
+          projectSwitcherBusy={projectSwitcherBusy}
+          settingsItems={SEARCH_SETTINGS_ITEMS}
+          inputRef={globalSearchRef}
+          isUnstartedConversation={isUnstartedConversation}
+          displaySessionTitle={displaySessionTitle}
+          formatTime={formatTime}
+          shortPath={shortPath}
+          onQueryChange={setSearchQuery}
+          onHighlightChange={setSearchHighlight}
+          onClose={() => {
+            searchOpenRef.current = false;
+            setSearchOpen(false);
+          }}
+          onStartNewTask={startNewTask}
+          onChooseResult={chooseSearchResult}
+          onJumpToTurn={(turnId) => {
+            searchOpenRef.current = false;
+            setSearchOpen(false);
+            openDestination("chat");
+            window.requestAnimationFrame(() => {
+              document.getElementById(`turn-${turnId}`)?.scrollIntoView?.({ block: "center" });
+            });
+          }}
+        />
+      </Suspense>
     );
-  }
-
-  function projectSwitcherPositionFor(trigger: HTMLElement) {
-    const bounds = trigger.getBoundingClientRect();
-    const menuWidth = Math.min(280, Math.max(0, window.innerWidth - 24));
-    const menuHeight = Math.min(420, Math.max(0, window.innerHeight - 24));
-    const maxLeft = Math.max(12, window.innerWidth - menuWidth - 12);
-    const maxTop = Math.max(12, window.innerHeight - menuHeight - 12);
-    const fromSidebar = Boolean(trigger.closest(".sidebar")) && !sidebarCollapsed;
-    const preferredLeft = fromSidebar && bounds.right + 8 + menuWidth <= window.innerWidth - 12
-      ? bounds.right + 8
-      : bounds.left;
-    const preferredTop = !fromSidebar && bounds.bottom + 8 + menuHeight > window.innerHeight - 12 && bounds.top - 8 - menuHeight >= 12
-      ? bounds.top - menuHeight - 8
-      : bounds.bottom + 8;
-    return {
-      left: Math.max(12, Math.min(preferredLeft, maxLeft)),
-      top: Math.max(12, Math.min(preferredTop, maxTop)),
-    };
   }
 
   function prepareProjectSwitcher(trigger: HTMLElement) {
     projectSwitcherOpenerRef.current = trigger;
-    setProjectSwitcherPosition(projectSwitcherPositionFor(trigger));
     setProjectSwitcherQuery("");
     setProjectSwitcherView("list");
   }
@@ -3983,89 +3725,6 @@ export default function App() {
     if (!trigger) return;
     prepareProjectSwitcher(trigger);
     setProjectSwitcherOpen(true);
-  }
-
-  function renderProjectSwitcherMenu(menuClassName = "home-project-switcher-menu", menuStyle?: CSSProperties) {
-    const currentPath = activeProjectPath ?? "";
-    const knownProjects = [...projects];
-    if (activeProjectId && currentPath && !knownProjects.some((project) => project.path === currentPath)) {
-      knownProjects.unshift({
-        project_id: activeProjectId,
-        path: currentPath,
-        name: activeProjectName ?? "Workspace",
-        parent_path: currentPath.replace(/[\\/][^\\/]*$/, "") || currentPath,
-        last_opened_at_ms: 0,
-        open_count: 1,
-        status: "AVAILABLE",
-      });
-    }
-    const projectQuery = projectSwitcherQuery.trim().toLocaleLowerCase();
-    const visibleProjects = knownProjects.filter((project) => !projectQuery || `${project.name} ${project.path}`.toLocaleLowerCase().includes(projectQuery));
-    return (
-      <div className={`${menuClassName} is-open`} style={menuStyle} role="menu" aria-label="Switch project" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => {
-        if (event.key !== "Escape") return;
-        event.preventDefault();
-        event.stopPropagation();
-        setProjectSwitcherOpen(false);
-        projectSwitcherOpenerRef.current?.focus();
-      }}>
-        {projectSwitcherView === "clone" ? <div className="home-project-switcher-clone">
-          <button className="home-project-switcher-item" type="button" role="menuitem" disabled={projectSwitcherBusy || projectSwitchBlocked} onClick={() => setProjectSwitcherView("list")}>
-            <Icon name="chevron-left" size={14} />
-            <span className="home-project-switcher-item-name">Clone project</span>
-          </button>
-          <label className="home-project-switcher-search">
-            <Icon name="branch" size={14} />
-            <span className="sr-only">Repository URL</span>
-            <input
-              ref={projectSwitcherInputRef}
-              value={projectCloneUrl}
-              onChange={(event) => setProjectCloneUrl(event.target.value)}
-              onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void cloneWorkspace(); } }}
-              placeholder="https://github.com/owner/repository"
-              aria-label="Repository URL"
-              spellCheck={false}
-              autoComplete="off"
-              disabled={projectSwitcherBusy || projectSwitchBlocked}
-            />
-          </label>
-          <p className="home-project-switcher-clone-hint">Clone into the local AEGIS projects directory.</p>
-          <button className="home-project-switcher-clone-submit" type="button" disabled={projectSwitcherBusy || projectSwitchBlocked || !projectCloneUrl.trim()} onClick={() => void cloneWorkspace()}>
-            {projectSwitcherBusy ? "Cloning…" : "Clone"}
-          </button>
-        </div> : <>
-          <label className="home-project-switcher-search">
-            <Icon name="search" size={14} />
-            <input
-              ref={projectSwitcherInputRef}
-              value={projectSwitcherQuery}
-              onChange={(event) => setProjectSwitcherQuery(event.target.value)}
-              placeholder="Search projects"
-              aria-label="Search projects"
-              spellCheck={false}
-              disabled={projectSwitcherBusy || projectSwitchBlocked}
-            />
-          </label>
-          <div className="home-project-switcher-list">
-            {visibleProjects.length > 0 ? visibleProjects.map((project) => <button className={`home-project-switcher-item ${project.path === currentPath ? "is-current is-active" : ""}`} type="button" role="menuitemradio" aria-checked={project.path === currentPath} key={project.project_id} disabled={projectSwitcherBusy || projectSwitchBlocked || project.status === "MISSING"} onClick={() => void switchWorkspace(project.path)}>
-              <Icon name="folder" size={14} />
-              <span className="home-project-switcher-item-name">{project.name}</span>
-              <span className="home-project-switcher-item-meta" title={project.path}>{project.status === "MISSING" ? "Missing" : shortPath(project.path, 26)}</span>
-              {project.path === currentPath && <Icon name="check" size={14} />}
-            </button>) : <div className="home-project-switcher-empty">{projectQuery ? "No matching projects" : "No projects yet"}</div>}
-          </div>
-          <div className="home-project-switcher-divider" />
-          <button className="home-project-switcher-item" type="button" role="menuitem" disabled={projectSwitcherBusy || projectSwitchBlocked} onClick={() => { setProjectCloneUrl(""); setProjectSwitcherView("clone"); }}>
-            <Icon name="branch" size={14} />
-            <span className="home-project-switcher-item-name">Clone project</span>
-          </button>
-          <button className="home-project-switcher-item" type="button" role="menuitem" disabled={projectSwitcherBusy || projectSwitchBlocked} onClick={() => void openWorkspacePicker()}>
-            <Icon name="new-project" size={14} />
-            <span className="home-project-switcher-item-name">Open project</span>
-          </button>
-        </>}
-      </div>
-    );
   }
 
   function renderSidebar() {
@@ -4097,7 +3756,7 @@ export default function App() {
         onOpenDestination={openDestination}
         onOpenQuickOpen={() => openQuickOpen()}
         onStartNewTask={startNewTask}
-        onToggleSidebar={() => setSidebarCollapsed((current) => !current)}
+        onToggleSidebar={() => setSidebarCollapsedByUser((current) => !current)}
         onToggleProjectSwitcher={toggleProjectSwitcher}
         onToggleProjectMenu={() => setProjectMenuOpen((current) => !current)}
         onSwitchProjectFromMenu={() => {
@@ -4111,6 +3770,8 @@ export default function App() {
         }}
         onSelectConversation={(id) => void selectConversation(id)}
         onToggleSessionMenu={(id) => setSessionMenuOpen((current) => (current === id ? null : id))}
+        onCloseSessionMenu={() => setSessionMenuOpen(null)}
+        onCloseProjectMenu={() => setProjectMenuOpen(false)}
         onInspectConversation={(id, tab) => void inspectConversation(id, tab)}
         onPointerDownResize={startSidebarResize}
         onPointerMoveResize={moveSidebarResize}
@@ -4174,11 +3835,7 @@ export default function App() {
       "Accept edits": "Workspace",
       Auto: "Auto",
     };
-    const permissionOptions: SettingsSelectOption[] = [
-      { value: "Ask every time", label: "Ask every time", description: "Confirm each local write or tool action." },
-      { value: "Accept edits", label: "Workspace edits", description: "Allow non-destructive edits inside this project." },
-      { value: "Auto", label: "Automatic", description: "Allow low-risk local actions; deletion stays blocked." },
-    ];
+    const permissionOptions = PERMISSION_OPTIONS;
     const contextTokenCount = conversationInspection?.context.token_count;
     const contextTokenBudget = conversationInspection?.context.token_budget;
     const contextReadout = contextUsage === "Used"
@@ -4229,31 +3886,38 @@ export default function App() {
       const filteredModelOptions = modelOptions.filter((model) => model.model_id.toLocaleLowerCase().includes(composerModelQuery.trim().toLocaleLowerCase()));
       return (
         <div className="composer-menu-anchor ct-model-control">
-          <button className={`ct-model-button ${composerMenuOpen === "model" ? "active" : ""}`} type="button" onClick={() => void openComposerModelMenu()} aria-haspopup="menu" aria-expanded={composerMenuOpen === "model"} title={`${selectedModel ? modelId : "Choose model"} · ${reasoningLabel(visibleThinkingMode)}`}>
+          <button ref={composerModelTriggerRef} className={`ct-model-button ${composerMenuOpen === "model" ? "active" : ""}`} type="button" onClick={() => void openComposerModelMenu()} aria-haspopup="dialog" aria-expanded={composerMenuOpen === "model"} title={`${selectedModel ? modelId : "Choose model"} · ${reasoningLabel(visibleThinkingMode)}`}>
             <Icon name="layers" size={14} /><span className="ct-model-label">{selectedModel ? modelId : "Choose model"}</span><span className="ct-model-reasoning">{reasoningLabel(visibleThinkingMode)}</span><Icon name="chevron-down" size={12} />
           </button>
-          {composerMenuOpen === "model" && <div className="composer-menu composer-model-menu composer-model-thinking-menu ct-model-menu" role="menu" aria-label="Model and reasoning">
-            {composerModelView === "root" ? <div className="composer-menu-root">
-              <button className="composer-menu-entry" type="button" role="menuitem" aria-haspopup="menu" onClick={() => setComposerModelView("model")}><Icon name="layers" size={14} /><span className="composer-menu-entry-label">Model</span><span className="composer-menu-entry-value" title={modelId}>{modelId}</span><Icon name="chevron-right" size={14} /></button>
-              <button className="composer-menu-entry" type="button" role="menuitem" aria-haspopup="menu" onClick={() => setComposerModelView("thinking")}><Icon name="cpu" size={14} /><span className="composer-menu-entry-label">Reasoning</span><span className="composer-menu-entry-value">{reasoningLabel(visibleThinkingMode)}</span><Icon name="chevron-right" size={14} /></button>
+          {composerMenuOpen === "model" && <div className="composer-menu composer-model-menu composer-model-thinking-menu ct-model-menu" role="dialog" aria-label="Model and reasoning" onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              setComposerMenuOpen(null);
+              setComposerModelView("root");
+              composerModelTriggerRef.current?.focus();
+            }
+          }}>
+            {composerModelView === "root" ? <div className="composer-menu-root" role="menu" aria-label="Model and reasoning sections">
+              <button className="composer-menu-entry" type="button" role="menuitem" onClick={() => setComposerModelView("model")}><Icon name="layers" size={14} /><span className="composer-menu-entry-label">Model</span><span className="composer-menu-entry-value" title={modelId}>{modelId}</span><Icon name="chevron-right" size={14} /></button>
+              <button className="composer-menu-entry" type="button" role="menuitem" onClick={() => setComposerModelView("thinking")}><Icon name="cpu" size={14} /><span className="composer-menu-entry-label">Reasoning</span><span className="composer-menu-entry-value">{reasoningLabel(visibleThinkingMode)}</span><Icon name="chevron-right" size={14} /></button>
             </div> : <>
-              <button className="composer-menu-back" type="button" role="menuitem" onClick={() => setComposerModelView("root")}><Icon name="chevron-left" size={14} /><span>{composerModelView === "model" ? "Model" : "Reasoning"}</span></button>
-              <div className="composer-menu-separator" />
+              <button className="composer-menu-back" type="button" onClick={() => setComposerModelView("root")}><Icon name="chevron-left" size={14} /><span>{composerModelView === "model" ? "Model" : "Reasoning"}</span></button>
+              <div className="composer-menu-separator" role="separator" />
               {composerModelView === "model" ? <>
                 <label className="composer-model-search"><Icon name="search" size={14} /><input value={composerModelQuery} onChange={(event) => setComposerModelQuery(event.target.value)} placeholder="Search models" aria-label="Search models" /></label>
-                <div className="composer-model-list">
+                {filteredModelOptions.length > 0 ? <div className="composer-model-list" role="listbox" aria-label="Models">
                   {filteredModelOptions.map((model) => {
                     const selected = model.connection_id === (conversation?.conversation.connection_id ?? activeConnectionId)
                       && model.model_id === modelId;
                     const provider = connectedProviders.find((item) => item.connection_id === model.connection_id);
-                    return <button key={`${model.connection_id}:${model.model_id}`} type="button" role="menuitemradio" aria-checked={selected} className={selected ? "active" : ""} onClick={() => void switchConversationModel(model)}><span className="composer-model-option-main"><span className="truncate">{model.model_id}</span><span className="composer-model-option-meta meta-inline-list"><span>{provider?.provider_kind ?? model.family ?? "Provider model"}</span><span>{model.supports_vision ? "image" : "image unverified"}</span><span>{model.reasoning_efforts.length > 0 ? "reasoning" : "effort unverified"}</span></span></span>{selected && <Icon name="check" size={14} />}</button>;
+                    return <button key={`${model.connection_id}:${model.model_id}`} type="button" role="option" aria-selected={selected} className={selected ? "active" : ""} onClick={() => void switchConversationModel(model)}><span className="composer-model-option-main"><span className="truncate">{model.model_id}</span><span className="composer-model-option-meta meta-inline-list"><span>{provider?.provider_kind ?? model.family ?? "Provider model"}</span><span>{model.supports_vision ? "image" : "image unverified"}</span><span>{model.reasoning_efforts.length > 0 ? "reasoning" : "effort unverified"}</span></span></span>{selected && <Icon name="check" size={14} />}</button>;
                   })}
-                  {filteredModelOptions.length === 0 && <div className="composer-model-empty">No matching models</div>}
-                </div>
-                <button className="composer-menu-secondary" type="button" role="menuitem" onClick={() => { setComposerMenuOpen(null); setComposerModelView("root"); setDestination("settings"); setSettingsSection("Models"); }}>Configure model<Icon name="chevron-right" size={14} /></button>
+                </div> : <div className="composer-model-empty" role="status" aria-live="polite">No matching models</div>}
+                <button className="composer-menu-secondary" type="button" onClick={() => { setComposerMenuOpen(null); setComposerModelView("root"); setDestination("settings"); setSettingsSection("Models"); }}>Configure model<Icon name="chevron-right" size={14} /></button>
               </> : <>
-                <div className="composer-thinking-heading">Reasoning effort</div>
-                <div className="composer-thinking-list">{supportedThinking.map((level) => <button key={level} className={`composer-plus-item ${visibleThinkingMode === level ? "active" : ""}`} type="button" role="menuitemradio" aria-checked={visibleThinkingMode === level} onClick={() => { void setThinkingMode(level); void saveSettingsPatch({ thinking_default: level }); setComposerMenuOpen(null); setComposerModelView("root"); }}>{reasoningLabel(level)}{visibleThinkingMode === level && <Icon name="check" size={14} />}</button>)}</div>
+                <div className="composer-thinking-heading" id="composer-thinking-heading">Reasoning effort</div>
+                <div className="composer-thinking-list" role="listbox" aria-labelledby="composer-thinking-heading">{supportedThinking.map((level) => <button key={level} className={`composer-plus-item ${visibleThinkingMode === level ? "active" : ""}`} type="button" role="option" aria-selected={visibleThinkingMode === level} onClick={() => { void setThinkingMode(level); void saveSettingsPatch({ thinking_default: level }); setComposerMenuOpen(null); setComposerModelView("root"); composerModelTriggerRef.current?.focus(); }}>{reasoningLabel(level)}{visibleThinkingMode === level && <Icon name="check" size={14} />}</button>)}</div>
               </>}
             </>}
           </div>}
@@ -4274,7 +3938,7 @@ export default function App() {
       return (
         <div className={home ? "home-composer-wrap" : "composer-wrap"}>
           {home && homeActionsOpen && <div className="home-actions-menu" role="menu" aria-label="Workspace actions"><button type="button" role="menuitem" disabled={!activeProjectId} onClick={() => { setHomeActionsOpen(false); setMessage("Summarize this workspace"); }}><Icon name="files" size={14} /><span>Summarize workspace</span></button><button type="button" role="menuitem" disabled={!activeProjectId} onClick={() => { setHomeActionsOpen(false); setMessage("Inspect the current project"); }}><Icon name="search" size={14} /><span>Inspect project</span></button></div>}
-          {taskQueue.length > 0 && <div className={`task-queue ${queuedPromptsPaused ? "is-paused" : ""}`} aria-label="Queued task messages">
+          {taskQueue.length > 0 && <div className={`task-queue ${queuedPromptsPaused ? "is-paused" : ""}`} role="region" aria-label="Queued task messages">
             {queuedPromptsPaused && <div className="task-queue-paused" role="status"><strong>Queue paused for review</strong><span>The previous task status is unavailable. These messages were not started; copy any you still need into a new task or clear the queue.</span></div>}
             {taskQueue.map((item, index) => <div className="task-queue-item" key={item.id}>
               <span className="task-queue-number">{index + 1}</span>
@@ -4322,7 +3986,7 @@ export default function App() {
                   placement="composer"
                   providerLabel={composerProviderLabel}
                 />
-                {pendingImages.length > 0 && <div className="composer-attachments" aria-label="Attached images">
+                {pendingImages.length > 0 && <div className="composer-attachments" role="group" aria-label="Attached images">
                   {pendingImages.map((image) => <div className="composer-attachment" key={image.id}>
                     <img className="composer-attachment-thumb" src={image.dataUrl} alt="" />
                     <span title={image.name}>{image.name}</span>
@@ -4334,10 +3998,19 @@ export default function App() {
                     <div className="composer-plus"><button className="icon-btn icon-btn-square composer-tool" type="button" onClick={() => imageInputRef.current?.click()} aria-label="Attach image" title={imageInputReady ? "Attach image" : "Choose an image-capable model first"} disabled={conversationActionBusy || projectSwitcherBusy || approvalPending || !imageInputReady}><Icon name="plus" size={16} /></button></div>
                     {modelReady ? <button className="icon-btn mode-chip composer-mode-chip" type="button" onClick={() => { if (mode === "mock" && pendingImages.length > 0 && !selectedModelForComposer?.supports_vision) { setError("Choose an image-capable model before enabling live mode with an image attached."); return; } setComposerMenuOpen(null); setMode(mode === "mock" ? "live" : "mock"); }} aria-label={`Execution mode · ${mode === "mock" ? "demo" : "live provider"}`} title={mode === "mock" ? "Demo · simulated replies. Switch to Live" : "Live provider · switch to Demo"}><span className="composer-mode-chip-face"><Icon name="terminal" size={14} /><span className="composer-mode-chip-label text-sm">{mode === "mock" ? "Demo" : "Live"}</span></span></button> : <span className="mode-chip composer-mode-chip composer-mode-chip-static" title="Demo uses simulated replies. Connect a provider to use a live model."><span className="composer-mode-chip-face"><Icon name="terminal" size={14} /><span className="composer-mode-chip-label text-sm">{mode === "mock" ? "Demo" : "Live unavailable"}</span></span></span>}
                     <div className="composer-menu-anchor composer-permission-anchor">
-                      <button className={`icon-btn permission-chip ${composerMenuOpen === "permission" ? "active" : ""}`} type="button" onClick={() => setComposerMenuOpen((current) => current === "permission" ? null : "permission")} aria-haspopup="listbox" aria-expanded={composerMenuOpen === "permission"} aria-label={`Local access · ${permissionMode}`} title="Choose local access level"><Icon name="shield" size={14} /><span>{permissionLabels[permissionMode]}</span><Icon name="chevron-down" size={12} /></button>
-                      {composerMenuOpen === "permission" && <div className="composer-menu composer-permission-menu" role="listbox" aria-label="Local access level">
-                        <div className="composer-permission-heading">Local access</div>
-                        {permissionOptions.map((option) => <button key={option.value} type="button" role="option" aria-selected={option.value === permissionMode} className={option.value === permissionMode ? "active" : ""} onClick={() => { void saveSettingsPatch({ permission_mode: option.value as DesktopSettings["permission_mode"] }); setComposerMenuOpen(null); }}><span className="composer-permission-copy"><strong>{option.label}</strong><small>{option.description}</small></span>{option.value === permissionMode && <Icon name="check" size={14} />}</button>)}
+                      <button ref={composerPermissionTriggerRef} className={`icon-btn permission-chip ${composerMenuOpen === "permission" ? "active" : ""}`} type="button" onClick={() => setComposerMenuOpen((current) => current === "permission" ? null : "permission")} aria-haspopup="dialog" aria-expanded={composerMenuOpen === "permission"} aria-label={`Local access · ${permissionMode}`} title="Choose local access level"><Icon name="shield" size={14} /><span>{permissionLabels[permissionMode]}</span><Icon name="chevron-down" size={12} /></button>
+                      {composerMenuOpen === "permission" && <div className="composer-menu composer-permission-menu" role="dialog" aria-label="Local access level" onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setComposerMenuOpen(null);
+                          composerPermissionTriggerRef.current?.focus();
+                        }
+                      }}>
+                        <div className="composer-permission-heading" id="composer-permission-heading">Local access</div>
+                        <div role="listbox" aria-labelledby="composer-permission-heading">
+                          {permissionOptions.map((option) => <button key={option.value} type="button" role="option" aria-selected={option.value === permissionMode} className={option.value === permissionMode ? "active" : ""} onClick={() => { void saveSettingsPatch({ permission_mode: option.value as DesktopSettings["permission_mode"] }); setComposerMenuOpen(null); composerPermissionTriggerRef.current?.focus(); }}><span className="composer-permission-copy"><strong>{option.label}</strong><small>{option.description}</small></span>{option.value === permissionMode && <Icon name="check" size={14} />}</button>)}
+                        </div>
                         <div className="composer-permission-note">Only the selected project is in scope. Destructive deletion is not available from the desktop host.</div>
                       </div>}
                     </div>
@@ -4350,10 +4023,10 @@ export default function App() {
                   </div>
                 </div>
               </div>
-              <div className="composer-status" aria-label="Workspace environment">
-                <button className="composer-under-action" type="button" onClick={(event) => toggleProjectSwitcher(event.currentTarget)} aria-haspopup="menu" aria-expanded={projectSwitcherOpen}><Icon name="folder" size={14} /><span>{activeProjectName ?? "Choose project"}</span></button>
+              <div className="composer-status" role="group" aria-label="Workspace environment">
+                <button className="composer-under-action" type="button" onClick={(event) => toggleProjectSwitcher(event.currentTarget)} aria-haspopup="dialog" aria-expanded={projectSwitcherOpen}><Icon name="folder" size={14} /><span>{activeProjectName ?? "Choose project"}</span></button>
                 <span className="composer-under-spacer" />
-                {activeDesktopRun ? <span className="composer-working-status" role="status"><ThinkingOrb state="working" size={20} aria-hidden="true" /><span>{taskStateLabel(activeDesktopRun.status)}</span></span> : busy || subagentBusy ? <span className="composer-working-status" role="status"><ThinkingOrb state="working" size={20} aria-hidden="true" /><span>{subagentBusy ? "Workers starting" : "Starting task"}</span></span> : <span className="composer-runtime-state"><Icon name="server" size={12} /><span>{runtimeReady ? "Local" : "Opening runtime"}</span>{sourceSnapshot?.identity.branch && <span className="branch-status"><Icon name="branch" size={12} />{shortPath(sourceSnapshot.identity.branch, 24)}</span>}</span>}
+                {activeDesktopRun ? <span className="composer-working-status" role="status"><WorkingIndicator /><span>{taskStateLabel(activeDesktopRun.status)}</span></span> : busy || subagentBusy ? <span className="composer-working-status" role="status"><WorkingIndicator /><span>{subagentBusy ? "Workers starting" : "Starting task"}</span></span> : <span className="composer-runtime-state"><Icon name="server" size={12} /><span>{runtimeReady ? "Local" : "Opening runtime"}</span>{sourceSnapshot?.identity.branch && <span className="branch-status"><Icon name="branch" size={12} />{shortPath(sourceSnapshot.identity.branch, 24)}</span>}</span>}
               </div>
               {!home && mode === "mock" && <p className="composer-mode-note">Demo replies are simulated. Connect a provider for live AI.</p>}
             </div>
@@ -4366,40 +4039,44 @@ export default function App() {
 
     return (
       <section data-workbench-pane="work-surface" tabIndex={-1} className={`chat-view ${isHome ? "home-view" : "thread-view"}`} aria-label="Conversation" inert={workPanelModal}>
-        <header className={`conversation-topbar${sidebarCollapsed ? " ct-collapsed" : ""}${workPanelOpen ? " ct-work-panel-open" : ""}`} data-tauri-drag-region="true" role="toolbar" aria-label="Conversation">
-          <div className="ct-left">
-            <div className="ct-lead" aria-hidden={!sidebarCollapsed}>
-              <button className="ct-icon-btn" type="button" tabIndex={sidebarCollapsed ? undefined : -1} onClick={() => setSidebarCollapsed(false)} aria-label="Expand sidebar" title="Expand sidebar"><Icon name="sidebar" size={16} /></button>
+        {!isHome && (
+          <header className={`conversation-topbar${sidebarCollapsed ? " ct-collapsed" : ""}${workPanelOpen ? " ct-work-panel-open" : ""}`} data-tauri-drag-region="true" role="toolbar" aria-label="Conversation">
+            <div className="ct-left">
+              <div className="ct-lead" aria-hidden={!sidebarCollapsed}>
+                <button className="ct-icon-btn" type="button" tabIndex={sidebarCollapsed ? undefined : -1} onClick={() => setSidebarCollapsedByUser(false)} aria-label="Expand sidebar" title="Expand sidebar"><Icon name="sidebar" size={16} /></button>
+              </div>
+              <div className="ct-title-wrap" title={homeProjectName ? `${homeProjectName} · ${displayActiveTitle}` : displayActiveTitle}>
+                <span className="ct-title">{topbarTitle}</span>
+                {activeConversationId && <span className={`task-state-badge state-${String(selectedTaskState).toLowerCase()}`} role="status">{taskStateLabel(selectedTaskState)}</span>}
+              </div>
             </div>
-          <div className="ct-title-wrap" title={homeProjectName ? `${homeProjectName} · ${displayActiveTitle}` : displayActiveTitle}>
-            <span className="ct-title">{topbarTitle}</span>
-            {activeConversationId && <span className={`task-state-badge state-${String(selectedTaskState).toLowerCase()}`} role="status">{taskStateLabel(selectedTaskState)}</span>}
-          </div>
-          </div>
-          <div className="ct-right">
-            <div className="ct-actions">
-              {homeProjectName && <span className="ct-project-label" title={homeProjectName}><Icon name="folder" size={12} />{homeProjectName}</span>}
-              <CockpitTelemetryPill
-                usage={lastPromptCacheUsage}
-                cacheEconomics={lastCacheEconomics ?? conversationInspection?.context.cache_economics ?? null}
-                rateLimit={lastRateLimit ?? conversationInspection?.context.rate_limit ?? null}
-                contextTokens={conversationInspection?.context.token_count ?? null}
-                contextBudget={conversationInspection?.context.token_budget ?? null}
-                onOpenContextTab={() => {
-                  setWorkTab("context");
-                  setWorkPanelOpen(true);
-                }}
-              />
-              <button className="ct-detail-button" type="button" onClick={() => { setWorkTab("context"); setWorkPanelOpen((current) => !current); }} aria-expanded={workPanelOpen} title={activeProjectName ? "Show project details" : "Show chat details"}><Icon name="panel" size={14} /><span>Details</span></button>
-              <button className="ct-icon-btn" type="button" onClick={startNewTask} disabled={!workspace || conversationActionBusy || projectSwitcherBusy} aria-label="New chat" title="New chat"><Icon name="new-chat" size={16} /></button>
-              <button className="ct-icon-btn" type="button" onClick={() => openQuickOpen()} aria-label="Search" title="Search"><Icon name="search" size={16} /></button>
+            <div className="ct-right">
+              <div className="ct-actions">
+                {homeProjectName && <span className="ct-project-label" title={homeProjectName}><Icon name="folder" size={12} />{homeProjectName}</span>}
+                <Suspense fallback={null}>
+                  <CockpitTelemetryPill
+                    usage={lastPromptCacheUsage}
+                    cacheEconomics={lastCacheEconomics ?? conversationInspection?.context.cache_economics ?? null}
+                    rateLimit={lastRateLimit ?? conversationInspection?.context.rate_limit ?? null}
+                    contextTokens={conversationInspection?.context.token_count ?? null}
+                    contextBudget={conversationInspection?.context.token_budget ?? null}
+                    onOpenContextTab={() => {
+                      setWorkTab("context");
+                      setWorkPanelOpen(true);
+                    }}
+                  />
+                </Suspense>
+                <button className="ct-detail-button" type="button" onClick={() => { setWorkTab("context"); setWorkPanelOpen((current) => !current); }} aria-expanded={workPanelOpen} title={activeProjectName ? "Show project details" : "Show chat details"}><Icon name="panel" size={14} /><span>Details</span></button>
+                <button className="ct-icon-btn" type="button" onClick={startNewTask} disabled={!workspace || conversationActionBusy || projectSwitcherBusy} aria-label="New chat" title="New chat"><Icon name="new-chat" size={16} /></button>
+                <button className="ct-icon-btn" type="button" onClick={() => openQuickOpen()} aria-label="Search" title="Search"><Icon name="search" size={16} /></button>
+              </div>
             </div>
-          </div>
-        </header>
+          </header>
+        )}
         {error && <div className="error" role="alert"><span className="error-mark">!</span>{error}</div>}
         {isHome ? (
             <div className="home-main-content">
-              {sidebarCollapsed && <button className="home-collapsed-nav no-drag" type="button" onClick={() => setSidebarCollapsed(false)} aria-label="Open navigation" title="Open navigation"><AegisBrandLogo /><Icon name="sidebar" size={14} /></button>}
+              {sidebarCollapsed && <button className="home-collapsed-nav no-drag" type="button" onClick={() => setSidebarCollapsedByUser(false)} aria-label="Open navigation" title="Open navigation"><AegisBrandLogo /><Icon name="sidebar" size={14} /></button>}
               <div className="home-scroll">
               <div className="home-stack-inner">
                 <div className="empty-hero">
@@ -4409,7 +4086,7 @@ export default function App() {
                 {renderComposer(true)}
                 <div className="home-footer-bar">
                   <div className="home-readiness"><Icon name={modelReady ? "check" : "info"} size={14} /><span>{modelReady ? "Live model ready." : "Demo replies are simulated."}</span></div>
-                  <div className="home-quick-actions" aria-label="Getting started">
+                  <div className="home-quick-actions" role="group" aria-label="Getting started">
                     <button className="home-quick-action" type="button" onClick={(event) => { if (activeProjectId) { setWorkTab("files"); setWorkPanelOpen(true); } else toggleProjectSwitcher(event.currentTarget); }}><Icon name="folder" size={14} /><span>{activeProjectId ? "Browse project" : "Open a project"}</span></button>
                     <button className="home-quick-action" type="button" onClick={() => { setSettingsSection("Models"); openDestination("settings"); }}><Icon name="layers" size={14} /><span>{modelReady ? "Manage models" : "Connect a model"}</span></button>
                     <button className="home-quick-action" type="button" onClick={() => openDestination("plugins")}><Icon name="utilities" size={14} /><span>Explore utilities</span></button>
@@ -4420,7 +4097,7 @@ export default function App() {
           </div>
         ) : (
           <>
-            <div className="chat-scroll thread-surface">
+            <div className="chat-scroll thread-surface" tabIndex={0} role="region" aria-label="Conversation messages">
               <div className="chat-column">
                 {conversationLoading && <div className="panel-empty-state" role="status"><h3>Opening conversation</h3><p>Loading messages and their context.</p></div>}
                 {conversationError && <div className="panel-empty-state" role="alert"><h3>Unable to open this chat</h3><p>{conversationError}</p><button className="settings-secondary" type="button" onClick={() => activeConversationId && void loadConversation(activeConversationId)}><Icon name="refresh" size={14} />Try again</button></div>}
@@ -4435,7 +4112,7 @@ export default function App() {
                   <p>{approval.status === "AMBIGUOUS"
                     ? "The previous session ended before the result was confirmed. The action may or may not have happened; AEGIS will not run it again automatically."
                     : "This action is paused. Review the safe argument preview, then approve this call once or decline it."}</p>
-                  {approval.argument_preview.length > 0 && <div className="approval-arguments" aria-label="Safe argument preview">
+                  {approval.argument_preview.length > 0 && <div className="approval-arguments" role="region" aria-label="Safe argument preview">
                     {approval.argument_preview.map((item, index) => <div key={`${item.key}-${index}`}><code>{escapeBidirectionalControls(item.key)}</code><span dir="auto">{escapeBidirectionalControls(item.value)}</span></div>)}
                   </div>}
                   <small className="meta-inline-list"><span>Effect {approval.effect_class.replaceAll("_", " ")}</span><span>{approval.argument_keys.length} argument keys</span><span>sensitive values hidden</span></small>
@@ -4543,663 +4220,238 @@ export default function App() {
     );
   }
 
-  function renderSettings() {
-    const groups = [
-      { label: "Preferences", items: [["General", "sliders"], ["AI", "cpu"], ["Shortcuts", "keyboard"]] },
-      { label: "Agent", items: [["Instructions", "files"], ["Models", "layers"], ["Skills", "skill"], ["MCP", "server"], ["Plugins", "blocks"], ["Subagents", "bot"]] },
-      { label: "Workspace", items: [["Import", "download"], ["Projects", "folder"]] },
-      { label: "System", items: [["Remote Hosts", "globe"], ["Info", "info"]] },
-    ] as const;
-
-    const icons: Record<string, IconName> = {
-      General: "sliders",
-      AI: "cpu",
-      Shortcuts: "keyboard",
-      Instructions: "files",
-      Models: "layers",
-      Skills: "skill",
-      MCP: "server",
-      Plugins: "blocks",
-      Subagents: "bot",
-      Import: "download",
-      Projects: "folder",
-      Info: "info",
-      "Remote Hosts": "globe",
-    };
-    const settingSearchText: Record<string, string> = {
-      General: "appearance theme color light dark font size accessibility",
-      AI: "agent defaults reasoning effort context usage enter send",
-      Shortcuts: "keyboard hotkeys search sidebar project details send",
-      Instructions: "global prompt system instructions profile behavior",
-      Models: "api key provider model reasoning endpoint connection catalog",
-      Skills: "local skill instructions enable disable capability",
-      MCP: "model context protocol server transport tools approval",
-      Plugins: "extensions utilities local capability",
-      Subagents: "parallel workers research code review mailbox",
-      Import: "import sessions model configuration skills MCP",
-      Projects: "project folder workspace archive recent",
-      "Remote Hosts": "remote host pairing",
-      Info: "version protocol runtime diagnostics",
-    };
-    const settingsSearch = settingsQuery.trim().toLocaleLowerCase();
-    const visibleGroups = groups
-      .map((group) => ({
-        ...group,
-        items: group.items.filter(([section]) => {
-          if (!settingsSearch) return true;
-          const haystack = `${group.label} ${section} ${settingSearchText[section] ?? ""}`.toLocaleLowerCase();
-          return haystack.includes(settingsSearch);
-        }),
-      }))
-      .filter((group) => group.items.length > 0);
-
-    const row = (title: string, description: string, value: ReactNode, onClick?: () => void) => (
-      <div className={`aegis-settings-row ${onClick ? "is-action" : ""}`}>
-        <div><strong>{title}</strong><span>{description}</span></div>
-        {onClick ? <button type="button" onClick={onClick}>{value}<Icon name="chevron-down" size={14} /></button> : <span className="aegis-settings-value">{value}</span>}
-      </div>
+  function renderSettingsLazy() {
+    return (
+      <SettingsShell
+        settingsSection={settingsSection}
+        settingsQuery={settingsQuery}
+        onOpenDestination={openDestination}
+        onSelectSection={setSettingsSection}
+        onQueryChange={setSettingsQuery}
+      >
+        <Suspense fallback={<div className="panel-empty-state" role="status">Loading settings…</div>}>
+          <SettingsView
+            settingsSection={settingsSection}
+          settingsQuery={settingsQuery}
+          theme={theme}
+          fontSizePreset={fontSizePreset}
+          workbenchV2Enabled={workbenchV2Enabled}
+          enterToSend={enterToSend}
+          thinkingMode={thinkingMode}
+          contextUsage={contextUsage}
+          permissionMode={permissionMode}
+          instructionsDraft={instructionsDraft}
+          instructionsNotice={instructionsNotice}
+          capabilityQuery={capabilityQuery}
+          capabilityNotice={capabilityNotice}
+          parallelWorkersEnabled={parallelWorkersEnabled}
+          projectSort={projectSort}
+          projectFilter={projectFilter}
+          projects={projects}
+          activeProjectId={activeProjectId}
+          activeConnectionId={activeConnectionId}
+          sidebarConversationsCount={sidebarConversations.length}
+          availableModels={availableModels}
+          modelCatalogState={modelCatalogState}
+          connectedProviders={connectedProviders}
+          disconnectConfirmationId={disconnectConfirmationId}
+          selectedProviderKind={selectedProviderKind}
+          selectedProvider={selectedProvider}
+          providerChoices={providerChoices}
+          customProviderEndpoint={customProviderEndpoint}
+          selectedAuthFlowMode={selectedAuthFlowMode}
+          oauthClientIdDraft={oauthClientIdDraft}
+          apiKeyDraft={apiKeyDraft}
+          connectionBusy={connectionBusy}
+          connectionNotice={connectionNotice}
+          connectionSaved={connectionSaved}
+          acpAgents={acpAgents}
+          conversation={conversation}
+          modelId={modelId}
+          busy={busy}
+          subagentBusy={subagentBusy}
+          approvalBusyId={approvalBusyId}
+          activeDesktopRun={activeDesktopRun}
+          runtimeReady={runtimeReady}
+          previewMode={previewMode}
+          projectSwitcherOpen={projectSwitcherOpen}
+          projectSwitcherBusy={projectSwitcherBusy}
+          projectSwitchBlocked={projectSwitchBlocked}
+          sourceSnapshot={sourceSnapshot}
+          workspace={workspace}
+          extensionCatalog={extensionCatalog}
+          extensionBusy={extensionBusy}
+          extensionNotice={extensionNotice}
+          skillLoadBusy={skillLoadBusy}
+          selectedSkill={selectedSkill}
+          capabilityState={capabilityState}
+          mcpCatalog={mcpCatalog}
+          mcpRegistryQuery={mcpRegistryQuery}
+          mcpRegistryResults={mcpRegistryResults}
+          mcpRegistrySelection={mcpRegistrySelection}
+          mcpRegistryChoice={mcpRegistryChoice}
+          mcpRegistryHints={mcpRegistryHints}
+          mcpRegistryEnvironmentVariables={mcpRegistryEnvironmentVariables}
+          mcpRegistryEnvironmentValues={mcpRegistryEnvironmentValues}
+          mcpRegistryBusy={mcpRegistryBusy}
+          mcpDrafts={mcpDrafts}
+          mcpImportedSetupDrafts={mcpImportedSetupDrafts}
+          mcpActivationBusy={mcpActivationBusy}
+          mcpTestBusy={mcpTestBusy}
+          mcpTestResults={mcpTestResults}
+          mcpAutoRunReadOnly={mcpAutoRunReadOnly}
+          mcpPromptCatalogs={mcpPromptCatalogs}
+          mcpPromptArguments={mcpPromptArguments}
+          mcpPromptResults={mcpPromptResults}
+          mcpPromptsBusy={mcpPromptsBusy}
+          mcpSkillCatalogs={mcpSkillCatalogs}
+          mcpSkillsBusy={mcpSkillsBusy}
+          mcpSkillBusyId={mcpSkillBusyId}
+          mcpAddOpen={mcpAddOpen}
+          mcpNewId={mcpNewId}
+          mcpNewDescription={mcpNewDescription}
+          mcpNewTransport={mcpNewTransport}
+          importNotice={importNotice}
+          onOpenDestination={openDestination}
+          onSelectSection={setSettingsSection}
+          onQueryChange={setSettingsQuery}
+          onSaveSettingsPatch={saveSettingsPatch}
+          onSetWorkbenchV2Enabled={setWorkbenchV2Enabled}
+          onCloseCommandPalette={() => setCommandPaletteOpen(false)}
+          onSetWorkTab={setWorkTab}
+          onSetWorkPanelOpen={setWorkPanelOpen}
+          onInstructionsDraftChange={setInstructionsDraft}
+          onInstructionsNoticeChange={setInstructionsNotice}
+          onCapabilityQueryChange={setCapabilityQuery}
+          onCapabilityNoticeChange={setCapabilityNotice}
+          onProjectSortChange={setProjectSort}
+          onProjectFilterChange={setProjectFilter}
+          onOpenWorkspacePicker={openWorkspacePicker}
+          onToggleProjectSwitcher={toggleProjectSwitcher}
+          onSwitchWorkspace={switchWorkspace}
+          onRemoveProject={removeProject}
+          onSetSelectedProviderKind={setSelectedProviderKind}
+          onSetCustomProviderEndpoint={setCustomProviderEndpoint}
+          onSetSelectedAuthFlowMode={setSelectedAuthFlowMode}
+          onSetOauthClientIdDraft={setOauthClientIdDraft}
+          onSetApiKeyDraft={setApiKeyDraft}
+          onSetConnectionNotice={setConnectionNotice}
+          onConnectApiKey={connectApiKey}
+          onDisconnectProvider={disconnectProvider}
+          onSetDisconnectConfirmationId={setDisconnectConfirmationId}
+          onRefreshModelCatalog={refreshModelCatalog}
+          onSwitchConversationModel={async (model) => {
+            await switchConversationModel(model);
+          }}
+          onImportSkillFolder={importSkillFolder}
+          onLoadExtensionCatalog={loadExtensionCatalog}
+          onSetCapabilityActivation={setCapabilityActivation}
+          onSetSelectedSkill={setSelectedSkill}
+          onLoadSkillBody={loadSkillBody}
+          onLoadMcpCatalog={loadMcpCatalog}
+          onSetMcpRegistryQuery={setMcpRegistryQuery}
+          onSetMcpRegistryResults={setMcpRegistryResults}
+          onSearchMcpRegistry={searchMcpRegistry}
+          onPrepareMcpRegistryEntry={prepareMcpRegistryEntry}
+          onSetMcpRegistrySelection={setMcpRegistrySelection}
+          onSetMcpRegistryChoice={setMcpRegistryChoice}
+          onSetMcpAddOpen={setMcpAddOpen}
+          onSetMcpNewTransport={setMcpNewTransport}
+          onSetMcpNewId={setMcpNewId}
+          onSetMcpNewDescription={setMcpNewDescription}
+          onAddMcpMetadata={addMcpMetadata}
+          onUpdateMcpDraft={updateMcpDraft}
+          onSetMcpRegistryEnvironmentValue={(serverId, name, value) => {
+            setMcpRegistryEnvironmentValues((current) => ({
+              ...current,
+              [serverId]: { ...(current[serverId] ?? {}), [name]: value },
+            }));
+            clearMcpTest(serverId);
+          }}
+          onTestMcpConnection={testMcpConnection}
+          onActivateMcp={activateMcp}
+          onDeactivateMcp={deactivateMcp}
+          onSetMcpAutoRunTool={setMcpAutoRunTool}
+          onLoadMcpPrompts={loadMcpPrompts}
+          onSetMcpPromptArgument={(serverId, promptName, argName, value) => {
+            setMcpPromptArguments((current) => ({
+              ...current,
+              [serverId]: {
+                ...(current[serverId] ?? {}),
+                [promptName]: { ...(current[serverId]?.[promptName] ?? {}), [argName]: value },
+              },
+            }));
+            setMcpPromptResults((current) => {
+              const serverResults = { ...(current[serverId] ?? {}) };
+              delete serverResults[promptName];
+              return { ...current, [serverId]: serverResults };
+            });
+          }}
+          onRenderMcpPrompt={renderMcpPrompt}
+          onInsertMcpPrompt={insertMcpPrompt}
+          onLoadMcpSkills={loadMcpSkills}
+          onSetMcpSkillState={setMcpSkillState}
+          onSetImportNotice={setImportNotice}
+        />
+        </Suspense>
+      </SettingsShell>
     );
-    const selectRow = (title: string, description: string, value: string, options: SettingsSelectOption[], onChange: (value: string) => void) => (
-      <div className="aegis-settings-row aegis-settings-select-row">
-        <div><strong>{title}</strong><span>{description}</span></div>
-        <SettingsSelect value={value} options={options} onChange={onChange} ariaLabel={title} />
-      </div>
-    );
-
-    const settingsTitle = settingsSection === "Projects" ? "Project archive" : settingsSection === "Models" ? "Model configuration" : settingsSection;
-    const fontScaleLabel = ({ Tall: "92%", Grande: "100%", Venti: "108%", Trenta: "116%" } as const)[fontSizePreset];
-    const archiveProjects = projects;
-    const normalizedProjectFilter = projectFilter.trim().toLocaleLowerCase();
-    const visibleProjectArchive = archiveProjects
-      .filter((project) => !normalizedProjectFilter || `${project.name} ${project.path}`.toLocaleLowerCase().includes(normalizedProjectFilter))
-      .sort((left, right) => projectSort === "Recent"
-        ? right.last_opened_at_ms - left.last_opened_at_ms || left.name.localeCompare(right.name)
-        : left.name.localeCompare(right.name) || left.path.localeCompare(right.path));
-    const capabilitySearch = capabilityQuery.trim().toLocaleLowerCase();
-    const subagentCapabilities = [
-      ["Research worker", "Bounded evidence-gathering worker using the native task graph.", "research"],
-      ["Code worker", "Workspace-aware implementation worker with hash-bound result packets.", "code"],
-      ["Review worker", "Independent verification worker for tests, contracts, and regressions.", "review"],
-    ] as const;
-    const visibleSubagents = subagentCapabilities.filter(([name, description]) => !capabilitySearch || `${name} ${description}`.toLocaleLowerCase().includes(capabilitySearch));
-    const discoveredSkills = extensionCatalog?.skills ?? [];
-    const visibleSkills = discoveredSkills.filter((skill) => !capabilitySearch || `${skill.name} ${skill.description} ${skill.keywords.join(" ")}`.toLocaleLowerCase().includes(capabilitySearch));
-    const visibleMcpServers = (mcpCatalog?.servers ?? []).filter((server) => !capabilitySearch || `${server.server_id} ${server.description} ${server.transport}`.toLocaleLowerCase().includes(capabilitySearch));
-    const capabilityRecordFor = (kind: "skill" | "extension" | "mcp", id: string) => capabilityState?.records.find((record) => record.kind === kind && record.id === id);
-    const permissionOptions: SettingsSelectOption[] = [
-      { value: "Ask every time", label: "Ask every time", description: "Confirm each local write or tool action." },
-      { value: "Accept edits", label: "Workspace edits", description: "Allow non-destructive edits inside this project." },
-      { value: "Auto", label: "Automatic", description: "Allow low-risk local actions; deletion stays blocked." },
-    ];
-    const settingsModel = findModelForConnectionAndId(
-      availableModels,
-      conversation?.conversation.connection_id ?? activeConnectionId,
-      modelId,
-    );
-    const reasoningOptions: SettingsSelectOption[] = reasoningChoices(settingsModel).map((level) => ({ value: level, label: level }));
-    const activeModelVerified = connectionSaved
-      && conversation !== null
-      && availableModels.some(
-        (item) => item.connection_id === conversation.conversation.connection_id && item.model_id === conversation.conversation.model_id,
-      );
-    const selectedProviderEndpoint = selectedProvider
-      ? (selectedProvider.requires_endpoint ? customProviderEndpoint.trim() || null : selectedProvider.endpoint)
-      : null;
-    const selectedProviderDestination = selectedProvider
-      ? selectedProviderEndpoint
-        ? providerDestinationHost(selectedProviderEndpoint) ?? "Destination host unavailable"
-        : "Enter a compatible endpoint below"
-      : null;
-
-    const content = settingsSection === "General" ? (
-      <div className="aegis-settings-stack">
-        <section className="aegis-settings-group"><h2>Appearance</h2><div className="aegis-settings-card">
-          {selectRow("Theme", "Follow system, light, or dark.", theme, [{ value: "system", label: "System" }, { value: "dark", label: "Dark" }, { value: "light", label: "Light" }], (value) => void saveSettingsPatch({ theme: value as Theme }))}
-          <div className="aegis-settings-row aegis-settings-font-size-row">
-            <div><strong>Font size</strong><span>Scale the interface while keeping the layout proportional.</span></div>
-            <div className="font-size-control">
-              <div className="font-size-options" role="group" aria-label="Font size preset">
-                {(["Tall", "Grande", "Venti", "Trenta"] as const).map((preset) => <button key={preset} className={fontSizePreset === preset ? "active" : ""} type="button" onClick={() => void saveSettingsPatch({ font_size_preset: preset })}>{preset}</button>)}
-              </div>
-              <div className="font-size-slider-row"><input type="range" min="0" max="3" step="1" value={["Tall", "Grande", "Venti", "Trenta"].indexOf(fontSizePreset)} onChange={(event) => void saveSettingsPatch({ font_size_preset: (["Tall", "Grande", "Venti", "Trenta"] as const)[Number(event.target.value)] })} aria-label="Font size" /><span>{fontScaleLabel}</span></div>
-            </div>
-          </div>
-        </div></section>
-        <section className="aegis-settings-group"><h2>Workbench</h2><div className="aegis-settings-card"><div className="aegis-settings-row"><div><strong>Workbench V2</strong><span>{workbenchV2Enabled ? "Background runs, queued messages, review surfaces, and command shortcuts are enabled." : "Messages use the original synchronous send path; Workbench V2 commands and review tab are disabled."}</span></div><button className={`settings-toggle ${workbenchV2Enabled ? "on" : ""}`} type="button" role="switch" aria-checked={workbenchV2Enabled} aria-label="Enable Workbench V2" disabled={busy || activeDesktopRun !== null || subagentBusy || approvalBusyId !== null} onClick={() => { const enabled = !workbenchV2Enabled; setWorkbenchV2Enabled(enabled); if (!enabled) { setCommandPaletteOpen(false); setWorkTab("files"); setWorkPanelOpen(false); } }}><span /></button></div></div></section>
-      </div>
-    ) : settingsSection === "AI" ? (
-      <div className="ai-settings-page">
-        <section className="aegis-settings-group"><h2>Defaults</h2><div className="aegis-settings-card">
-          {selectRow("Reasoning effort", "Only levels declared by the model catalog or verified for this exact provider and model are available.", reasoningSelectionForModel(settingsModel, thinkingMode), reasoningOptions.map((option) => ({ ...option, label: reasoningLabel(option.value) })), (value) => void saveSettingsPatch({ thinking_default: value as DesktopSettings["thinking_default"] }))}
-          {selectRow("Context usage readout", "Choose the value shown near the conversation.", contextUsage, [{ value: "Remaining", label: "Remaining" }, { value: "Used", label: "Used" }], (value) => void saveSettingsPatch({ context_usage: value as DesktopSettings["context_usage"] }))}
-          {selectRow("Local access", "Choose how local writes and tool actions are approved.", permissionMode, permissionOptions, (value) => void saveSettingsPatch({ permission_mode: value as DesktopSettings["permission_mode"] }))}
-          <div className="aegis-settings-row"><div><strong>Enter to send</strong><span>{enterToSend ? "Press Enter to submit a message." : `Press ${primaryShortcutPrefix}Enter to submit a message.`}</span></div><button className={`settings-toggle ${enterToSend ? "on" : ""}`} type="button" role="switch" aria-checked={enterToSend} aria-label="Enter to send" onClick={() => void saveSettingsPatch({ enter_to_send: !enterToSend })}><span /></button></div>
-        </div></section>
-      </div>
-    ) : settingsSection === "Shortcuts" ? (
-      <div className="shortcut-settings-page"><section className="shortcut-settings-card"><div className="shortcut-settings-header"><div><h2>Keyboard shortcuts</h2><p>Shortcuts come from the Workbench command registry.</p></div></div>{workbenchCommands.map((command) => <div className="shortcut-settings-row" key={command.id}><div><strong>{command.label}</strong><span>{SHORTCUT_DESCRIPTIONS[command.id]}</span></div><span className="shortcut-settings-binding">{isMacOS ? command.keys.mac : command.keys.other}</span></div>)}<div className="shortcut-settings-row"><div><strong>Send message</strong><span>Submit the current composer prompt.</span></div><span className="shortcut-settings-binding">{enterToSend ? "Enter" : `${primaryShortcutPrefix}Enter`}</span></div></section></div>
-    ) : settingsSection === "Instructions" ? (
-      <div className="instruction-settings-page"><section className="instruction-settings-card"><div className="instruction-settings-heading"><div><h2>Global instructions</h2><p>Instructions applied to new AEGIS conversations.</p><span>Stored in the local profile; secrets and provider responses are excluded.</span></div><span className="instruction-file-label">profile instructions</span></div><textarea value={instructionsDraft} onChange={(event) => { setInstructionsDraft(event.target.value); setInstructionsNotice(null); }} aria-label="Global instructions" spellCheck={false} /><div className="instruction-settings-actions"><button className="settings-primary" type="button" onClick={() => void saveSettingsPatch({ instructions: instructionsDraft }, () => setInstructionsNotice("Instructions saved to the local profile."))}><Icon name="check" size={14} state={instructionsNotice ? "active" : "idle"} />Save instructions</button>{instructionsNotice && <span role="status">{instructionsNotice}</span>}</div></section></div>
-    ) : settingsSection === "Models" ? (
-      <div className="model-configuration-page">
-        <section className="model-section model-onboarding-section">
-          <div className="model-section-heading"><div><h2>Connect a model provider</h2><p>Choose the provider and connection flow first. Mode B autonomous runs use explicit API keys, Cloud IAM/ADC, or OAuth PKCE/Device Flow; human-driven Mode A ACP agents stay isolated below.</p></div><div className="model-badge-group"><span className="mode-badge mode-badge-b" title={MODE_B_BADGE_META.summary}><Icon name="shield" size={12} />{MODE_B_BADGE_META.shortLabel} · Autonomous</span><span className="model-security-badge"><Icon name="shield" size={12} />Host boundary</span></div></div>
-          <label className="model-key-field"><span>Provider</span><select aria-label="Provider" value={selectedProviderKind} onChange={(event) => { setSelectedProviderKind(event.target.value); setCustomProviderEndpoint(""); setSelectedAuthFlowMode("api_key"); setOauthClientIdDraft(""); setConnectionNotice(null); }} disabled={connectionBusy !== null}><option value="">Choose a provider…</option>{providerChoices.map((provider) => <option key={provider.provider_kind} value={provider.provider_kind}>{provider.provider_label}</option>)}</select></label>
-          {selectedProvider && <div className="provider-selection-card" role="status"><div><strong>{selectedProvider.provider_label}</strong><span>Selected by you</span></div><small>Destination: <strong>{selectedProviderDestination}</strong></small></div>}
-          {selectedProvider && <ProviderAuthFlowsPanel
-            provider={selectedProvider}
-            selectedMode={selectedAuthFlowMode}
-            onSelectMode={(nextMode) => { setSelectedAuthFlowMode(nextMode); setConnectionNotice(null); }}
-            oauthClientId={oauthClientIdDraft}
-            onOauthClientIdChange={setOauthClientIdDraft}
-            onPrepareNonKeyFlow={(flow) => {
-              const target = flow.authorization_endpoint ?? flow.device_authorization_endpoint ?? flow.env_var_hint ?? selectedProvider.endpoint ?? "local loopback";
-              setConnectionNotice(`${flow.label} ready (${target}). Connect via explicit session token or run the official CLI/IAM setup on host.`);
-            }}
-            onJumpToAcp={() => {
-              document.getElementById("aegis-acp-agents")?.scrollIntoView?.({ behavior: "auto", block: "start" });
-            }}
-          />}
-          {selectedProvider?.requires_endpoint && <label className="model-key-field"><span>Compatible provider endpoint</span><input aria-label="Custom provider endpoint" aria-required value={customProviderEndpoint} onChange={(event) => { setCustomProviderEndpoint(event.target.value); setConnectionNotice(null); }} placeholder="https://…" inputMode="url" disabled={connectionBusy !== null} /></label>}
-          {selectedProvider && <ProviderContextDisclosure
-            active
-            endpoint={selectedProvider.requires_endpoint ? customProviderEndpoint.trim() || null : selectedProvider.endpoint}
-            placement="setup"
-            providerLabel={selectedProvider.provider_label}
-          />}
-          {(!selectedProvider || selectedAuthFlowMode === "api_key") && <>
-            <label className="model-key-field"><span>API key</span><input aria-label="API key" type="password" value={apiKeyDraft} onChange={(event) => { setApiKeyDraft(event.target.value); setConnectionNotice(null); }} placeholder="Paste API key" autoComplete="new-password" spellCheck={false} disabled={connectionBusy !== null} /></label>
-            <div className="model-onboarding-actions"><button className="settings-primary" type="button" onClick={() => void connectApiKey()} disabled={!apiKeyDraft.trim() || !workspace || !selectedProvider || Boolean(selectedProvider.requires_endpoint && !customProviderEndpoint.trim()) || connectionBusy !== null}><Icon name="plug" size={14} state={connectionBusy === "connect" ? "loading" : "idle"} />{connectionBusy === "connect" ? "Connecting…" : "Connect & discover models"}</button></div>
-            <p className="model-secret-note"><Icon name="shield" size={12} />When you connect, the key is sent to the destination shown above for model discovery and provider requests. It stays in local session memory and is not saved to the project database or application logs.</p>
-          </>}
-          {connectionNotice && <div className="model-connection-notice" role="status">{connectionNotice}</div>}
-        </section>
-        <AcpAgentsSection backendAgents={acpAgents} />
-        <section className="model-section"><h2>Defaults</h2><div className="model-default-row"><div><strong>Default model</strong><span>{activeModelVerified ? conversation?.conversation.model_id : "No model selected"}</span></div>{!activeModelVerified && <button className="settings-secondary" type="button" onClick={() => { setSettingsSection("Models"); setConnectionNotice(connectionSaved ? "Choose a verified model for this conversation." : "Paste an API key to load the provider model catalog."); }}><Icon name="sliders" size={14} />Configure provider</button>}</div><p className="model-section-note">The selected model must come from the authenticated provider catalog. Manual model IDs are disabled so the UI cannot advertise an unverified model.</p></section>
-        <section className="model-section">
-          <div className="model-section-heading"><h2>Connected providers {connectedProviders.length > 0 && <span>{connectedProviders.length}</span>}</h2></div>
-          {connectedProviders.length === 0
-            ? <div className="model-vendor-empty">Connect an API key above to load models available to that account.</div>
-            : connectedProviders.map((provider) => {
-              const modelCount = availableModels.filter((model) => model.connection_id === provider.connection_id).length;
-              const isActive = provider.connection_id === activeConnectionId;
-              const confirmingDisconnect = disconnectConfirmationId === provider.connection_id;
-              return <div className="model-provider-row" key={provider.connection_id}>
-                <div>
-                  <strong>{providerLabelForKind(provider.provider_kind)}</strong>
-                  <span>{shortPath(provider.endpoint, 42)} · {modelCount} model{modelCount === 1 ? "" : "s"}</span>
-                </div>
-                {isActive && <span className="model-provider-default">Active</span>}
-                {confirmingDisconnect
-                  ? <>
-                    <span className="model-provider-state">Clears this session key</span>
-                    <button type="button" disabled={connectionBusy !== null} onClick={() => setDisconnectConfirmationId(null)}>Cancel</button>
-                    <button type="button" disabled={connectionBusy !== null} aria-label={`Confirm disconnect ${providerLabelForKind(provider.provider_kind)}`} onClick={() => void disconnectProvider(provider)}><Icon name="close" size={14} state={connectionBusy === "disconnect" ? "loading" : "idle"} />{connectionBusy === "disconnect" ? "Disconnecting…" : "Disconnect"}</button>
-                  </>
-                  : <button type="button" disabled={connectionBusy !== null} aria-label={`Disconnect ${providerLabelForKind(provider.provider_kind)}`} onClick={() => setDisconnectConfirmationId(provider.connection_id)}><Icon name="close" size={14} />Disconnect</button>}
-              </div>;
-            })}
-        </section>
-        <div className="model-catalog-row"><span>{availableModels.length > 0 ? `${availableModels.length} model${availableModels.length === 1 ? "" : "s"} · ${modelCatalogState.toLocaleLowerCase()} catalog` : "No model catalog loaded"}</span><button type="button" onClick={() => void refreshModelCatalog()} disabled={connectionBusy !== null || !connectionSaved}><Icon name="refresh" size={14} state={connectionBusy === "connect" ? "loading" : "idle"} />Refresh catalog</button></div>
-        {availableModels.length > 0 && <section className="model-catalog-list" aria-label="Verified models">
-          {availableModels.map((model) => {
-            const selected = conversation?.conversation.connection_id === model.connection_id && conversation.conversation.model_id === model.model_id;
-            const modelReasoning = model.reasoning_efforts.length > 0 ? model.reasoning_efforts.join(", ") : "No verified effort levels";
-            return <div className={`model-catalog-item ${selected ? "active" : ""}`} key={`${model.connection_id}:${model.model_id}`}>
-              <div className="model-catalog-item-copy"><strong>{model.model_id}</strong><span className="meta-inline-list"><span>{model.family || "Provider model"}</span><span>{model.supports_vision ? "Text + image" : "Image input not verified"}</span><span>Reasoning: {modelReasoning}</span></span></div>
-              <button className="settings-secondary" type="button" disabled={selected || connectionBusy !== null || busy || subagentBusy} onClick={() => void switchConversationModel(model)}><Icon name={selected ? "check" : "arrow-up"} size={14} state={selected ? "active" : "idle"} />{selected ? "Selected" : "Use model"}</button>
-            </div>;
-          })}
-          <p className="model-section-note">Only capabilities returned or conservatively verified for this provider endpoint are shown. Models without an exact reasoning contract stay on Auto.</p>
-        </section>}
-      </div>
-    ) : settingsSection === "Skills" ? (
-      <div className="capability-settings-page">
-        <div className="capability-settings-toolbar">
-          <label><Icon name="search" size={14} /><input value={capabilityQuery} onChange={(event) => setCapabilityQuery(event.target.value)} placeholder="Search skills" aria-label="Search skills" /></label>
-          <div>
-            <button className="settings-secondary" type="button" onClick={() => void importSkillFolder()} disabled={extensionBusy || !hasNativeWindow()}><Icon name="skill" size={14} />Import skill</button>
-            <button className="settings-primary" type="button" onClick={() => void loadExtensionCatalog()} disabled={extensionBusy}><Icon name="refresh" size={14} state={extensionBusy ? "loading" : "idle"} />{extensionBusy ? "Scanning…" : "Scan local skills"}</button>
-          </div>
-        </div>
-        <p className="capability-settings-help">The skill stays disabled until enabled, and bundled scripts are never run by import.</p>
-        <div className="capability-settings-group"><div className="capability-settings-group-heading"><strong>Discovered skills</strong>{visibleSkills.length > 0 && <span>{visibleSkills.length}</span>}</div>{visibleSkills.length > 0 ? visibleSkills.map((skill) => { const state = capabilityRecordFor("skill", skill.name); return <div className="capability-settings-row" key={skill.name}><span className="capability-settings-glyph"><Icon name="skill" size={16} /></span><div><strong>{skill.name}</strong><span>{skill.description}</span><small className="meta-inline-list"><span>{skill.version}</span><span>sha256 {skill.content_hash.slice(0, 12)}</span><span>{state?.enabled ? "Enabled" : "Available"}</span></small></div><button type="button" onClick={() => void setCapabilityActivation("skill", skill.name, skill.content_hash, !state?.enabled, false)}><Icon name={state?.enabled ? "close" : "check"} size={14} state={state?.enabled ? "active" : "idle"} />{state?.enabled ? "Disable" : "Enable"}</button><button type="button" onClick={() => { setSelectedSkill(skill.name); void loadSkillBody(skill.name); }}>{skillLoadBusy && selectedSkill === skill.name ? "Opening…" : "View details"} <Icon name="chevron-right" size={14} state={skillLoadBusy && selectedSkill === skill.name ? "loading" : "idle"} /></button></div>; }) : <div className="capability-settings-empty"><span>No local skills found. Add a <code>SKILL.md</code> to a project or profile skills folder, then scan.</span></div>}</div>
-        {extensionNotice && <div className="capability-settings-notice" role="status">{extensionNotice}</div>}
-      </div>
-    ) : settingsSection === "Plugins" ? (
-      <div className="aegis-settings-stack"><section className="aegis-settings-group"><h2>Utilities</h2><div className="aegis-settings-card"><div className="aegis-settings-row"><div><strong>Local capability catalog</strong><span>Inspect connected skills, plugins, and MCP metadata.</span></div><button className="settings-primary" type="button" onClick={() => openDestination("plugins")}><Icon name="utilities" size={14} />Open utilities</button></div></div></section></div>
-    ) : settingsSection === "MCP" ? (
-      <div className="capability-settings-page">
-        <div className="capability-settings-toolbar">
-          <label><Icon name="search" size={14} /><input value={capabilityQuery} onChange={(event) => setCapabilityQuery(event.target.value)} placeholder="Search MCP servers" aria-label="Search MCP servers" /></label>
-          <div><button className="settings-secondary" type="button" onClick={() => { if (mcpAddOpen) { setMcpRegistrySelection(null); setMcpRegistryChoice(""); } setMcpAddOpen(!mcpAddOpen); }}><Icon name={mcpAddOpen ? "close" : "plus"} size={14} />{mcpAddOpen ? "Cancel" : "Add MCP metadata"}</button><button className="settings-primary" type="button" onClick={() => void loadMcpCatalog()} disabled={extensionBusy}><Icon name="refresh" size={14} state={extensionBusy ? "loading" : "idle"} />{extensionBusy ? "Scanning…" : "Scan local MCP"}</button></div>
-        </div>
-        <section className="mcp-registry-search" aria-labelledby="mcp-registry-title">
-          <div className="mcp-registry-search-heading"><div><h2 id="mcp-registry-title">Public MCP directory</h2><p>Search the official public directory (read-only metadata; nothing is installed or started).</p></div></div>
-          <form className="mcp-registry-search-form" aria-busy={mcpRegistryBusy} onSubmit={(event) => { event.preventDefault(); void searchMcpRegistry(); }}>
-            <label className="mcp-registry-search-input">
-              <Icon name="search" size={14} />
-              <input
-                aria-label="Search the public MCP directory"
-                disabled={mcpRegistryBusy}
-                value={mcpRegistryQuery}
-                onChange={(event) => { setMcpRegistryQuery(event.target.value); setMcpRegistryResults(null); setCapabilityNotice(null); }}
-                placeholder="Search public MCP servers"
-              />
-            </label>
-            <button className="settings-secondary" type="submit" disabled={mcpRegistryBusy}><Icon name="search" size={14} state={mcpRegistryBusy ? "loading" : "idle"} />{mcpRegistryBusy ? "Searching…" : "Search directory"}</button>
-          </form>
-          {mcpRegistryResults && <div className="mcp-registry-results">
-            <div className="mcp-registry-results-heading" role="status"><strong>Results for “{mcpRegistryResults.query}”</strong>{mcpRegistryResults.servers.length > 0 && <span>{mcpRegistryResults.servers.length}</span>}</div>
-            {mcpRegistryResults.servers.length > 0 ? mcpRegistryResults.servers.map((server) => {
-              const setupOptions = getMcpRegistrySetupOptions(server);
-              const stdioCount = setupOptions.filter((option) => option.kind === "package").length;
-              const remoteCount = setupOptions.filter((option) => option.kind === "remote").length;
-              const hasSetup = setupOptions.length > 0;
-              const availableOptions = [
-                stdioCount ? `${stdioCount} local package${stdioCount === 1 ? "" : "s"}` : "",
-                remoteCount ? `${remoteCount} remote endpoint${remoteCount === 1 ? "" : "s"}` : "",
-              ].filter(Boolean).join(" · ");
-              return <article className="mcp-registry-result-card" key={`${server.name}@${server.version}`}>
-                <div className="mcp-registry-result-copy">
-                  <strong>{server.title || server.name}</strong>
-                  <span>{server.name} · {server.version}</span>
-                  {server.description && <p>{server.description}</p>}
-                  <small>{availableOptions || "No supported transport details"}</small>
-                </div>
-                <button className="settings-secondary" type="button" aria-label={`Review ${setupOptions.length} setup option${setupOptions.length === 1 ? "" : "s"} for ${server.name}`} disabled={!hasSetup} onClick={() => prepareMcpRegistryEntry(server)}><Icon name="sliders" size={14} />Review setup options</button>
-              </article>;
-            }) : <p className="mcp-registry-empty">No matching public servers on this page.</p>}
-            {mcpRegistryResults.next_cursor && <button className="settings-secondary mcp-registry-more" type="button" disabled={mcpRegistryBusy} onClick={() => void searchMcpRegistry(mcpRegistryResults.next_cursor ?? undefined)}><Icon name="chevron-down" size={14} state={mcpRegistryBusy ? "loading" : "idle"} />{mcpRegistryBusy ? "Loading…" : "Load more"}</button>}
-          </div>}
-        </section>
-        {mcpAddOpen && <section className="mcp-add-card">
-          <div><h2>{mcpRegistrySelection ? "Review setup draft" : "Add a local MCP server"}</h2><p>{mcpRegistrySelection ? "Registry metadata is untrusted. Review these fields; setup only adds local metadata and never installs or starts code." : "This creates metadata only. It does not start the program or connect to the network."}</p></div>
-          {mcpRegistrySelection && (() => {
-            const options = getMcpRegistrySetupOptions(mcpRegistrySelection);
-            return <label><span>Package or remote endpoint</span><select aria-label="Choose MCP package or remote endpoint" value={mcpRegistryChoice} onChange={(event) => {
-              const option = findMcpRegistrySetupOption(mcpRegistrySelection, event.target.value);
-              setMcpRegistryChoice(event.target.value);
-              if (option) setMcpNewTransport(option.transport);
-            }}>
-              {options.length > 1 && <option value="">Choose one option</option>}
-              {options.map((option) => <option key={option.key} value={option.key}>{option.label}</option>)}
-            </select><small>Choose the exact source to configure. AEGIS will not install or run it.</small></label>;
-          })()}
-          <label><span>Server id</span><input value={mcpNewId} onChange={(event) => setMcpNewId(event.target.value)} placeholder="my-server" /></label>
-          <label><span>Description</span><input value={mcpNewDescription} onChange={(event) => setMcpNewDescription(event.target.value)} placeholder="What this server does" /></label>
-          {!mcpRegistrySelection && <label><span>Transport</span><select value={mcpNewTransport} onChange={(event) => setMcpNewTransport(event.target.value as "stdio" | "streamable-http")}><option value="stdio">Local command (stdio)</option><option value="streamable-http">Remote HTTPS</option></select></label>}
-          <button className="settings-primary" type="button" onClick={() => void addMcpMetadata()} disabled={extensionBusy || (mcpRegistrySelection !== null && !mcpRegistryChoice)}><Icon name="plus" size={14} state={extensionBusy ? "loading" : "idle"} />{extensionBusy ? "Adding…" : "Add metadata"}</button>
-        </section>}
-        <p className="capability-settings-help">Discovery is read-only. Approve a server first, then configure its session-only transport.</p>
-        <div className="capability-settings-group">
-          <div className="capability-settings-group-heading"><strong>Discovered servers</strong>{visibleMcpServers.length > 0 && <span>{visibleMcpServers.length}</span>}</div>
-          {visibleMcpServers.length > 0 ? visibleMcpServers.map((server) => {
-            const state = capabilityRecordFor("mcp", server.server_id);
-            const draft = mcpDrafts[server.server_id] ?? emptyMcpDraft;
-            const active = state?.enabled === true;
-            const approved = state?.approved === true;
-            const busy = mcpActivationBusy === server.server_id;
-            const isStdio = server.transport.toLocaleLowerCase() === "stdio";
-            const environmentVariables = mcpRegistryEnvironmentVariables[server.server_id] ?? server.environment_variables;
-            const environmentValues = mcpRegistryEnvironmentValues[server.server_id] ?? {};
-            const testResult = mcpTestResults[server.server_id];
-            const readOnlyToolCount = testResult?.tools.filter((tool) => tool.read_only_candidate).length ?? 0;
-            const selectedAutoRunTools = mcpAutoRunReadOnly[server.server_id] ?? {};
-            return <div className="capability-settings-row mcp-capability-row" key={server.server_id}>
-              <span className="capability-settings-glyph"><Icon name="server" size={16} /></span>
-              <div className="mcp-capability-copy"><strong>{server.server_id}</strong><span>{server.description}</span><small>{server.transport} · {active ? "Active" : approved ? "Approved" : "Approval required"}</small>{mcpRegistryHints[server.server_id] && <small>{mcpRegistryHints[server.server_id]}</small>}</div>
-              <div className="mcp-capability-actions">
-                <button type="button" disabled={active || busy} onClick={() => void setCapabilityActivation("mcp", server.server_id, server.descriptor_hash, false, !approved)}>{approved ? active ? "Stop first" : "Revoke approval" : "Approve metadata"}</button>
-                {approved && !active && <div className="mcp-config-fields">
-                  {mcpImportedSetupDrafts[server.server_id] && <p className="mcp-config-explainer" role="note">This connection draft came from an imported package and is untrusted. Review every command, argument, and URL before testing; no process was started during import.</p>}
-                  <p className="mcp-config-explainer">Testing starts the command or contacts the HTTPS endpoint to read tool and resource catalogs, then closes it without running a tool or reading resource contents. By default, every tool call asks for approval. You can opt in per tool when the server claims it is read-only; AEGIS cannot verify that claim, and read-only calls may still send data to the server. Host-managed resource tools are limited to resources the server advertises, but their content is still untrusted. Local commands run with your account’s normal permissions and are not sandboxed.</p>
-                  {isStdio ? <>
-                    <label><span>Command and arguments, one per line</span><textarea value={draft.command} onChange={(event) => updateMcpDraft(server.server_id, { command: event.target.value })} placeholder={'python\nserver.py'} rows={2} /></label>
-                    <label><span>Working directory (optional)</span><input value={draft.cwd} onChange={(event) => updateMcpDraft(server.server_id, { cwd: event.target.value })} placeholder="C:\\path\\to\\server" /></label>
-                    {environmentVariables.length > 0 ? <>
-                      <p className="mcp-environment-note">Connection values stay in memory for this app session. Directory defaults and saved secrets are never used.</p>
-                      <div className="mcp-environment-fields">
-                        {environmentVariables.map((item) => <label key={item.name}>
-                          <span>{item.name} ({item.is_required ? "Required" : "Optional"}{item.is_secret ? ", Secret" : ""})</span>
-                          {item.description && <small>{item.description}</small>}
-                          <input
-                            type={item.is_secret ? "password" : "text"}
-                            value={environmentValues[item.name] ?? ""}
-                            onChange={(event) => {
-                              setMcpRegistryEnvironmentValues((current) => ({
-                                ...current,
-                                [server.server_id]: { ...(current[server.server_id] ?? {}), [item.name]: event.target.value },
-                              }));
-                              clearMcpTest(server.server_id);
-                            }}
-                            aria-label={`${item.name}${item.is_required ? ", required" : ", optional"}${item.is_secret ? ", secret" : ""}`}
-                            aria-required={item.is_required}
-                            autoComplete={item.is_secret ? "new-password" : "off"}
-                            spellCheck={false}
-                          />
-                        </label>)}
-                      </div>
-                      <details className="mcp-environment-advanced">
-                        <summary>Additional environment values · advanced</summary>
-                        <p className="mcp-environment-note">This JSON is visible while editing. Use the named secret fields above for credentials.</p>
-                        <label><span>Environment JSON (session-only)</span><textarea value={draft.environment} onChange={(event) => updateMcpDraft(server.server_id, { environment: event.target.value })} placeholder={'{"EXTRA_OPTION":"value"}'} rows={3} spellCheck={false} /></label>
-                      </details>
-                    </> : <label><span>Environment JSON (session-only)</span><textarea value={draft.environment} onChange={(event) => updateMcpDraft(server.server_id, { environment: event.target.value })} placeholder={'{"API_KEY":"…"}'} rows={3} spellCheck={false} /></label>}
-                  </> : <>
-                    <label><span>HTTPS endpoint</span><input value={draft.endpoint} onChange={(event) => updateMcpDraft(server.server_id, { endpoint: event.target.value })} placeholder="https://mcp.example.com" inputMode="url" /></label>
-                    <label><span>Allowed hosts, comma-separated</span><input value={draft.allowedHosts} onChange={(event) => updateMcpDraft(server.server_id, { allowedHosts: event.target.value })} placeholder="mcp.example.com" /></label>
-                    <label><span>OAuth Client ID (only if requested)</span><input value={draft.oauthClientId} onChange={(event) => updateMcpDraft(server.server_id, { oauthClientId: event.target.value })} placeholder="Leave blank for automatic registration" autoComplete="off" spellCheck={false} /></label>
-                    <label><span>Headers JSON (optional, session-only)</span><input value={draft.headers} onChange={(event) => updateMcpDraft(server.server_id, { headers: event.target.value })} placeholder={'{"Authorization":"Bearer …"}'} /></label>
-                    <small>Leave this blank to let AEGIS reuse a saved Client ID or try automatic registration when needed. If the server requires a pre-registered Client ID, enter it here; AEGIS uses that ID directly and skips automatic registration. Sign-in opens your system browser; tokens stay in the OS secure store. Do not also set an Authorization header.</small>
-                  </>}
-                  <div className="mcp-config-actions">
-                    {readOnlyToolCount > 0 && <p className="mcp-readonly-grant-note">Auto-run is off by default. Choose each tool below; its read-only label is the server’s claim, not a verified guarantee.</p>}
-                    {!testResult && <p className="mcp-config-explainer" role="note">Test this exact connection before enabling. Any configuration change clears the test and requires another check.</p>}
-                    <button className="settings-secondary" type="button" disabled={busy || mcpTestBusy !== null} onClick={() => void testMcpConnection(server)}><Icon name="activity" size={14} state={mcpTestBusy === server.server_id ? "loading" : "idle"} />{mcpTestBusy === server.server_id ? "Testing…" : "Test connection"}</button>
-                    <button className="settings-primary" type="button" disabled={busy || mcpTestBusy !== null || !testResult} onClick={() => void activateMcp(server)}><Icon name="check" size={14} state={busy ? "loading" : "idle"} />{busy ? "Starting…" : "Enable tools"}</button>
-                  </div>
-                </div>}
-                {active && <button className="settings-secondary" type="button" disabled={busy} onClick={() => void deactivateMcp(server)}><Icon name="close" size={14} state={busy ? "loading" : "idle"} />{busy ? "Stopping…" : "Stop server"}</button>}
-                {testResult && <div className="mcp-test-tool-list" role="group" aria-label="MCP tool permissions">
-                  <strong>Available capabilities · up to 64</strong>
-                  {testResult.tools.map((tool) => {
-                    const selected = selectedAutoRunTools[tool.mcp_descriptor_hash] === true;
-                    return <div className="mcp-test-tool-row" key={tool.mcp_descriptor_hash}>
-                      <div className="mcp-test-tool-copy">
-                        <span>{tool.name}</span>
-                        <small>{tool.description}</small>
-                        <small>{tool.host_managed_read_only
-                          ? selected
-                            ? "Selected · AEGIS limits reads to resources/templates advertised by this server; returned content is untrusted and sent to the model."
-                            : "Not selected · asks before reading. AEGIS limits reads to resources/templates advertised by this server."
-                          : tool.read_only_candidate
-                            ? selected
-                              ? "Selected · server claims read-only; AEGIS cannot verify behavior."
-                              : "Not selected · still asks before running. Server’s claim is unverified."
-                            : "Approval required before every use."}</small>
-                        <small>{tool.host_managed_read_only
-                          ? "This reads approved-server data into the model context; it may contain unsafe instructions."
-                          : tool.open_world_hint
-                            ? "Server says this tool may interact outside its domain; unverified."
-                            : "Server says this tool stays within a closed domain; unverified."}</small>
-                      </div>
-                      {tool.read_only_candidate
-                        ? <label className="mcp-tool-auto-run-grant">
-                            <input
-                              type="checkbox"
-                              checked={selected}
-                              aria-label={`Run automatically: ${tool.name}`}
-                              onChange={(event) => setMcpAutoRunTool(server.server_id, tool.mcp_descriptor_hash, event.target.checked)}
-                            />
-                            <span>Run automatically</span>
-                          </label>
-                        : <span className="mcp-tool-approval-status">Approval required</span>}
-                    </div>;
-                  })}
-                  {testResult.tools_truncated && <small>Only the first 64 tools are shown; unlisted tools do not receive automatic access.</small>}
-                </div>}
-                {active && <section className="mcp-prompt-panel" aria-label={`Prompt templates from ${server.server_id}`}>
-                  <div className="mcp-prompt-heading">
-                    <div><strong>MCP prompt templates</strong><small>When you render a preview, your values are sent to this approved server. Its text is untrusted; it reaches the model only if you insert it and send the chat.</small></div>
-                    <button className="settings-secondary" type="button" disabled={mcpPromptsBusy !== null} onClick={() => void loadMcpPrompts(server)}>
-                      {mcpPromptsBusy === server.server_id ? "Loading…" : "Browse prompts"}
-                    </button>
-                  </div>
-                  {mcpPromptCatalogs[server.server_id] && (mcpPromptCatalogs[server.server_id].prompts.length > 0
-                    ? <div className="mcp-prompt-list">{mcpPromptCatalogs[server.server_id].prompts.map((prompt) => {
-                      const values = mcpPromptArguments[server.server_id]?.[prompt.name] ?? {};
-                      const preview = mcpPromptResults[server.server_id]?.[prompt.name];
-                      const canInsert = preview?.messages.length === 1 && preview.messages[0].role === "user";
-                      return <details className="mcp-prompt-card" key={prompt.name}>
-                        <summary>{prompt.title || prompt.name}<small>{prompt.description || "No description provided by server"}</small></summary>
-                        {prompt.arguments.length > 0 && <div className="mcp-prompt-fields">{prompt.arguments.map((argument) => <label key={argument.name}>
-                          <span>{argument.name}{argument.required ? " · Required" : " · Optional"}</span>
-                          {argument.description && <small>{argument.description}</small>}
-                          <textarea
-                            rows={2}
-                            maxLength={8_192}
-                            value={values[argument.name] ?? ""}
-                            aria-label={`${argument.name}${argument.required ? ", required" : ", optional"}`}
-                            onChange={(event) => {
-                              setMcpPromptArguments((current) => ({
-                                ...current,
-                                [server.server_id]: {
-                                  ...(current[server.server_id] ?? {}),
-                                  [prompt.name]: { ...(current[server.server_id]?.[prompt.name] ?? {}), [argument.name]: event.target.value },
-                                },
-                              }));
-                              setMcpPromptResults((current) => {
-                                const serverResults = { ...(current[server.server_id] ?? {}) };
-                                delete serverResults[prompt.name];
-                                return { ...current, [server.server_id]: serverResults };
-                              });
-                            }}
-                          />
-                        </label>)}</div>}
-                        <button className="settings-secondary" type="button" disabled={mcpPromptsBusy !== null} onClick={() => void renderMcpPrompt(server, prompt)}>
-                          {mcpPromptsBusy === server.server_id ? "Loading…" : "Render preview"}
-                        </button>
-                        {preview && <div className="mcp-prompt-preview" aria-label={`Preview of ${prompt.name}`}>
-                          <small>{preview.trust_notice}</small>
-                          {preview.description && <p>{preview.description}</p>}
-                          {preview.messages.map((item, index) => <article key={`${item.role}-${index}`}>
-                            <strong>{item.role === "user" ? "User message" : "Assistant example"}</strong>
-                            <pre>{item.text}</pre>
-                          </article>)}
-                          {canInsert
-                            ? <button className="settings-primary" type="button" onClick={() => insertMcpPrompt(server.server_id, prompt.name)}>Insert into composer</button>
-                            : <small>This template contains multiple messages. AEGIS shows the roles faithfully but will not flatten them into one chat message.</small>}
-                        </div>}
-                      </details>;
-                    })}</div>
-                    : <p className="mcp-prompt-empty">This approved server currently advertises no prompt templates.</p>)}
-                </section>}
-                {(active || mcpSkillCatalogs[server.server_id]) && <section className="mcp-prompt-panel mcp-skills-panel" aria-label={"Skills from " + server.server_id}>
-                  <div className="mcp-prompt-heading">
-                    <div>
-                      <strong>MCP Skills · {server.server_id}</strong>
-                      <small>Browse metadata first. Each Skill needs separate approval; this list never fetches instruction files.</small>
-                    </div>
-                    <button
-                      className="settings-secondary"
-                      type="button"
-                      disabled={!active || mcpSkillsBusy !== null || mcpSkillBusyId !== null}
-                      onClick={() => void loadMcpSkills(server)}
-                    >
-                      {mcpSkillsBusy === server.server_id ? "Loading…" : "Browse Skills"}
-                    </button>
-                  </div>
-                  {mcpSkillCatalogs[server.server_id] && <>
-                    {!active && <p className="mcp-prompt-empty">The server is stopped. This is a cached list; it cannot be used or refreshed until the server is enabled again.</p>}
-                    {!mcpSkillCatalogs[server.server_id].supports_skills
-                      ? <p className="mcp-prompt-empty">This server does not advertise the MCP Skills extension.</p>
-                      : mcpSkillCatalogs[server.server_id].skills.length > 0
-                        ? <div className="mcp-skill-list">
-                          {mcpSkillCatalogs[server.server_id].skills.map((skill) => {
-                            const saved = capabilityState?.records.find((item) => item.kind === "skill" && item.id === skill.id);
-                            const rowBusy = mcpSkillBusyId === skill.id;
-                            const status = skill.dynamic
-                              ? "Dynamic content (approval unavailable)"
-                              : !active
-                                ? "Server stopped (cached metadata)"
-                                : skill.enabled
-                                  ? "Enabled"
-                                  : skill.approved
-                                    ? "Approved (disabled)"
-                                    : "Approval required";
-                            return <div className="mcp-skill-row" key={skill.id}>
-                              <div className="mcp-skill-copy">
-                                <strong>{skill.name}</strong>
-                                <span>{skill.description || "No description provided by server."}</span>
-                                <small className="mcp-skill-uri" title={skill.uri}>{skill.uri}</small>
-                                <small className="meta-inline-list"><span>{status}</span><span>{skill.resource_count === null ? "dynamic files" : skill.resource_count + (skill.resource_count === 1 ? " file" : " files")}</span>{skill.manifest_hash && <span>sha256 {skill.manifest_hash.slice(0, 12)}</span>}</small>
-                              </div>
-                              <div className="mcp-skill-actions">
-                                {skill.dynamic
-                                  ? <span className="mcp-skill-state">Cannot approve dynamic content</span>
-                                  : active
-                                    ? <>
-                                      <button
-                                        className={skill.approved ? "settings-secondary" : "settings-primary"}
-                                        type="button"
-                                        disabled={rowBusy || mcpSkillsBusy !== null}
-                                        onClick={() => void setMcpSkillState(server, skill, !skill.enabled, true)}
-                                      >
-                                        {rowBusy ? "Saving…" : skill.enabled ? "Disable" : skill.approved ? "Enable" : "Approve & enable"}
-                                      </button>
-                                      {skill.approved && <button
-                                        className="settings-secondary"
-                                        type="button"
-                                        disabled={rowBusy || mcpSkillsBusy !== null}
-                                        onClick={() => void setMcpSkillState(server, skill, false, false)}
-                                      >Revoke</button>}
-                                    </>
-                                    : saved?.approved === true && <button
-                                      className="settings-secondary"
-                                      type="button"
-                                      disabled={rowBusy}
-                                      onClick={() => void setMcpSkillState(server, skill, false, false)}
-                                    >Revoke approval</button>}
-                              </div>
-                            </div>;
-                          })}
-                          {mcpSkillCatalogs[server.server_id].next_cursor && <button
-                            className="settings-secondary mcp-skills-more"
-                            type="button"
-                            disabled={!active || mcpSkillsBusy !== null || mcpSkillBusyId !== null}
-                            onClick={() => void loadMcpSkills(server, mcpSkillCatalogs[server.server_id].next_cursor)}
-                          >{mcpSkillsBusy === server.server_id ? "Loading…" : "Load more Skills"}</button>}
-                        </div>
-                        : <p className="mcp-prompt-empty">This server currently publishes no Skills.</p>}
-                  </>}
-                </section>}
-              </div>
-            </div>;
-          }) : <div className="capability-settings-empty"><span>No local MCP servers configured. Search the directory above or add server metadata to begin.</span></div>}
-        </div>
-        {capabilityNotice && <div className="capability-settings-notice" role="status">{capabilityNotice}</div>}
-      </div>
-    ) : settingsSection === "Subagents" ? (
-      <div className="capability-settings-page">
-        <div className="aegis-settings-card"><div className="aegis-settings-row"><div><strong>Parallel workers</strong><span>Allow worker runs from an active conversation. A connected model is required.</span></div><button className={`settings-toggle ${parallelWorkersEnabled ? "on" : ""}`} type="button" role="switch" aria-checked={parallelWorkersEnabled} aria-label="Enable parallel workers" onClick={() => void saveSettingsPatch({ parallel_workers_enabled: !parallelWorkersEnabled })}><span /></button></div></div>
-        <div className="capability-settings-toolbar"><label><Icon name="search" size={14} /><input value={capabilityQuery} onChange={(event) => setCapabilityQuery(event.target.value)} placeholder="Search subagents" aria-label="Search subagents" /></label></div>
-        <div className="capability-settings-group"><div className="capability-settings-group-heading"><strong>Built-in workers</strong>{visibleSubagents.length > 0 && <span>{visibleSubagents.length}</span>}</div>{visibleSubagents.length > 0 ? visibleSubagents.map(([name, description, role]) => <div className="capability-settings-row" key={name}><span className="capability-settings-glyph"><Icon name="bot" size={16} /></span><div><strong>{name}</strong><span>{description}</span><small className="meta-inline-list"><span>AEGIS local</span><span>{role}</span><span>run-scoped</span></small></div><span className="extension-scope-chip">Built-in</span></div>) : <div className="capability-settings-empty"><span>No subagents match this search.</span></div>}</div>
-        {capabilityNotice && <div className="capability-settings-notice" role="status">{capabilityNotice}</div>}
-      </div>
-    ) : settingsSection === "Remote Hosts" ? (
-      <div className="remote-hosts-settings-page"><section className="aegis-settings-group"><h2>Remote hosts</h2><div className="aegis-settings-card"><div className="aegis-settings-row"><div><strong>Pair a remote AEGIS host</strong><span>Remote execution is disabled until a host adapter is connected.</span></div><span className="aegis-settings-value">Not connected</span></div></div></section></div>
-    ) : settingsSection === "Info" ? (
-      <div className="aegis-settings-stack"><section className="aegis-settings-group"><h2>Application</h2><div className="aegis-settings-card">
-        {row("AEGIS", "Local desktop agent.", "Local")}
-        {row("Protocol", "Renderer-to-host command contract.", "v1")}
-        {row("Runtime", "Desktop host status.", previewMode ? "Browser demo" : runtimeReady ? "Online" : "Opening")}
-      </div></section></div>
-    ) : settingsSection === "Import" ? (
-      <div className="import-configuration-page">
-        {importNotice && <div className="import-notice" role="status">{importNotice}</div>}
-        <section className="import-settings-card">
-          <div className="import-settings-heading">
-            <div>
-              <h2>Open a project folder</h2>
-              <p>Choose a folder on this device. AEGIS opens it in place and adds it to Projects; it does not copy or upload the folder.</p>
-            </div>
-            <button type="button" onClick={() => void openWorkspacePicker()} disabled={projectSwitcherBusy || !hasNativeWindow()}>
-              <Icon name="folder" size={14} state={projectSwitcherBusy ? "loading" : "idle"} />{projectSwitcherBusy ? "Opening…" : "Choose folder"}
-            </button>
-          </div>
-          <div className="import-settings-empty">
-            {hasNativeWindow()
-              ? "Project files stay on this computer. Workspace state is stored locally in the selected project."
-              : "Folder selection is available in the packaged desktop app."}
-          </div>
-        </section>
-        {(["Import from other tools", "Model configuration", "Skills", "MCP servers"] as const).map((title) => <section className="import-settings-card" key={title}><div className="import-settings-heading"><div><h2>{title}</h2><p>{title === "Import from other tools" ? "Session import is not available in this local-first build." : title === "Model configuration" ? "Find local provider and model settings." : title === "Skills" ? "Scan local skill directories." : "Scan local MCP server configurations."}</p></div>{title === "Import from other tools" ? <span className="aegis-settings-value">Not available</span> : <button type="button" disabled={title !== "Model configuration" && extensionBusy} onClick={() => { if (title === "Model configuration") setSettingsSection("Models"); else if (title === "Skills") { void loadExtensionCatalog(); setImportNotice(UI_LOCALE_EN.localSkillCatalogScanned); } else { void loadMcpCatalog(); setImportNotice(UI_LOCALE_EN.localMcpMetadataScanned); } }}><Icon name={title === "Model configuration" ? "sliders" : "refresh"} size={14} state={title !== "Model configuration" && extensionBusy ? "loading" : "idle"} />{title === "Model configuration" ? "Open" : "Scan"}</button>}</div><div className="import-settings-empty">{title === "Skills" ? (extensionCatalog?.skills.length ? `${extensionCatalog.skills.length} local ${extensionCatalog.skills.length === 1 ? "skill" : "skills"} discovered.` : "No local skills discovered yet. Scan after adding a SKILL.md.") : title === "MCP servers" ? (mcpCatalog?.servers.length ? `${mcpCatalog.servers.length} local MCP ${mcpCatalog.servers.length === 1 ? "server" : "servers"} discovered.` : "No local MCP servers discovered yet. Scan or add metadata in MCP.") : title === "Import from other tools" ? "No local session importer is configured." : "Configure local and remote provider endpoints in Models."}</div></section>)}
-      </div>
-    ) : settingsSection === "Projects" ? (
-      <div className="project-archive-page">
-        <p className="project-archive-subtitle">Opened folders and their chats.</p>
-        <div className="project-archive-toolbar">
-          <div className="project-sort-control" role="group" aria-label="Project sort">
-            {(["Recent", "Name"] as const).map((sort) => <button key={sort} className={projectSort === sort ? "active" : ""} type="button" onClick={() => setProjectSort(sort)}>{sort}</button>)}
-          </div>
-          <label className="project-search-control"><Icon name="search" size={14} /><input value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)} placeholder="Search projects" aria-label="Search projects" /></label>
-          <button className="project-add-button" type="button" aria-haspopup={!hasNativeWindow() ? "menu" : undefined} aria-expanded={!hasNativeWindow() ? projectSwitcherOpen : undefined} onClick={(event) => hasNativeWindow() ? void openWorkspacePicker() : toggleProjectSwitcher(event.currentTarget)}><Icon name="plus" size={14} />Add project</button>
-        </div>
-        <div className="project-archive-label">All projects {visibleProjectArchive.length > 0 && <span>{visibleProjectArchive.length}</span>}</div>
-        {visibleProjectArchive.length > 0 ? <div className="project-archive-list">{visibleProjectArchive.map((project) => {
-          const isCurrent = project.project_id === activeProjectId;
-          const sessionCount = sidebarConversations.length;
-          const sessionLabel = isCurrent ? `${sessionCount} chat${sessionCount === 1 ? "" : "s"}` : "Open to view chats";
-          return <div className={`project-archive-row ${isCurrent ? "is-current" : ""}`} key={project.project_id}>
-            <button className="project-archive-open" type="button" disabled={project.status === "MISSING" || projectSwitcherBusy || projectSwitchBlocked} onClick={() => void switchWorkspace(project.path)} aria-label={`Open ${project.name}`}>
-              <span className="project-archive-chevron"><Icon name="chevron-right" size={14} /></span><span className="project-archive-icon"><Icon name="folder" size={16} /></span><span className="project-archive-main"><strong>{project.name}</strong><span>{shortPath(project.path, 66)} · {sessionLabel}</span></span>
-            </button>
-            <span className="project-archive-status">{project.status === "MISSING" ? "Missing" : isCurrent ? "Open" : "Available"}</span>
-            <span className="project-archive-time">{projectSort === "Recent" ? formatTime(project.last_opened_at_ms) : project.name}</span>
-            {!isCurrent && project.project_id.startsWith("project:") && <button className="project-archive-remove" type="button" onClick={() => void removeProject(project.project_id)} aria-label={`Remove ${project.name} from projects`} title="Remove from project list"><Icon name="close" size={14} />Remove</button>}
-          </div>;
-        })}</div> : <div className="project-archive-empty"><span>{normalizedProjectFilter ? "No matching projects. Try another search." : "No projects yet. Add a project folder above to begin."}</span></div>}
-      </div>
-    ) : (
-      <div className="aegis-settings-stack"><section className="aegis-settings-group"><h2>{settingsSection}</h2><div className="aegis-settings-card"><div className="aegis-settings-row"><div><strong>{settingsSection === "Projects" ? shortPath(workspace?.workspace_path, 42) : "AEGIS local workspace"}</strong><span>{settingsSection === "Projects" ? "Project state is owned by the local host." : "This destination is available in the local-first shell."}</span></div>{settingsSection === "Projects" && <span className="aegis-settings-value">{sourceSnapshot?.files.length ?? "—"} files</span>}</div></div></section></div>
-    );
-
-    return <main className="destination-page settings-page"><aside className="settings-nav" aria-label="Settings sections"><div className="settings-nav-scroll"><button className="settings-back" type="button" onClick={() => openDestination("chat")}><Icon name="chevron-left" size={14} />Back to app</button><label className="settings-search"><Icon name="search" size={14} /><input value={settingsQuery} onChange={(event) => setSettingsQuery(event.target.value)} placeholder="Search settings…" aria-label="Search settings" /></label>{visibleGroups.map((group) => <div className="settings-nav-block" key={group.label}><span className="settings-nav-group">{group.label}</span>{group.items.map(([section]) => <button className={settingsSection === section ? "active" : ""} key={section} type="button" onClick={() => setSettingsSection(section)}><span className="settings-nav-item-label"><Icon name={icons[section]} size={14} />{section}</span></button>)}</div>)}{settingsSearch && visibleGroups.length === 0 && <p className="settings-search-empty">No matching settings</p>}</div></aside><section className="settings-content"><div className="settings-content-inner"><h1 className="settings-section-title">{settingsTitle}</h1>{content}</div></section></main>;
   }
 
   function renderExtensions() {
     return (
-      <ExtensionsView
-        sidebarCollapsed={sidebarCollapsed}
-        runtimeReady={runtimeReady}
-        connectionSaved={connectionSaved}
-        activeProjectId={activeProjectId}
-        availableModels={availableModels}
-        activeConnectionId={activeConnectionId}
-        modelId={modelId}
-        workspaceGraphPresent={Boolean(workspaceGraph)}
-        sourceSnapshotPresent={Boolean(sourceSnapshot)}
-        workspaceOpen={Boolean(workspace?.open)}
-        parallelWorkersEnabled={parallelWorkersEnabled}
-        extensionCatalog={extensionCatalog}
-        mcpCatalog={mcpCatalog}
-        capabilityState={capabilityState}
-        extensionQuery={extensionQuery}
-        extensionNotice={extensionNotice}
-        extensionBusy={extensionBusy}
-        selectedSkill={selectedSkill}
-        selectedSkillBody={selectedSkillBody}
-        nativeWindowAvailable={hasNativeWindow()}
-        onExpandSidebar={() => setSidebarCollapsed(false)}
-        onImportCapabilityPack={(source) => void importCapabilityPack(source)}
-        onImportSkillFolder={() => void importSkillFolder()}
-        onScanExtensionCatalog={() => void loadExtensionCatalog()}
-        onQueryChange={setExtensionQuery}
-        onOpenSettingsSection={(section) => {
-          setSettingsSection(section);
-          openDestination("settings");
-        }}
-        onOpenChat={(opts) => {
-          openDestination("chat");
-          if (opts?.openMapPanel) {
-            setWorkTab("map");
-            setWorkPanelOpen(true);
+      <Suspense fallback={<div className="panel-empty-state" role="status">Loading utilities…</div>}>
+        <ExtensionsView
+          sidebarCollapsed={sidebarCollapsed}
+          runtimeReady={runtimeReady}
+          connectionSaved={connectionSaved}
+          activeProjectId={activeProjectId}
+          availableModels={availableModels}
+          activeConnectionId={activeConnectionId}
+          modelId={modelId}
+          workspaceGraphPresent={Boolean(workspaceGraph)}
+          sourceSnapshotPresent={Boolean(sourceSnapshot)}
+          workspaceOpen={Boolean(workspace?.open)}
+          parallelWorkersEnabled={parallelWorkersEnabled}
+          extensionCatalog={extensionCatalog}
+          mcpCatalog={mcpCatalog}
+          capabilityState={capabilityState}
+          extensionQuery={extensionQuery}
+          extensionNotice={extensionNotice}
+          extensionBusy={extensionBusy}
+          selectedSkill={selectedSkill}
+          selectedSkillBody={selectedSkillBody}
+          nativeWindowAvailable={hasNativeWindow()}
+          onExpandSidebar={() => setSidebarCollapsedByUser(false)}
+          onImportCapabilityPack={(source) => void importCapabilityPack(source)}
+          onImportSkillFolder={() => void importSkillFolder()}
+          onScanExtensionCatalog={() => void loadExtensionCatalog()}
+          onQueryChange={setExtensionQuery}
+          onOpenSettingsSection={(section) => {
+            setSettingsSection(section);
+            openDestination("settings");
+          }}
+          onOpenChat={(opts) => {
+            openDestination("chat");
+            if (opts?.openMapPanel) {
+              setWorkTab("map");
+              setWorkPanelOpen(true);
+            }
+          }}
+          onShowDetails={(title, target) => {
+            setSelectedSkill(title);
+            setSelectedSkillBody(null);
+            if (target === "skill") void loadSkillBody(title);
+          }}
+          onClearDetails={() => {
+            setSelectedSkill(null);
+            setSelectedSkillBody(null);
+          }}
+          onSetCapabilityActivation={(kind, id, descriptorHash, enabled, approved) =>
+            void setCapabilityActivation(kind, id, descriptorHash, enabled, approved)
           }
-        }}
-        onShowDetails={(title, target) => {
-          setSelectedSkill(title);
-          setSelectedSkillBody(null);
-          if (target === "skill") void loadSkillBody(title);
-        }}
-        onClearDetails={() => {
-          setSelectedSkill(null);
-          setSelectedSkillBody(null);
-        }}
-        onSetCapabilityActivation={(kind, id, descriptorHash, enabled, approved) =>
-          void setCapabilityActivation(kind, id, descriptorHash, enabled, approved)
-        }
-      />
+        />
+      </Suspense>
     );
   }
 
@@ -5207,8 +4459,36 @@ export default function App() {
   const shellStyle = { "--aegis-sidebar-width": `${shellSidebarWidth}px`, "--work-width": `${workPanelWidth}px` } as CSSProperties;
   return <div style={shellStyle} className={`app-frame ${destination !== "chat" ? "destination-frame" : ""} ${destination === "settings" ? "settings-frame" : ""} ${sidebarCollapsed ? "sidebar-is-collapsed" : ""} ${workPanelOpen && destination === "chat" ? "work-panel-open" : ""}`}>
     {destination !== "settings" && !sidebarCollapsed && renderSidebar()}
-    {projectSwitcherOpen && typeof document !== "undefined" && createPortal(renderProjectSwitcherMenu("home-project-switcher-menu project-switcher-popover", projectSwitcherPosition), document.body)}
-    {destination === "chat" ? <>{renderConversation()}{workPanelOpen && renderWorkPanel()}{!workPanelOpen && !activeConversationId && <button className="app-work-panel-toggle no-drag" type="button" onClick={() => setWorkPanelOpen(true)} aria-label="Open project details" aria-expanded={false} title="Open project details"><Icon name="panel" size={16} /></button>}</> : destination === "settings" ? renderSettings() : renderExtensions()}
+    {projectSwitcherOpen && (
+      <Suspense fallback={null}>
+        <ProjectSwitcherPopover
+          open={projectSwitcherOpen}
+          view={projectSwitcherView}
+          query={projectSwitcherQuery}
+          cloneUrl={projectCloneUrl}
+          busy={projectSwitcherBusy}
+          switchBlocked={projectSwitchBlocked}
+          projects={projects}
+          activeProjectId={activeProjectId}
+          activeProjectPath={activeProjectPath}
+          activeProjectName={activeProjectName}
+          anchorRef={projectSwitcherOpenerRef}
+          inputRef={projectSwitcherInputRef}
+          shortPath={shortPath}
+          onOpenChange={(nextOpen) => {
+            setProjectSwitcherOpen(nextOpen);
+            if (!nextOpen) setProjectSwitcherView("list");
+          }}
+          onViewChange={setProjectSwitcherView}
+          onQueryChange={setProjectSwitcherQuery}
+          onCloneUrlChange={setProjectCloneUrl}
+          onSwitchWorkspace={(path) => void switchWorkspace(path)}
+          onCloneWorkspace={() => void cloneWorkspace()}
+          onOpenWorkspacePicker={() => void openWorkspacePicker()}
+        />
+      </Suspense>
+    )}
+    {destination === "chat" ? <>{renderConversation()}{workPanelOpen && renderWorkPanel()}{!workPanelOpen && !activeConversationId && <button className="app-work-panel-toggle no-drag" type="button" onClick={() => setWorkPanelOpen(true)} aria-label="Open project details" aria-expanded={false} title="Open project details"><Icon name="panel" size={16} /></button>}</> : destination === "settings" ? renderSettingsLazy() : renderExtensions()}
     {renderCommandPalette()}
     {renderSearchOverlay()}
   </div>;

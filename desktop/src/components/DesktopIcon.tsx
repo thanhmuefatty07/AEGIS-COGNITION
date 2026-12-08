@@ -26,7 +26,6 @@ export type IconName =
   | "radio"
   | "attach"
   | "arrow-up"
-  | "arrow-down"
   | "check"
   | "activity"
   | "map"
@@ -53,14 +52,7 @@ export type IconName =
   | "minimize"
   | "maximize"
   | "restore"
-  | "close"
-  | "aegis"
-  | "chat"
-  | "models"
-  | "memory"
-  | "subagents"
-  | "image"
-  | "trash";
+  | "close";
 
 export function Icon({
   name,

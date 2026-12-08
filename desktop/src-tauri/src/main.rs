@@ -207,11 +207,26 @@ fn development_service_command() -> Result<Command, String> {
     ))
 }
 
+fn resolve_service_program_with_precedence(
+    env_override: Option<std::ffi::OsString>,
+    bundled: Option<PathBuf>,
+    is_release: bool,
+) -> Option<PathBuf> {
+    if is_release {
+        bundled.or_else(|| env_override.map(PathBuf::from))
+    } else {
+        env_override.map(PathBuf::from).or(bundled)
+    }
+}
+
 fn build_service_command() -> Result<Command, String> {
-    if let Some(program) = env::var_os("AEGIS_DESKTOP_SERVICE") {
-        Ok(Command::new(PathBuf::from(program)))
-    } else if let Some(bundled) = bundled_service_path() {
-        Ok(Command::new(bundled))
+    let is_release = !cfg!(debug_assertions);
+    if let Some(program) = resolve_service_program_with_precedence(
+        env::var_os("AEGIS_DESKTOP_SERVICE"),
+        bundled_service_path(),
+        is_release,
+    ) {
+        Ok(Command::new(program))
     } else {
         development_service_command()
     }
@@ -381,6 +396,10 @@ fn authorize_workspace_request(frame: &str, authority: &WorkspaceAuthority) -> R
         | "memory.forget"
         | "memory.restore"
         | "memory.purge"
+        | "memory.file_relations.list"
+        | "memory.file_relation.link"
+        | "memory.file_relation.unlink"
+        | "tool_calls.reconcile"
         | "verification.inspect_project"
         | "verification.create_contract"
         | "verification.start_session"
@@ -566,6 +585,121 @@ fn approve_workspace_path(
     authority.approve_matching_picker_result(selected, &requested)
 }
 
+fn validate_host_mediated_extension_frame(frame: &str) -> Result<(String, String), String> {
+    let request: Value = serde_json::from_str(frame)
+        .map_err(|_| "desktop request was not valid JSON".to_string())?;
+    let command = request
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match command {
+        "extensions.add_mcp_metadata"
+        | "extensions.set_state"
+        | "extensions.test_mcp"
+        | "extensions.activate_mcp"
+        | "extensions.mcp_skill_set_state" => {}
+        other => {
+            return Err(format!(
+                "command '{other}' is not eligible for host-mediated extension confirmation"
+            ));
+        }
+    }
+    let payload = request.get("payload").and_then(Value::as_object);
+    let subject = payload
+        .and_then(|p| {
+            p.get("server_id")
+                .or_else(|| p.get("capability_id"))
+                .or_else(|| p.get("id"))
+                .or_else(|| p.get("name"))
+                .or_else(|| p.get("skill_name"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("extension capability");
+    Ok((command.to_string(), subject.chars().take(120).collect()))
+}
+
+#[tauri::command]
+async fn host_confirm_extension_action(
+    window: tauri::Window,
+    state: State<'_, Arc<AsyncSidecarClient>>,
+    frame: String,
+) -> Result<String, String> {
+    validate_ipc_caller_window_label(window.label())?;
+    let (command, subject) = validate_host_mediated_extension_frame(&frame)?;
+    let confirmed = rfd::MessageDialog::new()
+        .set_title("Confirm AEGIS Capability Action")
+        .set_description(format!(
+            "Allow '{command}' for '{subject}'?\n\nThis operation modifies or executes an external capability."
+        ))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    if confirmed != rfd::MessageDialogResult::Yes {
+        return Err(format!("user cancelled host confirmation for '{command}'"));
+    }
+    state.request(&frame).await
+}
+
+#[tauri::command]
+async fn host_open_external_path(
+    window: tauri::Window,
+    state: State<'_, Arc<AsyncSidecarClient>>,
+    authority: State<'_, Arc<Mutex<WorkspaceAuthority>>>,
+    frame: String,
+) -> Result<String, String> {
+    validate_ipc_caller_window_label(window.label())?;
+    let request: Value = serde_json::from_str(&frame)
+        .map_err(|_| "desktop request was not valid JSON".to_string())?;
+    if request.get("command").and_then(Value::as_str) != Some("workspace.open_external") {
+        return Err("host_open_external_path only accepts workspace.open_external".to_string());
+    }
+    let payload = request.get("payload").and_then(Value::as_object);
+    if let Some(ws) = payload
+        .and_then(|p| p.get("workspace_path"))
+        .and_then(Value::as_str)
+    {
+        let guard = authority
+            .lock()
+            .map_err(|_| "workspace authority is poisoned".to_string())?;
+        guard.authorize_existing(ws)?;
+    }
+    let target_label = payload
+        .and_then(|p| {
+            p.get("relative_path")
+                .or_else(|| p.get("path"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("workspace item");
+    let confirmed = rfd::MessageDialog::new()
+        .set_title("Open External File")
+        .set_description(format!(
+            "Open '{target_label}' using the operating system default handler?"
+        ))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    if confirmed != rfd::MessageDialogResult::Yes {
+        return Err("external file opening was cancelled by user".to_string());
+    }
+    state.request(&frame).await
+}
+
+#[tauri::command]
+fn pick_clone_destination(
+    window: tauri::Window,
+    authority: State<'_, Arc<Mutex<WorkspaceAuthority>>>,
+) -> Result<Option<String>, String> {
+    validate_ipc_caller_window_label(window.label())?;
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Choose destination folder for cloned repository")
+        .pick_folder()
+    else {
+        return Ok(None);
+    };
+    let mut guard = authority
+        .lock()
+        .map_err(|_| "workspace authority is poisoned".to_string())?;
+    guard.approve_picker_result(path).map(Some)
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -592,10 +726,13 @@ fn main() {
             desktop_replay_events,
             desktop_daemon_info,
             pick_workspace,
+            pick_clone_destination,
             approve_workspace_path,
             pick_and_import_skill,
             pick_and_import_extension_pack,
-            pick_and_import_extension_archive
+            pick_and_import_extension_archive,
+            host_confirm_extension_action,
+            host_open_external_path
         ])
         .build(tauri::generate_context!())
         .expect("error while building AEGIS desktop")
@@ -1878,6 +2015,48 @@ fn main() {
         assert!(
             shutdown_marker.exists(),
             "dropping AsyncSidecarClient must shut down the sidecar process deterministically"
+        );
+    }
+
+    #[test]
+    fn p0_01_and_p2_06_host_mediation_allowlist_and_release_sidecar_precedence() {
+        let authority = WorkspaceAuthority::default();
+        for cmd in [
+            "tool_calls.reconcile",
+            "memory.file_relations.list",
+            "memory.file_relation.link",
+            "memory.file_relation.unlink",
+        ] {
+            let frame = serde_json::json!({ "command": cmd, "payload": {} }).to_string();
+            assert!(
+                authorize_workspace_request(&frame, &authority).is_ok(),
+                "non-privileged command {cmd} must be allowed"
+            );
+        }
+        // SEC-L3CI-002 preserved: raw desktop_request STILL denies privileged extension mutations.
+        let ext_frame = serde_json::json!({
+            "command": "extensions.set_state",
+            "payload": { "capability_id": "demo-skill", "enabled": true }
+        })
+        .to_string();
+        assert!(authorize_workspace_request(&ext_frame, &authority).is_err());
+        let (cmd, subj) = super::validate_host_mediated_extension_frame(&ext_frame)
+            .expect("host-mediated validator must accept extensions.set_state");
+        assert_eq!(cmd, "extensions.set_state");
+        assert_eq!(subj, "demo-skill");
+        let bad_ext = serde_json::json!({ "command": "service.shutdown", "payload": {} }).to_string();
+        assert!(super::validate_host_mediated_extension_frame(&bad_ext).is_err());
+
+        // P2-06: Release builds prefer bundled sidecar before AEGIS_DESKTOP_SERVICE env var.
+        let env_bin = Some(std::ffi::OsString::from("/tmp/polluted-sidecar"));
+        let bundled = Some(PathBuf::from("/app/resources/aegis-desktop-service"));
+        assert_eq!(
+            super::resolve_service_program_with_precedence(env_bin.clone(), bundled.clone(), true),
+            bundled
+        );
+        assert_eq!(
+            super::resolve_service_program_with_precedence(env_bin, bundled, false),
+            Some(PathBuf::from("/tmp/polluted-sidecar"))
         );
     }
 }

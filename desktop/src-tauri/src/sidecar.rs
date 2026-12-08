@@ -4,12 +4,13 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DAEMON_CONNECTIONS: usize = 32;
 pub const SERVICE_SHUTDOWN_GRACE: Duration = Duration::from_secs(12);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const SERVICE_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -413,6 +414,30 @@ pub struct AsyncSidecarClient {
     #[cfg(unix)]
     uds_auth_timeout: Duration,
     pub restart_count: AtomicU64,
+    active_daemon_connections: Arc<AtomicUsize>,
+}
+
+struct DaemonConnectionSlot(Arc<AtomicUsize>);
+
+impl DaemonConnectionSlot {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur < MAX_DAEMON_CONNECTIONS {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(counter)))
+    }
+}
+
+impl Drop for DaemonConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl AsyncSidecarClient {
@@ -506,6 +531,7 @@ impl AsyncSidecarClient {
             #[cfg(unix)]
             uds_auth_timeout,
             restart_count: AtomicU64::new(0),
+            active_daemon_connections: Arc::new(AtomicUsize::new(0)),
         });
 
         spawn_writer_thread(stdin, w_rx);
@@ -740,9 +766,7 @@ impl AsyncSidecarClient {
             }
         };
 
-        if let Err(err) = send_res {
-            return Err(err);
-        }
+        send_res?;
 
         self.timeouts.schedule(request_id, bounded_timeout);
 
@@ -814,10 +838,21 @@ impl AsyncSidecarClient {
                             if client.shutting_down.load(Ordering::Acquire) {
                                 break;
                             }
-                            if let Ok(stream) = stream_res {
+                            if let Ok(mut stream) = stream_res {
+                                let Some(slot) =
+                                    DaemonConnectionSlot::try_acquire(&client.active_daemon_connections)
+                                else {
+                                    drop(client);
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+                                    );
+                                    let _ = stream.flush();
+                                    continue;
+                                };
                                 let conn_weak = Arc::downgrade(&client);
                                 drop(client);
                                 std::thread::spawn(move || {
+                                    let _slot_guard = slot;
                                     let _ = handle_ws_connection(conn_weak, stream, ws_port);
                                 });
                             }
@@ -902,9 +937,16 @@ impl AsyncSidecarClient {
                                 break;
                             }
                             if let Ok(stream) = stream_res {
+                                let Some(slot) =
+                                    DaemonConnectionSlot::try_acquire(&client.active_daemon_connections)
+                                else {
+                                    drop(client);
+                                    continue;
+                                };
                                 let conn_weak = Arc::downgrade(&client);
                                 drop(client);
                                 std::thread::spawn(move || {
+                                    let _slot_guard = slot;
                                     handle_uds_connection(conn_weak, stream);
                                 });
                             }
@@ -1291,13 +1333,20 @@ fn write_ws_text_frame(stream: &mut TcpStream, text: &str) -> std::io::Result<()
     stream.flush()
 }
 
-fn read_ws_frame(stream: &mut TcpStream) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+fn read_single_ws_frame(stream: &mut impl Read) -> std::io::Result<Option<(bool, u8, Vec<u8>)>> {
     let mut head = [0u8; 2];
     if stream.read_exact(&mut head).is_err() {
         return Ok(None);
     }
+    let fin = (head[0] & 0x80) != 0;
     let opcode = head[0] & 0x0F;
     let masked = (head[1] & 0x80) != 0;
+    if !masked {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RFC 6455 requires client websocket frames to be masked",
+        ));
+    }
     let mut len = (head[1] & 0x7F) as u64;
     if len == 126 {
         let mut ext = [0u8; 2];
@@ -1315,17 +1364,51 @@ fn read_ws_frame(stream: &mut TcpStream) -> std::io::Result<Option<(u8, Vec<u8>)
         ));
     }
     let mut mask = [0u8; 4];
-    if masked {
-        stream.read_exact(&mut mask)?;
-    }
+    stream.read_exact(&mut mask)?;
     let mut payload = vec![0u8; len as usize];
     stream.read_exact(&mut payload)?;
-    if masked {
-        for (i, byte) in payload.iter_mut().enumerate() {
-            *byte ^= mask[i % 4];
-        }
+    for (i, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[i % 4];
     }
-    Ok(Some((opcode, payload)))
+    Ok(Some((fin, opcode, payload)))
+}
+
+fn read_ws_frame(stream: &mut impl Read) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let Some((mut fin, first_opcode, mut payload)) = read_single_ws_frame(stream)? else {
+        return Ok(None);
+    };
+    if first_opcode >= 0x8 {
+        if !fin {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control websocket frame must not be fragmented",
+            ));
+        }
+        return Ok(Some((first_opcode, payload)));
+    }
+    while !fin {
+        let Some((next_fin, next_opcode, mut fragment)) = read_single_ws_frame(stream)? else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during fragmented websocket frame",
+            ));
+        };
+        if next_opcode != 0x0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "expected continuation opcode 0x0 in fragmented websocket frame",
+            ));
+        }
+        if payload.len().saturating_add(fragment.len()) > MAX_FRAME_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "fragmented websocket payload exceeds MAX_FRAME_BYTES",
+            ));
+        }
+        payload.append(&mut fragment);
+        fin = next_fin;
+    }
+    Ok(Some((first_opcode, payload)))
 }
 
 pub fn validate_ws_handshake_headers(
@@ -1495,4 +1578,59 @@ fn handle_ws_connection(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn encode_masked_ws_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0F));
+        assert!(payload.len() < 126);
+        out.push(0x80 | (payload.len() as u8));
+        let mask = [0x11, 0x22, 0x33, 0x44];
+        out.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            out.push(*b ^ mask[i % 4]);
+        }
+        out
+    }
+
+    #[test]
+    fn ws_frame_rejects_unmasked_and_assembles_fragmented_frames() {
+        // Unmasked client frame must fail closed (RFC 6455).
+        let unmasked = vec![0x81, 0x03, b'a', b'b', b'c'];
+        let mut cur_unmasked = Cursor::new(unmasked);
+        assert!(read_ws_frame(&mut cur_unmasked).is_err());
+
+        // Fragmented FIN=0 text frame + FIN=1 continuation frame must reassemble.
+        let mut fragmented = encode_masked_ws_frame(false, 0x1, b"hello ");
+        fragmented.extend_from_slice(&encode_masked_ws_frame(true, 0x0, b"aegis"));
+        let mut cur_frag = Cursor::new(fragmented);
+        let parsed = read_ws_frame(&mut cur_frag)
+            .expect("fragmented masked frame should succeed")
+            .expect("frame present");
+        assert_eq!(parsed.0, 0x1);
+        assert_eq!(parsed.1, b"hello aegis");
+    }
+
+    #[test]
+    fn daemon_connection_slot_enforces_ceiling_and_releases_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut slots = Vec::new();
+        for _ in 0..MAX_DAEMON_CONNECTIONS {
+            slots.push(DaemonConnectionSlot::try_acquire(&counter).expect("slot under cap"));
+        }
+        assert!(
+            DaemonConnectionSlot::try_acquire(&counter).is_none(),
+            "connection slot above MAX_DAEMON_CONNECTIONS must be refused"
+        );
+        drop(slots.pop());
+        assert!(
+            DaemonConnectionSlot::try_acquire(&counter).is_some(),
+            "releasing a slot must allow a subsequent connection"
+        );
+    }
 }
